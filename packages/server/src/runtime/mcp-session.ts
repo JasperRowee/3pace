@@ -54,11 +54,16 @@ export function verifyMcpSessionToken(token: unknown): McpSessionClaims | null {
 }
 
 const SESSION_BOUND_OS_CONTROL_TOOLS = new Set(["os_open_app", "os_applescript"]);
+/**
+ * Bot-scoped tools whose authorization depends on the calling bot / thread (render_pdf_template reads docs and
+ * attachments under the bot's policy and posts into the bound thread): only under a verified MCP session.
+ */
+const SESSION_BOUND_BOT_TOOLS = new Set(["render_pdf_template"]);
 
 /** Tools whose policy is bot-scoped and must only be invoked under a verified MCP session identity over HTTP. */
 export function isSessionBoundHandsTool(tool: unknown): boolean {
   if (typeof tool !== "string") return false;
-  return tool.startsWith("macos_") || SESSION_BOUND_OS_CONTROL_TOOLS.has(tool);
+  return tool.startsWith("macos_") || SESSION_BOUND_OS_CONTROL_TOOLS.has(tool) || SESSION_BOUND_BOT_TOOLS.has(tool);
 }
 
 export type ToolInvokeCallerResolution<T> =

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { SERVER_PORT } from "@3pace/shared";
 import { resolveThreadExecutionWorkspace, stopAllAiRuns } from "./ai/runner.ts";
 import { recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
+import { killAllChromeRenders } from "./runtime/chrome-bounded-exec.ts";
 import { pruneOrphanGroupBotIds } from "./crud-handlers.ts";
 import { ThreePaceStore, resolveDataDir } from "./db.ts";
 import { startCloudSyncLoop, stopCloudSyncLoop } from "./p2p/cloud-sync.ts";
@@ -166,6 +167,8 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       scheduler.stop();
       heartbeatScheduler.stop();
       remoteAccess.stop();
+      // in-flight headless Chrome renders end now (they would otherwise keep export requests — and close — open)
+      killAllChromeRenders();
       stopAllAiRuns();
       stopAllLoopTimers();
       stopWorkflowNetResumeTimers();
@@ -177,6 +180,9 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       await p2p.close();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
+        // keep-alive / aborted-render connections never hold shutdown open
+        server.closeIdleConnections?.();
+        setTimeout(() => server.closeAllConnections?.(), 1_000).unref();
       });
       store.close();
     },

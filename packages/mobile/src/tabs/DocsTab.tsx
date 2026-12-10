@@ -21,12 +21,14 @@ import {
   Layers,
   ListChecks,
   Loader2,
+  RotateCcw,
+  Trash2,
   Plus,
   Search,
   Share2,
   X,
 } from "lucide-react";
-import { appendAuthTokenToUrl, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
+import { appendAuthTokenToUrl, getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { flattenLocalTree, formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { buildDocClipboardItem, copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
@@ -46,6 +48,247 @@ type DocFilter = "all" | "doc" | "sheet" | "code";
 
 const TAB_SCROLL_PAD =
   "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 12px))";
+
+/** Track 9 mobile: server FTS5 search (pairing token, 250ms debounce, aborts superseded requests). */
+interface MobileSearchHit {
+  docId: string;
+  title: string;
+  kind: string;
+  snippet: string;
+}
+
+function useMobileDocSearch(baseUrl: string, query: string): { hits: MobileSearchHit[]; loading: boolean } {
+  const [state, setState] = useState<{ hits: MobileSearchHit[]; loading: boolean }>({ hits: [], loading: false });
+  const q = query.trim();
+  useEffect(() => {
+    if (q.length < 2) {
+      setState({ hits: [], loading: false });
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      setState((s) => ({ ...s, loading: true }));
+      const qs = new URLSearchParams({ q, limit: "50" });
+      void fetch(`${baseUrl}/api/docs/search?${qs.toString()}`, { headers: { ...getAuthHeaders() }, signal: ctrl.signal })
+        .then(async (res) => {
+          const data = (await res.json().catch(() => ({}))) as { ok?: boolean; hits?: MobileSearchHit[] };
+          if (!ctrl.signal.aborted) setState({ hits: res.ok && Array.isArray(data.hits) ? data.hits : [], loading: false });
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) setState({ hits: [], loading: false });
+        });
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [baseUrl, q]);
+  return state;
+}
+
+function stripSnippet(snippet: string): string {
+  return snippet.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+}
+
+interface MobileTrashItem {
+  docId: string;
+  rootDocId: string;
+  title: string;
+  childCount: number;
+  deletedAt: number;
+  purgeAt: number;
+}
+
+/** Track 9 mobile trash: 30-day vault groups, restore, two-step purge. */
+function MobileTrashList({ baseUrl, onChanged }: { baseUrl: string; onChanged?: () => void }) {
+  const [items, setItems] = useState<MobileTrashItem[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+
+  const load = React.useCallback(async () => {
+    try {
+      const res = await fetch(`${baseUrl}/api/trash`, { headers: { ...getAuthHeaders() } });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; items?: MobileTrashItem[]; error?: string };
+      if (!res.ok || data.ok === false) throw new Error(data.error ?? `读取回收站失败 (${res.status})`);
+      const seen = new Set<string>();
+      setItems((data.items ?? []).filter((i) => (seen.has(i.rootDocId) ? false : (seen.add(i.rootDocId), true))));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "读取回收站失败");
+    }
+  }, [baseUrl]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const act = async (id: string, kind: "restore" | "purge") => {
+    setBusyId(id);
+    try {
+      const res = await fetch(`${baseUrl}/api/trash/${encodeURIComponent(id)}${kind === "restore" ? "/restore" : ""}`, {
+        method: kind === "restore" ? "POST" : "DELETE",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: kind === "restore" ? "{}" : undefined,
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(data.error ?? `操作失败 (${res.status})`);
+      } else onChanged?.();
+    } finally {
+      setBusyId(null);
+      setConfirmId(null);
+      await load();
+    }
+  };
+
+  if (error && !items) return <div style={{ padding: "24px 16px", fontSize: 13, color: "var(--status-danger)" }}>{error}</div>;
+  if (!items) {
+    return (
+      <div style={{ padding: 24, display: "flex", justifyContent: "center", color: "var(--m-ink-3)" }}>
+        <Loader2 size={16} className="animate-spin" />
+      </div>
+    );
+  }
+  if (items.length === 0) {
+    return (
+      <div style={{ padding: "48px 16px", display: "flex", flexDirection: "column", alignItems: "center", gap: 8, color: "var(--m-ink-3)", fontSize: 13 }}>
+        <Trash2 size={22} strokeWidth={1.5} />
+        回收站是空的
+      </div>
+    );
+  }
+  return (
+    <div>
+      <div style={{ padding: "0 16px 8px", fontSize: 12, color: "var(--m-ink-3)" }}>删除的文件保留 30 天，到期自动清除</div>
+      {error ? <div style={{ padding: "0 16px 8px", fontSize: 12, color: "var(--status-danger)" }}>{error}</div> : null}
+      {items.map((it) => {
+        const days = Math.max(0, Math.ceil((it.purgeAt - Date.now()) / 86_400_000));
+        return (
+          <div
+            key={it.rootDocId}
+            data-trash-row={it.rootDocId}
+            style={{ minHeight: 56, padding: "0 16px", display: "flex", alignItems: "center", gap: 10, borderBottom: "0.5px solid var(--m-hairline)" }}
+          >
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 14, color: "var(--m-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {it.title || "未命名"}
+                {it.childCount > 0 ? <span style={{ color: "var(--m-ink-3)" }}> · 含 {it.childCount} 项</span> : null}
+              </div>
+              <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                {days} 天后清除
+              </div>
+            </div>
+            <button
+              type="button"
+              data-action="restore"
+              disabled={busyId !== null}
+              onClick={() => void act(it.rootDocId, "restore")}
+              className="tp-tap"
+              style={{ minHeight: 44, minWidth: 44, padding: "0 12px", borderRadius: 999, border: "0.5px solid var(--m-border)", background: "var(--m-surface)", color: "var(--m-ink)", fontSize: 12.5, gap: 4 }}
+            >
+              <RotateCcw size={13} /> 恢复
+            </button>
+            <button
+              type="button"
+              data-action="purge"
+              disabled={busyId !== null}
+              onClick={() => (confirmId === it.rootDocId ? void act(it.rootDocId, "purge") : setConfirmId(it.rootDocId))}
+              className="tp-tap"
+              style={{ minHeight: 44, padding: "0 8px", border: "none", background: "transparent", color: "var(--status-danger)", fontSize: 12.5 }}
+            >
+              {confirmId === it.rootDocId ? "确认删除" : "删除"}
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const MOBILE_UPLOAD_MAX_BYTES = 64 * 1024 * 1024;
+
+/** Long doc lists are windowed; shorter ones render plainly. */
+export const MOBILE_VIRTUAL_THRESHOLD = 60;
+export const MOBILE_DOC_ROW_H = 64;
+
+export function computeVirtualRange(p: {
+  scrollTop: number;
+  viewportHeight: number;
+  /** Offset of the list's top inside the scroller's content. */
+  listTop: number;
+  count: number;
+  rowHeight: number;
+  overscan?: number;
+}): { start: number; end: number } {
+  const overscan = p.overscan ?? 6;
+  const top = Math.max(0, p.scrollTop - p.listTop);
+  const bottom = Math.max(0, p.scrollTop + p.viewportHeight - p.listTop);
+  const start = Math.min(p.count, Math.max(0, Math.floor(top / p.rowHeight) - overscan));
+  const end = Math.min(p.count, Math.ceil(bottom / p.rowHeight) + overscan);
+  return { start, end: Math.max(start, end) };
+}
+
+function scrollParentOf(el: HTMLElement | null): HTMLElement | null {
+  for (let cur = el?.parentElement ?? null; cur; cur = cur.parentElement) {
+    const oy = getComputedStyle(cur).overflowY;
+    if ((oy === "auto" || oy === "scroll") && cur.scrollHeight > cur.clientHeight) return cur;
+  }
+  return null;
+}
+
+/**
+ * Windowed rows inside whatever scrolls the page (nearest scrollable ancestor, else the window). Fixed row height,
+ * passive scroll listener, rAF-coalesced updates; small lists bypass the window entirely.
+ */
+function MobileVirtualRows({ count, rowHeight, renderRow }: { count: number; rowHeight: number; renderRow: (index: number) => React.ReactNode }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const virtual = count > MOBILE_VIRTUAL_THRESHOLD;
+  const [range, setRange] = useState(() => ({ start: 0, end: Math.min(count, 24) }));
+  useEffect(() => {
+    if (!virtual) return;
+    const el = ref.current;
+    const scroller = scrollParentOf(el);
+    let raf = 0;
+    const update = () => {
+      raf = 0;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const viewTop = scroller ? scroller.getBoundingClientRect().top : 0;
+      const viewportHeight = scroller ? scroller.clientHeight : window.innerHeight || 800;
+      const scrollTop = scroller ? scroller.scrollTop : window.scrollY;
+      const listTop = rect.top - viewTop + scrollTop;
+      const next = computeVirtualRange({ scrollTop, viewportHeight, listTop, count, rowHeight });
+      setRange((prev) => (prev.start === next.start && prev.end === next.end ? prev : next));
+    };
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(update);
+    };
+    update();
+    const target: HTMLElement | Window = scroller ?? window;
+    target.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      target.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+    };
+  }, [virtual, count, rowHeight]);
+  if (!virtual) return <>{Array.from({ length: count }, (_, i) => renderRow(i))}</>;
+  const items: React.ReactNode[] = [];
+  for (let i = range.start; i < Math.min(range.end, count); i += 1) {
+    items.push(
+      <div key={i} style={{ position: "absolute", left: 0, right: 0, top: i * rowHeight, height: rowHeight, overflow: "hidden" }}>
+        {renderRow(i)}
+      </div>,
+    );
+  }
+  return (
+    <div ref={ref} data-mobile-virtual style={{ position: "relative", height: count * rowHeight }}>
+      {items}
+    </div>
+  );
+}
 
 export function DocsTab({
   snapshot,
@@ -80,6 +323,8 @@ export function DocsTab({
   const [batchCopyingDocs, setBatchCopyingDocs] = useState(false);
   const [docCopyToast, setDocCopyToast] = useState<string | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const [segment, setSegment] = useState<"files" | "trash">("files");
+  const ftsSearch = useMobileDocSearch(api.baseUrl, query);
   const [shareTarget, setShareTarget] = useState<{
     id: string;
     title: string;
@@ -221,6 +466,12 @@ export function DocsTab({
     () => (trimmedQuery ? scopedDocs : scopedDocs.filter((d) => (d.parentId ?? null) === effectiveFolderId)),
     [scopedDocs, effectiveFolderId, trimmedQuery],
   );
+
+  const ftsOnlyHits = useMemo(() => {
+    if (!trimmedQuery) return [];
+    const localIds = new Set(scopedDocs.map((d) => d.id));
+    return ftsSearch.hits.filter((h) => !localIds.has(h.docId));
+  }, [ftsSearch.hits, scopedDocs, trimmedQuery]);
 
   const scopedFolders = useMemo(() => {
     return snapshot.mountedFolders.filter((f) => {
@@ -376,9 +627,33 @@ export function DocsTab({
 
   const handleUploadPdfFile = async (file: File) => {
     if (uploadingPdf) return;
+    if (file.size > MOBILE_UPLOAD_MAX_BYTES) {
+      setPdfUploadFeedback("超过 64 MB");
+      window.setTimeout(() => setPdfUploadFeedback(null), 2200);
+      return;
+    }
     setUploadingPdf(true);
     setPdfUploadFeedback(null);
     try {
+      const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+      const projectId = projectFilter !== "all" ? projectFilter : null;
+      if (!isPdf) {
+        // Any other format: store as an attachment-backed file doc in the current folder.
+        const att = await api.uploadAttachment(file);
+        if (!att) {
+          setPdfUploadFeedback("上传失败");
+          return;
+        }
+        const res = await api.createDoc({
+          title: file.name.replace(/\.[^.]+$/, "") || file.name,
+          kind: "file" as DocItem["kind"],
+          projectId,
+          parentId: effectiveFolderId,
+          ...({ fileUrl: att.url, fileAttachmentId: att.id, fileName: file.name, fileSizeBytes: att.sizeBytes || file.size, fileMime: att.mimeType } as object),
+        } as Parameters<MobileApiClient["createDoc"]>[0]);
+        setPdfUploadFeedback(res.ok ? "已上传" : (res.error || "上传失败"));
+        return;
+      }
       const dataBase64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
@@ -387,22 +662,21 @@ export function DocsTab({
       }).catch(() => "");
       if (!dataBase64) {
         setPdfUploadFeedback("读取失败");
-        window.setTimeout(() => setPdfUploadFeedback(null), 2000);
         return;
       }
       const cleanTitle = file.name.replace(/\.pdf$/i, "").trim() || "PDF 文档";
       const res = await api.savePdfToDocs({
         title: cleanTitle,
-        projectId: projectFilter !== "all" ? projectFilter : null,
+        projectId,
         dataBase64,
         fileName: file.name,
         pdfFileName: file.name,
         pdfSizeBytes: file.size,
       });
       setPdfUploadFeedback(res.ok ? "已上传" : (res.error || "上传失败"));
-      window.setTimeout(() => setPdfUploadFeedback(null), 2200);
     } finally {
       setUploadingPdf(false);
+      window.setTimeout(() => setPdfUploadFeedback(null), 2200);
     }
   };
 
@@ -528,6 +802,80 @@ export function DocsTab({
           </div>
         </div>
 
+        {/* Track 9: files / trash segment */}
+        <div style={{ padding: "0 16px 10px" }}>
+          <div
+            role="tablist"
+            aria-label="文件视图"
+            style={{ display: "flex", padding: 2, borderRadius: 999, background: "var(--m-subtle)", border: "0.5px solid var(--m-border)" }}
+          >
+            {([
+              ["files", "全部文件"],
+              ["trash", "回收站"],
+            ] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={segment === id}
+                data-docs-segment={id}
+                onClick={() => setSegment(id)}
+                className="tp-tap"
+                style={{
+                  flex: 1,
+                  minHeight: 32,
+                  borderRadius: 999,
+                  border: "none",
+                  background: segment === id ? "var(--m-surface)" : "transparent",
+                  color: segment === id ? "var(--m-ink)" : "var(--m-ink-3)",
+                  fontSize: 12.5,
+                  fontWeight: segment === id ? 600 : 500,
+                  boxShadow: segment === id ? "0 1px 2px rgba(15, 23, 42, 0.06)" : undefined,
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {segment === "trash" ? (
+          <MobileTrashList baseUrl={api.baseUrl} />
+        ) : (
+        <>
+        {/* Track 9: full-text (FTS5) hits that the local title filter misses */}
+        {ftsOnlyHits.length > 0 ? (
+          <div style={{ padding: "0 0 8px" }}>
+            <div style={{ padding: "0 16px 6px", fontSize: 11.5, fontWeight: 600, color: "var(--m-ink-3)" }}>全文匹配</div>
+            {ftsOnlyHits.map((h) => (
+              <button
+                key={h.docId}
+                type="button"
+                data-fts-hit={h.docId}
+                onClick={() => onOpenDoc(h.docId)}
+                className="tp-tap"
+                style={{
+                  width: "100%",
+                  minHeight: 52,
+                  padding: "6px 16px",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "flex-start",
+                  justifyContent: "center",
+                  gap: 2,
+                  border: "none",
+                  borderBottom: "0.5px solid var(--m-hairline)",
+                  background: "transparent",
+                  textAlign: "left",
+                }}
+              >
+                <span style={{ fontSize: 14, color: "var(--m-ink)", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{h.title}</span>
+                <span style={{ fontSize: 12, color: "var(--m-ink-3)", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{stripSnippet(h.snippet)}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+
         {/* Action Pills + Type Filter Pills */}
         <div
           style={{
@@ -543,7 +891,6 @@ export function DocsTab({
             <input
               ref={pdfInputRef}
               type="file"
-              accept="application/pdf,.pdf"
               style={{ display: "none" }}
               onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -571,7 +918,7 @@ export function DocsTab({
               }}
             >
               {uploadingPdf ? <Loader2 size={11.5} className="animate-spin" /> : <FileUp size={11.5} />}
-              <span>{pdfUploadFeedback ?? (uploadingPdf ? "上传中" : "上传 PDF")}</span>
+              <span>{pdfUploadFeedback ?? (uploadingPdf ? "上传中" : "上传文件")}</span>
             </button>
             <button
               type="button"
@@ -958,16 +1305,9 @@ export function DocsTab({
             </div>
           )}
 
-          {/* Clean Cool-White / Silver Folder Cards */}
+          {/* Track 9: hosted folders as dense list rows (amber glyph, ≥52px touch target) */}
           {foldersList.length > 0 && (
-            <div
-              style={{
-                padding: "10px 16px",
-                display: "grid",
-                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                gap: 9,
-              }}
-            >
+            <div style={{ display: "flex", flexDirection: "column" }}>
               {foldersList.map((folder) => {
                 const childCount = childCountByFolderId.get(folder.id) ?? 0;
                 const folderCategory = getDocCategory(folder);
@@ -975,72 +1315,37 @@ export function DocsTab({
                   <button
                     key={folder.id}
                     type="button"
+                    data-mobile-folder-row={folder.id}
                     onClick={() => setCurrentFolderId(folder.id)}
                     className="tp-tap"
                     style={{
-                      padding: "11px 12px",
-                      borderRadius: 14,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      boxShadow: "0 1px 3px rgba(15, 23, 42, 0.04)",
-                      color: "var(--m-ink)",
+                      minHeight: 56,
+                      padding: "0 16px",
                       display: "flex",
-                      flexDirection: "column",
-                      alignItems: "flex-start",
-                      gap: 7,
+                      alignItems: "center",
+                      gap: 12,
+                      border: "none",
+                      borderBottom: "0.5px solid var(--m-hairline)",
+                      background: "transparent",
+                      color: "var(--m-ink)",
                       textAlign: "left",
                       cursor: "pointer",
                     }}
                   >
-                    <div style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                      <span
-                        style={{
-                          width: 30,
-                          height: 30,
-                          borderRadius: 9,
-                          border: "0.5px solid var(--m-border)",
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink-2)",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                        }}
-                      >
-                        <Folder size={16} strokeWidth={1.85} />
-                      </span>
-                      <span
-                        className="tp-tabular"
-                        style={{
-                          fontSize: 10.5,
-                          fontWeight: 600,
-                          padding: "2px 7px",
-                          borderRadius: 999,
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink-2)",
-                        }}
-                      >
-                        {childCount} 项
-                      </span>
-                    </div>
-                    <div style={{ width: "100%", minWidth: 0 }}>
-                      <div
-                        style={{
-                          fontSize: 13.5,
-                          fontWeight: 650,
-                          color: "var(--m-ink)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
+                    <Folder size={20} strokeWidth={1.7} style={{ color: "#D97706", flexShrink: 0 }} />
+                    <span style={{ flex: 1, minWidth: 0 }}>
+                      <span style={{ display: "block", fontSize: 14, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {folder.title}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 2 }}>
+                      </span>
+                      <span style={{ display: "block", fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
                         {folderCategory ? `${folderCategory} · ` : ""}
                         {formatShortTime(folder.updatedAt)}
-                      </div>
-                    </div>
+                      </span>
+                    </span>
+                    <span className="tp-tabular" style={{ fontSize: 12, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                      {childCount} 项
+                    </span>
+                    <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />
                   </button>
                 );
               })}
@@ -1048,235 +1353,226 @@ export function DocsTab({
           )}
 
           {/* Docs */}
-          {showDocs &&
-            docsList.map((doc) => {
-              const projName = doc.projectId ? projectMap.get(doc.projectId) : null;
-              const docCategory = getDocCategory(doc);
-              const isSelected = Boolean(selectedDocIds[doc.id]);
-              const isCopied = copiedDocId === doc.id;
-              return (
-                <button
-                  key={doc.id}
-                  type="button"
-                  onClick={() => {
-                    if (docSelectMode) {
-                      toggleSelectDocId(doc.id);
-                    } else {
-                      onOpenDoc(doc.id);
-                    }
-                  }}
-                  className="tp-hairline-b"
-                  style={{
-                    width: "100%",
-                    minHeight: 60,
-                    padding: "11px 16px",
-                    borderLeft: "none",
-                    borderRight: "none",
-                    borderTop: "none",
-                    background: isSelected ? "var(--m-subtle)" : "var(--m-surface)",
-                    color: "var(--m-ink)",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 12,
-                    textAlign: "left",
-                    cursor: "pointer",
-                    transition: "background 120ms ease",
-                  }}
-                >
-                  {docSelectMode && (
-                    <span
-                      aria-hidden="true"
-                      style={{
-                        width: 20,
-                        height: 20,
-                        borderRadius: 999,
-                        border: isSelected ? "none" : "1.5px solid var(--m-border-strong, var(--m-border))",
-                        background: isSelected ? "var(--m-capsule-bg)" : "transparent",
-                        color: isSelected ? "var(--m-capsule-ink)" : "transparent",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
-                    </span>
-                  )}
-                  {(() => {
-                    const imgDoc = isImageDoc(doc);
-                    const thumbUrl = imgDoc && !failedThumbs[doc.id] ? getImageThumbUrl(doc) : null;
-                    if (thumbUrl) {
-                      return (
-                        <img
-                          src={thumbUrl}
-                          alt={doc.title}
-                          loading="lazy"
-                          onError={() =>
-                            setFailedThumbs((prev) => ({ ...prev, [doc.id]: true }))
-                          }
-                          style={{
-                            width: 38,
-                            height: 38,
-                            borderRadius: 10,
-                            objectFit: "cover",
-                            border: "0.5px solid var(--m-border)",
-                            background: "var(--m-subtle)",
-                            flexShrink: 0,
-                          }}
-                        />
-                      );
-                    }
-                    return (
+          {showDocs && (
+            <MobileVirtualRows
+              count={docsList.length}
+              rowHeight={MOBILE_DOC_ROW_H}
+              renderRow={(index) => {
+                const doc = docsList[index]!;
+                const projName = doc.projectId ? projectMap.get(doc.projectId) : null;
+                const docCategory = getDocCategory(doc);
+                const isSelected = Boolean(selectedDocIds[doc.id]);
+                const isCopied = copiedDocId === doc.id;
+                return (
+                  <button
+                    data-mobile-doc-row={doc.id}
+                    key={doc.id}
+                    type="button"
+                    onClick={() => {
+                      if (docSelectMode) {
+                        toggleSelectDocId(doc.id);
+                      } else {
+                        onOpenDoc(doc.id);
+                      }
+                    }}
+                    className="tp-hairline-b"
+                    style={{
+                      width: "100%",
+                      minHeight: 60,
+                      padding: "11px 16px",
+                      borderLeft: "none",
+                      borderRight: "none",
+                      borderTop: "none",
+                      background: isSelected ? "var(--m-subtle)" : "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 12,
+                      textAlign: "left",
+                      cursor: "pointer",
+                      transition: "background 120ms ease",
+                    }}
+                  >
+                    {docSelectMode && (
                       <span
+                        aria-hidden="true"
                         style={{
-                          width: 38,
-                          height: 38,
-                          borderRadius: 11,
-                          border: "0.5px solid var(--m-border)",
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink-2)",
+                          width: 20,
+                          height: 20,
+                          borderRadius: 999,
+                          border: isSelected ? "none" : "1.5px solid var(--m-border-strong, var(--m-border))",
+                          background: isSelected ? "var(--m-capsule-bg)" : "transparent",
+                          color: isSelected ? "var(--m-capsule-ink)" : "transparent",
                           display: "inline-flex",
                           alignItems: "center",
                           justifyContent: "center",
                           flexShrink: 0,
                         }}
                       >
-                        {imgDoc ? <ImageIcon size={17} strokeWidth={1.8} /> : renderDocIcon(doc)}
+                        {isSelected ? <Check size={12} strokeWidth={2.6} /> : null}
                       </span>
-                    );
-                  })()}
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    )}
+                    {(() => {
+                      const imgDoc = isImageDoc(doc);
+                      const thumbUrl = imgDoc && !failedThumbs[doc.id] ? getImageThumbUrl(doc) : null;
+                      if (thumbUrl) {
+                        return (
+                          <img
+                            src={thumbUrl}
+                            alt={doc.title}
+                            loading="lazy"
+                            onError={() =>
+                              setFailedThumbs((prev) => ({ ...prev, [doc.id]: true }))
+                            }
+                            style={{
+                              width: 38,
+                              height: 38,
+                              borderRadius: 10,
+                              objectFit: "cover",
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-subtle)",
+                              flexShrink: 0,
+                            }}
+                          />
+                        );
+                      }
+                      return (
+                        <span
+                          style={{
+                            width: 38,
+                            height: 38,
+                            borderRadius: 11,
+                            border: "0.5px solid var(--m-border)",
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-2)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {imgDoc ? <ImageIcon size={17} strokeWidth={1.8} /> : renderDocIcon(doc)}
+                        </span>
+                      );
+                    })()}
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span
+                          style={{
+                            fontSize: 14.5,
+                            fontWeight: 600,
+                            letterSpacing: "-0.01em",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {doc.title}
+                        </span>
+                        {doc.kind === "pdf" && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 700,
+                              letterSpacing: "0.04em",
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--m-subtle)",
+                              color: "var(--m-ink-2)",
+                              border: "0.5px solid var(--m-border)",
+                              flexShrink: 0,
+                            }}
+                          >
+                            PDF
+                          </span>
+                        )}
+                        {docCategory && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 500,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--m-subtle)",
+                              color: "var(--m-ink-2)",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {docCategory}
+                          </span>
+                        )}
+                        {projName && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--m-subtle)",
+                              color: "var(--m-ink-3)",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {projName}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 3 }}>
+                        {[
+                          doc.kind === "pdf" ? "PDF" : doc.kind.toUpperCase(),
+                          doc.kind === "pdf" ? formatPdfSize(doc.pdfSizeBytes) : "",
+                          doc.isRemoteShared
+                            ? `来自 ${doc.sharedByName || doc.ownerName || "好友"}`
+                            : doc.visibility === "shared"
+                              ? `我的 · 已共享 ${doc.grants?.length ?? 0}`
+                              : "我的",
+                          formatShortTime(doc.updatedAt),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </div>
+                    </div>
+                    {!docSelectMode && (
                       <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`复制 ${doc.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleQuickCopyDoc(doc);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleQuickCopyDoc(doc);
+                          }
+                        }}
                         style={{
-                          fontSize: 14.5,
+                          height: 26,
+                          padding: "0 8px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
+                          color: isCopied ? "#059669" : "var(--m-ink-2)",
+                          fontSize: 11,
                           fontWeight: 600,
-                          letterSpacing: "-0.01em",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3,
+                          flexShrink: 0,
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {doc.title}
+                        {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} />}
+                        <span>{isCopied ? "已复制" : "复制"}</span>
                       </span>
-                      {doc.kind === "pdf" && (
-                        <span
-                          style={{
-                            fontSize: 10,
-                            fontWeight: 700,
-                            letterSpacing: "0.04em",
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink-2)",
-                            border: "0.5px solid var(--m-border)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          PDF
-                        </span>
-                      )}
-                      {docCategory && (
-                        <span
-                          style={{
-                            fontSize: 10.5,
-                            fontWeight: 500,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink-2)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {docCategory}
-                        </span>
-                      )}
-                      {projName && (
-                        <span
-                          style={{
-                            fontSize: 10.5,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            background: "var(--m-subtle)",
-                            color: "var(--m-ink-3)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {projName}
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 3 }}>
-                      {[
-                        doc.kind === "pdf" ? "PDF" : doc.kind.toUpperCase(),
-                        doc.kind === "pdf" ? formatPdfSize(doc.pdfSizeBytes) : "",
-                        doc.isRemoteShared
-                          ? `来自 ${doc.sharedByName || doc.ownerName || "好友"}`
-                          : doc.visibility === "shared"
-                            ? `我的 · 已共享 ${doc.grants?.length ?? 0}`
-                            : "我的",
-                        formatShortTime(doc.updatedAt),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </div>
-                  </div>
-                  {!docSelectMode && (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`复制 ${doc.title}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleQuickCopyDoc(doc);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          void handleQuickCopyDoc(doc);
-                        }
-                      }}
-                      style={{
-                        height: 26,
-                        padding: "0 8px",
-                        borderRadius: 999,
-                        border: "0.5px solid var(--m-border)",
-                        background: isCopied ? "rgba(16, 185, 129, 0.14)" : "var(--m-surface)",
-                        color: isCopied ? "#059669" : "var(--m-ink-2)",
-                        fontSize: 11,
-                        fontWeight: 600,
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 3,
-                        flexShrink: 0,
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {isCopied ? <Check size={11} strokeWidth={2.4} /> : <Copy size={11} />}
-                      <span>{isCopied ? "已复制" : "复制"}</span>
-                    </span>
-                  )}
-                  {!docSelectMode && !doc.isRemoteShared && (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`共享 ${doc.title}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setShareTarget({
-                          id: doc.id,
-                          title: doc.title,
-                          visibility: doc.visibility,
-                          grants: doc.grants ?? [],
-                          ownerName: doc.ownerName || snapshot.me.name,
-                          sharedByName: doc.sharedByName,
-                          isOwner: !doc.isRemoteShared,
-                        });
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
+                    )}
+                    {!docSelectMode && !doc.isRemoteShared && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`共享 ${doc.title}`}
+                        onClick={(e) => {
                           e.stopPropagation();
                           setShareTarget({
                             id: doc.id,
@@ -1287,27 +1583,43 @@ export function DocsTab({
                             sharedByName: doc.sharedByName,
                             isOwner: !doc.isRemoteShared,
                           });
-                        }
-                      }}
-                      style={{
-                        width: 28,
-                        height: 28,
-                        borderRadius: 999,
-                        background: doc.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                        color: doc.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <Share2 size={12.5} />
-                    </span>
-                  )}
-                  {!docSelectMode && <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
-                </button>
-              );
-            })}
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setShareTarget({
+                              id: doc.id,
+                              title: doc.title,
+                              visibility: doc.visibility,
+                              grants: doc.grants ?? [],
+                              ownerName: doc.ownerName || snapshot.me.name,
+                              sharedByName: doc.sharedByName,
+                              isOwner: !doc.isRemoteShared,
+                            });
+                          }
+                        }}
+                        style={{
+                          width: 28,
+                          height: 28,
+                          borderRadius: 999,
+                          background: doc.visibility === "shared" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                          color: doc.visibility === "shared" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Share2 size={12.5} />
+                      </span>
+                    )}
+                    {!docSelectMode && <ChevronRight size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
+                  </button>
+                );
+              }}
+            />
+          )}
 
           {/* Sheets */}
           {showSheets &&
@@ -1834,6 +2146,8 @@ export function DocsTab({
             </>
           )}
         </div>
+        </>
+        )}
       </div>
 
       {/* Floating Batch Copy Bar */}

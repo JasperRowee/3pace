@@ -4,6 +4,7 @@ import {
   GitBranch,
   GitCompare,
   GitMerge,
+  Columns3,
   Loader2,
   Plus,
   RefreshCw,
@@ -12,51 +13,13 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { desktopApi, type WorktreeItemClient } from "../../lib/api.ts";
+import { ArenaDiffView } from "./code/arena/ArenaDiffView.tsx";
 
 export interface WorktreeArenaPanelProps {
   repoPath: string;
   isDark: boolean;
   onClose?: () => void;
   onMerged?: () => void;
-}
-
-function renderMiniDiff(diffText: string, isDark: boolean) {
-  const lines = diffText.replace(/\r\n/g, "\n").split("\n");
-  return lines.map((line, idx) => {
-    const isHunk = line.startsWith("@@");
-    const isMeta =
-      line.startsWith("diff --git") ||
-      line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ");
-    const isAdd = !isMeta && line.startsWith("+");
-    const isDel = !isMeta && line.startsWith("-");
-
-    let color = isDark ? "#D1D5DB" : "#1F2937";
-    let background = "transparent";
-    if (isHunk) {
-      color = "var(--ink-primary)";
-      background = isDark ? "color-mix(in srgb, var(--ink-primary) 14%, transparent)" : "var(--bg-raised)";
-    } else if (isMeta) {
-      color = "var(--ink-muted)";
-    } else if (isAdd) {
-      color = isDark ? "#86EFAC" : "#166534";
-      background = isDark ? "rgba(22,163,74,0.16)" : "#DCFCE7";
-    } else if (isDel) {
-      color = isDark ? "#FCA5A5" : "#991B1B";
-      background = isDark ? "rgba(220,38,38,0.16)" : "#FEE2E2";
-    }
-
-    return (
-      <div
-        key={idx}
-        className="whitespace-pre px-2.5"
-        style={{ color, background, fontSize: 11.5, lineHeight: "19px", minHeight: 19 }}
-      >
-        {line || " "}
-      </div>
-    );
-  });
 }
 
 export function WorktreeArenaPanel({
@@ -82,9 +45,14 @@ export function WorktreeArenaPanel({
   } | null>(null);
   const [notice, setNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
 
-  const borderHairline = isDark ? "1px solid rgba(255,255,255,0.08)" : "1px solid #E5E7EB";
-  const panelBg = isDark ? "#141518" : "#FAFAFA";
-  const cardBg = isDark ? "#101114" : "#FFFFFF";
+  const [compareMode, setCompareMode] = useState(false);
+  const [compareDiffs, setCompareDiffs] = useState<Record<string, { loading: boolean; diff: string; error?: string }>>({});
+
+  // Swiss monochrome tokens (light/dark handled by tokens.css)
+  void isDark;
+  const borderHairline = "0.5px solid var(--edge-hairline)";
+  const panelBg = "var(--bg-panel)";
+  const cardBg = "var(--bg-canvas)";
 
   const showNotice = useCallback((tone: "ok" | "err", text: string) => {
     setNotice({ tone, text });
@@ -151,6 +119,25 @@ export function WorktreeArenaPanel({
       setDiffText("");
     }
   }, [selectedWt?.id, loadDiff]);
+
+  // Side-by-side multi-bot compare: one read-only diff column per isolated branch
+  useEffect(() => {
+    if (!compareMode) return;
+    let cancelled = false;
+    for (const wt of scopedWorktrees) {
+      setCompareDiffs((prev) => ({ ...prev, [wt.id]: { loading: true, diff: prev[wt.id]?.diff ?? "" } }));
+      void desktopApi.getWorktreeDiff(wt.id).then((res) => {
+        if (cancelled) return;
+        setCompareDiffs((prev) => ({
+          ...prev,
+          [wt.id]: res.ok ? { loading: false, diff: res.diff || "" } : { loading: false, diff: "", error: res.error || "无法读取 Diff" },
+        }));
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [compareMode, scopedWorktrees]);
 
   const handleAllocate = async () => {
     if (!normalizedRepo) {
@@ -236,7 +223,7 @@ export function WorktreeArenaPanel({
           <span
             className="tp-tabular rounded-full px-2 py-0.5 text-[10.5px] font-medium"
             style={{
-              background: isDark ? "rgba(255,255,255,0.08)" : "#EFEFEF",
+              background: "var(--bg-subtle)",
               color: "var(--ink-secondary)",
             }}
           >
@@ -247,8 +234,8 @@ export function WorktreeArenaPanel({
               className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
               style={{
                 background:
-                  notice.tone === "ok" ? "rgba(16,185,129,0.14)" : "rgba(239,68,68,0.14)",
-                color: notice.tone === "ok" ? "#059669" : "#DC2626",
+                  "var(--bg-subtle)",
+                color: notice.tone === "ok" ? "var(--status-online)" : "var(--status-danger)",
               }}
             >
               {notice.text}
@@ -266,6 +253,22 @@ export function WorktreeArenaPanel({
           >
             <Plus size={12} />
             <span>新建隔离分支 Worktree</span>
+          </button>
+          <button
+            type="button"
+            data-testid="arena-compare-toggle"
+            disabled={scopedWorktrees.length < 2}
+            onClick={() => setCompareMode((v) => !v)}
+            title="并排对比所有 Bot 分支的 Diff"
+            className="tp-press inline-flex h-7 items-center gap-1 rounded-[7px] px-2.5 text-[11.5px] font-medium cursor-pointer disabled:opacity-45"
+            style={{
+              background: compareMode ? "var(--bg-raised)" : "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-strong)",
+              color: compareMode ? "var(--ink-primary)" : "var(--ink-secondary)",
+            }}
+          >
+            <Columns3 size={12} />
+            <span>{compareMode ? "退出对比" : "并排对比"}</span>
           </button>
           <button
             type="button"
@@ -328,7 +331,7 @@ export function WorktreeArenaPanel({
             disabled={allocating}
             onClick={() => void handleAllocate()}
             className="inline-flex h-7 items-center gap-1 rounded-[7px] px-3 text-[11.5px] font-medium text-white cursor-pointer disabled:opacity-50 border-0"
-            style={{ background: "#111827" }}
+            style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
           >
             {allocating ? <Loader2 size={11.5} className="animate-spin" /> : <Check size={11.5} />}
             <span>{allocating ? "分配中…" : "确认创建"}</span>
@@ -351,12 +354,8 @@ export function WorktreeArenaPanel({
           style={{
             background:
               confirmState.action === "merge"
-                ? isDark
-                  ? "rgba(22,163,74,0.14)"
-                  : "#F0FDF4"
-                : isDark
-                  ? "rgba(220,38,38,0.14)"
-                  : "#FEF2F2",
+                ? "var(--bg-raised)"
+                : "var(--bg-subtle)",
             borderBottom: borderHairline,
           }}
         >
@@ -375,7 +374,7 @@ export function WorktreeArenaPanel({
                 else void handleRemove(wt);
               }}
               className="rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium text-white cursor-pointer border-0"
-              style={{ background: confirmState.action === "merge" ? "#16A34A" : "#DC2626" }}
+              style={{ background: confirmState.action === "merge" ? "var(--accent)" : "var(--status-danger)", color: confirmState.action === "merge" ? "var(--accent-ink)" : "var(--bg-canvas)" }}
             >
               {confirmState.action === "merge" ? "确认合并" : "确认清理"}
             </button>
@@ -391,8 +390,51 @@ export function WorktreeArenaPanel({
         </div>
       ) : null}
 
+      {/* Side-by-side compare: one read-only diff column per bot branch */}
+      {compareMode ? (
+        <div className="flex flex-1 min-h-0 overflow-x-auto" data-testid="arena-compare">
+          {scopedWorktrees.map((wt) => {
+            const entry = compareDiffs[wt.id];
+            return (
+              <div
+                key={wt.id}
+                data-testid="arena-compare-column"
+                className="flex min-w-[320px] flex-1 flex-col overflow-hidden"
+                style={{ borderRight: borderHairline }}
+              >
+                <div
+                  className="flex h-8 shrink-0 items-center justify-between gap-2 px-3"
+                  style={{ background: panelBg, borderBottom: borderHairline }}
+                >
+                  <span className="font-mono-code truncate text-[11.5px] font-semibold" style={{ color: "var(--ink-primary)" }}>
+                    {wt.branchName}
+                  </span>
+                  {wt.label ? (
+                    <span className="shrink-0 text-[10.5px]" style={{ color: "var(--ink-tertiary)" }}>
+                      {wt.label}
+                    </span>
+                  ) : null}
+                </div>
+                {entry?.loading && !entry.diff ? (
+                  <div className="flex flex-1 items-center justify-center gap-2 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+                    <Loader2 size={13} className="animate-spin" />
+                    读取 Diff…
+                  </div>
+                ) : entry?.error ? (
+                  <div className="p-4 text-[12px]" style={{ color: "var(--status-danger)" }}>{entry.error}</div>
+                ) : entry?.diff.trim() ? (
+                  <ArenaDiffView diff={entry.diff} />
+                ) : (
+                  <div className="p-4 text-[12px]" style={{ color: "var(--ink-muted)" }}>该分支暂无代码差异</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
       {/* Main Split: Left Worktree List | Right Live Diff */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div className="flex flex-1 min-h-0 overflow-hidden" style={{ display: compareMode ? "none" : undefined }}>
         {/* Left List */}
         <div
           className="flex w-[276px] shrink-0 flex-col overflow-y-auto p-2.5 gap-2"
@@ -431,7 +473,7 @@ export function WorktreeArenaPanel({
                       <div className="flex items-center gap-1.5">
                         <span
                           className="h-2 w-2 shrink-0 rounded-full"
-                          style={{ background: wt.exists === false ? "#DC2626" : "#10B981" }}
+                          style={{ background: wt.exists === false ? "var(--status-danger)" : "var(--status-online)" }}
                         />
                         <span
                           className="font-mono-code truncate text-[12px] font-semibold"
@@ -470,7 +512,7 @@ export function WorktreeArenaPanel({
                         setConfirmState({ id: wt.id, action: "merge", branchName: wt.branchName });
                       }}
                       className="inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-[6px] px-2 text-[11px] font-medium text-white cursor-pointer disabled:opacity-45 border-0"
-                      style={{ background: "#16A34A" }}
+                      style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
                     >
                       {isBusy ? <Loader2 size={10.5} className="animate-spin" /> : <GitMerge size={11} />}
                       <span>一键合并胜出分支</span>
@@ -555,10 +597,10 @@ export function WorktreeArenaPanel({
 
                 {diffText.trim() ? (
                   <div
-                    className="overflow-x-auto rounded-[8px] py-1"
+                    className="flex h-[min(70vh,640px)] overflow-hidden rounded-[8px]"
                     style={{ background: panelBg, border: borderHairline }}
                   >
-                    {renderMiniDiff(diffText, isDark)}
+                    <ArenaDiffView diff={diffText} />
                   </div>
                 ) : (
                   <div

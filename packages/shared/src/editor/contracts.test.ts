@@ -14,7 +14,10 @@ const base: Omit<EditorSelectionCapsule, "anchor" | "label"> = {
 describe("toLegacyCapsule", () => {
   it("maps text anchors to L{a}-{b}", () => {
     const legacy = toLegacyCapsule({ ...base, label: "", anchor: { kind: "text", from: 0, to: 5, lineStart: 3, lineEnd: 7 } });
-    expect(legacy).toEqual({ targetKind: "doc", targetId: "doc_1", title: "Spec", selectionLabel: "L3-7" });
+    const { editor, ...rest } = legacy;
+    expect(rest).toEqual({ targetKind: "doc", targetId: "doc_1", title: "Spec", selectionLabel: "L3-7" });
+    // the structured capsule rides along (sanitised) so the server chain keeps baseVersionId / anchor
+    expect(editor).toMatchObject({ v: 1, editorKind: "doc", targetId: "doc_1", baseVersionId: null, anchor: { kind: "text", lineStart: 3, lineEnd: 7 } });
   });
 
   it("maps single-line text anchors to L{a}", () => {
@@ -36,7 +39,9 @@ describe("toLegacyCapsule", () => {
       label: "",
       anchor: { kind: "file", relativePath: "a.ts", lineStart: 340, lineEnd: 370 },
     });
-    expect(legacy).toEqual({ targetKind: "local_file", targetId: "/tmp/a.ts", title: "Spec", selectionLabel: "L340-370" });
+    const { editor, ...rest } = legacy;
+    expect(rest).toEqual({ targetKind: "local_file", targetId: "/tmp/a.ts", title: "Spec", selectionLabel: "L340-370" });
+    expect(editor).toMatchObject({ source: "local", editorKind: "code", anchor: { kind: "file", relativePath: "a.ts" } });
   });
 
   it("prefers an explicit label", () => {

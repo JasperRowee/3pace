@@ -1,0 +1,12 @@
+{
+  "name": "robust-predicates",
+  "version": "3.0.3-3pace.1",
+  "private": true,
+  "description": "3pace MIT replacement: exact orient2d for delaunator (float filter + exact BigInt fallback).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "module": "./index.js",
+  "exports": { ".": "./index.js" },
+  "sideEffects": false
+}

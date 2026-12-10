@@ -455,7 +455,8 @@ describe("3pace v0.3.3 Server Upgrade: Read/Write Framing, Approval Friction Rel
       method: "POST",
       body: JSON.stringify({ url: testPageUrl }),
     });
-    expect(navRes.status).toBe(200);
+    // diagnostics: on failure the message carries the route payload (CDP error, running, port, profile)
+    expect(navRes.status, `navigate failed: ${JSON.stringify(navRes.body)}`).toBe(200);
     expect(navRes.body.ok).toBe(true);
     expect(navRes.body.title).toBe("Initial Live Page");
 

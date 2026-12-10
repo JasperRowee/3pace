@@ -5,3 +5,20 @@ packages:
 allowBuilds:
   electron: true
   esbuild: true
+
+# Track 1 licence gate: three transitive packages outside MIT / Apache-2.0 / ISC / BSD are replaced by working 3pace
+# MIT implementations, scoped to the only parents that pull them in (packages/desktop/src/views/docs/doc/vendor/README.md).
+overrides:
+  delaunator>robust-predicates: file:packages/desktop/src/views/docs/doc/vendor/robust-predicates
+  jszip>pako: file:packages/desktop/src/views/docs/doc/vendor/pako
+  markdown-it>argparse: file:packages/desktop/src/views/docs/doc/vendor/argparse
+  mammoth>argparse: file:packages/desktop/src/views/docs/doc/vendor/argparse
+  # Track 2 licence gate: ExcelJS's streaming reader dependency unzipper pulls big-integer (Unlicense), graceful-fs
+  # 4.2.12 (BlueOak-1.0.0) and binary → chainsaw / buffers (no SPDX licence); replaced by a 3pace MIT zip parser.
+  exceljs>unzipper: file:packages/desktop/src/views/docs/sheet/vendor/unzipper
+  # graceful-fs 4.2.12 relicensed to BlueOak-1.0.0; 4.2.11 (same API) is ISC
+  archiver-utils>graceful-fs: 4.2.11
+  # Track 4 licence gate (board): CC0-1.0 / Zlib transitive packages of @excalidraw/excalidraw → 3pace MIT shims
+  # (packages/desktop/src/views/docs/board/vendor/README.md), scoped to that parent only.
+  "@excalidraw/excalidraw>fractional-indexing": file:packages/desktop/src/views/docs/board/vendor/fractional-indexing
+  "@excalidraw/excalidraw>pako": file:packages/desktop/src/views/docs/board/vendor/pako-zlib

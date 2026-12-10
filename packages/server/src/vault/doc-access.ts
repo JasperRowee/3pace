@@ -9,10 +9,10 @@
  * Denials are turned into an ActionCard + needsYou item (never a silent 403).
  */
 import type { IncomingMessage } from "node:http";
-import { canFileAccessWrite, type AppBootstrapSnapshot, type DocItem } from "@3pace/shared";
+import { canFileAccessWrite, type AppBootstrapSnapshot, type DocItem, type Project } from "@3pace/shared";
 import { resolveSafeBot } from "../crud-studio.ts";
 import type { ThreePaceStore } from "../db.ts";
-import { checkFileAccess, createActionCardAndNeedsYou, getUserProjectIds, normalizeNodeId } from "../permissions.ts";
+import { checkFileAccess, checkProjectContentPolicy, createActionCardAndNeedsYou, getUserProjectIds, normalizeNodeId } from "../permissions.ts";
 import { MCP_SESSION_HEADER, verifyMcpSessionToken } from "../runtime/mcp-session.ts";
 import { classifyRequestOrigin, type RemoteAccessConfig, type RequestOrigin } from "../runtime/remote-access.ts";
 
@@ -107,6 +107,9 @@ export function evaluateDocAccess(
     if (level === "owner") {
       return { allowed: false, isOwner, reason: `${botName} 请求彻底删除《${doc.title}》，需要你确认。` };
     }
+    if (bot?.callPolicy?.allowChatAndRead === false) {
+      return { allowed: false, isOwner, reason: `${botName} 未被授权读取文档，访问《${doc.title}》需要你确认。` };
+    }
     if (level === "write" && bot?.callPolicy?.allowDocAndSheetWrite === false) {
       return { allowed: false, isOwner, reason: `${botName} 未被授权写入文档，恢复《${doc.title}》需要你确认。` };
     }
@@ -135,6 +138,125 @@ export function evaluateDocAccess(
   }
   const fa = checkFileAccess({ doc, userId: actor.id, userProjectIds: getUserProjectIds(snap, actor.id), requiredAccess: level });
   return { allowed: fa.allowed, isOwner, reason: fa.reason };
+}
+
+/** `boundOperation.tool` of approval cards for the legacy workbench archive import. */
+export const LEGACY_ARCHIVE_OPERATION = "legacy_workbench_archive";
+
+/**
+ * Real (non-dry-run) legacy archive import creates docs + attachments, so it needs the same doc-write right as
+ * the vault write routes: the local user may, a bot only when its call policy allows doc / sheet writes.
+ */
+export function evaluateArchiveImportAccess(snap: AppBootstrapSnapshot, actor: VaultActor): VaultAccessDecision {
+  if (actor.untrusted) return { allowed: false, isOwner: false, reason: "未配对的请求无权导入旧工作台。" };
+  if (actor.botId) {
+    const bot = snap.bots.find((b) => b.id === actor.botId);
+    if (!bot) return { allowed: false, isOwner: false, reason: `Bot ${actor.botId} 不存在，导入旧工作台需要你确认。` };
+    if (bot.callPolicy?.allowDocAndSheetWrite === false) {
+      return { allowed: false, isOwner: false, reason: `${bot.name} 未被授权写入文档，导入旧工作台（复制附件并新建文档）需要你确认。` };
+    }
+    return { allowed: true, isOwner: false, reason: "Bot doc write allowed" };
+  }
+  if (actor.isLocal) return { allowed: true, isOwner: true, reason: "Local user" };
+  return { allowed: false, isOwner: false, reason: "只有本机用户可以导入旧工作台。" };
+}
+
+export type BotApprovalLookup = "approved" | "denied" | "pending" | "unusable";
+
+/**
+ * Checks an approval card a bot presents for `operation`. Only a card issued to the same bot for the same
+ * bound operation counts; a spent one-time approval is unusable.
+ */
+export function lookupBotOperationApproval(
+  snap: AppBootstrapSnapshot,
+  botId: string,
+  cardId: string,
+  operation: string,
+): BotApprovalLookup {
+  for (const msgs of Object.values(snap.messagesByThread)) {
+    const card = msgs.find((m) => m.actionCard?.id === cardId)?.actionCard as
+      | (NonNullable<(typeof msgs)[number]["actionCard"]> & { consumedAt?: number })
+      | undefined;
+    if (!card) continue;
+    if (card.botId !== botId || card.boundOperation?.tool !== operation) return "unusable";
+    if (card.status === "denied") return "denied";
+    if (card.status === "pending") return "pending";
+    if (card.status === "approved_once") return card.consumedAt ? "unusable" : "approved";
+    if (card.status === "approved_session" || card.status === "approved_always") return "approved";
+    return "unusable";
+  }
+  return "unusable";
+}
+
+/** Thrown inside an import transaction when the presented approval no longer authorizes the operation. */
+export class ApprovalNoLongerValidError extends Error {
+  readonly code = "APPROVAL_NO_LONGER_VALID";
+  constructor(message = "审批已失效（已被使用、撤销或拒绝），未写入任何内容。") {
+    super(message);
+  }
+}
+
+/**
+ * Re-checks and spends an approval on a mutate DRAFT, so the spend commits (or rolls back) together with the
+ * operation it authorizes. Throws ApprovalNoLongerValidError when the card stopped being a valid approval
+ * between the route's check and the transaction. Session / always approvals are not consumed.
+ */
+export function spendBotOperationApproval(snap: AppBootstrapSnapshot, botId: string, cardId: string, operation: string): void {
+  if (lookupBotOperationApproval(snap, botId, cardId, operation) !== "approved") throw new ApprovalNoLongerValidError();
+  for (const msgs of Object.values(snap.messagesByThread)) {
+    const card = msgs.find((m) => m.actionCard?.id === cardId)?.actionCard as
+      | (NonNullable<(typeof msgs)[number]["actionCard"]> & { consumedAt?: number })
+      | undefined;
+    if (!card) continue;
+    if (card.status === "approved_once") card.consumedAt = Date.now();
+    return;
+  }
+}
+
+/**
+ * Intercepts a bot's doc write that its call policy does not allow: ActionCard (bound to `operation`) +
+ * needsYou in the bot's own thread. Approving once releases one retry with `approvedCardId`; "always"
+ * turns on the bot's doc / sheet write permission through the regular card resolution.
+ */
+export function requestBotWriteApproval(
+  store: ThreePaceStore,
+  actor: VaultActor & { botId: string },
+  targetName: string,
+  reason: string,
+  operation: string,
+): ApprovalRequired {
+  const created = store.mutate("vault_bot_write_needs_approval", (snap, helpers) => {
+    const bot = snap.bots.find((b) => b.id === actor.botId) ?? resolveSafeBot(snap, null);
+    const threadId = snap.threads.find((t) => t.id === bot.dmThreadId)?.id ?? snap.threads[0]?.id ?? bot.dmThreadId;
+    return createActionCardAndNeedsYou(snap, helpers, {
+      threadId,
+      bot,
+      kind: "permission_confirm",
+      surface: "file_share",
+      targetName,
+      actionSummary: reason,
+      requesterUserId: snap.me.id,
+      boundOperation: { tool: operation, fingerprint: operation },
+      pendingOp: {
+        kind: "bot_call_override",
+        botId: bot.id,
+        callerUserId: snap.me.id,
+        projectId: null,
+        blockedCode: "BOT_CALL_POLICY",
+        blockedSurface: "doc_write",
+        summary: reason,
+      },
+    });
+  });
+  return {
+    ok: false,
+    status: "confirmation_required",
+    code: "FORBIDDEN_NEEDS_APPROVAL",
+    message: reason,
+    error: reason,
+    actionCard: created.card,
+    needsYou: created.needsYou,
+  };
 }
 
 export interface ApprovalRequired {
@@ -190,4 +312,85 @@ export function requestDocApproval(
     actionCard: created.card,
     needsYou: created.needsYou,
   };
+}
+
+/**
+ * Project `sheet_write` content policy for a sheet write by `actor` (binds every member, the owner's own bots too).
+ * Returns the approval-card response when the project forbids it, else null.
+ */
+export function projectSheetWriteGate(
+  store: ThreePaceStore,
+  actor: VaultActor,
+  project: Project,
+): { status: number; body: Record<string, unknown> } | null {
+  const bot = actor.botId ? store.getSnapshotReadOnly().bots.find((b) => b.id === actor.botId) : undefined;
+  const decision = checkProjectContentPolicy({ project, actorUserId: actor.id, bot: bot ?? null, action: "sheet_write" });
+  if (!decision.allowed) {
+    const created = store.mutate("sheet_policy_card", (draft, helpers) => {
+      const cardBot = resolveSafeBot(draft, actor.botId ?? null);
+      const threadId = draft.threads.find((t) => t.id === cardBot.dmThreadId)?.id ?? draft.threads[0]?.id ?? cardBot.dmThreadId;
+      return createActionCardAndNeedsYou(draft, helpers, {
+        threadId,
+        bot: cardBot,
+        kind: "permission_confirm",
+        surface: "file_share",
+        targetName: project.name,
+        actionSummary: decision.reason,
+        pendingOp: {
+          kind: "project_policy_override",
+          projectId: project.id,
+          botId: cardBot.id,
+          callerUserId: actor.id,
+          blockedCode: "PROJECT_CONTENT_POLICY",
+          blockedProjectAction: "sheet_write",
+          summary: decision.reason,
+        },
+      });
+    });
+    return {
+      status: 200,
+      body: { ok: false, status: "confirmation_required", code: "PROJECT_CONTENT_POLICY", reason: decision.reason, error: decision.reason, actionCard: created.card, needsYou: created.needsYou },
+    };
+  }
+  return null;
+}
+
+export type SheetDecisionRefusal = { status: number; body: Record<string, unknown> };
+
+/**
+ * The single gate every sheet review decision goes through (single cell, column / region batch, whole review):
+ * authenticated caller → doc write ACL (approval card) → project `sheet_write` policy (approval card). Returns the
+ * response to send when refused, else null. Nothing is written before it passes.
+ */
+export function authorizeSheetReviewDecision(store: ThreePaceStore, actor: VaultActor, doc: DocItem): SheetDecisionRefusal | null {
+  if (actor.untrusted) {
+    const message = "需要手机配对令牌才能审阅表格改动";
+    return { status: 401, body: { ok: false, code: "PAIRING_REQUIRED", message, error: message } };
+  }
+  const snap = store.getSnapshotReadOnly();
+  const access = evaluateDocAccess(snap, doc, actor, "write");
+  if (!access.allowed) return { status: 200, body: requestDocApproval(store, doc, actor, "write", access.reason) as unknown as Record<string, unknown> };
+  const project = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : undefined;
+  return project ? projectSheetWriteGate(store, actor, project) : null;
+}
+
+/**
+ * A bot asked for an owner-only change (sharing / ownership). Bots never change who may access a doc: the request
+ * is recorded as an informational card for the person (no auto-executing op) — never a silent refusal.
+ */
+export function requestOwnerAction(store: ThreePaceStore, doc: DocItem, actor: VaultActor, what: string): Omit<ApprovalRequired, "code"> & { code: "OWNER_ACTION_REQUIRED" } {
+  const created = store.mutate("vault_owner_action_needed", (snap, helpers) => {
+    const bot = resolveSafeBot(snap, actor.botId ?? null);
+    const threadId = snap.threads.find((t) => t.id === bot.dmThreadId)?.id ?? snap.threads[0]?.id ?? bot.dmThreadId;
+    return createActionCardAndNeedsYou(snap, helpers, {
+      threadId,
+      bot,
+      kind: "permission_confirm",
+      surface: "file_share",
+      targetName: doc.title,
+      actionSummary: `${bot.name} 请求${what}《${doc.title}》。Bot 不能修改共享权限或所有权，请你亲自在文档设置中操作。`,
+    });
+  });
+  const reason = `${what}只能由你本人操作，已记录 Bot 的请求`;
+  return { ok: false, status: "confirmation_required", code: "OWNER_ACTION_REQUIRED", message: reason, error: reason, actionCard: created.card, needsYou: created.needsYou };
 }

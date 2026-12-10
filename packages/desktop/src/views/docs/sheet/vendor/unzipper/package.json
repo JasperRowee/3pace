@@ -1,0 +1,9 @@
+{
+  "name": "unzipper",
+  "version": "0.10.14-3pace.1",
+  "private": true,
+  "description": "3pace MIT replacement for the unzipper surface ExcelJS's streaming reader uses (Parse → entries), on node:zlib.",
+  "license": "MIT",
+  "main": "./index.js",
+  "sideEffects": false
+}

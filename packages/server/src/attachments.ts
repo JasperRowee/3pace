@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { inertFileHeaders, realFileInside } from "./file-center-guards.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { ChatAttachment } from "@3pace/shared";
@@ -114,6 +115,10 @@ function sanitizeFilename(raw: string): string {
 export function saveUploadedAttachment(
   store: ThreePaceStore,
   body: Record<string, unknown>,
+  opts?: {
+    /** Called with the destination path BEFORE any byte is written, so callers can undo partial writes. */
+    onTargetPath?: (localPath: string) => void;
+  },
 ): { ok: true; attachment: ChatAttachment } {
   const rawName = String(body.name ?? "attachment");
   const safeName = sanitizeFilename(rawName);
@@ -131,6 +136,7 @@ export function saveUploadedAttachment(
 
   const sourcePath = typeof body.sourcePath === "string" ? body.sourcePath.trim() : "";
   const dataBase64 = typeof body.dataBase64 === "string" ? body.dataBase64.trim() : "";
+  opts?.onTargetPath?.(localPath);
 
   if (sourcePath && fs.existsSync(sourcePath) && fs.statSync(sourcePath).isFile()) {
     fs.copyFileSync(sourcePath, localPath);
@@ -175,6 +181,8 @@ function streamAttachmentFile(
   req: IncomingMessage,
   res: ServerResponse,
 ): void {
+  const displayName = path.basename(fullPath).replace(/^att_[A-Za-z0-9_-]+?-/, "");
+  const inert = inertFileHeaders(contentType, displayName);
   const isHead = (req.method || "GET").toUpperCase() === "HEAD";
   const rangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
 
@@ -203,6 +211,7 @@ function streamAttachmentFile(
         res.writeHead(416, {
           "Content-Range": `bytes */${stat.size}`,
           "Accept-Ranges": "bytes",
+          ...inert,
         });
         res.end();
         return;
@@ -216,6 +225,7 @@ function streamAttachmentFile(
         "Content-Length": String(chunkLength),
         "Accept-Ranges": "bytes",
         "Cache-Control": "public, max-age=86400",
+        ...inert,
       });
       if (isHead) {
         res.end();
@@ -231,6 +241,7 @@ function streamAttachmentFile(
     "Content-Length": String(stat.size),
     "Accept-Ranges": "bytes",
     "Cache-Control": "public, max-age=86400",
+    ...inert,
   });
   if (isHead) {
     res.end();
@@ -239,26 +250,50 @@ function streamAttachmentFile(
   }
 }
 
+/**
+ * THE attachment-id resolution (download authorization and the file read both use it): only a canonical id
+ * (`[A-Za-z0-9_-]+`, never "cleaned") maps to `<attachments>/<id>-<name>`, inside the attachments dir.
+ */
+export function resolveAttachmentById(dataDir: string, id: string): { storedName: string; fullPath: string } | null {
+  if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) return null;
+  const dir = path.resolve(dataDir, "attachments");
+  let match: string | undefined;
+  try {
+    match = fs.readdirSync(dir).find((f) => f.startsWith(`${id}-`));
+  } catch {
+    return null;
+  }
+  if (!match) return null;
+  const fullPath = path.resolve(dir, match);
+  if (!fullPath.startsWith(dir + path.sep) || !fs.existsSync(fullPath)) return null;
+  return { storedName: match, fullPath };
+}
+
+/**
+ * Stored file name (`<attId>-<name>`) the `/api/attachments/:attId/:filename` route serves, or null. Delegates to
+ * THE canonical resolution (`resolveAttachmentById`): a non-canonical id is never "cleaned" into another id.
+ */
+export function resolveStoredAttachmentName(store: ThreePaceStore, id: string): string | null {
+  return resolveAttachmentById(store.dataDir, id)?.storedName ?? null;
+}
+
 export function serveAttachmentFile(
   store: ThreePaceStore,
   id: string,
   filename: string,
   req: IncomingMessage,
   res: ServerResponse,
+  /** the route's already-authorized resolution of `id` (must come from `resolveAttachmentById`) */
+  resolved?: { storedName: string; fullPath: string } | null,
 ): boolean {
-  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, "");
-  if (!safeId) return false;
-  const dir = path.resolve(store.dataDir, "attachments");
-  if (!fs.existsSync(dir)) return false;
+  const hit = resolved === undefined ? resolveAttachmentById(store.dataDir, id) : resolved;
+  if (!hit) return false;
+  const match = hit.storedName;
+  // real-path containment: a symlink planted in the attachments directory never serves bytes from elsewhere
+  const fullPath = realFileInside(path.resolve(store.dataDir, "attachments"), hit.fullPath);
+  if (!fullPath) return false;
 
-  const prefix = `${safeId}-`;
-  const match = fs.readdirSync(dir).find((f) => f.startsWith(prefix));
-  if (!match) return false;
-
-  const fullPath = path.resolve(dir, match);
-  if (!fullPath.startsWith(dir) || !fs.existsSync(fullPath)) return false;
-
-  const ext = path.extname(filename || match).toLowerCase();
+  const ext = path.extname(match).toLowerCase() || path.extname(filename).toLowerCase();
   const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
   const stat = fs.statSync(fullPath);
 

@@ -25,6 +25,7 @@ import { handleExtendedMutationRoute, waitForLoginChallenge } from "../routes-ex
 import { runAssistantHeartbeatOnce } from "../runtime/assistant-heartbeat.ts";
 import { writeComposioConfig } from "../runtime/composio.ts";
 import { TOOL_DESCRIPTORS, invokeRegisteredTool } from "../tool-registry.ts";
+import { gmailQueryAware } from "./gmail-mock-query.ts";
 
 function makeFakeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
@@ -238,7 +239,7 @@ describe("v0.5.0 Server Accounts, Email Heartbeat & Email/Login Cards", () => {
       sentEmails = [];
       fetchEmailsMode = "normal";
 
-      mockServer = http.createServer(async (req, res) => {
+      mockServer = http.createServer(gmailQueryAware(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(Buffer.from(chunk));
         const rawBody = Buffer.concat(chunks).toString("utf8");
@@ -337,7 +338,7 @@ describe("v0.5.0 Server Accounts, Email Heartbeat & Email/Login Cards", () => {
         }
 
         return send(404, { error: `Unhandled ${req.method} ${pathname}` });
-      });
+      }));
 
       await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", () => resolve()));
       const addr = mockServer.address() as AddressInfo;

@@ -366,7 +366,15 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "list_docs",
       "read_doc",
       "create_doc",
+      "propose_file_ops",
       "update_doc",
+      "doc_apply_ops",
+      "sheet_apply_ops",
+      "board_apply_ops",
+      "slide_apply_ops",
+      "design_apply_ops",
+      "media_read_project",
+      "media_apply_ops",
       "send_notifier_message",
       "search_emails",
       "push_inbox_item",
@@ -375,6 +383,8 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "propose_workflow",
       "steer_workflow",
       "stop_workflow",
+      "create_language_pack",
+      "request_login_card",
     ]);
 
     const callRes = responses.find((r) => r.id === 3) as { result?: { content?: Array<{ text: string }> } };
@@ -706,10 +716,9 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
     expect(approveRes.body.phase).toBe("running");
     expect(approveRes.body.liveTaskCard.approvalRequired).toBe(false);
 
-    // Lead bot is occupied while dispatched
+    // v0.6.10: background workers never lock the lead (chat / steer stays free); progress shows as its activity
     const leadAfterApprove = srv.store.getSnapshot().bots.find((b) => b.id === botA.id)!;
-    expect(leadAfterApprove.busy).toBe(true);
-    expect(leadAfterApprove.turnPhase).toBe("thinking");
+    expect(leadAfterApprove.busy).toBe(false);
     expect(leadAfterApprove.currentActivity).toContain("统筹执行中");
 
     // POST /api/task-cards/:taskLineId/cancel removes card from chat, marks failed, releases Lead

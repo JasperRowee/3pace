@@ -1,20 +1,21 @@
-import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import type { DocItem, SheetTab, SlidePage } from "@3pace/shared";
+import { deckSize, isSlideContent, parseDeck, slideOrder, slideToSvg, type DesignAsset } from "@3pace/canvas-core";
+import { ChromeRunError, runChromePrintBounded } from "./chrome-bounded-exec.ts";
+import { recordExportArtifact, removeExportArtifact } from "./pdf-export-access.ts";
 
-const execFileAsync = promisify(execFile);
 
 const DEFAULT_CHROME_CANDIDATES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
 ];
 
-const CHROME_PDF_TIMEOUT_MS = 15_000;
+/** Headless print can take >15 s on a loaded machine (full test suite); 30 s before falling back to html_only. */
+export const CHROME_PDF_TIMEOUT_MS = 30_000;
 
 export type PdfTemplateType = "invoice" | "quotation" | "contract" | "weekly_report";
 
@@ -80,6 +81,186 @@ export interface ExportPdfOptions {
   html?: string;
   landscape?: boolean;
   filename?: string;
+  /**
+   * template HTML: rendered under a CSP that blocks every script and all egress (always on for pdf_template docs).
+   * (`--blink-settings=scriptEnabled=false` is NOT usable: headless print-to-pdf then produces no file.)
+   */
+  isolated?: boolean;
+  /**
+   * Track 6 · deck bitmaps: a raster `data:` URL for an asset the caller has already ACL-checked (anything else is
+   * dropped by the SVG exporter). Without it deck images are left out — never fetched.
+   */
+  slideImageHref?: (asset: DesignAsset) => string | null;
+}
+
+/**
+ * No template script, no network, no 3pace origin: only inline styles and data: / blob: images. Attachment images
+ * are resolved server-side and inlined (`inlineTemplateAttachmentImages`) before rendering.
+ */
+export const TEMPLATE_EXPORT_CSP = [
+  "default-src 'none'",
+  "script-src 'none'",
+  "style-src 'unsafe-inline'",
+  "img-src data: blob:",
+  "font-src data:",
+  "media-src data: blob:",
+  "connect-src 'none'",
+  "frame-src 'none'",
+  "object-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join("; ");
+
+/** Server-built document head: standards-mode doctype, charset and the template CSP, before ANY template byte. */
+export const TEMPLATE_ISOLATED_HEAD = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${TEMPLATE_EXPORT_CSP}">`;
+
+/**
+ * Exact HTML tag names: `<script` / `<link` / `<base` count only when the name ENDS there (whitespace, `/`, `>`
+ * or end of input), so custom elements such as `<script-note>` / `<link-card>` / `<base-line>` are ordinary
+ * content and keep their text.
+ */
+const TAG_END = String.raw`(?=[\s/>]|$)`;
+/** A script element with its content (to its end tag, or to the end of input when unclosed). */
+const NEUTRALIZED_SCRIPT = new RegExp(String.raw`<script${TAG_END}[\s\S]*?(?:<\/script(?=[\s/>])[^>]*>|$)`, "gi");
+/** A whole void `<base>` / `<link>` tag; quoted attribute values may contain `>`. */
+const NEUTRALIZED_VOID = new RegExp(String.raw`<(?:base|link)${TAG_END}(?:[^>"']|"[^"]*"|'[^']*')*>?`, "gi");
+const STILL_DANGEROUS = new RegExp(String.raw`http-equiv|<(?:script|base|link)${TAG_END}`, "i");
+
+/** One cleaning step; `isolateTemplateHtml` repeats it until the text no longer changes. */
+function cleanTemplateStep(input: string): string {
+  return (
+    input
+      // 1. a pre-existing server head is never trusted: every copy is dropped (the server adds exactly one)
+      .split(TEMPLATE_ISOLATED_HEAD)
+      .join("")
+      .replace(/^\uFEFF?\s*(?:<!doctype[^>]*>\s*)?/i, "")
+      // 2. `http-equiv` is neutralised: a meta refresh is a top-level navigation CSP cannot stop (and a template
+      //    meta can never set policy). Attribute names cannot be entity-encoded.
+      .replace(/http-equiv/gi, "data-neutralized-equiv")
+      // 3. scripts (with their content; an unclosed one up to the end, as the parser would read it), <base> and
+      //    <link> (dns-prefetch / preconnect / prefetch / prerender reach the network outside CSP) are REMOVED —
+      //    never rewritten into a container element: a void <link>/<base> has no end tag, so an opened
+      //    `<template>` would swallow the whole following body into inert content.
+      .replace(NEUTRALIZED_SCRIPT, "")
+      .replace(NEUTRALIZED_VOID, "")
+  );
+}
+
+/**
+ * Wraps template HTML behind `TEMPLATE_ISOLATED_HEAD`. The CSP is effective because of its POSITION (first element
+ * the parser sees), never because the template happens to contain the same text: a copy of the meta inside a
+ * comment / textarea / attribute is just template content. The template's own leading doctype is dropped; its
+ * `<html>` / `<head>` tags merge into the server head (HTML parser rules), so its styles keep applying while its
+ * scripts, handlers and network loads run under the CSP. A pre-existing server head is never trusted (re-cleaned).
+ *
+ * Removing text can glue its neighbours into something already cleaned (`http-<script></script>equiv`), so the
+ * whole step runs to a FIXED POINT and the final text is verified: one call is already final (idempotent), which is
+ * exactly what the JSON htmlFallback returns. Input that does not converge is entity-escaped (inert text).
+ */
+export function isolateTemplateHtml(html: string): string {
+  let body = html;
+  for (let i = 0; i < 32; i++) {
+    const next = cleanTemplateStep(body);
+    if (next === body) break;
+    body = next;
+  }
+  if (cleanTemplateStep(body) !== body || STILL_DANGEROUS.test(body) || body.includes(TEMPLATE_ISOLATED_HEAD)) {
+    body = body.replace(/</g, "&lt;").replace(/http-equiv/gi, "data-neutralized-equiv");
+  }
+  return `${TEMPLATE_ISOLATED_HEAD}\n${body}`;
+}
+
+const INLINE_IMAGE_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+};
+export const INLINE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+export const INLINE_IMAGES_TOTAL_MAX_BYTES = 20 * 1024 * 1024;
+const ATTACHMENT_REF_RE = /(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)?\/api\/attachments\/([^"'()\s<>]+)/gi;
+
+/** Normalised `<attId>/<name>` or `<file>` key of an attachment url path (query / fragment dropped). */
+export function attachmentRefKey(ref: string): string | null {
+  try {
+    const key = decodeURIComponent(ref.split(/[?#]/)[0]!);
+    return key && !key.includes("\0") ? key : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Attachment keys the doc itself references (its own images): the only ones an export may inline. */
+export function docOwnAttachmentKeys(doc: DocItem): Set<string> {
+  const out = new Set<string>();
+  const text = typeof doc.content === "string" ? doc.content : JSON.stringify(doc.content ?? "");
+  for (const m of text.matchAll(ATTACHMENT_REF_RE)) {
+    const key = attachmentRefKey(m[1]!);
+    if (key) out.add(key);
+  }
+  return out;
+}
+
+/** Resolves an attachment URL path ("<id>/<name>" or "<file>") to a real file inside `<dataDir>/attachments`. */
+function resolveAttachmentImage(dataDir: string, ref: string): { file: string; mime: string } | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(ref.split(/[?#]/)[0]!);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0") || decoded.includes("\\")) return null;
+  const dir = path.resolve(dataDir, "attachments");
+  let candidate: string | null = null;
+  const parts = decoded.split("/");
+  try {
+    if (parts.length === 2) {
+      const id = parts[0]!.replace(/[^a-zA-Z0-9_-]/g, "");
+      if (!id || id !== parts[0]) return null;
+      const match = fs.readdirSync(dir).find((f) => f.startsWith(`${id}-`));
+      if (match) candidate = path.join(dir, match);
+    } else if (parts.length === 1 && path.basename(decoded) === decoded && decoded !== "." && decoded !== "..") {
+      candidate = path.join(dir, decoded);
+    }
+    if (!candidate) return null;
+    const realDir = fs.realpathSync(dir);
+    const real = fs.realpathSync(candidate);
+    if (!real.startsWith(realDir + path.sep) || !fs.statSync(real).isFile()) return null;
+    const mime = INLINE_IMAGE_MIME[path.extname(real).toLowerCase()];
+    return mime ? { file: real, mime } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Template exports never reach the 3pace server: every attachment image reference is replaced by a data: URI of
+ * the attachment (image types only, inside the attachments dir, size-capped) or dropped. Callers must already
+ * have authorized the actor to read the doc being exported.
+ */
+export function inlineTemplateAttachmentImages(html: string, dataDir: string, allow?: (refKey: string) => boolean): string {
+  let total = 0;
+  const cache = new Map<string, string>();
+  return html.replace(ATTACHMENT_REF_RE, (_m, ref: string) => {
+    const hit = cache.get(ref);
+    if (hit !== undefined) return hit;
+    let out = "";
+    // source authorization BEFORE the file is resolved or opened
+    const key = attachmentRefKey(ref);
+    const img = key && (!allow || allow(key)) ? resolveAttachmentImage(dataDir, ref) : null;
+    if (img) {
+      const size = fs.statSync(img.file).size;
+      if (size <= INLINE_IMAGE_MAX_BYTES && total + size <= INLINE_IMAGES_TOTAL_MAX_BYTES) {
+        total += size;
+        out = `data:${img.mime};base64,${fs.readFileSync(img.file).toString("base64")}`;
+      }
+    }
+    cache.set(ref, out);
+    return out;
+  });
 }
 
 export interface ExportPdfResult {
@@ -91,6 +272,18 @@ export interface ExportPdfResult {
   html: string;
   htmlFallback?: string;
   engine: "chrome_pdf" | "html_only";
+  /** template export: `html` / `htmlFallback` are the CSP-isolated HTML (serve with TEMPLATE_EXPORT_CSP) */
+  isolated: boolean;
+  /** Why Chrome produced no PDF (html_only fallback): exit code / signal / timeout / stderr tail, never swallowed. */
+  diagnostic?: ChromePdfDiagnostic;
+}
+
+/** One-line form for logs and the X-3pace-Pdf-Fallback-Reason header (ASCII-safe, bounded). */
+export function formatChromePdfDiagnostic(d: ChromePdfDiagnostic | undefined): string {
+  if (!d || d.reason === "no_chrome") return "chrome unavailable";
+  const how = d.timedOut ? `timeout ${CHROME_PDF_TIMEOUT_MS}ms` : d.signal ? `signal ${d.signal}` : `exit ${d.exitCode ?? "?"}`;
+  const tail = d.stderrTail.replace(/\s+/g, " ").trim().slice(-200);
+  return `${how}; ${d.reason}; attempts ${d.attempts}${tail ? `; stderr: ${tail}` : ""}`.replace(/[^\x20-\x7e]/g, "?");
 }
 
 function escapeHtml(raw: unknown): string {
@@ -1177,7 +1370,40 @@ function prepareCustomA4PrintHtml(rawHtml: string, landscape = false): string {
   return html;
 }
 
-export function renderDocToPrintHtml(doc: DocItem, opts?: Pick<ExportPdfOptions, "html" | "landscape">): string {
+/**
+ * Track 6 · a canvas-core deck: one page per slide, each the inert SVG of its artboard (`sceneToSvg`: escaped text,
+ * no scripts / foreignObject / remote refs), `@page` sized to the deck aspect. The server renders it from the stored
+ * deck — client-supplied HTML is never used for a deck.
+ */
+export function renderSlideDeckSvgHtml(doc: DocItem, imageHref?: (asset: DesignAsset) => string | null): string {
+  const deck = parseDeck(doc.content ?? "").deck;
+  const size = deckSize(deck.deck.aspect);
+  const wMm = 297;
+  const hMm = Math.round((wMm * size.h) / size.w);
+  const pages = slideOrder(deck)
+    .map((id) => `<section class="slide">${slideToSvg(deck, id, { assetHref: (a) => imageHref?.(a) ?? null })}</section>`)
+    .join("\n");
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(doc.title)}</title>
+  <style>
+    @page { size: ${wMm}mm ${hMm}mm; margin: 0; }
+    html, body { margin: 0; padding: 0; background: #ffffff; }
+    .slide { width: ${wMm}mm; height: ${hMm}mm; page-break-after: always; break-after: page; overflow: hidden; }
+    .slide:last-child { page-break-after: auto; break-after: auto; }
+    .slide svg { width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+${pages}
+</body>
+</html>`;
+}
+
+export function renderDocToPrintHtml(doc: DocItem, opts?: Pick<ExportPdfOptions, "html" | "landscape" | "slideImageHref">): string {
+  if (doc.kind === "slide" && isSlideContent(doc.content)) return renderSlideDeckSvgHtml(doc, opts?.slideImageHref);
   if (typeof opts?.html === "string" && opts.html.trim()) {
     return wrapCustomHtml(opts.html, doc.title || "Document", Boolean(opts.landscape));
   }
@@ -1226,61 +1452,142 @@ export function resolveChromeBinaryPath(): string | null {
   return null;
 }
 
-export async function renderHtmlToPdfBuffer(html: string): Promise<{ buffer: Buffer | null; engine: "chrome_pdf" | "html_only" }> {
-  const chromePath = resolveChromeBinaryPath();
-  if (!chromePath) {
-    return { buffer: null, engine: "html_only" };
-  }
+export interface ChromePdfDiagnostic {
+  reason: "no_chrome" | "chrome_failed" | "timeout" | "invalid_output";
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  outputBytes: number;
+  stderrTail: string;
+  elapsedMs: number;
+  /** Chrome runs made: a transient failure is retried once (never after a timeout). */
+  attempts: number;
+}
 
+export type RenderedPdf =
+  | { buffer: Buffer; engine: "chrome_pdf"; diagnostic?: undefined }
+  | { buffer: null; engine: "html_only"; diagnostic: ChromePdfDiagnostic };
+
+function readPdfOutput(file: string): { buf: Buffer | null; bytes: number; isPdf: boolean } {
+  try {
+    const buf = fs.readFileSync(file);
+    return { buf, bytes: buf.length, isPdf: buf.length >= 5 && buf.subarray(0, 5).toString("ascii") === "%PDF-" };
+  } catch {
+    return { buf: null, bytes: 0, isPdf: false };
+  }
+}
+
+type ChromeAttempt = { buffer: Buffer | null; aborted?: boolean; diagnostic: Omit<ChromePdfDiagnostic, "attempts" | "elapsedMs"> };
+
+/**
+ * One headless-Chrome print through the bounded runner (Track 7): Chrome runs in its own process group on a throwaway
+ * profile; a COMPLETE PDF (header + %%EOF trailer, stable size) ends the run at once (Chrome often lingers or exits
+ * non-zero after writing it), a half-written file is never taken, one deadline kills the group, and every live render
+ * is killed on server close. Success is decided by the output file; failures keep exit code / signal / timeout /
+ * output size / stderr tail.
+ */
+async function runChromePdfOnce(chromePath: string, html: string, isolated: boolean): Promise<ChromeAttempt> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-pdf-"));
   const tmpHtml = path.join(tmpDir, "input.html");
   const tmpPdf = path.join(tmpDir, "output.pdf");
-
+  let exit: { code: number | null; signal: string | null } | null = null;
   try {
-    fs.writeFileSync(tmpHtml, html, "utf8");
-    const htmlUrl = pathToFileURL(tmpHtml).href;
-    await execFileAsync(
-      chromePath,
-      [
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        // Throwaway profile per export: never share (and lock) the user's default Chrome profile, which made
-        // concurrent exports / a running Chrome hang until the timeout and fall back to html_only.
-        `--user-data-dir=${path.join(tmpDir, "profile")}`,
-        "--use-mock-keychain",
-        "--password-store=basic",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--use-mock-keychain",
-        "--password-store=basic",
-        `--print-to-pdf=${tmpPdf}`,
-        "--print-to-pdf-no-header",
-        htmlUrl,
-      ],
-      {
-        timeout: CHROME_PDF_TIMEOUT_MS,
-        killSignal: "SIGKILL",
-        maxBuffer: 8 * 1024 * 1024,
-      },
-    );
-
-    if (fs.existsSync(tmpPdf)) {
-      const pdfBuf = fs.readFileSync(tmpPdf);
-      if (pdfBuf.length >= 5 && pdfBuf.subarray(0, 5).toString("ascii") === "%PDF-") {
-        return { buffer: pdfBuf, engine: "chrome_pdf" };
-      }
+    fs.writeFileSync(tmpHtml, isolated ? isolateTemplateHtml(html) : html, "utf8");
+    let stderr = "";
+    let failure: ChromeRunError | null = null;
+    let pdfReady = false;
+    try {
+      const r = await runChromePrintBounded(
+        chromePath,
+        [
+          "--headless=new",
+          "--disable-gpu",
+          "--no-sandbox",
+          // Throwaway profile per export: never share (and lock) the user's default Chrome profile.
+          `--user-data-dir=${path.join(tmpDir, "profile")}`,
+          "--no-first-run",
+          "--no-default-browser-check",
+          // throwaway profile never needs the user's keychain (and an isolated HOME has none to block on)
+          "--use-mock-keychain",
+          "--password-store=basic",
+          // print is offline-only: every DNS lookup fails and every request goes to a dead proxy (loopback too)
+          "--host-resolver-rules=MAP * ~NOTFOUND",
+          "--proxy-server=http://127.0.0.1:9",
+          "--proxy-bypass-list=<-loopback>",
+          `--print-to-pdf=${tmpPdf}`,
+          "--print-to-pdf-no-header",
+          pathToFileURL(tmpHtml).href,
+        ],
+        {
+          timeoutMs: CHROME_PDF_TIMEOUT_MS,
+          onStage: (st) => {
+            if (st.stage === "exited") exit = { code: st.code, signal: st.signal };
+          },
+        },
+      );
+      stderr = r.stderr;
+      pdfReady = r.pdfReady;
+    } catch (err) {
+      failure = err instanceof ChromeRunError ? err : new ChromeRunError(err instanceof Error ? err.message : String(err), "SPAWN_FAILED", null, "");
+      stderr = failure.stderr;
     }
-    return { buffer: null, engine: "html_only" };
-  } catch {
-    return { buffer: null, engine: "html_only" };
+    const out = readPdfOutput(tmpPdf);
+    const exitCode = failure ? (typeof failure.code === "number" ? failure.code : null) : (exit as { code: number | null } | null)?.code ?? null;
+    // a complete PDF (seen while running), or any %PDF- file after a clean exit (Chrome has finished writing it)
+    if (!failure && out.isPdf && out.buf && (pdfReady || exitCode === 0)) return { buffer: out.buf, diagnostic: emptyDiagnostic() };
+    const timedOut = failure?.code === "TIMEOUT";
+    const spawnError = failure?.code === "SPAWN_FAILED" ? `${failure.message}\n` : "";
+    return {
+      buffer: null,
+      aborted: failure?.code === "ABORTED",
+      diagnostic: {
+        reason: timedOut ? "timeout" : out.bytes > 0 ? "invalid_output" : "chrome_failed",
+        exitCode,
+        signal: failure ? (failure.signal ?? null) : ((exit as { signal: string | null } | null)?.signal ?? null),
+        timedOut,
+        outputBytes: out.bytes,
+        stderrTail: (spawnError + stderr.split("\n").slice(-20).join("\n")).slice(-2000),
+      },
+    };
   } finally {
     try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch {
-      // ignore temp cleanup failure
+      // a Chrome helper may still hold the profile; the OS temp reaper gets it
     }
   }
+}
+
+function emptyDiagnostic(): ChromeAttempt["diagnostic"] {
+  return { reason: "chrome_failed", exitCode: null, signal: null, timedOut: false, outputBytes: 0, stderrTail: "" };
+}
+
+/**
+ * Prints `html` with headless Chrome (`isolated`: the HTML is wrapped behind the server CSP head first). A transient
+ * failure is retried once; a timeout or a server-close abort is not. A failure is never swallowed: html_only carries the diagnostic.
+ */
+export async function renderHtmlToPdfBuffer(html: string, opts: { isolated?: boolean } = {}): Promise<RenderedPdf> {
+  const t0 = Date.now();
+  const chromePath = resolveChromeBinaryPath();
+  if (!chromePath) {
+    return {
+      buffer: null,
+      engine: "html_only",
+      diagnostic: { reason: "no_chrome", exitCode: null, signal: null, timedOut: false, outputBytes: 0, stderrTail: "", elapsedMs: 0, attempts: 0 },
+    };
+  }
+  let last: ChromeAttempt | null = null;
+  let attempts = 0;
+  while (attempts < 2) {
+    attempts += 1;
+    last = await runChromePdfOnce(chromePath, html, Boolean(opts.isolated));
+    if (last.buffer) return { buffer: last.buffer, engine: "chrome_pdf" };
+    // a timeout or a render killed by server close is final — never restarted
+    if (last.diagnostic.timedOut || last.aborted) break;
+  }
+  const diagnostic: ChromePdfDiagnostic = { ...last!.diagnostic, attempts, elapsedMs: Date.now() - t0 };
+  console.warn(`[pdf-export] headless Chrome produced no PDF → html_only (${formatChromePdfDiagnostic(diagnostic)})`);
+  return { buffer: null, engine: "html_only", diagnostic };
 }
 
 export async function exportDocToPdf(
@@ -1288,26 +1595,59 @@ export async function exportDocToPdf(
   doc: DocItem,
   opts?: ExportPdfOptions,
 ): Promise<ExportPdfResult> {
-  const html = renderDocToPrintHtml(doc, opts);
+  const rawHtml = renderDocToPrintHtml(doc, opts);
   const suffix = crypto.randomBytes(3).toString("hex");
   const baseName = opts?.filename?.trim()
     ? sanitizePdfFilename(opts.filename)
     : sanitizePdfFilename(`${doc.title || doc.id}-${suffix}`);
 
-  const rendered = await renderHtmlToPdfBuffer(html);
+  // Every export is isolated by the SERVER (client flags are irrelevant): one isolated HTML is the Chrome input, the
+  // PDF-less fallback and the download; images are inlined only from the doc's own attachments.
+  const isolated = true;
+  const ownKeys = docOwnAttachmentKeys(doc);
+  const html = isolateTemplateHtml(inlineTemplateAttachmentImages(rawHtml, dataDir, (key) => ownKeys.has(key)));
+  const rendered = await renderHtmlToPdfBuffer(html, { isolated });
   if (rendered.engine === "chrome_pdf" && rendered.buffer) {
     const attachmentsDir = path.join(dataDir, "attachments");
-    fs.mkdirSync(attachmentsDir, { recursive: true });
-    const targetPath = path.join(attachmentsDir, baseName);
-    fs.writeFileSync(targetPath, rendered.buffer);
+    try {
+      fs.mkdirSync(attachmentsDir, { recursive: true });
+    } catch {
+      // publishBufferExclusive reports the unusable directory
+    }
+    // Unique per export (same contract as pdf_template artifacts): attachments/<attId>-<filename>, served at
+    // /api/attachments/<attId>/<filename>. A same-name export never replaces an older artifact or its source.
+    const attId = `att_${crypto.randomBytes(8).toString("hex")}`;
+    const storedName = `${attId}-${baseName}`;
+    const targetPath = path.join(attachmentsDir, storedName);
+    const unpublished = { ok: true as const, filename: baseName, url: null, filePath: null, pdfBuffer: rendered.buffer, html, engine: "chrome_pdf" as const, isolated };
+    // the source record is committed BEFORE the file exists and rolled back if nothing was published
+    try {
+      recordExportArtifact(dataDir, storedName, { docId: doc.id });
+    } catch (err) {
+      console.warn("[pdf-export] source record failed, not publishing:", err instanceof Error ? err.message : err);
+      return unpublished;
+    }
+    const { publishBufferExclusive } = await import("./pdf-template-render.ts");
+    let refused: string | null;
+    try {
+      refused = publishBufferExclusive(rendered.buffer, targetPath, dataDir);
+    } catch (err) {
+      refused = err instanceof Error ? err.message : String(err);
+    }
+    if (refused) {
+      console.warn("[pdf-export] publish refused:", refused);
+      removeExportArtifact(dataDir, storedName);
+      return unpublished;
+    }
     return {
       ok: true,
       filename: baseName,
-      url: `/api/attachments/${encodeURIComponent(baseName)}`,
+      url: `/api/attachments/${encodeURIComponent(attId)}/${encodeURIComponent(baseName)}`,
       filePath: targetPath,
       pdfBuffer: rendered.buffer,
       html,
       engine: "chrome_pdf",
+      isolated,
     };
   }
 
@@ -1320,5 +1660,7 @@ export async function exportDocToPdf(
     html,
     htmlFallback: html,
     engine: "html_only",
+    isolated,
+    ...(rendered.diagnostic ? { diagnostic: rendered.diagnostic } : {}),
   };
 }

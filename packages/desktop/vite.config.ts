@@ -1,10 +1,14 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+import { docLicenceAliases } from "./src/views/docs/doc/vendor/bundle-aliases";
 
 export default defineConfig({
   base: "./",
   plugins: [react(), tailwindcss()],
+  // licence shims (doc editor): bundle jszip from sources so it uses the MIT pako shim
+  resolve: { alias: docLicenceAliases(fileURLToPath(new URL(".", import.meta.url))) },
   build: {
     rollupOptions: {
       output: {

@@ -1,4 +1,5 @@
-import { appendAuthTokenToUrl, getAuthHeaders } from "../api.ts";
+import { getAuthHeaders, getStoredPairToken } from "../api.ts";
+import { credentialedFileUrl, isTrustedApiUrl, preflightTrustedFile, publicFileUrl, trustedFileFetch } from "./trustedFileUrl.ts";
 
 export interface ExternalShareOptions {
   title?: string;
@@ -42,20 +43,29 @@ export function resolveAbsoluteFileUrl(rawUrl: string | undefined, apiBase: stri
     : `${apiBase.replace(/\/+$/, "")}${rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`}`;
 }
 
+/**
+ * THE trusted paired-API check lives in `trustedFileUrl.ts` (Track 9: canonical origin, no userinfo, `/api/` path);
+ * re-exported here for existing callers. Only such urls may receive the pair token (query or Bearer header).
+ */
+export { isTrustedApiUrl };
+
+/** Bearer header for a fetch to `url` — empty unless the url is the trusted paired API. */
+export function pairAuthHeadersFor(rawUrl: string | undefined, apiBase: string): Record<string, string> {
+  return rawUrl && isTrustedApiUrl(rawUrl, apiBase) ? getAuthHeaders() : {};
+}
+
+/** Element URL for a file: the pair token is added only for the paired server's own file routes. */
 export function resolveMobileFileUrl(rawUrl: string | undefined, apiBase: string): string {
   const abs = resolveAbsoluteFileUrl(rawUrl, apiBase);
   if (!abs || abs.startsWith("data:") || abs.startsWith("blob:")) return abs;
-  if (/[?&]token=/.test(abs)) return abs;
-  return appendAuthTokenToUrl(abs);
+  return credentialedFileUrl(abs, apiBase);
 }
 
 export function buildMobileDownloadUrl(rawUrl: string | undefined, apiBase: string): string {
   const abs = resolveAbsoluteFileUrl(rawUrl, apiBase);
   if (!abs) return "";
   if (abs.startsWith("data:") || abs.startsWith("blob:")) return abs;
-  const withDownload = appendQueryParam(abs, "download", "1");
-  if (/[?&]token=/.test(withDownload)) return withDownload;
-  return appendAuthTokenToUrl(withDownload);
+  return credentialedFileUrl(appendQueryParam(abs, "download", "1"), apiBase);
 }
 
 async function copyTextFallback(text: string): Promise<boolean> {
@@ -116,15 +126,29 @@ export async function shareExternally(options: ExternalShareOptions): Promise<Ex
       }
     ).webkit?.messageHandlers?.threePaceShare;
     if (nativeShare) {
+      // Same rule as trustedFileUrl.ts: the native side only ever gets a token-free URL of the paired server's own
+      // file routes, plus the pair token as `authToken`. External / cross-port / non-file URLs are refused.
+      const nativeUrl = fileUrl ? publicFileUrl(resolveAbsoluteFileUrl(fileUrl, apiBase), apiBase) : "";
+      if (fileUrl && (!nativeUrl || !isTrustedApiUrl(nativeUrl, apiBase))) {
+        return { ok: false, message: "外部或非 3pace 文件地址不支持系统分享" };
+      }
+      if (nativeUrl) {
+        // credentialed HEAD with redirect:"error": a redirecting file URL is never handed to the native side
+        const pre = await preflightTrustedFile(nativeUrl, apiBase);
+        if (!pre.ok) return { ok: false, message: pre.error };
+      }
+      const token = nativeUrl ? getStoredPairToken() : "";
       nativeShare.postMessage({
-        action: resolvedUrl ? "shareFile" : "shareText",
-        url: resolvedUrl || undefined,
+        action: nativeUrl ? "shareFile" : "shareText",
+        url: nativeUrl || undefined,
         fileName: fileName || title || "file",
         mimeType,
         text,
         title,
+        ...(nativeUrl ? { disallowCredentialRedirect: true } : {}),
+        ...(token ? { authToken: token } : {}),
       });
-      return { ok: true, method: "files", message: "正在打开系统分享…" };
+      return { ok: true, method: nativeUrl ? "files" : "text", message: "正在打开系统分享…" };
     }
   }
 
@@ -133,11 +157,7 @@ export async function shareExternally(options: ExternalShareOptions): Promise<Ex
   // 1. Try native file share when a file URL is present
   if (resolvedUrl && hasWebShare) {
     try {
-      const fetchHeaders =
-        resolvedUrl.startsWith("data:") || resolvedUrl.startsWith("blob:")
-          ? undefined
-          : { ...getAuthHeaders() };
-      const res = await fetch(resolvedUrl, fetchHeaders ? { headers: fetchHeaders } : undefined);
+      const res = await trustedFileFetch(resolvedUrl, { apiBase });
       if (res.ok) {
         const blob = await res.blob();
         const effectiveName = (fileName || title || "file").trim() || "file";
@@ -164,7 +184,9 @@ export async function shareExternally(options: ExternalShareOptions): Promise<Ex
   }
 
   // 2. Fall back to native text / URL share
-  const shareableHttpUrl = /^https?:\/\//i.test(resolvedUrl) ? resolvedUrl : undefined;
+  // a URL handed to other apps never carries the pair token
+  const publicUrl = resolvedUrl ? publicFileUrl(resolvedUrl, apiBase) : "";
+  const shareableHttpUrl = /^https?:\/\//i.test(publicUrl) ? publicUrl : undefined;
   const shareText = text?.trim() || undefined;
   const shareTitle = title?.trim() || fileName?.trim() || undefined;
 

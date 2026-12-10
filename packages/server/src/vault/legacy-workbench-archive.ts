@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { DocItem, DocVaultErrorCode } from "@3pace/shared";
+import type { AppBootstrapSnapshot, DocItem, DocVaultErrorCode } from "@3pace/shared";
 import { saveUploadedAttachment } from "../attachments.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { parseCsvToSheetTab } from "../migrate.ts";
@@ -138,7 +138,16 @@ function scanWorkbench(root: string, isImported: (rel: string, sha: string) => b
 
 export function archiveLegacyWorkbench(
   store: ThreePaceStore,
-  opts: { homeDir?: string; dryRun?: boolean; confirm?: boolean } = {},
+  opts: {
+    homeDir?: string;
+    dryRun?: boolean;
+    confirm?: boolean;
+    /**
+     * Runs inside the import transaction (after the docs are staged). Throwing rolls back docs, provenance,
+     * the run marker and everything the hook changed — e.g. spending a one-time approval.
+     */
+    onCommit?: (snap: AppBootstrapSnapshot) => void;
+  } = {},
 ): ArchiveResult {
   const vault = store.vault;
   if (!vault) return { ok: false, code: "VAULT_UNAVAILABLE", message: "文档版本库不可用", status: 503 };
@@ -163,38 +172,49 @@ export function archiveLegacyWorkbench(
   if (dryRun) return { ok: true, dryRun, sourceRoot, files, imported: 0, skipped, rootFolderId: null };
 
   // Attachments are copied from the bytes we already hashed (never re-read / never touch the source).
+  // Copy phase + store transaction form one unit: if ANY step fails (2nd copy, commit, onCommit…) exactly the
+  // files THIS run created are removed — each destination is recorded before its first byte is written, so a
+  // half-written copy is covered too. attachments/ is never listed: pre-existing files can't be mistaken for
+  // ours (e.g. after a failed directory read).
+  const createdPaths: string[] = [];
   const attachmentByRel = new Map<string, { id: string; url: string; name: string; mime: string; size: number }>();
-  const savedAttachmentPaths: string[] = [];
-  for (const s of toImport) {
-    if (s.entry.kind !== "file") continue;
-    const att = saveUploadedAttachment(store, { name: path.basename(s.entry.path), dataBase64: s.bytes!.toString("base64") }).attachment;
-    if (att.localPath) savedAttachmentPaths.push(att.localPath);
-    attachmentByRel.set(s.entry.path, {
-      id: att.id,
-      url: att.url ?? `/api/attachments/${att.id}`,
-      name: att.name,
-      mime: att.mimeType ?? "application/octet-stream",
-      size: s.entry.size,
-    });
-  }
-
   let rootFolderId: string;
   try {
-    rootFolderId = commitArchive(store, toImport, attachmentByRel);
+    for (const s of toImport) {
+      if (s.entry.kind !== "file") continue;
+      const att = saveUploadedAttachment(
+        store,
+        { name: path.basename(s.entry.path), dataBase64: s.bytes!.toString("base64") },
+        { onTargetPath: (p) => createdPaths.push(p) },
+      ).attachment;
+      attachmentByRel.set(s.entry.path, {
+        id: att.id,
+        url: att.url ?? `/api/attachments/${att.id}`,
+        name: att.name,
+        mime: att.mimeType ?? "application/octet-stream",
+        size: s.entry.size,
+      });
+    }
+    rootFolderId = commitArchive(store, toImport, attachmentByRel, {
+      marker: { at: Date.now(), imported: toImport.length, skipped },
+      onCommit: opts.onCommit,
+    });
   } catch (err) {
-    // Docs + provenance rolled back together; drop the copies we made so a retry starts clean.
-    for (const p of savedAttachmentPaths) fs.rmSync(p, { force: true });
+    for (const p of createdPaths) fs.rmSync(p, { force: true });
     throw err;
   }
-  store.setKv("legacy_workbench_archive_v1", { at: Date.now(), imported: toImport.length, skipped });
   return { ok: true, dryRun, sourceRoot, files, imported: toImport.length, skipped, rootFolderId };
 }
 
-/** One store transaction: archive folders, imported docs and their provenance rows. */
+/**
+ * One store transaction: archive folders, imported docs, their provenance rows, the run marker and the
+ * caller's `onCommit` changes (all or nothing).
+ */
 function commitArchive(
   store: ThreePaceStore,
   toImport: ScannedFile[],
   attachmentByRel: Map<string, { id: string; url: string; name: string; mime: string; size: number }>,
+  extra: { marker: { at: number; imported: number; skipped: number }; onCommit?: (snap: AppBootstrapSnapshot) => void },
 ): string {
   return store.mutate("legacy_workbench_archive", (snap, helpers) => {
     helpers.setVersionMeta({ actorKind: "system", reason: "legacy_workbench_archive" });
@@ -258,6 +278,8 @@ function commitArchive(
       snap.docs.unshift(doc);
       helpers.recordProvenance([{ docId: doc.id, sourceKind: LEGACY_ARCHIVE_SOURCE_KIND, sourcePath: rel, sourceSha: s.entry.sha }]);
     }
+    helpers.setKv("legacy_workbench_archive_v1", extra.marker);
+    extra.onCommit?.(snap);
     return rootId;
   });
 }

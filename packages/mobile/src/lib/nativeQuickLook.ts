@@ -1,4 +1,5 @@
-import { getNativeConfig } from "../api.ts";
+import { getStoredPairToken } from "../api.ts";
+import { isTrustedApiUrl, preflightTrustedFile, publicFileUrl } from "./trustedFileUrl.ts";
 
 interface WebKitQuickLookBridge {
   webkit?: {
@@ -119,40 +120,80 @@ export function hasNativeQuickLookBridge(): boolean {
   );
 }
 
+export interface NativeBridgeResult {
+  ok: boolean;
+  error?: string;
+}
+
+export const NATIVE_UNTRUSTED_FILE_ERROR = "外部或非 3pace 文件地址不支持系统预览，请下载后查看";
+
+/**
+ * Track 9 · native QuickLook follows the trustedFileUrl.ts rule: only the paired server's exact origin + a trusted
+ * file API route is handed to the bridge, as a token-free URL; the pair token travels only as `authToken`.
+ * Anything else (third-party host, other port, non-file path, blob:/data:) is refused — nothing is posted.
+ */
 export function openNativeQuickLook(params: {
   url: string;
   filename: string;
   mimeType?: string;
+  apiBase: string;
   authToken?: string;
-}): boolean {
-  if (typeof window === "undefined" || !params.url) return false;
+}): NativeBridgeResult {
+  if (typeof window === "undefined" || !params.url) return { ok: false, error: "无法调用系统 QuickLook 预览" };
   const w = window as unknown as WebKitQuickLookBridge;
-  const token = params.authToken ?? getNativeConfig()?.pairToken ?? "";
+  const url = publicFileUrl(params.url, params.apiBase);
+  if (!url || !isTrustedApiUrl(url, params.apiBase)) return { ok: false, error: NATIVE_UNTRUSTED_FILE_ERROR };
+  const token = params.authToken ?? getStoredPairToken();
+  const auth = token ? { authToken: token } : {};
   try {
     if (w.webkit?.messageHandlers?.threePaceNative?.postMessage) {
       w.webkit.messageHandlers.threePaceNative.postMessage({
         type: "previewFile",
-        url: params.url,
+        url,
         filename: params.filename,
         mimeType: params.mimeType || "",
-        authToken: token,
+        // the native side must not follow a redirect while carrying authToken
+        disallowCredentialRedirect: true,
+        ...auth,
       });
-      return true;
+      return { ok: true };
     }
     if (w.webkit?.messageHandlers?.threePace?.postMessage) {
       w.webkit.messageHandlers.threePace.postMessage({
         action: "previewFile",
         directQuickLook: true,
-        url: params.url,
+        url,
         fileName: params.filename,
         filename: params.filename,
         mimeType: params.mimeType || "",
-        authToken: token,
+        disallowCredentialRedirect: true,
+        ...auth,
       });
-      return true;
+      return { ok: true };
     }
   } catch {
-    return false;
+    return { ok: false, error: "无法调用系统 QuickLook 预览" };
   }
-  return false;
+  return { ok: false, error: "无法调用系统 QuickLook 预览" };
+}
+
+/**
+ * `openNativeQuickLook` behind a web-side pre-check: same-origin + trusted path (as above), then a credentialed
+ * HEAD with `redirect: "error"`; a redirecting URL (e.g. 302 to another port) is refused before the bridge call.
+ */
+export const QUICKLOOK_CANCELLED_ERROR = "预览已取消";
+
+export async function openNativeQuickLookChecked(
+  params: Parameters<typeof openNativeQuickLook>[0] & { signal?: AbortSignal },
+): Promise<NativeBridgeResult> {
+  const { signal, ...open } = params;
+  if (typeof window === "undefined" || !open.url) return { ok: false, error: "无法调用系统 QuickLook 预览" };
+  const url = publicFileUrl(open.url, open.apiBase);
+  if (!url || !isTrustedApiUrl(url, open.apiBase)) return { ok: false, error: NATIVE_UNTRUSTED_FILE_ERROR };
+  if (signal?.aborted) return { ok: false, error: QUICKLOOK_CANCELLED_ERROR };
+  const pre = await preflightTrustedFile(url, open.apiBase, signal);
+  // the preview was closed / switched while the preflight was in flight: never open the stale file
+  if (signal?.aborted) return { ok: false, error: QUICKLOOK_CANCELLED_ERROR };
+  if (!pre.ok) return { ok: false, error: pre.error };
+  return openNativeQuickLook({ ...open, url });
 }

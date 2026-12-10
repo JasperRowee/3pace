@@ -1,1 +1,2 @@
-export { MediaDirectorStudio as MediaStoryboardPreview, MediaDirectorStudio } from "./MediaDirectorStudio.tsx";
+export { MediaDirectorStudio } from "./MediaDirectorStudio.tsx";
+export { MediaEditorRoot as MediaStoryboardPreview, MediaEditorRoot } from "./media/MediaEditorRoot.tsx";

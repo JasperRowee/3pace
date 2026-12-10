@@ -8,8 +8,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { clearLocalModelsCache } from "../ai/engines.ts";
 import { runLocalOpenAiStream, runOllamaStream, runSinglePrompt } from "../ai/runner.ts";
 import { type RunningThreePaceServer, startThreePaceServer } from "../index.ts";
-import { renderDocToPrintHtml, resolveChromeBinaryPath } from "../runtime/pdf-export.ts";
+import { CHROME_PDF_TIMEOUT_MS, renderDocToPrintHtml, resolveChromeBinaryPath } from "../runtime/pdf-export.ts";
 import { decodeXlsx, encodeXlsx, writeZip } from "../runtime/xlsx-codec.ts";
+
+/** one export request: Chrome is bounded server-side (complete PDF ends the run; 25s deadline) */
+const EXPORT_REQUEST_TIMEOUT_MS = 30_000;
 
 async function api<T>(
   baseUrl: string,
@@ -74,8 +77,13 @@ describe("3pace v0.3.0 Wave 2A backend pillars", () => {
   });
 
   afterAll(async () => {
-    await srv.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // bounded shutdown: in-flight Chrome renders are killed by close(); never let cleanup hang the hook
+    const closed = await Promise.race([
+      srv.close().then(() => "closed"),
+      new Promise<string>((r) => setTimeout(() => r("close_timeout"), 8_000).unref()),
+    ]);
+    if (closed !== "closed") console.warn("[v030-wave2] server close exceeded 8s");
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     if (prevTestMode === undefined) delete process.env.THREE_PACE_TEST_MODE;
     else process.env.THREE_PACE_TEST_MODE = prevTestMode;
     if (prevDisableAutoResume === undefined) delete process.env.THREE_PACE_DISABLE_AUTO_RESUME;
@@ -354,9 +362,12 @@ describe("3pace v0.3.0 Wave 2A backend pillars", () => {
       url: string | null;
       htmlFallback?: string;
       engine: "chrome_pdf" | "html_only";
+      fallbackReason?: string;
     }>(srv.baseUrl, `/api/docs/${tplDoc.id}/export-pdf`, {
       method: "POST",
       body: JSON.stringify({ filename: "invoice-2026-12.pdf" }),
+      // each export request is bounded on its own (Chrome itself is bounded server-side)
+      signal: AbortSignal.timeout(EXPORT_REQUEST_TIMEOUT_MS),
     });
     expect(exportRes.status).toBe(200);
     expect(exportRes.body.ok).toBe(true);
@@ -364,8 +375,10 @@ describe("3pace v0.3.0 Wave 2A backend pillars", () => {
 
     const hasChrome = resolveChromeBinaryPath() !== null;
     if (hasChrome) {
-      expect(exportRes.body.engine).toBe("chrome_pdf");
-      expect(exportRes.body.url).toBe("/api/attachments/invoice-2026-12.pdf");
+      // Diagnostics: engine mismatch prints the whole export response (Chrome exit / timeout / output file stage).
+      expect(exportRes.body.engine, JSON.stringify(exportRes.body).slice(0, 2000)).toBe("chrome_pdf");
+      // Track 7: each pdf_template export is published under its own attachment id (never over an older same-name file).
+      expect(exportRes.body.url).toMatch(/^\/api\/attachments\/att_[a-f0-9]+\/invoice-2026-12\.pdf$/);
       const fetchedPdf = await fetch(`${srv.baseUrl}${exportRes.body.url}`);
       expect(fetchedPdf.status).toBe(200);
       expect(fetchedPdf.headers.get("content-type")).toBe("application/pdf");
@@ -378,16 +391,20 @@ describe("3pace v0.3.0 Wave 2A backend pillars", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
+        signal: AbortSignal.timeout(EXPORT_REQUEST_TIMEOUT_MS),
       });
       expect(dlPdfRes.status).toBe(200);
-      expect(dlPdfRes.headers.get("content-type")).toBe("application/pdf");
+      expect(dlPdfRes.headers.get("content-type"), `Chrome fallback: ${dlPdfRes.headers.get("x-3pace-pdf-fallback-reason")}`).toBe(
+        "application/pdf",
+      );
       const dlBytes = Buffer.from(await dlPdfRes.arrayBuffer());
       expect(dlBytes.subarray(0, 5).toString("ascii")).toBe("%PDF-");
     } else {
       expect(exportRes.body.engine).toBe("html_only");
       expect(exportRes.body.htmlFallback).toContain("size: A4");
     }
-  }, 25_000);
+    // two real Chrome renders under full-suite load, each allowed 30 s (+ one retry on a transient failure)
+  }, Math.max(4 * CHROME_PDF_TIMEOUT_MS, 2 * EXPORT_REQUEST_TIMEOUT_MS + 10_000));
 
   it("3. Local Models detection (GET /api/ai/local-models) + streaming local_openai & ollama runners", async () => {
     const prevOllamaHost = process.env.OLLAMA_HOST;

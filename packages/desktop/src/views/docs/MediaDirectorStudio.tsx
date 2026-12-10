@@ -1,4 +1,4 @@
-import type { DocItem } from "@3pace/shared";
+import { checkMediaContentIntegrity, mergeStoryboardIntoMediaContent, MEDIA_LIMITS, type DocItem } from "@3pace/shared";
 import { useEditorShellHistory, EditorShellToolbar } from "./shell/editorShellBridge.tsx";
 import { Button, cn } from "@3pace/ui";
 import {
@@ -62,6 +62,14 @@ interface RenderVideoResponse {
   encoder?: string;
   sceneCount?: number;
   error?: string;
+}
+
+/**
+ * The storyboard is the director view of a v2 media project: saving merges the board into the current content
+ * (timeline, assets, transcripts and cuts are kept; director renders land on the "导演出片" track).
+ */
+function boardContent(currentContent: string, board: MediaStoryboardData): string {
+  return mergeStoryboardIntoMediaContent(currentContent, board as unknown as Record<string, unknown>);
 }
 
 const THEME_SWATCHES = ["#0F172A", "#1E3A8A", "#312E81", "#134E4A", "#4C1D95", "#7C2D12", "#3F1D2B", "#27272A"];
@@ -186,7 +194,7 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
         if (!readOnly) {
-          void updateDocOptimistic(docIdRef.current, { content: JSON.stringify(boardRef.current, null, 2) });
+          void updateDocOptimistic(docIdRef.current, { content: boardContent(lastCommittedRef.current, boardRef.current) });
         }
       }
       docIdRef.current = doc.id;
@@ -216,42 +224,60 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
         if (!readOnly) {
-          void updateDocOptimistic(docIdRef.current, { content: JSON.stringify(boardRef.current, null, 2) });
+          void updateDocOptimistic(docIdRef.current, { content: boardContent(lastCommittedRef.current, boardRef.current) });
         }
       }
     };
   }, [readOnly, updateDocOptimistic]);
 
+  /**
+   * Applies a storyboard change. The merged project content is checked with the SAME validation every server save
+   * entry runs BEFORE anything is committed: a change the server would refuse (e.g. a director render that pushes the
+   * director track past the 12 h cap) leaves the board, history and saved content untouched, sends no PATCH, and
+   * tells the user why. Returns whether the change was committed.
+   */
   const commitBoard = useCallback(
-    (updater: (prev: MediaStoryboardData) => MediaStoryboardData, immediate = false, recordHistory = true) => {
-      if (readOnly) return;
-      setBoard((prev) => {
-        const next = updater(prev);
-        if (recordHistory) {
-          setHistoryState((h) => ({
-            past: [...h.past.slice(-39), prev],
-            future: [],
-          }));
-        }
-        boardRef.current = next;
-        const serialized = JSON.stringify(next, null, 2);
-        lastCommittedRef.current = serialized;
-        if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
-        const targetDocId = doc.id;
-        if (immediate) {
+    (updater: (prev: MediaStoryboardData) => MediaStoryboardData, immediate = false, recordHistory = true): boolean => {
+      if (readOnly) return false;
+      const prev = boardRef.current;
+      const next = updater(prev);
+      const serialized = boardContent(lastCommittedRef.current, next);
+      const check = checkMediaContentIntegrity(serialized);
+      if (!check.ok) {
+        const hours = MEDIA_LIMITS.durationMaxMs / 3_600_000;
+        setStudioNotice({
+          tone: "err",
+          text:
+            check.code === "LIMIT"
+              ? `未保存：工程时长上限为 ${hours} 小时，本次改动会超出上限（${check.reason}），已保留原工程`
+              : `未保存：改动不符合媒体工程格式（${check.reason}），已保留原工程`,
+        });
+        return false;
+      }
+      if (recordHistory) {
+        setHistoryState((h) => ({
+          past: [...h.past.slice(-39), prev],
+          future: [],
+        }));
+      }
+      boardRef.current = next;
+      lastCommittedRef.current = serialized;
+      setBoard(next);
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      const targetDocId = doc.id;
+      if (immediate) {
+        saveTimerRef.current = null;
+        void updateDocOptimistic(targetDocId, { content: serialized });
+        setSaveStatus("saved");
+      } else {
+        setSaveStatus("saving");
+        saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
           void updateDocOptimistic(targetDocId, { content: serialized });
           setSaveStatus("saved");
-        } else {
-          setSaveStatus("saving");
-          saveTimerRef.current = window.setTimeout(() => {
-            saveTimerRef.current = null;
-            void updateDocOptimistic(targetDocId, { content: serialized });
-            setSaveStatus("saved");
-          }, 240);
-        }
-        return next;
-      });
+        }, 240);
+      }
+      return true;
     },
     [doc.id, readOnly, updateDocOptimistic],
   );
@@ -553,6 +579,8 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          // bound to this doc: the server requires write access to it (bots / paired devices)
+          docId: doc.id,
           prompt: scene.visualPrompt.trim() || `${scene.title} - ${scene.narration || "cinematic storyboard frame"}`,
           style: board.stylePreset || "cinematic",
           aspect: board.aspectRatio,
@@ -601,6 +629,9 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
     try {
       const { width, height } = getAspectDimensions(board.aspectRatio);
       const payload = {
+        // bound to this doc: its export policy applies, the MP4 is recorded with it as provenance, and scene
+        // animations are taken from the doc itself
+        docId: doc.id,
         title: doc.title || board.title || "3pace-video",
         width,
         height,
@@ -638,7 +669,8 @@ export function MediaDirectorStudio({ doc, readOnly = false }: { doc: DocItem; r
           renderedAt: Date.now(),
         };
         if (!readOnly) {
-          commitBoard((prev) => ({ ...prev, renderedVideo: rendered }), true);
+          // refused (e.g. 12 h cap): the notice set by commitBoard stays; nothing was committed or saved
+          if (!commitBoard((prev) => ({ ...prev, renderedVideo: rendered }), true)) return;
         } else {
           setBoard((prev) => ({ ...prev, renderedVideo: rendered }));
         }

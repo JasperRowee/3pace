@@ -309,9 +309,11 @@ describe("remote-access & dual-link pairing + Bearer auth guard", () => {
     try {
       manager.updateConfig({ tunnelEnabled: true, customDomain: "" });
 
-      // Wait briefly for needs_login / connected events to stream in
+      // Wait for needs_login / connected events to stream in. Condition-driven with a generous deadline: the
+      // mock sidecar is a spawned shell script, which can take well over 1s to start on a loaded machine.
       let connectedStatus = await manager.getMobileConnectStatus("Sen Mac");
-      for (let i = 0; i < 20 && connectedStatus.tunnelStatus !== "connected"; i++) {
+      const deadline = Date.now() + 8_000;
+      while (connectedStatus.tunnelStatus !== "connected" && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
         connectedStatus = await manager.getMobileConnectStatus("Sen Mac");
       }
@@ -344,7 +346,7 @@ describe("remote-access & dual-link pairing + Bearer auth guard", () => {
         process.env.THREEPACE_TAILNET_BIN = prevEnv;
       }
     }
-  });
+  }, 20_000);
 
   it("normalizes custom domains, builds dual-link pairUri, and classifies @me mentions", () => {
     expect(normalizeCustomDomain("http://my.host.dev///")).toBe("https://my.host.dev");

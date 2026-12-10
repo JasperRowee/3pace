@@ -148,6 +148,8 @@ describe("EditorShell toolbar overflow", () => {
     expect(slot.contains(layer)).toBe(false);
     vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue(rect(700, 120, 8, 28));
     vi.spyOn(layer, "getBoundingClientRect").mockReturnValue(rect(0, 1000, 0, 800));
+    const bar = host.querySelector<HTMLElement>("[data-editor-shell-bar]")!;
+    vi.spyOn(bar, "getBoundingClientRect").mockReturnValue(rect(0, 1000, 0, 44));
     act(() => host.querySelector<HTMLElement>('[data-testid="trigger"]')!.click());
 
     const menu = host.querySelector<HTMLElement>('[role="menu"]')!;
@@ -157,7 +159,8 @@ describe("EditorShell toolbar overflow", () => {
     expect(menu.style.position).toBe("absolute");
     // right-aligned to the anchor's right edge (820) and dropped below it (bottom 36 + gap)
     expect(menu.style.right).toBe(`${1000 - 820}px`);
-    expect(Number.parseFloat(menu.style.top)).toBeGreaterThanOrEqual(36);
+    // anchor bottom is 36 (28px button centred in the 44px bar): the menu still clears the bar's bottom edge
+    expect(Number.parseFloat(menu.style.top)).toBeGreaterThanOrEqual(44 + 4);
     // outside-click handlers can recognise clicks inside the portaled popover
     expect(isInEditorShellPopover(host.querySelector('[data-testid="menu-item"]'))).toBe(true);
     expect(isInEditorShellPopover(anchor)).toBe(false);

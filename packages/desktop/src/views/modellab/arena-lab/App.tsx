@@ -1,0 +1,384 @@
+import React, { useEffect, useMemo, useState } from "react";
+import "./styles.css";
+import { BotAvatar } from "@3pace/ui";
+import type { ArenaV2Session, MausState } from "@3pace/shared";
+import { ArrowRight, History, Swords, Trophy } from "lucide-react";
+import { fetchArenaSession, loadArenaHubData } from "./data";
+import { HistoryModal } from "./HistoryModal";
+import { MatchBattleView } from "./MatchBattleView";
+import { RankingsOverlay } from "./RankingsOverlay";
+import type { ArenaHubData, ArenaSession, ModelDomainPrefs, PromptBankItem, TierRoutingConfig } from "./types";
+
+const REACTIONS: MausState[] = ["happy", "celebrate", "proud", "surprised"];
+
+interface OrbitRingConfig {
+  id: string;
+  diameter: number;
+  count: number;
+  avatarSize: number;
+  durationSec: number;
+  direction: "cw" | "ccw";
+  dashed?: boolean;
+  offsetBotIdx: number;
+}
+
+const RINGS: OrbitRingConfig[] = [
+  {
+    id: "inner",
+    diameter: 660,
+    count: 10,
+    avatarSize: 48,
+    durationSec: 150,
+    direction: "cw",
+    dashed: true,
+    offsetBotIdx: 0,
+  },
+  {
+    id: "outer",
+    diameter: 1020,
+    count: 14,
+    avatarSize: 60,
+    durationSec: 210,
+    direction: "ccw",
+    offsetBotIdx: 10,
+  },
+];
+
+export function App() {
+  const [data, setData] = useState<ArenaHubData | null>(null);
+  const [awake, setAwake] = useState<Record<string, MausState>>({});
+  const [view, setView] = useState<"lobby" | "battle">("lobby");
+  const [resumedSession, setResumedSession] = useState<ArenaV2Session | null>(null);
+  const [rankingsOpen, setRankingsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [selectedSession, setSelectedSession] = useState<ArenaSession | null>(null);
+
+  const handleDomainPrefsChange = (next: ModelDomainPrefs) => {
+    setData((prev) => (prev ? { ...prev, domainPrefs: next } : prev));
+  };
+
+  const handleTierRoutingChange = (next: TierRoutingConfig) => {
+    setData((prev) => (prev ? { ...prev, tierRouting: next } : prev));
+  };
+
+  const handlePromptBankAdded = (item: PromptBankItem) => {
+    setData((prev) => (prev ? { ...prev, promptBank: [item, ...prev.promptBank] } : prev));
+  };
+
+  const handleSessionSynced = (session: ArenaSession) => {
+    setData((prev) => {
+      if (!prev) return prev;
+      const exists = prev.sessions.some((s) => s.id === session.id);
+      const nextSessions = exists
+        ? prev.sessions.map((s) => (s.id === session.id ? session : s))
+        : [session, ...prev.sessions];
+      return { ...prev, sessions: nextSessions };
+    });
+  };
+
+  useEffect(() => {
+    void loadArenaHubData().then((d) => setData(d));
+  }, []);
+
+  const bots = data?.bots ?? [];
+  const models = data?.models ?? [];
+  const sessions = data?.sessions ?? [];
+
+  // Background active match reminder (running or judging)
+  const runningSessions = useMemo(() => sessions.filter((s) => s.phase === "running"), [sessions]);
+  const judgingSessions = useMemo(() => sessions.filter((s) => s.phase === "judging"), [sessions]);
+
+  useEffect(() => {
+    if (view !== "lobby" || (runningSessions.length === 0 && judgingSessions.length === 0)) return;
+    const t = window.setInterval(async () => {
+      for (const s of runningSessions) {
+        const fresh = await fetchArenaSession(s.id);
+        if (fresh) handleSessionSynced(fresh as unknown as ArenaSession);
+      }
+    }, 4000);
+    return () => window.clearInterval(t);
+  }, [view, runningSessions, judgingSessions]);
+
+  const handleResumeFromAny = async (s: ArenaSession) => {
+    const fresh = await fetchArenaSession(s.id);
+    setResumedSession((fresh ?? (s as unknown as ArenaV2Session)));
+    setHistoryOpen(false);
+    setView("battle");
+  };
+
+  const ringItems = useMemo(() => {
+    if (bots.length === 0) return [];
+    return RINGS.map((ring) => {
+      const radius = ring.diameter / 2;
+      const nodes = Array.from({ length: ring.count }, (_, idx) => {
+        const angleRad = (idx / ring.count) * Math.PI * 2;
+        const x = radius + Math.cos(angleRad) * radius;
+        const y = radius + Math.sin(angleRad) * radius;
+        const bot = bots[(ring.offsetBotIdx + idx) % bots.length]!;
+        return {
+          key: `${ring.id}_${idx}_${bot.id}`,
+          bot,
+          x,
+          y,
+          idx,
+        };
+      });
+      return { ring, nodes };
+    });
+  }, [bots]);
+
+  const handleWake = (key: string, idx: number) => {
+    const state = REACTIONS[idx % REACTIONS.length]!;
+    setAwake((prev) => ({ ...prev, [key]: state }));
+    window.setTimeout(() => {
+      setAwake((prev) => {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
+    }, 1500);
+  };
+
+  return (
+    <div className="arena-lab-root pure-white-bg" style={{ display: "flex", flexDirection: "column" }}>
+      {/* Ultra-subtle fine white-on-white architectural dot matrix */}
+      <div
+        style={{
+          position: "absolute",
+          inset: 0,
+          backgroundImage: "radial-gradient(circle at 1px 1px, rgba(15, 23, 42, 0.045) 1px, transparent 0)",
+          backgroundSize: "28px 28px",
+          pointerEvents: "none",
+        }}
+      />
+
+      {/* Quiet inner stage ring */}
+      <div
+        className="bg-orbit-track"
+        style={{
+          width: 340,
+          height: 340,
+          transform: "translate(-50%, -50%)",
+        }}
+      />
+
+      {/* Slow counter-rotating ambient AI avatar orbits */}
+      {ringItems.map(({ ring, nodes }) => (
+        <div
+          key={ring.id}
+          className="bg-orbit-track"
+          style={{
+            width: ring.diameter,
+            height: ring.diameter,
+            borderStyle: ring.dashed ? "dashed" : "solid",
+            borderColor: ring.dashed ? "rgba(15, 23, 42, 0.05)" : "rgba(15, 23, 42, 0.04)",
+            animation: `${ring.direction === "cw" ? "orbitCW" : "orbitCCW"} ${ring.durationSec}s linear infinite`,
+            zIndex: ring.id === "outer" ? 3 : 4,
+          }}
+        >
+          {nodes.map(({ key, bot, x, y, idx }) => {
+            const state = awake[key];
+            return (
+              <div
+                key={key}
+                style={{
+                  position: "absolute",
+                  left: x,
+                  top: y,
+                  pointerEvents: "auto",
+                  animation: `${ring.direction === "cw" ? "keepUprightCW" : "keepUprightCCW"} ${ring.durationSec}s linear infinite`,
+                }}
+              >
+                <div
+                  className={`bg-avatar-node ${view === "battle" ? "is-receded" : ""} ${state ? "is-awake" : ""}`}
+                  onClick={() => handleWake(key, idx)}
+                >
+                  <div style={{ animation: `ambientBob ${4.2 + (idx % 4) * 0.5}s ease-in-out ${(idx * 0.35) % 2.4}s infinite` }}>
+                    <BotAvatar
+                      bot={bot}
+                      size={ring.avatarSize}
+                      state={state ?? "idle"}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ))}
+
+      {/* Soft pure-white radial veil in center */}
+      <div className="center-white-veil" />
+
+      {view === "battle" && data ? (
+        <MatchBattleView
+          key={resumedSession?.id ?? "new"}
+          models={models}
+          promptBank={data.promptBank}
+          solveChallenges={data.solveChallenges}
+          skills={data.skills}
+          initialActiveSession={resumedSession}
+          onPromptBankAdded={handlePromptBankAdded}
+          onSessionSynced={handleSessionSynced as never}
+          onBack={() => {
+            setResumedSession(null);
+            setView("lobby");
+          }}
+        />
+      ) : (
+        <>
+          {/* Background Running / Pending-Judge Reminder Pill */}
+          {(runningSessions.length > 0 || judgingSessions.length > 0) && (
+            <button
+              type="button"
+              onClick={() => void handleResumeFromAny((runningSessions[0] ?? judgingSessions[0])!)}
+              style={{
+                position: "fixed",
+                top: 22,
+                left: "50%",
+                transform: "translateX(-50%)",
+                zIndex: 20,
+                height: 36,
+                padding: "0 14px",
+                borderRadius: 999,
+                border: "1px solid rgba(15, 23, 42, 0.1)",
+                background: "rgba(255, 255, 255, 0.94)",
+                backdropFilter: "blur(14px)",
+                WebkitBackdropFilter: "blur(14px)",
+                boxShadow: "0 10px 28px rgba(15, 23, 42, 0.08)",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: "#18181b",
+                cursor: "pointer",
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 999,
+                  background: runningSessions.length > 0 ? "#0ea5e9" : "#f59e0b",
+                }}
+              />
+              <span>
+                {runningSessions.length > 0
+                  ? `${runningSessions.length} 场比赛正在后台进行中`
+                  : `${judgingSessions.length} 场比赛已出结果，待你排名揭牌`}
+              </span>
+              <ArrowRight size={13} style={{ color: "#71717a" }} />
+            </button>
+          )}
+          {/* Center Hero: 模型实验室 + 开始比赛 */}
+          <main
+            style={{
+              position: "relative",
+              zIndex: 12,
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 28,
+              pointerEvents: "none",
+            }}
+          >
+            <div style={{ textAlign: "center", pointerEvents: "auto" }}>
+              <div
+                style={{
+                  fontSize: 12,
+                  fontWeight: 700,
+                  letterSpacing: "0.22em",
+                  color: "#a1a1aa",
+                  marginBottom: 10,
+                }}
+              >
+                3PACE MODEL LAB
+              </div>
+              <h1
+                style={{
+                  fontSize: 54,
+                  fontWeight: 850,
+                  letterSpacing: "-0.04em",
+                  lineHeight: 1.08,
+                  color: "#18181b",
+                }}
+              >
+                模型实验室
+              </h1>
+            </div>
+
+            <button
+              type="button"
+              className="start-match-btn"
+              style={{ pointerEvents: "auto" }}
+              onClick={() => setView("battle")}
+            >
+              <Swords size={18} strokeWidth={2.2} />
+              <span>开始比赛</span>
+            </button>
+          </main>
+
+          {/* Right Side Floating Buttons: 排名 & 历史记录 */}
+          <aside
+            style={{
+              position: "fixed",
+              right: 28,
+              top: "50%",
+              transform: "translateY(-50%)",
+              zIndex: 15,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-end",
+              gap: 12,
+            }}
+          >
+            <button
+              type="button"
+              className="side-entry-btn"
+              onClick={() => setRankingsOpen(true)}
+            >
+              <Trophy size={16} strokeWidth={2} />
+              <span>排名</span>
+            </button>
+
+            <button
+              type="button"
+              className="side-entry-btn"
+              onClick={() => {
+                setSelectedSession(sessions[0] ?? null);
+                setHistoryOpen(true);
+              }}
+            >
+              <History size={16} strokeWidth={2} />
+              <span>历史记录</span>
+            </button>
+          </aside>
+        </>
+      )}
+
+      {rankingsOpen && data && (
+        <RankingsOverlay
+          models={models}
+          domainPrefs={data.domainPrefs}
+          tierRouting={data.tierRouting}
+          onDomainPrefsChange={handleDomainPrefsChange}
+          onTierRoutingChange={handleTierRoutingChange}
+          onClose={() => setRankingsOpen(false)}
+        />
+      )}
+
+      {historyOpen && (
+        <HistoryModal
+          sessions={sessions}
+          selectedSession={selectedSession}
+          onSelectSession={setSelectedSession}
+          onResumeSession={(s) => void handleResumeFromAny(s)}
+          onClose={() => setHistoryOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

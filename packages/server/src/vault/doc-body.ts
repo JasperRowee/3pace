@@ -1,4 +1,5 @@
-import type { DocItem } from "@3pace/shared";
+import { deckPlainText, isSlideContent, parseDeck } from "@3pace/canvas-core";
+import { boardNodesToElements, restoreBoardElements, type DocItem } from "@3pace/shared";
 import { sha256Hex } from "./object-store.ts";
 
 /** Deterministic JSON (sorted object keys, undefined dropped). */
@@ -70,6 +71,13 @@ export function docMetaSignature(doc: DocItem): string {
 /** Writes body fields back onto a doc (fields absent from the body are cleared). */
 export function applyDocBody(doc: DocItem, body: DocBody): void {
   const target = doc as unknown as Record<string, unknown>;
+  // Track 4 · board restore: restored elements become newer than the current replica (+ delete records for what
+  // the restore removes), so P2P / cloud peers converge on the restored board instead of undoing it.
+  if (doc.kind === "board" && body.kind === "board") {
+    const r = restoreBoardElements(doc, boardNodesToElements(body.boardNodes ?? []));
+    body = { ...body, boardNodes: r.boardNodes };
+    doc.boardTombstones = r.boardTombstones;
+  }
   for (const field of DOC_BODY_FIELDS) {
     const value = (body as Record<string, unknown>)[field];
     if (value === undefined) {
@@ -96,6 +104,12 @@ export function extractDocPlainText(doc: Pick<DocItem, "kind" | "content" | "she
       for (const n of doc.boardNodes ?? []) parts.push([n.label, n.sublabel].filter(Boolean).join(" "));
       break;
     case "slide":
+      // a deck body is indexed as its plain text (titles, every text box, speaker notes) — never as raw JSONL
+      if (isSlideContent(doc.content)) {
+        parts.push(deckPlainText(parseDeck(doc.content).deck));
+        const text = parts.join("\n");
+        return text.length > FTS_BODY_MAX_CHARS ? text.slice(0, FTS_BODY_MAX_CHARS) : text;
+      }
       for (const s of doc.slides ?? []) parts.push([s.title, s.subtitle ?? "", ...(s.bullets ?? []), s.notes ?? ""].join("\n"));
       break;
     case "file":

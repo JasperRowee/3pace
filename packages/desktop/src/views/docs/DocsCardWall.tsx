@@ -4,6 +4,7 @@ import {
   normalizeFileAccessLevel,
   type DocItem,
   type DocKind,
+  type Friend,
   type MountedFolder,
   type Project,
   type UserProfile,
@@ -31,6 +32,12 @@ import {
   FolderOpen,
   FolderPlus,
   Forward,
+  History,
+  LayoutGrid,
+  List as ListIcon,
+  Sparkles,
+  Users,
+  Wand2,
   Globe,
   Home,
   Loader2,
@@ -61,7 +68,31 @@ import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { copyItemsToSystemClipboard, desktopApi, getDocExportUrl, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { ForwardMessageModal, type ForwardMessageTarget } from "../messages/ForwardMessageModal.tsx";
-import { isDocSharedWithMe, type DocsNavFilter } from "./DocsLeftTree.tsx";
+import { isDocSharedWithMe, navCategory, type DocsNavFilter } from "./DocsLeftTree.tsx";
+import { BatchShareDialog } from "./files/BatchShareDialog.tsx";
+import { FileAiActions } from "./files/FileAiActions.tsx";
+import { stripSnippetMarkup } from "./files/fileCenterApi.ts";
+import { useFileAiDelivery } from "./files/useFileAiDelivery.ts";
+import { FileListView } from "./files/FileListView.tsx";
+import { RenameReviewPanel } from "./files/RenameReviewPanel.tsx";
+import { TrashView } from "./files/TrashView.tsx";
+import { UnifiedBrowser } from "./files/UnifiedBrowser.tsx";
+import { defaultUnifiedLoaders } from "./files/unifiedLoaders.ts";
+import { locationForRow, type FileLocation } from "./files/unifiedNav.ts";
+import { UploadPanel } from "./files/UploadPanel.tsx";
+import { UploadQueue, type UploadItem } from "./files/uploadQueue.ts";
+import { useDocSearch } from "./files/useDocSearch.ts";
+import {
+  docToRow,
+  mountedFolderToRow,
+  readViewMode,
+  sortRows,
+  writeViewMode,
+  type FileRow,
+  type SortSpec,
+  type ViewMode,
+} from "./files/vfs.ts";
+import { VersionsPopover } from "./shell/VersionsPopover.tsx";
 import {
   DOC_KIND_LABEL,
   computePdfTotals,
@@ -81,34 +112,6 @@ import {
 } from "./docTemplates.ts";
 
 const DOC_DRAG_MIME = "application/x-3pace-doc-ids";
-const ACCEPTED_UPLOAD_ATTR =
-  ".pdf,.zip,.docx,.doc,.rtf,.odt,.xlsx,.pptx,.csv,.md,.txt,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm,.mp3,.wav,.m4a,.ogg";
-const SUPPORTED_UPLOAD_EXTS = new Set([
-  "pdf",
-  "zip",
-  "docx",
-  "doc",
-  "rtf",
-  "odt",
-  "xlsx",
-  "pptx",
-  "csv",
-  "md",
-  "txt",
-  "png",
-  "jpg",
-  "jpeg",
-  "webp",
-  "gif",
-  "mp4",
-  "mov",
-  "webm",
-  "mp3",
-  "wav",
-  "m4a",
-  "ogg",
-]);
-
 function inferUploadMime(file: File): string {
   if (file.type && file.type.trim()) return file.type;
   const ext = getDocFileExtension(file.name);
@@ -1296,7 +1299,18 @@ export function DocsCardWall({
   onOpenDoc: (doc: DocItem) => void;
   onOpenFolder: (folder: MountedFolder) => void;
 }) {
-  const { snapshot, refreshSnapshot } = useAppState();
+  const { snapshot, refreshSnapshot, openLocalFileInWorkspace } = useAppState();
+  /** Mounted folder (any depth) or archive being browsed inside the unified file list; null = hosted docs. */
+  const [browseLoc, setBrowseLoc] = useState<Exclude<FileLocation, { kind: "docs" }> | null>(null);
+  const navigateTo = (loc: FileLocation) => {
+    if (loc.kind === "docs") {
+      setBrowseLoc(null);
+      setCurrentFolderId(loc.folderId);
+      return;
+    }
+    setBrowseLoc(loc);
+  };
+  const deliverToAi = useFileAiDelivery();
   const [query, setQuery] = useState("");
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(
     requestedFolderId ?? initialFolderId ?? null,
@@ -1341,6 +1355,17 @@ export function DocsCardWall({
   const [wallToast, setWallToast] = useState<string | null>(null);
   const [copiedDocId, setCopiedDocId] = useState<string | null>(null);
   const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
+  // Track 9 file center: dense list (default) / grid, sort, version drawer, batch dialogs, upload queue
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    readViewMode(typeof window !== "undefined" ? window.localStorage : null),
+  );
+  const [sortSpec, setSortSpec] = useState<SortSpec>({ key: "updatedAt", dir: "desc" });
+  const [versionDocId, setVersionDocId] = useState<string | null>(null);
+  const [renameReviewOpen, setRenameReviewOpen] = useState(false);
+  const [batchShareOpen, setBatchShareOpen] = useState(false);
+  const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
+  const uploadQueueRef = useRef<UploadQueue<File> | null>(null);
+  const ftsSearch = useDocSearch(query);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -1592,6 +1617,7 @@ export function DocsCardWall({
     if (prevNavFilterKeyRef.current !== navFilterKey) {
       prevNavFilterKeyRef.current = navFilterKey;
       setCurrentFolderId(null);
+      setBrowseLoc(null);
     }
   }, [navFilterKey]);
 
@@ -1622,7 +1648,7 @@ export function DocsCardWall({
 
   const q = query.trim().toLowerCase();
   const scopeDocs = useMemo(
-    () => snapshot.docs.filter((d) => isDocVisibleInCategory(d, navFilter, localNodeId)),
+    () => snapshot.docs.filter((d) => isDocVisibleInCategory(d, navCategory(navFilter), localNodeId)),
     [snapshot.docs, navFilter, localNodeId],
   );
 
@@ -1712,15 +1738,26 @@ export function DocsCardWall({
     return out;
   }, [childrenByParentId]);
 
+  // Live FTS5 hits (server-filtered by read access) widen the local title/content filter.
+  const ftsSnippets = useMemo(() => {
+    const map = new Map<string, string>();
+    if (q && ftsSearch.status === "ready") for (const h of ftsSearch.hits) map.set(h.docId, h.snippet);
+    return map;
+  }, [q, ftsSearch]);
+
   const baseDocs = useMemo(
     () =>
       scopeDocs.filter((d) => {
         if (q) {
-          return d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q);
+          return (
+            d.title.toLowerCase().includes(q) ||
+            (typeof d.content === "string" && d.content.toLowerCase().includes(q)) ||
+            ftsSnippets.has(d.id)
+          );
         }
         return normalizeParentId(d) === currentFolderId;
       }),
-    [scopeDocs, q, currentFolderId, docById],
+    [scopeDocs, q, currentFolderId, docById, ftsSnippets],
   );
 
   const categoryCounts = useMemo(() => {
@@ -1750,15 +1787,24 @@ export function DocsCardWall({
   );
 
   const showFolders = !selectedCategory && (currentFolderId === null || Boolean(q));
-  const folders = !showFolders
-    ? []
-    : navFilter.kind === "all"
-      ? snapshot.mountedFolders.filter((f) => !q || f.name.toLowerCase().includes(q) || f.rootPath.toLowerCase().includes(q))
-      : navFilter.kind === "project"
-        ? snapshot.mountedFolders.filter(
-            (f) => f.projectId === navFilter.projectId && (!q || f.name.toLowerCase().includes(q) || f.rootPath.toLowerCase().includes(q)),
-          )
-        : [];
+  const folders = useMemo(
+    () =>
+      !showFolders
+        ? []
+        : navFilter.kind === "all"
+          ? snapshot.mountedFolders.filter((f) => !q || f.name.toLowerCase().includes(q) || f.rootPath.toLowerCase().includes(q))
+          : navFilter.kind === "project"
+            ? snapshot.mountedFolders.filter(
+                (f) => f.projectId === navFilter.projectId && (!q || f.name.toLowerCase().includes(q) || f.rootPath.toLowerCase().includes(q)),
+              )
+            : [],
+    [showFolders, navFilter, snapshot.mountedFolders, q],
+  );
+
+  const listRows = useMemo(
+    () => sortRows([...docs.map(docToRow), ...folders.map(mountedFolderToRow)], sortSpec),
+    [docs, folders, sortSpec],
+  );
 
   const handleMountFolder = async () => {
     setWallError(null);
@@ -1869,75 +1915,71 @@ export function DocsCardWall({
     }
   };
 
+  /** Uploads one file into the current folder/category; throws a user-facing message on failure. */
+  const uploadOneFile = async (
+    file: File,
+    ctx: { projectId: string | null; parentId: string | null; category: string | null },
+  ): Promise<DocItem> => {
+    const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+    const dataBase64 = await readFileAsBase64(file);
+    if (isPdf) {
+      const created = await desktopApi.createDoc({
+        title: file.name.replace(/\.pdf$/i, "") || "未命名 PDF",
+        kind: "pdf",
+        projectId: ctx.projectId,
+        parentId: ctx.parentId,
+        ...(ctx.category ? { category: ctx.category } : {}),
+        dataBase64,
+        fileName: file.name,
+      });
+      if (!created) throw new Error("上传失败，请检查本机服务连接后重试");
+      return created;
+    }
+    const mimeType = inferUploadMime(file);
+    const att = await desktopApi.uploadAttachment({ name: file.name, mimeType, sizeBytes: file.size, dataBase64 });
+    if (!att || !att.url) throw new Error("上传附件失败，请检查本机服务连接后重试");
+    const created = await desktopApi.createDoc({
+      title: stripFileExtension(file.name),
+      kind: "file",
+      projectId: ctx.projectId,
+      parentId: ctx.parentId,
+      ...(ctx.category ? { category: ctx.category } : {}),
+      fileUrl: att.url,
+      fileAttachmentId: att.id,
+      fileName: file.name,
+      fileSizeBytes: att.sizeBytes ?? file.size,
+      fileMime: att.mimeType || mimeType,
+    });
+    if (!created) throw new Error("创建文件记录失败，请稍后重试");
+    return created;
+  };
+
   const uploadFiles = async (files: File[]) => {
     if (files.length === 0) return;
     setWallError(null);
     setUploadingFile(true);
-    let lastCreated: DocItem | null = null;
-    let uploadedCount = 0;
+    const ctx = {
+      projectId: navFilter.kind === "project" ? navFilter.projectId : null,
+      parentId: currentFolderId,
+      category: selectedCategory,
+    };
+    const created: DocItem[] = [];
+    const queue = new UploadQueue<File>(
+      async (file) => {
+        created.push(await uploadOneFile(file, ctx));
+        void refreshSnapshot();
+      },
+      { onChange: setUploadItems },
+    );
+    uploadQueueRef.current = queue;
     try {
-      for (const file of files) {
-        const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
-        const dataBase64 = await readFileAsBase64(file);
-        const projectId = navFilter.kind === "project" ? navFilter.projectId : null;
-        if (isPdf) {
-          const created = await desktopApi.createDoc({
-            title: file.name.replace(/\.pdf$/i, "") || "未命名 PDF",
-            kind: "pdf",
-            projectId,
-            parentId: currentFolderId,
-            ...(selectedCategory ? { category: selectedCategory } : {}),
-            dataBase64,
-            fileName: file.name,
-          });
-          if (!created) {
-            setWallError(`上传「${file.name}」失败，请检查本机服务连接后重试`);
-            continue;
-          }
-          lastCreated = created;
-          uploadedCount += 1;
-        } else {
-          const mimeType = inferUploadMime(file);
-          const att = await desktopApi.uploadAttachment({
-            name: file.name,
-            mimeType,
-            sizeBytes: file.size,
-            dataBase64,
-          });
-          if (!att || !att.url) {
-            setWallError(`上传附件「${file.name}」失败，请检查本机服务连接后重试`);
-            continue;
-          }
-          const created = await desktopApi.createDoc({
-            title: stripFileExtension(file.name),
-            kind: "file",
-            projectId,
-            parentId: currentFolderId,
-            ...(selectedCategory ? { category: selectedCategory } : {}),
-            fileUrl: att.url,
-            fileAttachmentId: att.id,
-            fileName: file.name,
-            fileSizeBytes: att.sizeBytes ?? file.size,
-            fileMime: att.mimeType || mimeType,
-          });
-          if (!created) {
-            setWallError(`创建文件记录「${file.name}」失败，请稍后重试`);
-            continue;
-          }
-          lastCreated = created;
-          uploadedCount += 1;
-        }
-      }
-      if (uploadedCount > 0) {
+      await queue.addAll(files);
+      if (created.length > 0) {
         await refreshSnapshot();
-        if (uploadedCount === 1 && lastCreated) {
-          onOpenDoc(lastCreated);
-        } else {
-          showToast(`已上传 ${uploadedCount} 个文件${selectedCategory ? `到「${selectedCategory}」` : ""}`);
-        }
+        if (files.length === 1 && created.length === 1) onOpenDoc(created[0]!);
+        else showToast(`已上传 ${created.length} 个文件${selectedCategory ? `到「${selectedCategory}」` : ""}`);
       }
-    } catch {
-      setWallError("读取或上传文件失败");
+      if (queue.items.every((i) => i.status === "done")) setUploadItems([]);
     } finally {
       setUploadingFile(false);
     }
@@ -1979,16 +2021,8 @@ export function DocsCardWall({
     dragDepthRef.current = 0;
     setDraggingExternalFile(false);
     const dropped = Array.from(e.dataTransfer.files);
-    const valid = dropped.filter((f) => {
-      if (f.type === "application/pdf") return true;
-      const ext = getDocFileExtension(f.name);
-      return SUPPORTED_UPLOAD_EXTS.has(ext);
-    });
-    if (valid.length === 0) {
-      setWallError("支持拖入 .pdf、.zip、.docx、.xlsx、.pptx、.csv、.md、.txt、.png、.jpg 文件");
-      return;
-    }
-    void uploadFiles(valid);
+    if (dropped.length === 0) return;
+    void uploadFiles(dropped);
   };
 
   // Prune selection when visible docs list changes
@@ -2094,6 +2128,34 @@ export function DocsCardWall({
     }
     onOpenDoc(doc);
   };
+
+  const rowDoc = (row: FileRow): DocItem | null => (row.docId ? (docById.get(row.docId) ?? null) : null);
+  const selectedRowIds = useMemo(() => new Set(Array.from(selectedIds, (id) => `doc:${id}`)), [selectedIds]);
+  const handleListSelection = (next: Set<string>) => {
+    const ids = new Set<string>();
+    for (const id of next) if (id.startsWith("doc:")) ids.add(id.slice(4));
+    setBatchConfirmDelete(false);
+    setSelectedIds(ids);
+  };
+  const activateRow = (row: FileRow) => {
+    // Mounted folders and archives open INSIDE the list (unified navigation), not in a separate surface.
+    const loc = locationForRow(row);
+    if (loc && loc.kind !== "docs") {
+      clearSelection();
+      setBrowseLoc(loc);
+      return;
+    }
+    const d = rowDoc(row);
+    if (!d) return;
+    if (isFolderDoc(d)) {
+      clearSelection();
+      setCurrentFolderId(d.id);
+      return;
+    }
+    onOpenDoc(d);
+  };
+  const selectedDocs = docs.filter((d) => selectedIds.has(d.id));
+  const selectedRows = selectedDocs.map(docToRow);
 
   const startInlineRename = (doc: DocItem) => {
     setConfirmTarget(null);
@@ -2331,7 +2393,10 @@ export function DocsCardWall({
         addingCategory ||
         mountModal ||
         confirmTarget !== null ||
-        forwardTarget !== null
+        forwardTarget !== null ||
+        renameReviewOpen ||
+        batchShareOpen ||
+        versionDocId !== null
       ) {
         return;
       }
@@ -2358,6 +2423,9 @@ export function DocsCardWall({
     mountModal,
     confirmTarget,
     forwardTarget,
+    renameReviewOpen,
+    batchShareOpen,
+    versionDocId,
   ]);
 
   const visibleCategoriesInFolder = useMemo(
@@ -2374,7 +2442,9 @@ export function DocsCardWall({
         ? "共享给我"
         : navFilter.kind === "project"
           ? activeProject?.name ?? "项目文档"
-          : "全部文档";
+          : navFilter.kind === "trash"
+            ? "回收站"
+            : "全部文档";
 
   const headerSubtitle =
     navFilter.kind === "private"
@@ -2383,7 +2453,9 @@ export function DocsCardWall({
         ? "已与项目或好友共享的协作文档。"
         : navFilter.kind === "project"
           ? activeProject?.description || "该项目下的共享文档、表格与挂载代码目录。"
-          : "所有文档、表格、白板、幻灯片和挂载的本地代码目录都在这里，点开即可编辑或召唤 AI 协同。";
+          : navFilter.kind === "trash"
+            ? "删除的文件保留 30 天，可整组恢复或彻底删除。"
+            : "所有文档、表格、白板、幻灯片和挂载的本地代码目录都在这里，点开即可编辑或召唤 AI 协同。";
 
   return (
     <div
@@ -2397,7 +2469,6 @@ export function DocsCardWall({
       <input
         ref={fileInputRef}
         type="file"
-        accept={ACCEPTED_UPLOAD_ATTR}
         multiple
         className="hidden"
         onChange={handleFileInputChange}
@@ -2416,7 +2487,7 @@ export function DocsCardWall({
             松开即可上传文件{selectedCategory ? `到「${selectedCategory}」` : ""}
           </div>
           <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
-            支持 .pdf、.zip、.docx、.xlsx、.pptx、.csv、.md、.txt 与图片
+            任意格式 · 单个文件不超过 64 MB · 最多 2 个并行上传
           </div>
         </div>
       ) : null}
@@ -2557,19 +2628,56 @@ export function DocsCardWall({
               </div>
             )}
 
-            <div className="app-no-drag flex shrink-0 items-center gap-2">
+            {/* wraps (never clips) on narrow windows: every control stays reachable at 640px */}
+            <div data-files-toolbar className="app-no-drag flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 [&_button]:whitespace-nowrap">
               <div
-                className="flex h-[30px] w-[204px] items-center gap-2 rounded-full px-3"
+                className="flex h-[30px] w-[204px] min-w-[150px] shrink items-center gap-2 rounded-full px-3"
                 style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
               >
-                <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
+                {ftsSearch.status === "loading" ? (
+                  <Loader2 size={13} className="animate-spin" style={{ color: "var(--ink-tertiary)" }} />
+                ) : (
+                  <Search size={13} style={{ color: "var(--ink-tertiary)" }} />
+                )}
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="搜索文档…"
+                  placeholder="搜索文件名与全文…"
                   className="min-w-0 flex-1 bg-transparent outline-none"
                   style={{ fontSize: 12.5, color: "var(--ink-primary)" }}
                 />
+              </div>
+              <div
+                role="group"
+                aria-label="视图"
+                className="flex h-[30px] shrink-0 items-center rounded-full p-0.5"
+                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+              >
+                {(["list", "grid"] as const).map((mode) => {
+                  const active = viewMode === mode;
+                  const ModeIcon = mode === "list" ? ListIcon : LayoutGrid;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      data-view-mode={mode}
+                      aria-pressed={active}
+                      title={mode === "list" ? "列表视图" : "网格视图"}
+                      onClick={() => {
+                        setViewMode(mode);
+                        writeViewMode(typeof window !== "undefined" ? window.localStorage : null, mode);
+                      }}
+                      className="tp-press inline-flex h-[26px] w-[30px] cursor-pointer items-center justify-center rounded-full border-0"
+                      style={{
+                        background: active ? "var(--bg-elevated)" : "transparent",
+                        color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                        boxShadow: active ? "var(--shadow-xs)" : undefined,
+                      }}
+                    >
+                      <ModeIcon size={14} strokeWidth={1.8} />
+                    </button>
+                  );
+                })}
               </div>
               <Button
                 size="sm"
@@ -2895,8 +3003,8 @@ export function DocsCardWall({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-8 pt-3 pb-12">
-        <div className="mx-auto w-full max-w-[1040px]">
+      <div className={viewMode === "list" ? "flex min-h-0 flex-1 flex-col px-8 pt-3 pb-4" : "flex-1 overflow-y-auto px-8 pt-3 pb-12"}>
+        <div className={viewMode === "list" ? "mx-auto flex min-h-0 w-full max-w-[1040px] flex-1 flex-col" : "mx-auto w-full max-w-[1040px]"}>
           {wallError ? (
             <div
               className="mb-3 flex items-center justify-between gap-2 rounded-[10px] px-3 py-2"
@@ -2913,7 +3021,31 @@ export function DocsCardWall({
               </button>
             </div>
           ) : null}
-          {docs.length === 0 && folders.length === 0 ? (
+          {navFilter.kind === "trash" ? (
+            <div data-trash-page className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px]" style={{ border: "0.5px solid var(--edge-hairline)", background: "var(--bg-canvas)" }}>
+              <TrashView onRestored={() => void refreshSnapshot()} />
+            </div>
+          ) : browseLoc ? (
+            <UnifiedBrowser
+              loc={browseLoc}
+              docs={snapshot.docs}
+              mountedFolders={snapshot.mountedFolders}
+              loaders={defaultUnifiedLoaders}
+              onNavigate={navigateTo}
+              onOpenLocalFile={(folderId, node) => {
+                const mf = snapshot.mountedFolders.find((f) => f.id === folderId);
+                openLocalFileInWorkspace({ folderId, folderName: mf?.name ?? "", node });
+              }}
+              onOpenDoc={(docId) => {
+                const d = snapshot.docs.find((x) => x.id === docId);
+                if (d) onOpenDoc(d);
+              }}
+              onOpenInIde={(folderId) => {
+                const mf = snapshot.mountedFolders.find((f) => f.id === folderId);
+                if (mf) onOpenFolder(mf);
+              }}
+            />
+          ) : docs.length === 0 && folders.length === 0 ? (
             <EmptyState
               icon={<FileText size={24} strokeWidth={1.6} />}
               title="还没有文档或代码目录"
@@ -2924,6 +3056,113 @@ export function DocsCardWall({
                 </Button>
               }
             />
+          ) : viewMode === "list" ? (
+            <div
+              className="min-h-0 flex-1 overflow-hidden rounded-[12px]"
+              style={{ border: "0.5px solid var(--edge-hairline)", background: "var(--bg-canvas)" }}
+            >
+              <FileListView
+                rows={listRows}
+                selectedIds={selectedRowIds}
+                onSelectionChange={handleListSelection}
+                sort={sortSpec}
+                onSortChange={setSortSpec}
+                onActivate={activateRow}
+                onQuickLook={activateRow}
+                onDelete={(ids) => {
+                  handleListSelection(new Set(ids));
+                  setBatchConfirmDelete(true);
+                }}
+                onRename={(row) => {
+                  const d = rowDoc(row);
+                  if (d && !isDocSharedWithMe(d, localNodeId)) startInlineRename(d);
+                }}
+                renderName={(row) => {
+                  const d = rowDoc(row);
+                  if (!d || renamingDocId !== d.id) return null;
+                  return (
+                    <input
+                      autoFocus
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onClick={(e) => e.stopPropagation()}
+                      onBlur={() => void commitInlineRename(d)}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          void commitInlineRename(d);
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setRenamingDocId(null);
+                        }
+                      }}
+                      className="min-w-0 flex-1 rounded-[6px] px-1.5 outline-none"
+                      style={{ fontSize: 13, color: "var(--ink-primary)", background: "var(--bg-subtle)", border: "0.5px solid var(--ink-primary)" }}
+                    />
+                  );
+                }}
+                renderMeta={(row) => {
+                  if (row.source === "mounted") return "本机目录";
+                  const d = rowDoc(row);
+                  if (!d) return null;
+                  const badge = resolveDocAccessBadge(d, snapshot.me, snapshot.projects, localNodeId);
+                  return badge.roleLabel ? `${badge.label} · ${badge.roleLabel}` : badge.label;
+                }}
+                renderSubtitle={(row) => {
+                  if (!q || !row.docId) return null;
+                  const snippet = ftsSnippets.get(row.docId);
+                  const d = rowDoc(row);
+                  const hint = snippet ? stripSnippetMarkup(snippet) : d ? getFolderPathLabel(d) : null;
+                  if (!hint) return null;
+                  return (
+                    <div data-search-snippet className="truncate" style={{ fontSize: 11, lineHeight: "13px", color: "var(--ink-muted)" }}>
+                      {hint}
+                    </div>
+                  );
+                }}
+                renderActions={(row) => {
+                  const d = rowDoc(row);
+                  if (!d || isFolderDoc(d)) return null;
+                  const iconBtn = "inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0";
+                  const iconStyle = { background: "var(--bg-elevated)", color: "var(--ink-secondary)", boxShadow: "inset 0 0 0 0.5px var(--edge-hairline)" };
+                  return (
+                    <span className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                      <button type="button" title="加入 AI 上下文" aria-label={`把 ${d.title} 加入 AI 上下文`} className={iconBtn} style={iconStyle} onClick={() => { void deliverToAi([row], "context").then((r) => showToast(!r.ok ? "无法加入 AI 上下文" : r.via === "chat" ? "已把文件胶囊发给 AI" : "已生成文件胶囊，选择对话后发送")); }}>
+                        <Sparkles size={11.5} />
+                      </button>
+                      <button type="button" title="版本历史" aria-label={`${d.title} 的版本历史`} className={iconBtn} style={iconStyle} onClick={() => setVersionDocId(d.id)}>
+                        <History size={11.5} />
+                      </button>
+                      <button type="button" title="复制" aria-label={`复制 ${d.title}`} className={iconBtn} style={iconStyle} onClick={() => void handleQuickCopyDoc(d)}>
+                        {copiedDocId === d.id ? <Check size={11.5} /> : <Copy size={11.5} />}
+                      </button>
+                    </span>
+                  );
+                }}
+                onRowDragStart={(row, e) => {
+                  if (!row.docId) {
+                    e.preventDefault();
+                    return;
+                  }
+                  const idsToDrag = selectedIds.has(row.docId) ? Array.from(selectedIds) : [row.docId];
+                  e.dataTransfer.setData(DOC_DRAG_MIME, JSON.stringify(idsToDrag));
+                  e.dataTransfer.effectAllowed = "move";
+                  setDraggingDocIds(idsToDrag);
+                }}
+                onRowDragEnd={() => {
+                  setDraggingDocIds(null);
+                  setDragOverFolderId(null);
+                }}
+                onFolderDragOver={(row, e) => {
+                  if (row.docId) handleFolderDropTargetDragOver(e, row.docId);
+                }}
+                onFolderDrop={(row, e) => {
+                  if (row.docId) handleFolderDropTargetDrop(e, row.docId);
+                }}
+                dropTargetId={dragOverFolderId ? `doc:${dragOverFolderId}` : null}
+              />
+            </div>
           ) : (
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
             {docs.map((doc) => {
@@ -3399,13 +3638,13 @@ export function DocsCardWall({
             {folders.map((folder) => (
               <div
                 key={folder.id}
-                onClick={() => onOpenFolder(folder)}
+                onClick={() => setBrowseLoc({ kind: "mounted", folderId: folder.id, path: "" })}
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    onOpenFolder(folder);
+                    setBrowseLoc({ kind: "mounted", folderId: folder.id, path: "" });
                   }
                 }}
                 className="group tp-press relative flex flex-col overflow-hidden rounded-[18px] text-left transition-shadow hover:shadow-[var(--shadow-float)] cursor-pointer"
@@ -3493,11 +3732,14 @@ export function DocsCardWall({
         </div>
       </div>
 
-      {/* Floating Bottom Multi-Select Action Bar */}
-      {selectedIds.size > 0 ? (
+      {/* Floating Bottom Multi-Select Action Bar (list view: only for real multi-selection or a pending delete) */}
+      {selectedIds.size > 0 &&
+      (viewMode === "grid" || multiSelectMode || selectedIds.size > 1 || batchConfirmDelete) ? (
         <div
-          className="absolute bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full px-3.5 py-2"
+          data-batch-bar
+          className="absolute bottom-5 left-1/2 z-40 flex w-max max-w-[calc(100%-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 px-3.5 py-2 [&_button]:whitespace-nowrap"
           style={{
+            borderRadius: 22,
             background: "color-mix(in srgb, var(--bg-elevated) 95%, transparent)",
             border: "0.5px solid var(--edge-strong)",
             boxShadow: "var(--shadow-float)",
@@ -3527,6 +3769,35 @@ export function DocsCardWall({
             style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}
           >
             {selectedIds.size >= docs.length ? "取消全选" : "全选"}
+          </button>
+
+          <span className="h-3.5 w-[0.5px] shrink-0" style={{ background: "var(--edge-hairline)" }} />
+          <FileAiActions
+            rows={selectedRows}
+            rawUrl={selectedDocs.length === 1 ? ((selectedDocs[0] as DocItemWithFile).fileUrl ?? undefined) : undefined}
+            projectId={navFilter.kind === "project" ? navFilter.projectId : null}
+            onNotice={showToast}
+            onImported={() => void refreshSnapshot()}
+          />
+          <button
+            type="button"
+            data-action="open-rename"
+            disabled={batchBusy || selectedDocs.length === 0}
+            onClick={() => setRenameReviewOpen(true)}
+            className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}
+          >
+            <Wand2 size={13} strokeWidth={1.7} /> 整理命名
+          </button>
+          <button
+            type="button"
+            data-action="open-batch-share"
+            disabled={batchBusy || selectedDocs.length === 0}
+            onClick={() => setBatchShareOpen(true)}
+            className="tp-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2.5 transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-secondary)" }}
+          >
+            <Users size={13} strokeWidth={1.7} /> 批量共享
           </button>
 
           <button
@@ -3865,6 +4136,55 @@ export function DocsCardWall({
       <ForwardMessageModal
         target={forwardTarget}
         onClose={() => setForwardTarget(null)}
+      />
+
+      <Modal
+        open={renameReviewOpen}
+        onClose={() => setRenameReviewOpen(false)}
+        title="整理命名"
+        subtitle="逐项确认后由服务端应用；AI 方案会作为待审阅项出现在这里"
+      >
+        {renameReviewOpen ? (
+          <RenameReviewPanel
+            rows={selectedRows}
+            onDone={(res) => {
+              setRenameReviewOpen(false);
+              void refreshSnapshot();
+              showToast(`已重命名 ${res.applied.length} 项${res.failed.length ? `，${res.failed.length} 项失败` : ""}`);
+            }}
+          />
+        ) : null}
+      </Modal>
+
+      <BatchShareDialog
+        open={batchShareOpen}
+        docs={selectedDocs}
+        friends={(snapshot as typeof snapshot & { friends?: Friend[] }).friends ?? []}
+        projects={snapshot.projects}
+        share={(docId, payload) => desktopApi.shareDoc(docId, payload)}
+        onClose={() => setBatchShareOpen(false)}
+        onDone={(summary) => {
+          showToast(summary);
+          void refreshSnapshot();
+        }}
+      />
+
+      {versionDocId ? (
+        <VersionsPopover
+          docId={versionDocId}
+          readOnly={(() => {
+            const d = docById.get(versionDocId);
+            return Boolean(d && isDocSharedWithMe(d, localNodeId));
+          })()}
+          onClose={() => setVersionDocId(null)}
+          onRestored={() => void refreshSnapshot()}
+        />
+      ) : null}
+
+      <UploadPanel
+        items={uploadItems}
+        onRetry={(id) => void uploadQueueRef.current?.retry(id).then(() => refreshSnapshot())}
+        onDismiss={() => setUploadItems([])}
       />
     </div>
   );

@@ -1,0 +1,9 @@
+{
+  "name": "argparse",
+  "version": "2.0.1-3pace.2",
+  "private": true,
+  "description": "3pace MIT implementation of the argparse subset used by the markdown-it / mammoth command-line binaries.",
+  "license": "MIT",
+  "main": "./index.js",
+  "sideEffects": false
+}

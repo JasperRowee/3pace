@@ -1,10 +1,14 @@
-import type { Bot, DocItem, FileContextCapsule, ServerEvent } from "@3pace/shared";
+import { toLegacyCapsule, type Bot, type DocItem, type EditorSelectionCapsule, type FileContextCapsule, type ServerEvent } from "@3pace/shared";
 import { ActionCardView, Badge, BotAvatar, Button, ContextCapsuleChip, SelectMenu } from "@3pace/ui";
 import { Paperclip, Send, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState, type SelectedLocalFile } from "../../state/AppStateContext.tsx";
+import { useDocSelection } from "./doc/selectionStore";
+import { useSheetSelection } from "./sheet/sheetSelection";
+import { useBoardSelection } from "./board/boardSelectionStore";
+import { useSlideSelection } from "./slide/slideSelectionStore.ts";
 
 interface LiveStreamEntry {
   messageId: string;
@@ -52,7 +56,8 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
     return [...groupOpts, ...botOpts];
   }, [snapshot.groups, snapshot.bots, snapshot.projects]);
 
-  const activeThreadId = docsAiThreadId || switcherOptions[0]?.value || "";
+  // Only an explicitly chosen conversation receives editor context (never an implicit first group / bot).
+  const activeThreadId = docsAiThreadId && switcherOptions.some((o) => o.value === docsAiThreadId) ? docsAiThreadId : "";
   const messages = useMemo(
     () => (activeThreadId ? snapshot.messagesByThread[activeThreadId] ?? [] : []),
     [snapshot.messagesByThread, activeThreadId],
@@ -125,6 +130,21 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
     }
   };
 
+  const docSelection = useDocSelection(activeDoc?.kind === "doc" && !activeLocalFile ? activeDoc.id : null);
+  const sheetSelection = useSheetSelection(activeDoc?.kind === "sheet" && !activeLocalFile ? activeDoc.id : null);
+  const boardSelection = useBoardSelection(activeDoc?.kind === "board" && !activeLocalFile ? activeDoc.id : null);
+  const slideSelection = useSlideSelection(activeDoc?.kind === "slide" && !activeLocalFile ? activeDoc.id : null);
+  // the structured selection the editor published (Track 0 capsule); sent as `contextCapsules` next to the chip
+  const structuredSelection = useMemo<EditorSelectionCapsule | null>(() => {
+    if (capsuleDetached || activeLocalFile) return null;
+    if (activeDoc?.kind === "doc") return docSelection;
+    if (activeDoc?.kind === "sheet") return sheetSelection;
+    // board: only a real marquee (node ids) travels as structured context; no selection → whole board chip only
+    if (activeDoc?.kind === "board") return boardSelection && boardSelection.anchor.kind === "nodes" && boardSelection.anchor.nodeIds.length ? boardSelection : null;
+    // slide: the current / selected slides (editorKind "slide", `slides` anchor)
+    if (activeDoc?.kind === "slide") return slideSelection && slideSelection.anchor.kind === "slides" && slideSelection.anchor.slideIds.length ? slideSelection : null;
+    return null;
+  }, [capsuleDetached, activeLocalFile, activeDoc?.kind, docSelection, sheetSelection, boardSelection, slideSelection]);
   const liveCapsule = useMemo<FileContextCapsule | null>(() => {
     if (capsuleDetached) return null;
     if (activeLocalFile) {
@@ -135,6 +155,26 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
         selectionLabel: docsSelectionLabel || "L1-40",
       };
     }
+    if (activeDoc?.kind === "doc") {
+      // the rich doc editor publishes its Track 0 capsule (block anchor + base version); no selection → whole doc
+      return docSelection
+        ? toLegacyCapsule(docSelection)
+        : { targetKind: "doc", targetId: activeDoc.id, title: activeDoc.title, selectionLabel: "全文" };
+    }
+    if (activeDoc?.kind === "sheet" && sheetSelection) {
+      // the sheet editor publishes its cells capsule (sheet id + A1 range + base version)
+      return toLegacyCapsule(sheetSelection);
+    }
+    if (activeDoc?.kind === "board") {
+      // the board publishes its marquee capsule (node anchor + base version); no selection → whole board
+      return boardSelection && boardSelection.anchor.kind === "nodes" && boardSelection.anchor.nodeIds.length
+        ? toLegacyCapsule(boardSelection)
+        : { targetKind: "doc", targetId: activeDoc.id, title: activeDoc.title, selectionLabel: "整个白板" };
+    }
+    if (activeDoc?.kind === "slide") {
+      // the slide editor publishes the current slide (+ selected elements); no editor → whole deck
+      return slideSelection ? toLegacyCapsule(slideSelection) : { targetKind: "doc", targetId: activeDoc.id, title: activeDoc.title, selectionLabel: "整个演示文稿" };
+    }
     if (activeDoc) {
       return {
         targetKind: activeDoc.kind === "sheet" ? "sheet" : "doc",
@@ -144,14 +184,17 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
       };
     }
     return null;
-  }, [capsuleDetached, activeLocalFile, activeDoc, docsSelectionLabel]);
+  }, [capsuleDetached, activeLocalFile, activeDoc, docsSelectionLabel, docSelection, sheetSelection, boardSelection, slideSelection]);
 
   const handleSend = async () => {
     const text = draft.trim();
     if (!text || !activeThreadId) return;
     setDraft("");
-
-    await sendMessage(activeThreadId, text, { contextCapsule: liveCapsule });
+    // the structured capsule (block ids + base version) travels as contextCapsule.editor; the server renders it
+    await sendMessage(activeThreadId, text, {
+      contextCapsule: liveCapsule,
+      ...(liveCapsule && structuredSelection ? { contextCapsules: [structuredSelection] } : {}),
+    });
   };
 
   return (
@@ -176,6 +219,11 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
 
       {/* Exact Live Chat Stream of Selected Group or Bot DM */}
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
+        {!activeThreadId ? (
+          <div data-ai-thread-required className="py-6 text-center" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+            先在上方选择要协同的群聊或 Bot；选好之前不会发送任何文档内容。
+          </div>
+        ) : null}
         {messages.map((msg) => {
           if (msg.role === "system") {
             return (
@@ -351,7 +399,7 @@ export function DocsAiSidePanel({ activeDoc, activeLocalFile }: DocsAiSidePanelP
               <Square size={11} />
             </Button>
           ) : (
-            <Button size="xs" variant="primary" onClick={() => void handleSend()} disabled={!draft.trim()}>
+            <Button size="xs" variant="primary" onClick={() => void handleSend()} disabled={!draft.trim() || !activeThreadId}>
               <Send size={11.5} />
             </Button>
           )}

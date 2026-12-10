@@ -1,4 +1,4 @@
-import type { ChatAttachment } from "@3pace/shared";
+import type { ChatAttachment, EditorSelectionCapsule } from "@3pace/shared";
 import { cn } from "@3pace/ui";
 import {
   Check,
@@ -23,6 +23,8 @@ export interface StagedComposerShareItem {
   threadId: string;
   text?: string;
   attachments?: ChatAttachment[];
+  /** File-center capsules: structured references the composer sends as `contextCapsules` (never as text). */
+  contextCapsules?: EditorSelectionCapsule[];
 }
 
 export const COMPOSER_SHARE_STAGE_EVENT = "3pace:stage-composer-share";
@@ -226,6 +228,7 @@ export function IncomingShareModal() {
         threadId: targetId,
         text: stagedText || undefined,
         attachments: uploadedAttachments.length > 0 ? uploadedAttachments : undefined,
+        ...(currentShare.contextCapsules?.length ? { contextCapsules: currentShare.contextCapsules } : {}),
       });
       setQueue((prev) => prev.slice(1));
       setComment("");

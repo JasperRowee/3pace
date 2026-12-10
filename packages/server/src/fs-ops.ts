@@ -154,7 +154,12 @@ export function getFileGitDiff(folder: MountedFolder, relativePath: string): str
   }
 }
 
-export function scanMountedFolderTree(folder: MountedFolder, maxDepth = 4): LocalFileNode[] {
+/**
+ * Scans a mounted folder. `startAbs` (already confined to the mount by the caller) lists a sub directory; with
+ * `maxDepth = 1` that is one level. Directories past `maxDepth` are returned WITHOUT `children` (= not loaded, the
+ * client fetches that level on demand) — never as an empty list.
+ */
+export function scanMountedFolderTree(folder: MountedFolder, maxDepth = 4, startAbs?: string): LocalFileNode[] {
   const rootAbs = path.resolve(folder.rootPath);
   if (!fs.existsSync(rootAbs)) return [];
   const gitMap = getFolderGitStatusMap(rootAbs);
@@ -179,7 +184,10 @@ export function scanMountedFolderTree(folder: MountedFolder, maxDepth = 4): Loca
       const abs = path.join(currentDir, entry.name);
       const rel = path.relative(rootAbs, abs).split(path.sep).join("/");
       if (entry.isDirectory()) {
-        const children = depth < maxDepth ? walk(abs, depth + 1) : [];
+        if (depth >= maxDepth) {
+          return { name: entry.name, relativePath: rel, absolutePath: abs, kind: "dir", gitStatus: dirGitStatus(gitMap, rel) };
+        }
+        const children = walk(abs, depth + 1);
         const dirStatus = children.some((c) => c.gitStatus === "M")
           ? "M"
           : children.some((c) => c.gitStatus === "A")
@@ -196,17 +204,72 @@ export function scanMountedFolderTree(folder: MountedFolder, maxDepth = 4): Loca
           children,
         };
       }
+      let size: number | undefined;
+      try {
+        size = fs.statSync(abs).size;
+      } catch {
+        size = undefined;
+      }
       return {
         name: entry.name,
         relativePath: rel,
         absolutePath: abs,
         kind: "file",
         gitStatus: gitMap.get(rel) ?? null,
+        ...(size !== undefined ? { size } : {}),
       };
     });
   }
 
-  return walk(rootAbs, 1);
+  return walk(startAbs ?? rootAbs, 1);
+}
+
+/** Git status of an unexpanded directory, derived from the status map (no walk needed). */
+function dirGitStatus(gitMap: Map<string, "M" | "A" | "U">, rel: string): "M" | "A" | "U" | null {
+  const prefix = `${rel}/`;
+  let best: "M" | "A" | "U" | null = null;
+  for (const [p, st] of gitMap) {
+    if (!p.startsWith(prefix)) continue;
+    if (st === "M") return "M";
+    if (st === "A" || (st === "U" && best === null)) best = st === "A" ? "A" : best ?? "U";
+  }
+  return best;
+}
+
+const BUDGET_READ_CHUNK = 64 * 1024;
+
+export type BudgetedFileRead =
+  | { kind: "text"; content: string; size: number }
+  | { kind: "tooLarge"; size: number }
+  | { kind: "binary"; size: number };
+
+/**
+ * ⇧⌘F search read. The budget is enforced on the opened descriptor, not on an earlier `stat`: at most
+ * `maxBytes + 1` bytes are ever read (a file that grows after stat is still caught), and the WHOLE in-budget
+ * buffer is scanned for NUL before any text is returned (a late binary marker is still caught).
+ */
+export function readFileWithinBudget(absolutePath: string, maxBytes: number): BudgetedFileRead {
+  const fd = fs.openSync(absolutePath, "r");
+  try {
+    const statSize = fs.fstatSync(fd).size;
+    if (statSize > maxBytes) return { kind: "tooLarge", size: statSize };
+    const limit = maxBytes + 1;
+    const chunks: Buffer[] = [];
+    let read = 0;
+    while (read < limit) {
+      const chunk = Buffer.alloc(Math.min(BUDGET_READ_CHUNK, limit - read));
+      const n = fs.readSync(fd, chunk, 0, chunk.length, read);
+      if (n === 0) break;
+      chunks.push(n === chunk.length ? chunk : chunk.subarray(0, n));
+      read += n;
+    }
+    if (read > maxBytes) return { kind: "tooLarge", size: Math.max(read, statSize) };
+    const buf = Buffer.concat(chunks, read);
+    if (buf.includes(0)) return { kind: "binary", size: read };
+    return { kind: "text", content: buf.toString("utf8"), size: read };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function resolveSafeMountedFile(

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { CloudSyncConfig, CloudSyncShareGrant, DocItem, Message } from "@3pace/shared";
+import { mergeBoardReplicas, mergeIncomingBoard, type CloudSyncConfig, type CloudSyncShareGrant, type DocItem, type Message } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 
 export const CLOUD_SYNC_CONFIG_KV_KEY = "cloud_sync_config";
@@ -47,6 +47,8 @@ export interface CloudSyncEnvelopePayload {
     content?: string;
     sheets?: DocItem["sheets"];
     boardNodes?: DocItem["boardNodes"];
+    /** Track 4 · board delete records (element id → version at deletion) */
+    boardTombstones?: DocItem["boardTombstones"];
     slides?: DocItem["slides"];
     updatedAt: number;
   }>;
@@ -754,6 +756,7 @@ export function buildIncrementalPayloadForNamespace(
       content: d.content ?? "",
       ...(Array.isArray(d.sheets) ? { sheets: structuredClone(d.sheets) } : {}),
       ...(Array.isArray(d.boardNodes) ? { boardNodes: structuredClone(d.boardNodes) } : {}),
+      ...(d.kind === "board" ? { boardTombstones: structuredClone(d.boardTombstones ?? {}) } : {}),
       ...(Array.isArray(d.slides) ? { slides: structuredClone(d.slides) } : {}),
       updatedAt: d.updatedAt,
     });
@@ -825,6 +828,8 @@ export function mergeRemoteEnvelopesIntoStore(
     namespace: string;
   }> = [];
   const pendingMsgIds = new Set<string>();
+  // Track 4 · tombstone-aware board snapshots: merged per element whatever their doc-level updatedAt
+  const boardsIn = new Map<string, { boardNodes: NonNullable<DocItem["boardNodes"]>; boardTombstones: NonNullable<DocItem["boardTombstones"]>; updatedAt: number }>();
 
   for (const env of decodedEnvelopes) {
     if (!env || typeof env !== "object" || env.version !== 1) continue;
@@ -839,6 +844,18 @@ export function mergeRemoteEnvelopesIntoStore(
           continue;
         }
         const existing = existingDocsById.get(rd.id);
+        const boardAware =
+          (rd.kind ?? existing?.kind) === "board" &&
+          Array.isArray(rd.boardNodes) &&
+          Boolean(rd.boardTombstones) &&
+          typeof rd.boardTombstones === "object" &&
+          !Array.isArray(rd.boardTombstones);
+        if (boardAware) {
+          const prev = boardsIn.get(rd.id);
+          const incoming = { boardNodes: rd.boardNodes!, boardTombstones: rd.boardTombstones! };
+          const merged = prev ? mergeBoardReplicas(prev, incoming) : mergeBoardReplicas({}, incoming);
+          boardsIn.set(rd.id, { ...merged, updatedAt: Math.max(prev?.updatedAt ?? 0, remoteUpdatedAt) });
+        }
         if (existing && existing.updatedAt >= remoteUpdatedAt) continue;
         const staged = docsToUpsert.get(rd.id);
         if (staged && staged.updatedAt >= remoteUpdatedAt) continue;
@@ -897,7 +914,7 @@ export function mergeRemoteEnvelopesIntoStore(
     }
   }
 
-  const totalToMerge = docsToUpsert.size + messagesToInsert.length;
+  const totalToMerge = docsToUpsert.size + messagesToInsert.length + boardsIn.size;
   if (totalToMerge === 0) return 0;
 
   store.mutate("cloud_sync_remote_merge", (snap) => {
@@ -916,7 +933,9 @@ export function mergeRemoteEnvelopesIntoStore(
             ...(item.visibility ? { visibility: item.visibility } : {}),
             ...(Array.isArray(item.grants) ? { grants: structuredClone(item.grants) } : {}),
             ...(Array.isArray(item.sheets) ? { sheets: structuredClone(item.sheets) } : {}),
-            ...(Array.isArray(item.boardNodes) ? { boardNodes: structuredClone(item.boardNodes) } : {}),
+            ...(Array.isArray(item.boardNodes) && existing.kind !== "board" ? { boardNodes: structuredClone(item.boardNodes) } : {}),
+            // Track 4 · legacy (no delete records) board senders: element merge by snapshot time
+            ...(existing.kind === "board" && !boardsIn.has(item.id) ? (mergeIncomingBoard(existing, item) ?? {}) : {}),
             ...(Array.isArray(item.slides) ? { slides: structuredClone(item.slides) } : {}),
             updatedAt: item.updatedAt,
           };
@@ -946,6 +965,16 @@ export function mergeRemoteEnvelopesIntoStore(
       const nsCursor = pushCursors[item.namespace] ?? getEmptyPushCursor();
       nsCursor.docUpdatedAtById[item.id] = Math.max(nsCursor.docUpdatedAtById[item.id] ?? 0, item.updatedAt);
       pushCursors[item.namespace] = nsCursor;
+    }
+
+    // Track 4 · board element merge with delete records (order-independent; never gated by the doc clock)
+    for (const [docId, inc] of boardsIn) {
+      const idx = snap.docs.findIndex((d) => d.id === docId);
+      const doc = idx >= 0 ? snap.docs[idx]! : null;
+      if (!doc || doc.kind !== "board") continue;
+      const merged = mergeIncomingBoard(doc, inc);
+      if (!merged) continue;
+      snap.docs[idx] = { ...doc, boardNodes: merged.boardNodes, boardTombstones: merged.boardTombstones, updatedAt: Math.max(doc.updatedAt, inc.updatedAt) };
     }
 
     const touchedThreads = new Set<string>();

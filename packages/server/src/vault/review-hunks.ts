@@ -7,9 +7,11 @@
 import { applyHunkDecisions, splitLines, type DocItem, type InlineDiffHunk, type ReviewDiffItem, type SheetTab } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
 import { serializeSheetSummary } from "../seed-sheets.ts";
+import { decideBoardReview } from "../tool-doc-ops.ts";
 import { canonicalDocBody, stableStringify, type DocBody } from "./doc-body.ts";
 import { ObjectCorruptError, ObjectNotFoundError } from "./object-store.ts";
 import { vaultFailure, type VaultFailure } from "./doc-vault-ops.ts";
+import { decidePendingDesignHunks, type PendingDesignDecision } from "../tool-doc-ops.ts";
 
 export type HunkDecision = "accept" | "reject";
 
@@ -124,6 +126,10 @@ function assertDocMatchesReview(
   const hunks = review.hunks ?? [];
   const unsupported = hunks.find((h) => h.anchor.kind !== "text" && h.anchor.kind !== "cells");
   if (unsupported) throw new StaleError(`Unsupported hunk anchor: ${unsupported.anchor.kind}`);
+  // a cell hunk writes `before` / compares `after` as a cell raw: a stored non-string would be persisted as is
+  if (hunks.some((h) => h.anchor.kind === "cells" && (typeof h.before !== "string" || typeof h.after !== "string"))) {
+    throw new StaleError("审阅记录中的单元格改动已损坏（before / after 不是文本），未写入");
+  }
   const rejected = new Set(rejectedSoFar);
   const after = afterVersionBody(store, review);
   if (after) {
@@ -149,12 +155,18 @@ function assertDocMatchesReview(
   }
 }
 
+/** Current head version of a review's doc: every refused decision reports it, so the client can re-read and retry. */
+function headOf(store: ThreePaceStore, docId: string | null | undefined): string | null {
+  return docId ? store.vault?.getHead(docId)?.versionId ?? null : null;
+}
+
 export function decideReviewHunk(
   store: ThreePaceStore,
   reviewId: string,
   hunkId: string,
   decision: HunkDecision,
-): { ok: true; review: ReviewDiffItem } | VaultFailure {
+  actorId?: string,
+): { ok: true; review: ReviewDiffItem; doc?: DocItem; applied?: string[]; stale?: string[] } | VaultFailure {
   if (decision !== "accept" && decision !== "reject") {
     return vaultFailure("BAD_REQUEST", "decision must be 'accept' or 'reject'", 400);
   }
@@ -166,8 +178,19 @@ export function decideReviewHunk(
   if (!hunk) return vaultFailure("HUNK_NOT_FOUND", `Hunk not found: ${hunkId}`, 404);
   if (hunk.status !== "pending") return { ok: true, review: structuredClone(existing) as ReviewDiffItem };
   if (existing.status === "accepted" || existing.status === "reverted") {
-    return vaultFailure("DIFF_STALE", "Review was already resolved as a whole", 409);
+    return { ...vaultFailure("DIFF_STALE", "Review was already resolved as a whole", 409), headVersionId: headOf(store, existing.docId) } as VaultFailure;
   }
+  // Track 4 · board proposals (`nodes` anchors): one decision service for every entry (workspace review bar,
+  // in-canvas ghost buttons) — land / discard the ghost through the board decision, same result either way.
+  if (existing.kind === "board") {
+    const decided = store.mutate(decision === "reject" ? "review_hunk_reject" : "review_hunk_accept", (draft, helpers) =>
+      decideBoardReview(draft, helpers, { docId: existing.docId ?? "", reviewId, decision, scope: [hunkId], actorId: actorId ?? draft.me.id }),
+    );
+    if (!decided.ok) return vaultFailure(decided.code, decided.message, decided.status);
+    return { ok: true, review: structuredClone(decided.review), doc: structuredClone(decided.doc), applied: decided.applied, stale: decided.stale };
+  }
+
+  if (existing.pendingApply) return decidePendingDesignHunk(store, reviewId, hunkId, decision, existing.docId ?? "");
 
   try {
     const review = store.mutate(decision === "reject" ? "review_hunk_reject" : "review_hunk_accept", (draft, helpers) => {
@@ -199,15 +222,47 @@ export function decideReviewHunk(
   } catch (err) {
     if (err instanceof AfterVersionUnavailableError) {
       const status = err.code === "VAULT_UNAVAILABLE" ? 503 : err.code === "VERSION_NOT_FOUND" ? 409 : 500;
-      return vaultFailure(err.code, err.message, status);
+      return { ...vaultFailure(err.code, err.message, status), headVersionId: headOf(store, existing.docId) } as VaultFailure;
     }
     if (err instanceof StaleError) {
-      const docId = existing.docId ?? "";
-      return {
-        ...vaultFailure("DIFF_STALE", err.message, 409),
-        headVersionId: docId ? store.vault?.getHead(docId)?.versionId ?? null : null,
-      } as VaultFailure;
+      return { ...vaultFailure("DIFF_STALE", err.message, 409), headVersionId: headOf(store, existing.docId) } as VaultFailure;
     }
     throw err;
+  }
+}
+
+class PendingDesignRefusal extends Error {
+  constructor(readonly failure: Extract<PendingDesignDecision, { ok: false }>) {
+    super(failure.reason);
+  }
+}
+
+/**
+ * Pending design proposal (nothing was written by the AI): reject only marks the hunk; accept applies it onto the
+ * current official body atomically (per-entity stale + completeness check, forced version). A refusal aborts the
+ * whole mutation: 409 DIFF_STALE, body / version / hunk status unchanged.
+ */
+function decidePendingDesignHunk(
+  store: ThreePaceStore,
+  reviewId: string,
+  hunkId: string,
+  decision: HunkDecision,
+  docId: string,
+): { ok: true; review: ReviewDiffItem } | VaultFailure {
+  try {
+    const review = store.mutate(decision === "reject" ? "review_hunk_reject" : "review_hunk_accept", (draft, helpers) => {
+      const r = draft.reviewDiffs.find((x) => x.id === reviewId)!;
+      const out = decidePendingDesignHunks(draft, helpers, r, [hunkId], decision);
+      if (!out.ok) throw new PendingDesignRefusal(out);
+      return structuredClone(out.review) as ReviewDiffItem;
+    });
+    return { ok: true, review };
+  } catch (err) {
+    if (!(err instanceof PendingDesignRefusal)) throw err;
+    return {
+      ...vaultFailure("DIFF_STALE", err.failure.reason, 409),
+      ids: err.failure.ids,
+      headVersionId: docId ? store.vault?.getHead(docId)?.versionId ?? null : null,
+    } as VaultFailure;
   }
 }

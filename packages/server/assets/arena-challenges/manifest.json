@@ -1,0 +1,57 @@
+[
+  {
+    "id": "polyglot-bowling",
+    "title": "Aider Polyglot · 保龄球计分引擎（第 10 局补球边界）",
+    "source": "Aider Polyglot / Exercism",
+    "category": "算法与边界",
+    "difficulty": "advanced",
+    "codebaseMeta": "2 文件 · Node 原生单测 · 12 个边界用例",
+    "verifyCommand": "node --test test.mjs",
+    "targetFile": "solution.mjs",
+    "prompt": "修复 solution.mjs 中的 BowlingGame 类（roll(pins) 与 score()），使其完整支持保龄球 10 局规则：包括全中(Strike)、补中(Spare)、第 10 局补球校验、负数/超 10 瓶非法输入抛错、未完赛调用 score() 抛错、以及完赛后继续投球抛错。请输出完整的 solution.mjs 代码块。"
+  },
+  {
+    "id": "shitmountain-order-fsm",
+    "title": "屎山重构 · 遗留订单状态机（幽灵退款与重复扣款）",
+    "source": "3pace 真实工程题库",
+    "category": "屎山重构",
+    "difficulty": "advanced",
+    "codebaseMeta": "2 文件 · Node 原生单测 · 9 个状态机断言",
+    "verifyCommand": "node --test test.mjs",
+    "targetFile": "solution.mjs",
+    "prompt": "修复 solution.mjs 中混乱的遗留订单状态机 OrderEngine：1) 禁止已退款/已取消订单再次扣款或回到 PAID；2) 部分退款累计金额不能超过实付金额且使用整数分计算避免浮点 0.01 误差；3) 幂等键 idempotencyKey 重复提交同一支付/退款事件必须返回原结果而非重复记账；4) 保留原有导出类名和方法签名。请输出完整的 solution.mjs 代码块。"
+  },
+  {
+    "id": "concurrency-token-refresh",
+    "title": "并发竞态 · Single-Flight Token 刷新防雪崩",
+    "source": "真实工程排错题库",
+    "category": "并发竞态",
+    "difficulty": "intermediate",
+    "codebaseMeta": "2 文件 · Node 原生异步单测 · 6 个并发用例",
+    "verifyCommand": "node --test test.mjs",
+    "targetFile": "solution.mjs",
+    "prompt": "修复 solution.mjs 中的 TokenManager：当 Access Token 过期瞬间有 N 个并发请求同时调用 getToken()，必须合并为仅触发 1 次 refreshFn()（Single-Flight）；如果本次 refresh 失败，后续新的调用必须能重新触发刷新而不能永久卡死在 rejected Promise；支持 invalidate() 强制失效并重新刷新。请输出完整的 solution.mjs 代码块。"
+  },
+  {
+    "id": "reasoning-quota-router",
+    "title": "复杂推理 · 多约束配额路由求解器（防背题）",
+    "source": "3pace 推理验证集",
+    "category": "推理验证",
+    "difficulty": "advanced",
+    "codebaseMeta": "2 文件 · Node 原生单测 · 7 个硬约束矩阵",
+    "verifyCommand": "node --test test.mjs",
+    "targetFile": "solution.mjs",
+    "prompt": "实现 solution.mjs 中的 selectAccount(accounts, task)：给定多个模型账号（含 id, tier, costPer1M, fiveHourPct, sevenDayPct, activeRuns, maxConcurrency, supportsTools）与任务需求（minTier, requiresTools, min5h, min7d），严格过滤满足所有硬约束的账号后，按「成本最低 → 5h 剩余配额最高 → id 字典序最小」返回最优账号 id（无满足则返回 null）。注意：tier 等级顺序为 flagship(4) > sub_flagship(3) > mainstream(2) > value(1)。请输出完整的 solution.mjs 代码块。"
+  },
+  {
+    "id": "polyglot-cron-parser",
+    "title": "Aider Polyglot · 5 段 Cron 表达式匹配器",
+    "source": "Aider Polyglot / Exercism",
+    "category": "算法与边界",
+    "difficulty": "intermediate",
+    "codebaseMeta": "2 文件 · Node 原生单测 · 8 个语法用例",
+    "verifyCommand": "node --test test.mjs",
+    "targetFile": "solution.mjs",
+    "prompt": "实现 solution.mjs 中的 matchesCron(expr, date)：支持标准 5 段 Cron（分 时 日 月 星期，UTC 时间，星期 0 和 7 都表示周日），支持通配符 *、步长 */n 与 a-b/n、范围 a-b、列表 a,b,c，非法字段数或越界值必须抛错。请输出完整的 solution.mjs 代码块。"
+  }
+]

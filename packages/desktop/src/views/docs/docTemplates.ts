@@ -1568,6 +1568,8 @@ export async function exportHtmlAsVectorPdf(options: {
   html: string;
   landscape?: boolean;
   filename: string;
+  /** template HTML: the Electron print window runs it with JavaScript off and a network fence */
+  isolated?: boolean;
 }): Promise<{
   ok: boolean;
   savedPath?: string;
@@ -1585,6 +1587,7 @@ export async function exportHtmlAsVectorPdf(options: {
         html: options.html,
         landscape: Boolean(options.landscape),
         filename: safeName,
+        ...(options.isolated ? { isolated: true } : {}),
       });
       if (res?.ok) {
         return { ok: true, savedPath: res.savedPath, engine: "electron-printToPDF" };
@@ -1605,6 +1608,7 @@ export async function exportHtmlAsVectorPdf(options: {
         html: options.html,
         landscape: Boolean(options.landscape),
         filename: safeName,
+        ...(options.isolated ? { isolated: true } : {}),
       }),
     });
     if (res.ok) {

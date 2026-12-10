@@ -1,7 +1,6 @@
 import type { DocItem, DocKind, MountedFolder, Project } from "@3pace/shared";
 import { Button, ContextMenu, Modal, cn } from "@3pace/ui";
 import {
-  FolderGit2,
   FolderPlus,
   Globe,
   Layers,
@@ -14,7 +13,7 @@ import { useRef, useState, type ChangeEvent } from "react";
 import { ProjectLogo } from "../../components/ProjectLogo.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { TrashPanel } from "./shell/TrashPanel.tsx";
+import { HostedFolderTree, MountedFolderTree } from "./files/FolderTree.tsx";
 import {
   getDefaultDocCreatePayload,
   isDocVisibleInCategory,
@@ -26,7 +25,14 @@ export type DocsNavFilter =
   | { kind: "all" }
   | { kind: "private" }
   | { kind: "shared" }
-  | { kind: "project"; projectId: string };
+  | { kind: "project"; projectId: string }
+  /** Standalone trash page in the file wall (not a modal). */
+  | { kind: "trash" };
+
+/** Doc category a nav filter lists (the trash page lists no live docs, so it behaves like "all" for counts). */
+export function navCategory(filter: DocsNavFilter): Exclude<DocsNavFilter, { kind: "trash" }> {
+  return filter.kind === "trash" ? { kind: "all" } : filter;
+}
 
 /**
  * Strictly returns true ONLY for documents explicitly shared by another peer/friend,
@@ -116,11 +122,10 @@ export function DocsLeftTree({
   onOpenFolder,
   onDocCreated,
 }: DocsLeftTreeProps) {
-  const { snapshot, openDocInWorkspace, refreshSnapshot } = useAppState();
+  const { snapshot, openDocInWorkspace, openLocalFileInWorkspace, refreshSnapshot } = useAppState();
 
   const [newDocMenu, setNewDocMenu] = useState<{ x: number; y: number } | null>(null);
   const [mountModal, setMountModal] = useState(false);
-  const [trashOpen, setTrashOpen] = useState(false);
   const [mountName, setMountName] = useState("");
   const [mountPath, setMountPath] = useState("");
   const [mountError, setMountError] = useState<string | null>(null);
@@ -344,7 +349,27 @@ export function DocsLeftTree({
           )}
         </div>
 
-        {/* Mounted Local Folders (Single clean level-1 entry per folder, no tree!) */}
+        {/* Track 9: hosted folder tree (vault docs nested by parentId; drop docs to move) */}
+        {snapshot.docs.some((d) => (d.kind as string) === "folder") ? (
+          <div className="mt-3.5 pt-3.5" style={{ borderTop: "0.5px solid var(--edge-hairline)" }}>
+            <div className="px-2.5 pb-1.5" style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+              文件夹
+            </div>
+            <HostedFolderTree
+              docs={snapshot.docs.filter((d) => isDocVisibleInCategory(d, navCategory(navFilter), localNodeId))}
+              onOpen={(folderId) => openDocInWorkspace(folderId)}
+              onDropDocs={(ids, folderId) => {
+                if (ids.length === 0) return;
+                void desktopApi.batchDocs({ ids, action: "move_folder", parentId: folderId }).then((res) => {
+                  if (!res.ok) setFolderActionError(res.error ?? "移动失败");
+                  void refreshSnapshot();
+                });
+              }}
+            />
+          </div>
+        ) : null}
+
+        {/* Mounted local folders: lazy tree with Git status */}
         {snapshot.mountedFolders.length > 0 ? (
           <div
             className="mt-3.5 pt-3.5"
@@ -369,65 +394,50 @@ export function DocsLeftTree({
               {snapshot.mountedFolders.map((folder) => {
                 const active = !inWall && activeFolderId === folder.id;
                 return (
-                  <div
-                    key={folder.id}
-                    className={cn("group tp-list-item gap-1.5 py-1.5 pr-1.5", active && "tp-is-active")}
-                    style={{ color: active ? "var(--ink-primary)" : "var(--ink-secondary)" }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onOpenFolder(folder)}
-                      title={folder.rootPath}
-                      className="flex min-w-0 flex-1 items-center gap-2.5 border-0 bg-transparent p-0 text-left cursor-pointer outline-none"
-                      style={{ color: "inherit" }}
-                    >
-                      <FolderGit2
-                        size={15}
-                        strokeWidth={1.65}
-                        className="shrink-0"
-                        style={{ color: active ? "var(--ink-primary)" : "var(--ink-tertiary)" }}
-                      />
-                      <span
-                        className="min-w-0 flex-1 truncate text-left"
-                        style={{ fontSize: 13, fontWeight: active ? 550 : 450 }}
-                      >
-                        {folder.name}
-                      </span>
-                    </button>
-                    {confirmUnmountId === folder.id ? (
-                      <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          onClick={() => void handleUnmountFolder(folder)}
-                          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-white cursor-pointer border-0"
-                          style={{ background: "var(--status-danger)" }}
-                        >
-                          移除
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmUnmountId(null)}
-                          className="rounded px-1.5 py-0.5 text-[10.5px] cursor-pointer border-0 bg-transparent hover:bg-black/10"
-                          style={{ color: "var(--ink-tertiary)" }}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        aria-label={`取消挂载 ${folder.name}`}
-                        title="取消挂载"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setConfirmUnmountId(folder.id);
-                        }}
-                        className="hidden h-5 w-5 shrink-0 items-center justify-center rounded border-0 bg-transparent p-0 opacity-65 hover:bg-black/10 hover:opacity-100 group-hover:inline-flex cursor-pointer"
-                        style={{ color: "var(--ink-tertiary)" }}
-                      >
-                        <X size={11.5} />
-                      </button>
-                    )}
+                  <div key={folder.id} className={cn("rounded-[8px]", active && "tp-is-active")} style={{ background: active ? "var(--bg-raised)" : undefined }}>
+                    <MountedFolderTree
+                      folder={folder}
+                      fetchTree={(id) => desktopApi.fetchFolderTree(id)}
+                      fetchLevel={(id, rel) => desktopApi.fetchFolderLevel(id, rel)}
+                      onOpenRoot={onOpenFolder}
+                      onOpenFile={(f, node) => openLocalFileInWorkspace({ folderId: f.id, folderName: f.name, node })}
+                      trailing={
+                        confirmUnmountId === folder.id ? (
+                          <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() => void handleUnmountFolder(folder)}
+                              className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-white cursor-pointer border-0"
+                              style={{ background: "var(--status-danger)" }}
+                            >
+                              移除
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmUnmountId(null)}
+                              className="rounded px-1.5 py-0.5 text-[10.5px] cursor-pointer border-0 bg-transparent"
+                              style={{ color: "var(--ink-tertiary)" }}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            aria-label={`取消挂载 ${folder.name}`}
+                            title="取消挂载"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmUnmountId(folder.id);
+                            }}
+                            className="hidden h-5 w-5 shrink-0 items-center justify-center rounded border-0 bg-transparent p-0 opacity-65 hover:opacity-100 group-hover:inline-flex cursor-pointer"
+                            style={{ color: "var(--ink-tertiary)" }}
+                          >
+                            <X size={11.5} />
+                          </button>
+                        )
+                      }
+                    />
                   </div>
                 );
               })}
@@ -453,22 +463,21 @@ export function DocsLeftTree({
         )}
         <button
           type="button"
-          onClick={() => setTrashOpen(true)}
+          data-nav="trash"
+          aria-current={inWall && navFilter.kind === "trash" ? "page" : undefined}
+          onClick={() => onSelectFilter({ kind: "trash" })}
           className="tp-list-item mt-1 gap-2 py-2"
-          style={{ color: "var(--ink-tertiary)", fontSize: 12.5, fontWeight: 450 }}
+          style={{
+            color: inWall && navFilter.kind === "trash" ? "var(--ink-primary)" : "var(--ink-tertiary)",
+            background: inWall && navFilter.kind === "trash" ? "var(--bg-raised)" : undefined,
+            fontSize: 12.5,
+            fontWeight: 450,
+          }}
         >
           <Trash2 size={14} strokeWidth={1.6} />
           <span>回收站</span>
         </button>
       </div>
-
-      <TrashPanel
-        open={trashOpen}
-        onClose={() => {
-          setTrashOpen(false);
-          void refreshSnapshot();
-        }}
-      />
 
       <input
         ref={pdfInputRef}

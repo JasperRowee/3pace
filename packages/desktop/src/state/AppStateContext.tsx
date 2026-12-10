@@ -784,7 +784,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           author: opts.skillShare.author,
         }
       : null;
-    const clientMsgId = `msg_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const clientMsgId =
+      opts?.clientMsgId && /^msg_[a-zA-Z0-9_-]{6,32}$/.test(opts.clientMsgId)
+        ? opts.clientMsgId
+        : `msg_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const sentAt = Date.now();
     const optimistic: Message = {
       id: clientMsgId,
@@ -797,6 +800,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       replyToId: opts?.replyToId ?? null,
       attachments: opts?.attachments,
       contextCapsule: opts?.contextCapsule ?? null,
+      ...(opts?.contextCapsules?.length ? { contextCapsules: opts.contextCapsules } : {}),
       skillShare: skillPayload,
       createdAt: sentAt,
     };
@@ -824,6 +828,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       replyToId: opts?.replyToId ?? null,
       attachments: opts?.attachments,
       contextCapsule: opts?.contextCapsule ?? null,
+      ...(opts?.contextCapsules?.length ? { contextCapsules: opts.contextCapsules } : {}),
       kind: optimistic.kind === "skill_share" ? "skill_share" : "text",
       skillShare: skillPayload,
       workflowMode: opts?.workflowMode,
@@ -887,6 +892,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }));
     await desktopApi.resolveActionCard(cardId, decision);
     await refreshSnapshot();
+  };
+
+  const resolveLocalReview = async (reviewId: string, rejectHunkIds: string[], expectedSha256?: string) => {
+    const res = await desktopApi.resolveLocalReview(reviewId, rejectHunkIds, expectedSha256);
+    await refreshSnapshot();
+    return res;
   };
 
   const resolveReview = async (reviewId: string, decision: "accepted" | "reverted") => {
@@ -954,7 +965,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         openMiniAppIds, activeMiniAppId, mobilePreviewOpen, setMobilePreviewOpen, settingsOpen, setSettingsOpen, sidebarCollapsed, setSidebarCollapsed,
         commandPaletteOpen, setCommandPaletteOpen, refreshSnapshot, openThread, openDocInWorkspace,
         openLocalFileInWorkspace, openMiniApp, closeMiniAppTab, sendMessage, updateThreadFlags, togglePinMessage,
-        resolveActionCard, resolveReview, updateGroup, updateProject, updateBot, updateDocOptimistic, createNewDoc,
+        resolveActionCard, resolveReview, resolveLocalReview, updateGroup, updateProject, updateBot, updateDocOptimistic, createNewDoc,
         updateMiniApp, updateRoutine,
       }}
     >

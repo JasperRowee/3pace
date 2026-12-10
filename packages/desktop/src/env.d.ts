@@ -5,6 +5,8 @@ export interface PrintToPdfPayload {
   html: string;
   landscape?: boolean;
   filename?: string;
+  /** template HTML: print window runs with JavaScript off and a network fence */
+  isolated?: boolean;
 }
 
 export interface PrintToPdfResult {
@@ -36,6 +38,8 @@ export interface IncomingSharePayload {
   text?: string;
   source?: string;
   receivedAt?: number;
+  /** File-center capsules (in-app share only); structured references, never pasted into `text`. */
+  contextCapsules?: import("@3pace/shared").EditorSelectionCapsule[];
 }
 
 export interface CopyFilesToClipboardResult {

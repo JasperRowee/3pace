@@ -29,7 +29,7 @@ for a in "$@"; do case "$a" in --print-to-pdf=*) printf '%%PDF-1.4 fake' > "\${a
 afterEach(() => {
   if (prevPath === undefined) delete process.env.THREE_PACE_CHROME_PATH;
   else process.env.THREE_PACE_CHROME_PATH = prevPath;
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 describe("renderHtmlToPdfBuffer", () => {

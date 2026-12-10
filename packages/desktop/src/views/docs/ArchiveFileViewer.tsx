@@ -29,6 +29,21 @@ import {
   resolveDocAssetUrl,
   type DocItemWithFile,
 } from "./docTemplates.ts";
+import { FileAiActions } from "./files/FileAiActions.tsx";
+import { EditorShellToolbar } from "./shell/editorShellBridge.tsx";
+import { useHeadVersionId } from "./shell/headVersion.ts";
+import { CsvGridViewer } from "./files/preview/CsvGridViewer.tsx";
+import { LargeTextViewer } from "./files/preview/LargeTextViewer.tsx";
+import { TarArchivePreview } from "./files/preview/TarArchivePreview.tsx";
+import { isTarArchiveName } from "./files/previewKind.ts";
+import { docToRow } from "./files/vfs.ts";
+import { consumeArchiveEntryFocus } from "./files/archiveFocus.ts";
+
+/**
+ * Office HTML is converted server-side and rendered with no scripts, no same-origin and no network
+ * (CSP default-src 'none'): remote images / tracking pixels in a document never load.
+ */
+const OFFICE_PREVIEW_CSP = `default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:`;
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
 const VIDEO_EXTS = new Set(["mp4", "mov", "webm", "m4v", "ogv"]);
@@ -227,6 +242,8 @@ export function ArchiveFileViewer({
   const [entrySearch, setEntrySearch] = useState("");
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
   const [selectedEntryPath, setSelectedEntryPath] = useState<string | null>(null);
+  // Entry requested by the unified file list ("open x.txt inside 素材.zip"); read once per opened archive.
+  const [focusEntryPath] = useState<string | null>(() => consumeArchiveEntryFocus(doc.id));
 
   // Office / rich document HTML preview state (.docx, .doc, .rtf, .odt, .pptx)
   const fileMimeLower = (fileDoc.fileMime ?? "").toLowerCase();
@@ -235,19 +252,17 @@ export function ArchiveFileViewer({
   const isAudioFile = !isZip && (AUDIO_EXTS.has(fileExt) || fileMimeLower.startsWith("audio/"));
   const isImageFile = !isZip && (IMAGE_EXTS.has(fileExt) || fileMimeLower.startsWith("image/"));
   const isPdfFile = !isZip && (fileExt === "pdf" || fileMimeLower === "application/pdf");
-  const isStandaloneTextFile = !isZip && TEXT_EXTS.has(fileExt);
+  const isTarFile = !isZip && isTarArchiveName(fileName);
+  const isStandaloneTextFile = !isZip && !isTarFile && TEXT_EXTS.has(fileExt);
+  const isCsvFile = isStandaloneTextFile && (fileExt === "csv" || fileExt === "tsv");
+  const fileRow = useMemo(() => docToRow(doc), [doc]);
+  const headVersionId = useHeadVersionId(readOnly ? null : doc.id);
 
   const [officeHtmlPreview, setOfficeHtmlPreview] = useState<{
     loading: boolean;
     html: string | null;
     error: string | null;
   }>({ loading: false, html: null, error: null });
-
-  const [standaloneTextPreview, setStandaloneTextPreview] = useState<{
-    loading: boolean;
-    content: string | null;
-    error: string | null;
-  }>({ loading: false, content: null, error: null });
 
   useEffect(() => {
     if (!isOfficeHtmlPreview) {
@@ -277,36 +292,6 @@ export function ArchiveFileViewer({
       cancelled = true;
     };
   }, [doc.id, isOfficeHtmlPreview]);
-
-  useEffect(() => {
-    if (!isStandaloneTextFile || !rawFileUrl) {
-      setStandaloneTextPreview({ loading: false, content: null, error: null });
-      return;
-    }
-    const controller = new AbortController();
-    setStandaloneTextPreview({ loading: true, content: null, error: null });
-    void fetch(rawFileUrl, { signal: controller.signal })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const text = await res.text();
-        if (controller.signal.aborted) return;
-        const maxChars = 250_000;
-        setStandaloneTextPreview({
-          loading: false,
-          content: text.length > maxChars ? `${text.slice(0, maxChars)}\n\n…（文件较大，已截断前 250,000 字符）` : text,
-          error: null,
-        });
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setStandaloneTextPreview({
-          loading: false,
-          content: null,
-          error: err instanceof Error ? err.message : "读取文本内容失败",
-        });
-      });
-    return () => controller.abort();
-  }, [doc.id, isStandaloneTextFile, rawFileUrl]);
 
   // Selected entry text preview state
   const [textPreview, setTextPreview] = useState<{
@@ -343,8 +328,13 @@ export function ArchiveFileViewer({
       );
       setArchiveTotalBytes(typeof res.totalBytes === "number" ? res.totalBytes : null);
 
-      // Auto-select first previewable file, or first file
       const validFiles = list.filter((e) => !e.isDir && !e.path.startsWith("__MACOSX/"));
+      const focused = focusEntryPath ? validFiles.find((e) => e.path.replace(/^\/+/, "") === focusEntryPath) : undefined;
+      if (focused) {
+        setSelectedEntryPath(focusEntryPath);
+        return;
+      }
+      // Auto-select first previewable file, or first file
       const firstPreviewable = validFiles.find((e) => getPreviewKind(e.path) !== "binary") ?? validFiles[0];
       if (firstPreviewable) {
         setSelectedEntryPath(firstPreviewable.path.replace(/^\/+/, ""));
@@ -524,9 +514,9 @@ export function ArchiveFileViewer({
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      {/* Clean macOS hairline toolbar */}
-      <div
-        className="flex h-[42px] shrink-0 items-center justify-between gap-3 px-4"
+      {/* Inside EditorShell these tools are portaled into the single 44px bar; standalone they form one 44px row. */}
+      <EditorShellToolbar
+        className="flex h-[44px] shrink-0 items-center justify-between gap-3 px-4"
         style={{
           background: "var(--bg-elevated)",
           borderBottom: "0.5px solid var(--edge-hairline)",
@@ -536,8 +526,8 @@ export function ArchiveFileViewer({
           <span
             className="inline-flex shrink-0 items-center gap-1 rounded-[5px] px-1.5 py-0.5 uppercase"
             style={{
-              background: isZip ? "rgba(79, 70, 229, 0.09)" : "var(--bg-subtle)",
-              color: isZip ? "#4338CA" : "var(--ink-secondary)",
+              background: "var(--bg-subtle)",
+              color: "var(--ink-secondary)",
               fontSize: 10.5,
               fontWeight: 650,
               letterSpacing: "0.03em",
@@ -582,6 +572,14 @@ export function ArchiveFileViewer({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {!readOnly ? (
+            <FileAiActions
+              rows={[fileRow]}
+              rawUrl={fileDoc.fileUrl ?? undefined}
+              projectId={doc.projectId ?? null}
+              knownHeads={headVersionId ? { [doc.id]: headVersionId } : undefined}
+            />
+          ) : null}
           <button
             type="button"
             disabled={!rawFileUrl}
@@ -599,7 +597,7 @@ export function ArchiveFileViewer({
           </button>
 
         </div>
-      </div>
+      </EditorShellToolbar>
 
       {/* Main Content */}
       {isZip ? (
@@ -934,8 +932,8 @@ export function ArchiveFileViewer({
               >
                 <iframe
                   title={fileName}
-                  sandbox="allow-same-origin"
-                  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:32px 40px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Hiragino Sans GB",sans-serif;font-size:14.5px;line-height:1.7;color:#111827;background:#ffffff;word-break:break-word;}img{max-width:100%;height:auto;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #e5e7eb;padding:6px 10px;text-align:left;}h1,h2,h3,h4{color:#0f172a;margin-top:1.25em;}</style></head><body>${officeHtmlPreview.html}</body></html>`}
+                  sandbox=""
+                  srcDoc={`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${OFFICE_PREVIEW_CSP}"><style>body{margin:0;padding:32px 40px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Hiragino Sans GB",sans-serif;font-size:14.5px;line-height:1.7;color:#111827;background:#ffffff;word-break:break-word;}img{max-width:100%;height:auto;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #e5e7eb;padding:6px 10px;text-align:left;}h1,h2,h3,h4{color:#0f172a;margin-top:1.25em;}</style></head><body>${officeHtmlPreview.html}</body></html>`}
                   className="h-full w-full flex-1 border-0 bg-white"
                 />
               </div>
@@ -1043,26 +1041,17 @@ export function ArchiveFileViewer({
             }}
           />
         </div>
+      ) : isTarFile && rawFileUrl ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+          <TarArchivePreview url={rawFileUrl} fileName={fileName} sizeBytes={fileDoc.fileSizeBytes} focusPath={focusEntryPath} />
+        </div>
+      ) : isCsvFile && rawFileUrl ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
+          <CsvGridViewer url={rawFileUrl} delimiter={fileExt === "tsv" ? "\t" : undefined} />
+        </div>
       ) : isStandaloneTextFile && rawFileUrl ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-          {standaloneTextPreview.loading ? (
-            <div className="flex flex-1 items-center justify-center gap-2" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
-              <Loader2 size={15} className="animate-spin" />
-              <span>正在读取文件内容…</span>
-            </div>
-          ) : standaloneTextPreview.error ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-              <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>无法预览文本内容</div>
-              <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>{standaloneTextPreview.error}</div>
-            </div>
-          ) : (
-            <pre
-              className="font-mono-code m-0 flex-1 overflow-auto p-6 whitespace-pre-wrap break-words"
-              style={{ fontSize: 12.5, lineHeight: 1.65, color: "var(--ink-primary)", tabSize: 2 }}
-            >
-              {standaloneTextPreview.content ?? ""}
-            </pre>
-          )}
+          <LargeTextViewer url={rawFileUrl} sizeBytes={fileDoc.fileSizeBytes} />
         </div>
       ) : (
         /* General non-zip file centered card */

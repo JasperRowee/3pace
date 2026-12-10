@@ -185,7 +185,10 @@ export function EditorShellPopover({
       if (!anchor) return;
       const a = anchor.getBoundingClientRect();
       const l = layer.getBoundingClientRect();
-      const top = a.bottom - l.top + 6;
+      // Drop below the 44px bar even when the trigger sits mid-bar, so the menu never overlaps its hairline.
+      const bar = anchor.closest("[data-editor-shell-bar]");
+      const floor = bar ? bar.getBoundingClientRect().bottom + 4 : a.bottom + 6;
+      const top = Math.max(a.bottom + 6, floor) - l.top;
       setPos(align === "right" ? { top, right: l.right - a.right } : { top, left: a.left - l.left });
     };
     update();

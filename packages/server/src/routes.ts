@@ -116,7 +116,7 @@ import {
   slidePptxParts,
 } from "./slide-doc-ops.ts";
 import { isSlideContent, serializeDeck, type DesignAsset, type SlideDeck } from "@3pace/canvas-core";
-import { MediaCheckpointUnavailableError, type ThreePaceStore } from "./db.ts";
+import { MediaCheckpointUnavailableError, SlideCheckpointUnavailableError, SlideMigrationLossyError, type ThreePaceStore } from "./db.ts";
 import { handleVaultRoute } from "./routes-vault.ts";
 import { isLegacyWorkbenchPath, legacyBlockedPayload } from "./legacy-paths.ts";
 import { isSensitivePathSegment } from "./sensitive-paths.ts";
@@ -5401,7 +5401,12 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       const explicitStatus =
         typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : null;
       const status = explicitStatus ?? (message.includes("not found") ? 404 : 400);
-      const code = err instanceof MediaCheckpointUnavailableError ? { code: err.code, message } : {};
+      const code =
+        err instanceof MediaCheckpointUnavailableError || err instanceof SlideCheckpointUnavailableError
+          ? { code: err.code, message }
+          : err instanceof SlideMigrationLossyError
+            ? { code: err.code, message, losses: err.losses }
+            : {};
       sendJson(res, status, { ok: false, error: message, ...code });
     }
   };
@@ -6981,11 +6986,13 @@ function slideImagesForExport(
     if (hit && attRoot && reads(a.attachmentId, hit.storedName.slice(a.attachmentId.length + 1))) {
       let real: string | null = null;
       try {
-        real = fs.realpathSync(hit.fullPath);
+        // the stored file itself must not be a symlink, and its real location must stay inside attachments/
+        // (compare real paths on both sides: tmp / data roots may themselves sit behind a symlink, e.g. /var → /private/var)
+        real = fs.lstatSync(hit.fullPath).isSymbolicLink() ? null : fs.realpathSync(hit.fullPath);
       } catch {
         real = null;
       }
-      if (real && real === path.resolve(hit.fullPath) && real.startsWith(attRoot + path.sep)) {
+      if (real && real.startsWith(attRoot + path.sep)) {
         const opened = openRegularFileSync(hit.fullPath);
         if (opened) {
           try {
@@ -7088,11 +7095,16 @@ function decidePendingSlideRoute(
       if (crossed.length) throw new PendingSlideRouteRefusal("DIFF_STALE", `其中 ${crossed.length} 处修改已被${decision === "accept" ? "拒绝" : "接受"}，整批未写入，请刷新后重新选择`, crossed);
       const ids = requested.filter((h) => h.status === "pending").map((h) => h.id);
       if (!ids.length) return { review: structuredClone(r) as ReviewDiffItem, doc: structuredClone(d) as DocItem, changed: false, idempotent: true };
-      if (decision === "accept" && r.baseVersionId && store.vault && !store.vault.getVersionMeta(d.id, r.baseVersionId)) {
-        throw new PendingSlideRouteRefusal("VERSION_NOT_FOUND", `提案基线版本 ${r.baseVersionId} 不存在，无法安全应用，未写入`);
+      // a proposal is only ever applied on top of a base version the vault can prove: a missing / empty / unknown
+      // base (or no version store at all) is refused, never treated as "no baseline check"
+      if (decision === "accept") {
+        const base = typeof r.baseVersionId === "string" ? r.baseVersionId.trim() : "";
+        if (!base || !store.vault || !store.vault.getVersionMeta(d.id, base)) {
+          throw new PendingSlideRouteRefusal("VERSION_NOT_FOUND", base ? `提案基线版本 ${base} 不存在，无法安全应用，未写入` : "提案缺少可信的基线版本，无法安全应用，未写入。请让 AI 基于最新版本重新提议。");
+        }
       }
       const decided = decidePendingSlideHunks(draft, helpers, r, ids, decision, actor.isLocal ? draft.me.id : actor.id || draft.me.id);
-      if (!decided.ok) throw new PendingSlideRouteRefusal("DIFF_STALE", decided.reason, decided.ids);
+      if (!decided.ok) throw new PendingSlideRouteRefusal(decided.code, decided.reason, decided.ids);
       if (decision === "accept") {
         const reads = attachmentReadPolicy(draft, { actor, doc: d, dataDir: store.dataDir });
         const needed = slideBatchAttachmentIds(decided.doc.content ?? "", all.filter((h) => ids.includes(h.id)));

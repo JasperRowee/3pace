@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AppBootstrapSnapshot, DocItem, LocalFileNode } from "@3pace/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type RunningThreePaceServer, checkProjectContentPolicy, startThreePaceServer } from "./index.ts";
+import { invokeRegisteredTool } from "./tool-registry.ts";
 
 describe("@3pace/server", () => {
   let tmpDir: string;
@@ -178,16 +179,17 @@ describe("@3pace/server", () => {
     expect(created.body.doc.grants).toEqual([]);
 
     // Friend Lena attempts to edit via Iris (Lena is allowed caller of Iris, but lacks file grant!)
-    const blocked = await api<{ ok: boolean; code: string; actionCard: { id: string } }>("/api/tools/invoke", {
-      method: "POST",
-      body: JSON.stringify({
+    // Lena's identity is server-derived (the bot run's requester); an HTTP body cannot claim it
+    const blocked = {
+      status: 200,
+      body: invokeRegisteredTool(srv.store, {
         tool: "doc_edit",
         botId: "bot_iris",
         callerUserId: "fr_lena",
         threadId: "thr_grp_3pace_dev",
         args: { docId, append: "Lena 补充段落" },
-      }),
-    });
+      }) as unknown as { ok: boolean; code: string; actionCard: { id: string } },
+    };
     expect(blocked.status).toBe(200);
     expect(blocked.body.ok).toBe(false);
     expect(blocked.body.code).toBe("FILE_ACCESS_REQUIRED");
@@ -208,16 +210,16 @@ describe("@3pace/server", () => {
     expect(granted.body.data.doc.grants.some((g) => g.targetKind === "friend" && g.targetId === "fr_lena" && g.access === "write")).toBe(true);
 
     // Lena can now edit the granted document
-    const succeeded = await api<{ ok: boolean; data: { doc: DocItem } }>("/api/tools/invoke", {
-      method: "POST",
-      body: JSON.stringify({
+    const succeeded = {
+      status: 200,
+      body: invokeRegisteredTool(srv.store, {
         tool: "doc_edit",
         botId: "bot_iris",
         callerUserId: "fr_lena",
         threadId: "thr_grp_3pace_dev",
         args: { docId, append: "Lena 授权后补充内容" },
-      }),
-    });
+      }) as unknown as { ok: boolean; data: { doc: DocItem } },
+    };
     expect(succeeded.body.ok).toBe(true);
     expect(succeeded.body.data.doc.content).toContain("Lena 授权后补充内容");
   });

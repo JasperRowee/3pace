@@ -8,6 +8,7 @@ import {
   type CoreWorkflowRhythm,
   type DiscussionChannelState,
   type EngineAccountStatus,
+  type EditorSelectionCapsule,
   type FileContextCapsule,
   type Friend,
   type Group,
@@ -21,6 +22,7 @@ import {
   type WorkflowNetEdge,
   type WorkflowNetNode,
   type WorkflowTopMode,
+  toLegacyCapsule,
 } from "@3pace/shared";
 import {
   BotAvatar,
@@ -246,6 +248,8 @@ interface QueuedChatItem {
   replyTo: Message | null;
   attachments: ChatAttachment[];
   contextCapsule: FileContextCapsule | null;
+  /** Structured file capsules staged from the file center (the only file-reference channel; never in `text`). */
+  contextCapsules?: EditorSelectionCapsule[];
   workflowMode: "chat" | "orchestrated" | WorkflowExecutionMode;
   workflowTopMode?: WorkflowTopMode;
   targetBotIds: string[];
@@ -502,6 +506,7 @@ export function ChatStream({
 
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [attachedCapsule, setAttachedCapsule] = useState<FileContextCapsule | null>(null);
+  const [attachedFileCapsules, setAttachedFileCapsules] = useState<EditorSelectionCapsule[]>([]);
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -603,6 +608,7 @@ export function ChatStream({
     setReplyTo(null);
     setPendingAttachments([]);
     setAttachedCapsule(null);
+    setAttachedFileCapsules([]);
     setSlashDismissedDraft(null);
     setMentionDismissedDraft(null);
     setPinnedJumpCursor(0);
@@ -660,7 +666,9 @@ export function ChatStream({
       if (items.length === 0) return;
       const allAttachments: ChatAttachment[] = [];
       const textParts: string[] = [];
+      const fileCaps: EditorSelectionCapsule[] = [];
       for (const item of items) {
+        if (item.contextCapsules?.length) fileCaps.push(...item.contextCapsules);
         if (item.attachments && item.attachments.length > 0) {
           allAttachments.push(...item.attachments);
         }
@@ -670,6 +678,10 @@ export function ChatStream({
       }
       if (allAttachments.length > 0) {
         setPendingAttachments((prev) => [...prev, ...allAttachments]);
+      }
+      if (fileCaps.length > 0) {
+        setAttachedFileCapsules((prev) => [...prev, ...fileCaps]);
+        setAttachedCapsule((curr) => curr ?? toLegacyCapsule(fileCaps[0]!));
       }
       if (textParts.length > 0) {
         const added = textParts.join("\n\n");
@@ -1520,6 +1532,7 @@ export function ChatStream({
       replyToId: readyItem.replyTo?.id ?? null,
       attachments: readyItem.attachments.length > 0 ? readyItem.attachments : undefined,
       contextCapsule: readyItem.contextCapsule,
+      ...(readyItem.contextCapsules?.length ? { contextCapsules: readyItem.contextCapsules } : {}),
       workflowMode: readyItem.workflowMode,
       workflowTopMode: readyItem.workflowTopMode,
       targetBotId: readyItem.targetBotIds.length === 1 ? readyItem.targetBotIds[0] : undefined,
@@ -2621,6 +2634,7 @@ export function ChatStream({
     lastSentGuardRef.current = { threadId: sendThreadId, text: finalText, at: nowSendMs };
 
     const cap = attachedCapsule;
+    const fileCaps = attachedFileCapsules;
     const rep = replyTo;
     const wf = attachedWorkflow;
     const targetIds = recipientBots.map((b) => b.id);
@@ -2653,6 +2667,7 @@ export function ChatStream({
     setCaretIndex(0);
     setPendingAttachments([]);
     setAttachedCapsule(null);
+    setAttachedFileCapsules([]);
     setReplyTo(null);
     if (wf) {
       setAttachedWorkflowByThread((prev) => ({ ...prev, [sendThreadId]: null }));
@@ -2684,6 +2699,7 @@ export function ChatStream({
           replyTo: rep,
           attachments: atts,
           contextCapsule: cap,
+          ...(fileCaps.length ? { contextCapsules: fileCaps } : {}),
           workflowMode: modeToSend,
           workflowTopMode: effectiveTurnTopMode,
           targetBotIds: targetIds,
@@ -2732,6 +2748,7 @@ export function ChatStream({
         replyToId: rep?.id ?? null,
         attachments: atts.length > 0 ? atts : undefined,
         contextCapsule: cap,
+        ...(fileCaps.length ? { contextCapsules: fileCaps } : {}),
         workflowMode: modeToSend,
         workflowTopMode: effectiveTurnTopMode,
         targetBotId: singleRoutedBotId,
@@ -2782,6 +2799,7 @@ export function ChatStream({
         setCaretIndex(rawDraft.length);
         setPendingAttachments((curr) => (curr.length > 0 ? curr : atts));
         setAttachedCapsule((curr) => curr ?? cap);
+        setAttachedFileCapsules((curr) => (curr.length > 0 ? curr : fileCaps));
         setReplyTo((curr) => curr ?? rep);
         if (wf) {
           setAttachedWorkflowByThread((prev) => ({ ...prev, [sendThreadId]: prev[sendThreadId] ?? wf }));
@@ -2802,6 +2820,7 @@ export function ChatStream({
         replyToId: item.replyTo?.id ?? null,
         attachments: item.attachments.length > 0 ? item.attachments : undefined,
         contextCapsule: item.contextCapsule,
+        ...(item.contextCapsules?.length ? { contextCapsules: item.contextCapsules } : {}),
         workflowMode: item.workflowMode,
         workflowTopMode: item.workflowTopMode,
         targetBotId: item.targetBotIds.length === 1 ? item.targetBotIds[0] : undefined,
@@ -2827,6 +2846,7 @@ export function ChatStream({
     setPendingAttachments(item.attachments);
     setReplyTo(item.replyTo);
     setAttachedCapsule(item.contextCapsule);
+    setAttachedFileCapsules(item.contextCapsules ?? []);
     window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
@@ -4177,7 +4197,10 @@ export function ChatStream({
                 {attachedCapsule ? (
                   <ContextCapsuleChip
                     capsule={attachedCapsule}
-                    onRemove={() => setAttachedCapsule(null)}
+                    onRemove={() => {
+                      setAttachedCapsule(null);
+                      setAttachedFileCapsules([]);
+                    }}
                   />
                 ) : null}
               </div>

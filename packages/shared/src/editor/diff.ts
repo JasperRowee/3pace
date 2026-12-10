@@ -212,3 +212,96 @@ export function diffSheetCells(before: SheetTab[], after: SheetTab[], reviewId =
   }
   return hunks;
 }
+
+interface EntityPiece {
+  oldIdx: number;
+  oldLines: string[];
+  newIdx: number;
+  newLines: string[];
+}
+
+/**
+ * Splits zero-context line hunks so each touches exactly one entity line, given one entity key per line of both
+ * texts (null = structural line). Hunks with structural lines, duplicate keys or entities reordered inside the hunk
+ * stay whole (correct, just coarser). Output keeps `applyHunkDecisions` semantics: any subset can be rejected.
+ */
+export function splitHunksByEntityKeys(
+  hunks: InlineDiffHunk[],
+  beforeKeys: ReadonlyArray<string | null>,
+  afterKeys: ReadonlyArray<string | null>,
+  afterText: string,
+  reviewId: string,
+  opts: {
+    /** merge two adjacent (contiguous on both sides) pieces into one hunk when they depend on each other */
+    join?: (prev: { oldLines: readonly string[]; newLines: readonly string[] }, next: { oldLines: readonly string[]; newLines: readonly string[] }) => boolean;
+  } = {},
+): InlineDiffHunk[] {
+  const afterLines = splitLines(afterText);
+  const offsets = lineOffsets(afterLines);
+  const total = afterLines.join("\n").length;
+  const pieces: EntityPiece[] = [];
+  for (const h of hunks) {
+    const B = h.oldLines > 0 ? splitLines(h.before) : [];
+    const A = h.newLines > 0 ? splitLines(h.after) : [];
+    const o0 = h.oldStart - 1;
+    const n0 = h.newStart - 1;
+    const kb = B.map((_, i) => beforeKeys[o0 + i] ?? null);
+    const ka = A.map((_, j) => afterKeys[n0 + j] ?? null);
+    const whole: EntityPiece = { oldIdx: o0, oldLines: B, newIdx: n0, newLines: A };
+    const inA = new Set(ka);
+    const inB = new Set(kb);
+    if (h.anchor.kind !== "text" || inA.has(null) || inB.has(null) || inA.size !== ka.length || inB.size !== kb.length) {
+      pieces.push(whole);
+      continue;
+    }
+    const local: EntityPiece[] = [];
+    let i = 0;
+    let j = 0;
+    let ok = true;
+    while (i < B.length || j < A.length) {
+      const bk = i < B.length ? kb[i]! : null;
+      const ak = j < A.length ? ka[j]! : null;
+      if (bk !== null && bk === ak) {
+        local.push({ oldIdx: o0 + i, oldLines: [B[i]!], newIdx: n0 + j, newLines: [A[j]!] });
+        i++;
+        j++;
+      } else if (bk !== null && !inA.has(bk)) {
+        local.push({ oldIdx: o0 + i, oldLines: [B[i]!], newIdx: n0 + j, newLines: [] });
+        i++;
+      } else if (ak !== null && !inB.has(ak)) {
+        local.push({ oldIdx: o0 + i, oldLines: [], newIdx: n0 + j, newLines: [A[j]!] });
+        j++;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    pieces.push(...(ok ? local : [whole]));
+  }
+  // same start: a replacing piece must be reverted before an insertion-only one at that spot (stable sort)
+  pieces.sort((x, y) => x.newIdx - y.newIdx || y.newLines.length - x.newLines.length);
+  const joined: EntityPiece[] = [];
+  for (const p of pieces) {
+    const prev = joined[joined.length - 1];
+    if (opts.join && prev && prev.oldIdx + prev.oldLines.length === p.oldIdx && prev.newIdx + prev.newLines.length === p.newIdx && opts.join(prev, p)) {
+      joined[joined.length - 1] = { oldIdx: prev.oldIdx, oldLines: [...prev.oldLines, ...p.oldLines], newIdx: prev.newIdx, newLines: [...prev.newLines, ...p.newLines] };
+    } else joined.push(p);
+  }
+  return joined.map((p, index) => {
+    const from = Math.min(offsets[p.newIdx] ?? total, total);
+    const to = p.newLines.length ? Math.min(offsets[p.newIdx + p.newLines.length - 1]! + p.newLines[p.newLines.length - 1]!.length, total) : from;
+    return {
+      id: `${reviewId}:${index}`,
+      index,
+      anchor: { kind: "text", from, to, lineStart: p.newIdx + 1, lineEnd: p.newLines.length ? p.newIdx + p.newLines.length : p.newIdx + 1 },
+      op: p.oldLines.length && p.newLines.length ? "replace" : p.newLines.length ? "insert" : "delete",
+      before: p.oldLines.join("\n"),
+      after: p.newLines.join("\n"),
+      oldStart: p.oldIdx + 1,
+      oldLines: p.oldLines.length,
+      newStart: p.newIdx + 1,
+      newLines: p.newLines.length,
+      status: "pending",
+    } satisfies InlineDiffHunk;
+  });
+}

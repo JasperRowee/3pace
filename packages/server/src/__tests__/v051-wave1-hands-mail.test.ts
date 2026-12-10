@@ -39,6 +39,7 @@ import {
   execMacosUiTree,
 } from "../runtime/macos-hands.ts";
 import { TOOL_DESCRIPTORS, invokeRegisteredTool } from "../tool-registry.ts";
+import { gmailQueryAware } from "./gmail-mock-query.ts";
 
 function simpleMatchPath(pathname: string, pattern: string): Record<string, string> | null {
   const pathParts = pathname.split("/").filter(Boolean);
@@ -175,7 +176,7 @@ async function startGmailMock(
   messages: Array<Record<string, unknown>>,
 ): Promise<{ origin: string; close: () => Promise<void> }> {
   let origin = "";
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer(gmailQueryAware(async (req, res) => {
     const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
     for await (const _chunk of req) {
       // drain
@@ -196,7 +197,7 @@ async function startGmailMock(
       return send(200, { successful: true, data: { messages } });
     }
     return send(404, { error: `Unhandled ${req.method} ${pathname}` });
-  });
+  }));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return { origin, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
@@ -705,7 +706,7 @@ describe("v0.5.1 Wave 1: macOS Hands Accessibility + Celine Email Workflows", ()
   });
 
   it("4. emailWorkflowTriggers matches unread Gmail emails by keywords and dispatches structured trigger events for Celine", async () => {
-    const mockServer = http.createServer(async (req, res) => {
+    const mockServer = http.createServer(gmailQueryAware(async (req, res) => {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       const pathname = url.pathname;
       const send = (status: number, payload: unknown) => {
@@ -744,7 +745,7 @@ describe("v0.5.1 Wave 1: macOS Hands Accessibility + Celine Email Workflows", ()
         });
       }
       return send(404, { error: `Unhandled ${req.method} ${pathname}` });
-    });
+    }));
 
     await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", () => resolve()));
     const addr = mockServer.address() as AddressInfo;
@@ -1063,6 +1064,8 @@ describe("v0.5.1 Wave 1: macOS Hands Accessibility + Celine Email Workflows", ()
     try {
       saveAssistantHeartbeatConfig(tmpDir, {
         enabled: true,
+        // future-only watermark (v0.6.12): established BEFORE the injected email, so the email is new
+        emailWatermarkAt: Date.now() - 60_000,
         emailWorkflowTriggers: [
           { id: "trig_service", keywords: ["service"], targetBotName: "Simon", instruction: "核查服务状态", enabled: true },
         ],
@@ -1221,6 +1224,8 @@ describe("v0.5.1 Wave 1: macOS Hands Accessibility + Celine Email Workflows", ()
     try {
       saveAssistantHeartbeatConfig(tmpDir, {
         enabled: true,
+        // future-only watermark (v0.6.12): established BEFORE the injected email, so the email is new
+        emailWatermarkAt: Date.now() - 60_000,
         emailWorkflowTriggers: [{ id: "trig_decbank_late", keywords: ["decbank"], enabled: true }],
       });
       const hb = await runAssistantHeartbeatOnce(store, tmpDir, { force: true });

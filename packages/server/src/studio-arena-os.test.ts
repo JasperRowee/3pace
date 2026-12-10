@@ -19,7 +19,7 @@ import type {
   WorkflowDefinition,
 } from "@3pace/shared";
 import { compileSkillForModel } from "@3pace/shared";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveAccountExecutionContext } from "./ai/engines.ts";
 import { buildSystemContext } from "./ai/runner.ts";
 import { redactSecrets } from "./crud-studio.ts";
@@ -27,6 +27,11 @@ import { redactSecretsInText } from "./fs-ops.ts";
 import { type RunningThreePaceServer, startThreePaceServer } from "./index.ts";
 import { loadUserSettings, saveUserSettings } from "./runtime/settings-store.ts";
 import { MCP_SESSION_HEADER, issueMcpSessionToken } from "./runtime/mcp-session.ts";
+import { installCliProbeFixture } from "./test-support/cliProbeFixture.ts";
+
+// default Claude / Codex accounts are asserted below: detectable CLIs in any environment (empty HOME, minimal PATH)
+const cliProbe = installCliProbeFixture(["claude", "codex"]);
+afterAll(() => cliProbe.dispose());
 
 describe("Studio Skills, Thinking Modules, Workflows, Multi-Account CLI, OS Control & Model Lab Arena", () => {
   let tmpDir: string;

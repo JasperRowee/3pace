@@ -1,7 +1,8 @@
 import type { DocItem, SheetTab } from "@3pace/shared";
-import { appendAuthTokenToUrl, getAuthHeaders, getStoredPairToken } from "../api.ts";
+import { getStoredPairToken } from "../api.ts";
 import { evaluateSheetCell } from "../format.ts";
 import { resolveAbsoluteFileUrl, resolveMobileFileUrl } from "./nativeShare.ts";
+import { credentialedFileUrl, isTrustedApiUrl, publicFileUrl, trustedFileFetch } from "./trustedFileUrl.ts";
 
 export interface MobileClipboardItem {
   url: string;
@@ -143,8 +144,12 @@ export async function copyMobileFilesToClipboard(
   // 1. iOS Native Clipboard Bridge for URL-backed files/images/PDFs
   if (bridge && urlItems.length > 0 && urlItems.length === items.length) {
     try {
+      // the native side attaches the token to its own download: only hand it over when every URL is a trusted
+      // file route of the paired server
+      const allTrusted = urlItems.every((item) => isTrustedApiUrl(item.resolvedUrl, apiBase));
+      const nativeToken = allTrusted ? authToken : "";
       const payloadItems = urlItems.map((item) => ({
-        url: item.resolvedUrl,
+        url: publicFileUrl(item.resolvedUrl, apiBase),
         mimeType: item.mimeType,
         fileName: item.fileName,
       }));
@@ -152,11 +157,11 @@ export async function copyMobileFilesToClipboard(
         payloadItems.length === 1
           ? await bridge.copyFile({
               ...payloadItems[0]!,
-              authToken: authToken || undefined,
+              authToken: nativeToken || undefined,
             })
           : await bridge.copyFiles({
               items: payloadItems,
-              authToken: authToken || undefined,
+              authToken: nativeToken || undefined,
             });
       if (res?.ok) {
         return { ok: true, count: Number(res.count ?? payloadItems.length) };
@@ -179,11 +184,7 @@ export async function copyMobileFilesToClipboard(
     const authedUrl = resolveMobileFileUrl(first.url, apiBase);
     if (isImageItem(first)) {
       try {
-        const headers =
-          authedUrl.startsWith("data:") || authedUrl.startsWith("blob:")
-            ? undefined
-            : { ...getAuthHeaders() };
-        const res = await fetch(authedUrl, headers ? { headers } : undefined);
+        const res = await trustedFileFetch(authedUrl, { apiBase });
         if (res.ok) {
           const blob = await res.blob();
           const pngBlob = (await convertImageBlobToPng(blob)) ?? blob;
@@ -201,11 +202,7 @@ export async function copyMobileFilesToClipboard(
   if (items.length === 1 && items[0]!.url && isTextLikeItem(items[0]!) && !items[0]!.fallbackText) {
     try {
       const authedUrl = resolveMobileFileUrl(items[0]!.url, apiBase);
-      const headers =
-        authedUrl.startsWith("data:") || authedUrl.startsWith("blob:")
-          ? undefined
-          : { ...getAuthHeaders() };
-      const res = await fetch(authedUrl, headers ? { headers } : undefined);
+      const res = await trustedFileFetch(authedUrl, { apiBase });
       if (res.ok) {
         const txt = await res.text();
         if (txt) {
@@ -223,7 +220,8 @@ export async function copyMobileFilesToClipboard(
     .map((item) => {
       if (item.fallbackText && item.fallbackText.trim()) return item.fallbackText;
       if (item.url) {
-        const resolved = resolveMobileFileUrl(item.url, apiBase);
+        // copied text leaves the app: never include the pair token
+        const resolved = publicFileUrl(resolveMobileFileUrl(item.url, apiBase), apiBase);
         return resolved || item.fileName || "";
       }
       return item.fileName || "";
@@ -248,7 +246,7 @@ export function openDocExportPdf(docId: string, apiBase = ""): void {
   if (!docId) return;
   const cleanedBase = apiBase.replace(/\/+$/, "");
   const rawUrl = `${cleanedBase}/api/docs/${encodeURIComponent(docId)}/export?format=pdf`;
-  const url = appendAuthTokenToUrl(rawUrl);
+  const url = credentialedFileUrl(rawUrl, apiBase);
   if (typeof window === "undefined") return;
   const opened = window.open(url, "_blank", "noopener,noreferrer");
   if (!opened && typeof document !== "undefined") {
@@ -290,7 +288,7 @@ export function buildDocClipboardItem(
       url: rawPdf ? resolveAbsoluteFileUrl(rawPdf, apiBase) : "",
       mimeType: "application/pdf",
       fileName: doc.pdfFileName || `${(doc.title || "document").trim()}.pdf`,
-      fallbackText: rawPdf ? resolveMobileFileUrl(rawPdf, apiBase) : doc.title,
+      fallbackText: rawPdf ? publicFileUrl(resolveAbsoluteFileUrl(rawPdf, apiBase), apiBase) : doc.title,
     };
   }
   if (doc.kind === "sheet") {

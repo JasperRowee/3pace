@@ -1,4 +1,4 @@
-import type { DocItem } from "@3pace/shared";
+import { toLegacyCapsule, type DocItem } from "@3pace/shared";
 import { useEditorShellHistory, EditorShellToolbar } from "./shell/editorShellBridge.tsx";
 import { Button, cn } from "@3pace/ui";
 import {
@@ -20,13 +20,14 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { exportTemplatePdfViaServer } from "./pdf/templateExport.ts";
+import { PdfReviewPanel, pendingHunksFor, type ReviewRow } from "./pdf/PdfReviewPanel.tsx";
+import { describeFieldHunk } from "./pdf/pdfReview.ts";
 import {
   PDF_PRESET_META,
-  buildMultiPagePdfTemplateHtml,
   buildPdfTemplateHtml,
   computePdfTotals,
   createPdfTemplatePreset,
-  exportHtmlAsVectorPdf,
   formatMoney,
   getPdfTemplatePages,
   parsePdfTemplateData,
@@ -39,6 +40,39 @@ import {
   type PdfTemplatePresetId,
 } from "./docTemplates.ts";
 import { useDocEditorHistory } from "./useDocEditorHistory.ts";
+import { A4PagedPreview } from "./pdf/A4PagedPreview.tsx";
+import { TemplateAiFillSection, TemplateBatchSection, TemplateExtractSection, TemplateLayoutSection, TemplateVariablesSection } from "./pdf/TemplateSidePanel.tsx";
+import { aiTargetOptions, resolveAiTarget } from "./pdf/aiTarget.tsx";
+import { buildTemplateFillCapsule, buildTemplateFillPrompt, fillBotCandidates, fillReplyFor, fillRequestForDoc, frozenFillRowsFor, newFillRequestId, resolveFillBot, type FillRequest, type FrozenFillBatch } from "./pdf/templateAiFill.ts";
+import { getPdfjs } from "./pdf/pdfjsRuntime.ts";
+import { PDF_LOAD_OPTIONS, PDF_MAX_BYTES_DESKTOP, isPdfHeader, readPageTextItems } from "./pdf/pdfDocumentLoader.ts";
+import { groupIntoLines, lineText } from "./pdf/pdfTableExtract.ts";
+import { hardenForPrint } from "./pdf/sandboxBridge.ts";
+import { bindTemplate, bindTemplateForPreview, extractTemplateFields, parseBatchRows } from "./pdf/templateBinding.ts";
+import { extractTemplateFromLines } from "./pdf/templateExtract.ts";
+import { readTemplateLayout, withTemplateLayout, type PdfTemplateLayout } from "./pdf/templateLayout.ts";
+import { measureTemplatePlan } from "./pdf/templateMeasure.ts";
+import { paginateSections, type TemplateSection } from "./pdf/templatePagination.ts";
+import { TEMPLATE_INPUT_DEBOUNCE_MS, useDebouncedCommit, useDebouncedValue } from "./pdf/useDebouncedCommit.ts";
+
+const MEASURE_CONCURRENCY = 6;
+
+/**
+ * Printable export HTML for one or more template sections: every section is measured (cache hit when the preview
+ * already measured the same HTML) and rendered with the SAME `paginateSections` the preview shows, then hardened.
+ */
+async function composePrintableTemplate(sources: readonly string[], layout: PdfTemplateLayout, landscape: boolean): Promise<string> {
+  const vars = layout.variables ?? {};
+  const bound = sources.map((html) => bindTemplate(html, vars, { missing: "keep" }));
+  const sections: TemplateSection[] = bound.map((html) => ({ html, plan: null }));
+  for (let i = 0; i < bound.length; i += MEASURE_CONCURRENCY) {
+    const chunk = bound.slice(i, i + MEASURE_CONCURRENCY).map((html) => measureTemplatePlan(html, layout, landscape).promise);
+    (await Promise.all(chunk)).forEach((plan, j) => {
+      sections[i + j]!.plan = plan;
+    });
+  }
+  return hardenForPrint(paginateSections(sections, layout, landscape));
+}
 
 function NumericDraftInput({
   value,
@@ -106,66 +140,33 @@ function NumericDraftInput({
   );
 }
 
-const A4_PORTRAIT_W = 794;
-const A4_PORTRAIT_H = 1123;
-const A4_LANDSCAPE_W = 1123;
-const A4_LANDSCAPE_H = 794;
-const INLINE_EDIT_STYLE_ID = "__tp-a4-edit-style";
-const INLINE_EDIT_CSS = `
-body[data-tp-inline-edit="1"] {
-  cursor: text;
-}
-body[data-tp-inline-edit="1"] *:hover {
-  outline: 1px dashed rgba(13, 13, 13, 0.35);
-  outline-offset: 1px;
-}
-body[data-tp-inline-edit="1"]:focus,
-body[data-tp-inline-edit="1"] *:focus {
-  outline: 1.5px solid rgba(13, 13, 13, 0.65);
-  outline-offset: 1px;
-}
-`;
-
-function serializeIframeDocumentClean(doc: Document): string {
-  const root = doc.documentElement;
-  if (!root) return "";
-  const clone = root.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll(`#${INLINE_EDIT_STYLE_ID}`).forEach((el) => el.remove());
-  clone.removeAttribute("contenteditable");
-  clone.removeAttribute("data-tp-inline-edit");
-  clone.querySelectorAll("[contenteditable], [data-tp-inline-edit]").forEach((el) => {
-    el.removeAttribute("contenteditable");
-    el.removeAttribute("data-tp-inline-edit");
-  });
-  return sanitizeCustomPdfHtml(`<!DOCTYPE html>\n${clone.outerHTML}`);
-}
+/** Form-mode fields a batch row may override (CSV header / JSON keys). */
+const BATCH_FORM_FIELDS = ["docTitle", "docSubtitle", "docNo", "issueDate", "dueDate", "issuerName", "issuerMeta", "recipientName", "recipientMeta", "summaryText", "notes"] as const;
+const EXTRACT_MAX_PAGES = 10;
 
 export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
-  const { theme, updateDocOptimistic, setDocsSelectionLabel } = useAppState();
-  const isDark = theme === "dark";
+  const { updateDocOptimistic, setDocsSelectionLabel, snapshot, sendMessage, docsAiThreadId, setDocsAiThreadId } = useAppState();
 
   const [exportingScope, setExportingScope] = useState<"current" | "all" | null>(null);
   const exporting = exportingScope !== null;
   const [exportNotice, setExportNotice] = useState<{ tone: "ok" | "err"; text: string; savedPath?: string } | null>(null);
   const [pendingPreset, setPendingPreset] = useState<PdfTemplatePresetId | null>(null);
   const [hasModifiedFields, setHasModifiedFields] = useState(false);
-  const [sheetSize, setSheetSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [inlineEditMode, setInlineEditMode] = useState(false);
   const [showSourceDrawer, setShowSourceDrawer] = useState(false);
-  const [customPreviewWidth, setCustomPreviewWidth] = useState(860);
-  const [customIframeHeight, setCustomIframeHeight] = useState(A4_PORTRAIT_H);
+  const [batchText, setBatchText] = useState("");
+  const [extracting, setExtracting] = useState(false);
   const [renamingPageId, setRenamingPageId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
 
   const docIdRef = useRef(doc.id);
   const lastCommittedRef = useRef(doc.content);
-  const sheetRef = useRef<HTMLDivElement | null>(null);
-  const customPreviewWrapRef = useRef<HTMLDivElement | null>(null);
-  const customIframeRef = useRef<HTMLIFrameElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
-  const lastInlineSyncedHtmlRef = useRef<string | null>(null);
-  const inlineSyncTimerRef = useRef<number | null>(null);
+  const layoutPersistRef = useRef<{ flush: () => void } | null>(null);
+  const [layout, setLayout] = useState<PdfTemplateLayout>(() => readTemplateLayout(doc.content));
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
 
   const handlePersist = useCallback(
     (nextData: PdfTemplateData) => {
@@ -196,7 +197,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         payload = sanitizeSingle(nextData);
       }
 
-      const serialized = JSON.stringify(payload, null, 2);
+      const serialized = JSON.stringify(withTemplateLayout(payload, layoutRef.current), null, 2);
       lastCommittedRef.current = serialized;
       return updateDocOptimistic(docIdRef.current, { content: serialized });
     },
@@ -217,7 +218,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     handleKeyDown: handleHistoryKeyDown,
   } = useDocEditorHistory<PdfTemplateData>(initialParsed, {
     maxSteps: 50,
-    debounceMs: 220,
+    debounceMs: TEMPLATE_INPUT_DEBOUNCE_MS,
     readOnly,
     onCommit: handlePersist,
   });
@@ -237,7 +238,6 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         : buildPdfTemplateHtml({ ...pageData, mode: "form" }),
     [pageData],
   );
-  const [iframeSrcDoc, setIframeSrcDoc] = useState<string>(() => sanitizeCustomPdfHtml(resolvedCustomHtml));
 
   useEffect(() => {
     if (renamingPageId && renameInputRef.current) {
@@ -245,17 +245,6 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
       renameInputRef.current.select();
     }
   }, [renamingPageId]);
-
-  // Sync iframeSrcDoc when customHtml changes from outside the iframe (import, source editor, undo/redo, doc switch)
-  useEffect(() => {
-    if (!isCustomHtmlMode) return;
-    const cleaned = sanitizeCustomPdfHtml(resolvedCustomHtml);
-    if (lastInlineSyncedHtmlRef.current === cleaned) {
-      return;
-    }
-    lastInlineSyncedHtmlRef.current = null;
-    setIframeSrcDoc(cleaned);
-  }, [isCustomHtmlMode, resolvedCustomHtml]);
 
   useEffect(() => {
     setDocsSelectionLabel(isCustomHtmlMode ? "1:1 自定义 A4 HTML" : "A4 PDF 模板");
@@ -265,56 +254,32 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   useEffect(() => {
     if (docIdRef.current !== doc.id) {
       flushHistory();
+      layoutPersistRef.current?.flush(); // pending layout edits belong to the previous doc
       docIdRef.current = doc.id;
       lastCommittedRef.current = doc.content;
-      lastInlineSyncedHtmlRef.current = null;
       const nextParsed = parsePdfTemplateData(doc.content, doc.title);
       resetHistory(nextParsed, "saved");
+      setLayout(readTemplateLayout(doc.content));
+      setBatchText("");
       setExportNotice(null);
       setPendingPreset(null);
       setHasModifiedFields(false);
       setInlineEditMode(false);
       setShowSourceDrawer(false);
       setRenamingPageId(null);
+      // a pending fill request / frozen batch belongs to the previous template: drop it (it is also doc-scoped)
+      setAiFillSent(null);
+      setAiFillFrozen(null);
+      setAiFillPreview(null);
       return;
     }
     if (doc.content !== lastCommittedRef.current && saveStatus !== "saving") {
       lastCommittedRef.current = doc.content;
-      lastInlineSyncedHtmlRef.current = null;
       resetHistory(parsePdfTemplateData(doc.content, doc.title), "saved");
+      setLayout(readTemplateLayout(doc.content));
       setHasModifiedFields(false);
     }
   }, [doc.id, doc.content, doc.title, flushHistory, resetHistory, saveStatus]);
-
-  // Measure A4 preview sheet for dashed page-break guides (standard form mode)
-  useEffect(() => {
-    if (isCustomHtmlMode) return;
-    const el = sheetRef.current;
-    if (!el) return;
-    const updateSize = () => {
-      setSheetSize({ width: el.clientWidth, height: el.scrollHeight });
-    };
-    updateSize();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(updateSize);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [isCustomHtmlMode, data.landscape, data.items.length, data.summaryText, data.notes]);
-
-  // Measure custom HTML preview container width for crisp A4 scaling
-  useEffect(() => {
-    if (!isCustomHtmlMode) return;
-    const el = customPreviewWrapRef.current;
-    if (!el) return;
-    const update = () => {
-      if (el.clientWidth > 0) setCustomPreviewWidth(el.clientWidth);
-    };
-    update();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [isCustomHtmlMode, showSourceDrawer]);
 
   const commitData = useCallback(
     (
@@ -344,34 +309,14 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     [readOnly, setHistoryData],
   );
 
-  const captureLiveInlineHtml = useCallback((): string | null => {
-    if (
-      dataRef.current.mode === "custom_html" &&
-      inlineEditMode &&
-      customIframeRef.current?.contentDocument
-    ) {
-      const latestClean = serializeIframeDocumentClean(customIframeRef.current.contentDocument);
-      if (latestClean) return latestClean;
-    }
-    return null;
-  }, [inlineEditMode]);
-
   const handleSelectPage = useCallback(
     (pageId: string) => {
       if (pageId === activePageId) return;
-      const latestClean = captureLiveInlineHtml();
       setRenamingPageId(null);
       setPendingPreset(null);
       setHasModifiedFields(false);
-      lastInlineSyncedHtmlRef.current = null;
       setHistoryData((prev) => {
-        const { pages: prevPages, activePageId: prevActiveId } = getPdfTemplatePages(prev);
-        const syncedPages =
-          latestClean && prevActiveId
-            ? prevPages.map((p) =>
-                p.id === prevActiveId ? { ...p, data: { ...p.data, mode: "custom_html" as const, customHtml: latestClean } } : p,
-              )
-            : prevPages;
+        const { pages: syncedPages } = getPdfTemplatePages(prev);
         const target = syncedPages.find((p) => p.id === pageId);
         if (!target) return prev;
         return {
@@ -381,25 +326,17 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         };
       });
     },
-    [activePageId, captureLiveInlineHtml, setHistoryData],
+    [activePageId, setHistoryData],
   );
 
   const handleAddPage = useCallback(
     (duplicateCurrent = false) => {
       if (readOnly) return;
-      const latestClean = captureLiveInlineHtml();
       setRenamingPageId(null);
       setPendingPreset(null);
       setHasModifiedFields(false);
-      lastInlineSyncedHtmlRef.current = null;
       setHistoryData((prev) => {
-        const { pages: prevPages, activePageId: prevActiveId, activePage: curr } = getPdfTemplatePages(prev);
-        const syncedPages =
-          latestClean
-            ? prevPages.map((p) =>
-                p.id === prevActiveId ? { ...p, data: { ...p.data, mode: "custom_html" as const, customHtml: latestClean } } : p,
-              )
-            : prevPages;
+        const { pages: syncedPages, activePageId: prevActiveId, activePage: curr } = getPdfTemplatePages(prev);
         const syncedCurr = syncedPages.find((p) => p.id === prevActiveId) ?? curr;
         const nextIndex = syncedPages.length + 1;
         const newId = `page-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -428,7 +365,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         };
       });
     },
-    [readOnly, captureLiveInlineHtml, setHistoryData],
+    [readOnly, setHistoryData],
   );
 
   const handleDeletePage = useCallback(
@@ -436,7 +373,6 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
       if (readOnly) return;
       setRenamingPageId((curr) => (curr === pageId ? null : curr));
       setPendingPreset(null);
-      lastInlineSyncedHtmlRef.current = null;
       setHistoryData((prev) => {
         const { pages: prevPages, activePageId: currActiveId } = getPdfTemplatePages(prev);
         if (prevPages.length <= 1) return prev;
@@ -485,111 +421,202 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     });
   }, [renamingPageId, renameDraft, setHistoryData]);
 
-  // Wire up iframe height measurement & toggleable contentEditable direct editing
-  const syncIframeHeight = useCallback(() => {
-    const iframe = customIframeRef.current;
-    if (!iframe) return;
-    const minH = dataRef.current.landscape ? A4_LANDSCAPE_H : A4_PORTRAIT_H;
+  /* ---------------- layout (logo / seal / font / margins / header & footer / variables) ---------------- */
+  const layoutPersist = useDebouncedCommit<PdfTemplateLayout>(() => {
+    void handlePersist(dataRef.current);
+  });
+  layoutPersistRef.current = layoutPersist;
+  const updateLayout = useCallback(
+    (next: PdfTemplateLayout) => {
+      if (readOnly) return;
+      layoutRef.current = next;
+      setLayout(next);
+      layoutPersist.push(next);
+    },
+    [layoutPersist, readOnly],
+  );
+
+  const templateFields = useMemo(() => (isCustomHtmlMode ? extractTemplateFields(resolvedCustomHtml) : []), [isCustomHtmlMode, resolvedCustomHtml]);
+
+  /** Inline edit from the sandbox bridge: a validated `{{field}}` key + plain text → template variable. */
+  const handleInlineField = useCallback(
+    (key: string, value: string) => {
+      if (readOnly || !templateFields.includes(key)) return;
+      const cur = layoutRef.current;
+      if (cur.variables?.[key] === value) return;
+      updateLayout({ ...cur, variables: { ...(cur.variables ?? {}), [key]: value } });
+    },
+    [readOnly, templateFields, updateLayout],
+  );
+
+  /* ---------------- chat fill-in (explicit conversation → AI JSON rows → preview → confirm → batch) ---------------- */
+  const fillFields = useMemo<string[]>(() => (isCustomHtmlMode ? templateFields : [...BATCH_FORM_FIELDS]), [isCustomHtmlMode, templateFields]);
+  const aiTargets = useMemo(() => aiTargetOptions(snapshot), [snapshot]);
+  const [aiFillPick, setAiFillPick] = useState("");
+  const aiFillTarget = resolveAiTarget(aiFillPick || docsAiThreadId, aiTargets);
+  const [aiFillRequest, setAiFillRequest] = useState("");
+  // The answering bot is fixed when the request is sent: the DM's bot, or the bot picked among a group's bots.
+  const aiFillBots = useMemo(() => (aiFillTarget ? fillBotCandidates(snapshot, aiFillTarget) : []), [snapshot, aiFillTarget]);
+  const [aiFillBotPick, setAiFillBotPick] = useState("");
+  const aiFillBot = resolveFillBot(aiFillBots, aiFillBotPick);
+  const [aiFillSending, setAiFillSending] = useState(false);
+  // This request: the thread, its user-message id, the bot that must answer and the template (doc.id) it was made
+  // for. Rows come only from that bot's reply to that message — never "the latest JSON in the thread" — and only
+  // while that same template is shown (the editor instance is reused across templates).
+  const [aiFillSentRaw, setAiFillSent] = useState<(FillRequest & { threadId: string }) | null>(null);
+  const aiFillSent = fillRequestForDoc(aiFillSentRaw, doc.id);
+  // Frozen once the user starts previewing / confirms: later replies or edits can no longer change the batch.
+  const [aiFillFrozen, setAiFillFrozen] = useState<FrozenFillBatch | null>(null);
+  const [aiFillPreview, setAiFillPreview] = useState<number | null>(null);
+  const liveFillRows = useMemo(
+    () => (aiFillSent ? (fillReplyFor(snapshot.messagesByThread?.[aiFillSent.threadId], aiFillSent, fillFields)?.rows ?? []) : []),
+    [aiFillSent, snapshot.messagesByThread, fillFields],
+  );
+  const aiFillRows = frozenFillRowsFor(aiFillFrozen, aiFillSent, doc.id) ?? liveFillRows;
+  const freezeAiFill = () => {
+    if (!aiFillSent || aiFillRows.length === 0) return [];
+    if (!frozenFillRowsFor(aiFillFrozen, aiFillSent, doc.id)) setAiFillFrozen({ requestId: aiFillSent.requestId, docId: aiFillSent.docId, rows: aiFillRows });
+    return aiFillRows;
+  };
+  const previewAiFill = (index: number | null) => {
+    if (index !== null) freezeAiFill();
+    setAiFillPreview(index);
+  };
+  const confirmAiFill = () => {
+    const rows = freezeAiFill();
+    if (rows.length) void handleBatchExport(rows);
+  };
+  const previewRow = aiFillPreview !== null ? (aiFillRows[aiFillPreview] ?? null) : null;
+  const pickAiFillTarget = (threadId: string) => {
+    setAiFillPick(threadId);
+    setDocsAiThreadId?.(threadId);
+  };
+  const sendAiFill = async () => {
+    const threadId = aiFillTarget;
+    const botId = aiFillBot;
+    if (!threadId || !botId || fillFields.length === 0 || aiFillSending) return;
+    setAiFillSending(true);
+    const requestId = newFillRequestId();
+    const docId = doc.id;
     try {
-      const idoc = iframe.contentDocument;
-      if (!idoc) return;
-      const measured = Math.max(
-        minH,
-        idoc.documentElement?.scrollHeight ?? 0,
-        idoc.body?.scrollHeight ?? 0,
-      );
-      setCustomIframeHeight(measured);
-    } catch {
-      setCustomIframeHeight(minH);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!isCustomHtmlMode) return;
-    const iframe = customIframeRef.current;
-    if (!iframe) return;
-
-    let detachDoc: (() => void) | null = null;
-
-    const pushInlineChanges = (idoc: Document) => {
-      const cleaned = serializeIframeDocumentClean(idoc);
-      if (!cleaned) return;
-      lastInlineSyncedHtmlRef.current = cleaned;
-      syncIframeHeight();
-      commitData((prev) => {
-        if (prev.mode === "custom_html" && prev.customHtml === cleaned) return prev;
-        return { ...prev, mode: "custom_html", customHtml: cleaned };
+      const capsule = buildTemplateFillCapsule({ docId: doc.id, title: doc.title, fields: fillFields, baseVersionId: null });
+      await sendMessage(threadId, buildTemplateFillPrompt(aiFillRequest, fillFields), {
+        clientMsgId: requestId,
+        targetBotId: botId,
+        contextCapsule: toLegacyCapsule(capsule),
+        contextCapsules: [capsule],
       });
-    };
+      setAiFillSent({ threadId, requestId, botId, docId });
+      setAiFillFrozen(null);
+      setAiFillPreview(null);
+    } catch {
+      setExportNotice({ tone: "err", text: "发送失败，请重试" });
+    } finally {
+      setAiFillSending(false);
+    }
+  };
 
-    const bindIframeDoc = () => {
-      detachDoc?.();
-      detachDoc = null;
-      syncIframeHeight();
-      try {
-        const idoc = iframe.contentDocument;
-        if (!idoc || !idoc.body) return;
+  // Preview source = exactly what the current-page export measures (bound html of buildPdfTemplateHtml), so the
+  // export reuses the preview's pagination plan. Inline editing wraps placeholders in editable field spans.
+  // While an AI-filled row is being previewed, it overrides the saved variables / form fields (nothing persisted).
+  const rawPreviewHtml = useMemo(() => {
+    const vars = { ...(layout.variables ?? {}), ...(previewRow ?? {}) };
+    if (isCustomHtmlMode && inlineEditMode && !readOnly && !previewRow) return bindTemplateForPreview(sanitizeCustomPdfHtml(resolvedCustomHtml), vars);
+    const patch: Partial<PdfTemplateData> = {};
+    if (!isCustomHtmlMode && previewRow) for (const k of BATCH_FORM_FIELDS) if (typeof previewRow[k] === "string") patch[k] = previewRow[k];
+    return bindTemplate(buildPdfTemplateHtml(isCustomHtmlMode ? pageData : { ...pageData, ...patch, mode: "form" }), vars, { missing: "keep" });
+  }, [isCustomHtmlMode, inlineEditMode, readOnly, resolvedCustomHtml, pageData, layout.variables, previewRow]);
+  // The debounced preview state is tagged with the doc it was computed for: after a template switch the settled
+  // value of the PREVIOUS doc (e.g. its frozen AI fill) is never shown — the current doc's raw value is used
+  // until its own debounce settles.
+  const rawPreviewState = useMemo(() => ({ docId: doc.id, html: rawPreviewHtml, layout }), [doc.id, rawPreviewHtml, layout]);
+  const settledPreview = useDebouncedValue(rawPreviewState, TEMPLATE_INPUT_DEBOUNCE_MS);
+  const previewState = settledPreview.docId === doc.id ? settledPreview : rawPreviewState;
+  const previewHtml = previewState.html;
+  const previewLayout = previewState.layout;
 
-        const existingStyle = idoc.getElementById(INLINE_EDIT_STYLE_ID);
-        if (inlineEditMode && !readOnly) {
-          idoc.body.setAttribute("contenteditable", "true");
-          idoc.body.setAttribute("data-tp-inline-edit", "1");
-          if (!existingStyle) {
-            const st = idoc.createElement("style");
-            st.id = INLINE_EDIT_STYLE_ID;
-            st.textContent = INLINE_EDIT_CSS;
-            (idoc.head || idoc.documentElement).appendChild(st);
-          }
+  /* ---------------- batch output (rows pasted / filled by a bot in chat) ---------------- */
+  const pastedBatchRows = useMemo(() => parseBatchRows(batchText), [batchText]);
+  const handleBatchExport = async (rowsOverride?: Record<string, string>[]) => {
+    const batchRows = rowsOverride ?? pastedBatchRows;
+    if (exportingScope !== null || batchRows.length === 0) return;
+    setExportingScope("all");
+    setExportNotice(null);
+    try {
+      const current = getPdfTemplatePages(dataRef.current).activePage.data;
+      const l = layoutRef.current;
+      // One section per row, each paginated with its own measured plan (same renderer as the preview).
+      let sources: string[];
+      if (current.mode === "custom_html") {
+        const tpl = sanitizeCustomPdfHtml(current.customHtml ?? "");
+        sources = batchRows.map((r) => bindTemplate(tpl, { ...(l.variables ?? {}), ...r }));
+      } else {
+        sources = batchRows.map((r) => {
+          const patch: Partial<PdfTemplateData> = {};
+          for (const k of BATCH_FORM_FIELDS) if (typeof r[k] === "string") patch[k] = r[k];
+          return buildPdfTemplateHtml({ ...current, ...patch, mode: "form" });
+        });
+      }
+      const result = await exportTemplatePdfViaServer({
+        docId: doc.id,
+        html: await composePrintableTemplate(sources, { ...l, variables: undefined }, current.landscape),
+        landscape: current.landscape,
+        filename: `${(doc.title || current.docTitle || "3pace-template").trim()}-批量${batchRows.length}份.pdf`,
+      });
+      if (result.ok) setExportNotice({ tone: "ok", text: `已批量导出 ${batchRows.length} 份矢量 PDF`, savedPath: result.savedPath });
+      else if (!result.canceled) setExportNotice({ tone: "err", text: result.error || "批量导出失败，请重试" });
+    } finally {
+      setExportingScope(null);
+    }
+  };
 
-          const onInput = () => {
-            if (inlineSyncTimerRef.current !== null) {
-              window.clearTimeout(inlineSyncTimerRef.current);
-            }
-            inlineSyncTimerRef.current = window.setTimeout(() => {
-              inlineSyncTimerRef.current = null;
-              pushInlineChanges(idoc);
-            }, 220);
-          };
-
-          const onFocusOut = () => {
-            if (inlineSyncTimerRef.current !== null) {
-              window.clearTimeout(inlineSyncTimerRef.current);
-              inlineSyncTimerRef.current = null;
-            }
-            pushInlineChanges(idoc);
-          };
-
-          idoc.addEventListener("input", onInput, true);
-          idoc.addEventListener("focusout", onFocusOut, true);
-          detachDoc = () => {
-            try {
-              idoc.removeEventListener("input", onInput, true);
-              idoc.removeEventListener("focusout", onFocusOut, true);
-            } catch {
-              // ignore detached doc
-            }
-          };
-        } else {
-          idoc.body.removeAttribute("contenteditable");
-          idoc.body.removeAttribute("data-tp-inline-edit");
-          existingStyle?.remove();
+  /* ---------------- old PDF → reusable template ---------------- */
+  const handleExtractFromPdf = async (file: File) => {
+    if (readOnly || extracting) return;
+    if (file.size > PDF_MAX_BYTES_DESKTOP) {
+      setExportNotice({ tone: "err", text: "PDF 过大，无法提取字段" });
+      return;
+    }
+    setExtracting(true);
+    let destroy: (() => Promise<void>) | null = null;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (!isPdfHeader(bytes)) {
+        setExportNotice({ tone: "err", text: "所选文件不是有效的 PDF" });
+        return;
+      }
+      const pdfjs = await getPdfjs();
+      const task = pdfjs.getDocument({ data: bytes, ...PDF_LOAD_OPTIONS });
+      destroy = () => task.destroy();
+      const pdf = await task.promise;
+      const lines: string[] = [];
+      for (let n = 1; n <= Math.min(pdf.numPages, EXTRACT_MAX_PAGES); n++) {
+        for (const runs of groupIntoLines(await readPageTextItems(pdf, n))) {
+          const t = lineText(runs);
+          if (t) lines.push(t);
         }
-      } catch {
-        // ignore iframe access errors
       }
-    };
+      if (lines.length === 0) {
+        setExportNotice({ tone: "err", text: "未识别到文字（扫描件需先 OCR）" });
+        return;
+      }
+      const extracted = extractTemplateFromLines(lines);
+      const variables: Record<string, string> = { ...(layoutRef.current.variables ?? {}) };
+      for (const f of extracted.fields) variables[f.key] = f.sample;
+      setInlineEditMode(false);
+      setShowSourceDrawer(false);
+      updateLayout({ ...layoutRef.current, variables });
+      commitData((prev) => ({ ...prev, mode: "custom_html", customHtml: extracted.html }));
+      setExportNotice({ tone: "ok", text: `已从「${file.name}」提取 ${extracted.fields.length} 个字段` });
+    } catch {
+      setExportNotice({ tone: "err", text: "解析 PDF 失败" });
+    } finally {
+      void destroy?.().catch(() => {});
+      setExtracting(false);
+    }
+  };
 
-    bindIframeDoc();
-    iframe.addEventListener("load", bindIframeDoc);
-    return () => {
-      iframe.removeEventListener("load", bindIframeDoc);
-      detachDoc?.();
-      if (inlineSyncTimerRef.current !== null) {
-        window.clearTimeout(inlineSyncTimerRef.current);
-        inlineSyncTimerRef.current = null;
-      }
-    };
-  }, [isCustomHtmlMode, inlineEditMode, readOnly, iframeSrcDoc, commitData, syncIframeHeight]);
+  const layoutError = useCallback((msg: string) => setExportNotice({ tone: "err", text: msg }), []);
 
   const handleModeSwitch = (nextMode: PdfTemplateMode) => {
     if (readOnly || (nextMode === "custom_html") === isCustomHtmlMode) return;
@@ -621,7 +648,6 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         return;
       }
       const cleaned = sanitizeCustomPdfHtml(raw);
-      lastInlineSyncedHtmlRef.current = null;
       setExportNotice({ tone: "ok", text: `已导入模版：${file.name}` });
       commitData((prev) => ({
         ...prev,
@@ -684,33 +710,22 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
     setExportingScope(scope);
     setExportNotice(null);
     try {
-      const { pages: currPages, activePageId: currActiveId, activePage: currActive } = getPdfTemplatePages(dataRef.current);
-      let currentPageData = currActive.data;
-      let latestPages = currPages;
-
-      const latestClean = captureLiveInlineHtml();
-      if (latestClean) {
-        currentPageData = { ...currentPageData, mode: "custom_html", customHtml: latestClean };
-        latestPages = currPages.map((p) =>
-          p.id === currActiveId ? { ...p, data: currentPageData } : p,
-        );
-        if (latestClean !== currActive.data.customHtml) {
-          lastInlineSyncedHtmlRef.current = latestClean;
-          commitData((prev) => ({ ...prev, mode: "custom_html", customHtml: latestClean }));
-        }
-      }
-
+      const { pages: currPages, activePage: currActive } = getPdfTemplatePages(dataRef.current);
+      const currentPageData = currActive.data;
+      const latestPages = currPages;
       const isMultiExport = scope === "all" && latestPages.length > 1;
-      const html = isMultiExport
-        ? buildMultiPagePdfTemplateHtml(latestPages)
-        : buildPdfTemplateHtml(currentPageData);
+      const html = await composePrintableTemplate(
+        isMultiExport ? latestPages.map((p) => buildPdfTemplateHtml(p.data)) : [buildPdfTemplateHtml(currentPageData)],
+        layoutRef.current,
+        isMultiExport ? Boolean(latestPages[0]?.data.landscape) : currentPageData.landscape,
+      );
       const baseName = isMultiExport
         ? `${(doc.title || currentPageData.docTitle || "3pace-template").trim()}-全部${latestPages.length}页`
         : currentPageData.mode === "custom_html"
           ? (latestPages.length > 1 ? currActive.name : doc.title || currentPageData.docNo || "3pace-custom-a4").trim()
           : (latestPages.length > 1 ? currActive.name : currentPageData.docNo || doc.title || "3pace-template").trim();
       const filename = `${baseName}.pdf`;
-      const result = await exportHtmlAsVectorPdf({
+      const result = await exportTemplatePdfViaServer({
         docId: doc.id,
         html,
         landscape: isMultiExport
@@ -744,35 +759,32 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
   const totals = useMemo(() => computePdfTotals(data), [data]);
   const isWeekly = data.preset === "weekly_report";
 
-  const singlePageHeightPx =
-    sheetSize.width > 0 ? sheetSize.width * (data.landscape ? 210 / 297 : 297 / 210) : 0;
-  const pageBreakOffsets = useMemo(() => {
-    if (singlePageHeightPx <= 0 || sheetSize.height <= singlePageHeightPx + 6) return [];
-    const offsets: number[] = [];
-    for (let y = singlePageHeightPx; y < sheetSize.height - 6; y += singlePageHeightPx) {
-      offsets.push(Math.round(y));
-    }
-    return offsets;
-  }, [singlePageHeightPx, sheetSize.height]);
-
-  const customBaseWidth = data.landscape ? A4_LANDSCAPE_W : A4_PORTRAIT_W;
-  const customBaseHeight = data.landscape ? A4_LANDSCAPE_H : A4_PORTRAIT_H;
-  const customScale = useMemo(() => {
-    const usable = Math.max(320, customPreviewWidth - 64);
-    return Math.max(0.35, Math.min(1, usable / customBaseWidth));
-  }, [customPreviewWidth, customBaseWidth]);
-  const customPageBreakOffsets = useMemo(() => {
-    if (customIframeHeight <= customBaseHeight + 8) return [];
-    const offsets: number[] = [];
-    for (let y = customBaseHeight; y < customIframeHeight - 8; y += customBaseHeight) {
-      offsets.push(Math.round(y));
-    }
-    return offsets;
-  }, [customIframeHeight, customBaseHeight]);
-
   const fieldLabelClass = "block mb-1 text-[11px] font-medium";
   const inputClass =
     "tp-input w-full text-[12.5px] h-[30px] px-2.5";
+
+  const fieldReviewRows: ReviewRow[] = pendingHunksFor(snapshot?.reviewDiffs, doc.id).flatMap(({ reviewId, hunk }) => {
+    const changes = describeFieldHunk(hunk);
+    if (changes.length === 0) return [];
+    return [
+      {
+        reviewId,
+        hunk,
+        content: (
+          <span className="flex min-w-0 flex-wrap gap-x-3">
+            {changes.map((c) => (
+              <span key={c.key} className="min-w-0 truncate">
+                <span style={{ color: "var(--ink-tertiary)" }}>{c.key}：</span>
+                {c.before !== undefined ? <span style={{ textDecoration: "line-through", color: "var(--ink-tertiary)" }}>{c.before}</span> : null}
+                {c.before !== undefined && c.after !== undefined ? " → " : null}
+                {c.after !== undefined ? <span>{c.after}</span> : null}
+              </span>
+            ))}
+          </span>
+        ),
+      },
+    ];
+  });
 
   return (
     <div
@@ -1004,6 +1016,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
           ) : null}
         </div>
       </EditorShellToolbar>
+      <PdfReviewPanel dataAttr="tp" rows={fieldReviewRows} />
 
       {/* Multi-Page Sheet-Style Tab Bar */}
       <div
@@ -1147,9 +1160,9 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
         <div
           className="flex shrink-0 items-center justify-between gap-3 px-4 py-2 text-[12px]"
           style={{
-            background: isDark ? "rgba(234, 179, 8, 0.14)" : "#FEFCE8",
-            borderBottom: isDark ? "1px solid rgba(234, 179, 8, 0.28)" : "1px solid #FDE68A",
-            color: isDark ? "#FDE047" : "#854D0E",
+            background: "color-mix(in srgb, var(--status-warning) 10%, var(--bg-canvas))",
+            borderBottom: "0.5px solid color-mix(in srgb, var(--status-warning) 35%, transparent)",
+            color: "var(--ink-primary)",
           }}
         >
           <span>
@@ -1161,7 +1174,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
               onClick={() => setPendingPreset(null)}
               className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer border-0"
               style={{
-                background: isDark ? "rgba(255,255,255,0.08)" : "#FFFFFF",
+                background: "var(--bg-elevated)",
                 color: "var(--ink-secondary)",
               }}
             >
@@ -1170,8 +1183,8 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
             <button
               type="button"
               onClick={() => applyPresetSwitch(pendingPreset)}
-              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium text-white cursor-pointer border-0"
-              style={{ background: "#D97706" }}
+              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium cursor-pointer border-0"
+              style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
             >
               确认切换
             </button>
@@ -1232,7 +1245,6 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                 spellCheck={false}
                 onChange={(e) => {
                   const nextHtml = e.target.value;
-                  lastInlineSyncedHtmlRef.current = null;
                   commitData((prev) => ({ ...prev, mode: "custom_html", customHtml: nextHtml }));
                 }}
                 placeholder="<!DOCTYPE html><html>...</html>"
@@ -1240,90 +1252,65 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                 style={{ color: "var(--ink-primary)" }}
               />
             </aside>
-          ) : null}
-
-          <div
-            ref={customPreviewWrapRef}
-            className="flex flex-1 min-w-0 flex-col items-center overflow-auto px-6 py-7"
-            style={{ background: isDark ? "#0E0F12" : "#ECEEF2" }}
-          >
-            <div className="mb-3 flex flex-wrap items-center justify-center gap-2 text-[11px]" style={{ color: "var(--ink-tertiary)" }}>
-              <span className="tp-tabular">
-                {data.landscape ? "A4 横向 · 297mm × 210mm" : "A4 纵向 · 210mm × 297mm"}
-              </span>
-              <span>·</span>
-              <span className="tp-tabular">缩放 {Math.round(customScale * 100)}%</span>
-              <span>·</span>
-              <span>1:1 自定义 HTML 实时预览</span>
-              {inlineEditMode && !readOnly ? (
-                <span
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                  style={{
-                    background: isDark ? "color-mix(in srgb, var(--ink-primary) 22%, transparent)" : "var(--bg-raised)",
-                    color: "var(--ink-primary)",
-                    border: "0.5px solid color-mix(in srgb, var(--ink-primary) 30%, transparent)",
-                  }}
-                >
-                  <PenLine size={10.5} /> 直接点选改字已开启 · 点击画布文字即可编辑
-                </span>
-              ) : null}
-            </div>
-
-            <div
-              className="relative shrink-0"
+          ) : (
+            <aside
+              className="flex w-full max-h-[45vh] lg:max-h-none lg:w-[340px] xl:w-[380px] shrink-0 flex-col overflow-y-auto px-5 pb-8 pt-0"
               style={{
-                width: Math.round(customBaseWidth * customScale),
-                height: Math.round(Math.max(customBaseHeight, customIframeHeight) * customScale),
+                background: "var(--bg-panel)",
+                borderRight: "0.5px solid var(--edge-hairline)",
+                borderBottom: "0.5px solid var(--edge-hairline)",
               }}
             >
-              <div
-                className="relative overflow-hidden rounded-[3px] bg-white"
-                style={{
-                  width: customBaseWidth,
-                  height: Math.max(customBaseHeight, customIframeHeight),
-                  transform: `scale(${customScale})`,
-                  transformOrigin: "top left",
-                  boxShadow: isDark
-                    ? "0 18px 48px rgba(0,0,0,0.55), 0 0 0 0.5px rgba(255,255,255,0.08)"
-                    : "0 14px 36px rgba(15,23,42,0.12), 0 0 0 0.5px rgba(15,23,42,0.08)",
-                }}
-              >
-                {customPageBreakOffsets.map((topPx, idx) => (
-                  <div
-                    key={`cpb-${idx}`}
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-x-0 z-20 flex items-center justify-center"
-                    style={{
-                      top: topPx,
-                      borderTop: "1.5px dashed color-mix(in srgb, var(--ink-primary) 55%, transparent)",
-                    }}
-                  >
-                    <span
-                      className="-translate-y-1/2 rounded-full px-2.5 py-0.5 text-[10px] font-medium"
-                      style={{
-                        background: "var(--bg-raised)",
-                        color: "var(--ink-primary)",
-                        border: "0.5px solid rgba(29, 78, 216, 0.25)",
-                      }}
-                    >
-                      A4 分页参考线 · 第 {idx + 1} / {idx + 2} 页
-                    </span>
-                  </div>
-                ))}
-                <iframe
-                  ref={customIframeRef}
-                  title="A4 自定义 HTML 1:1 预览"
-                  sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
-                  srcDoc={iframeSrcDoc}
-                  className="block border-0 bg-white"
-                  style={{
-                    width: customBaseWidth,
-                    height: Math.max(customBaseHeight, customIframeHeight),
-                  }}
+              <div className="flex flex-col gap-5">
+                <TemplateVariablesSection
+                  fields={templateFields}
+                  values={layout.variables ?? {}}
+                  readOnly={readOnly}
+                  onChange={(variables) => updateLayout({ ...layout, variables })}
                 />
+            <TemplateLayoutSection layout={layout} readOnly={readOnly} onChange={updateLayout} onError={layoutError} />
+            <TemplateAiFillSection
+              fields={fillFields}
+              targets={aiTargets}
+              target={aiFillTarget}
+              onTarget={pickAiFillTarget}
+              bots={aiFillBots}
+              bot={aiFillBot}
+              onBot={setAiFillBotPick}
+              request={aiFillRequest}
+              onRequest={setAiFillRequest}
+              onSend={() => void sendAiFill()}
+              sending={aiFillSending}
+              waiting={aiFillSent !== null}
+              rows={aiFillRows}
+              previewIndex={aiFillPreview}
+              onPreview={previewAiFill}
+              onConfirm={confirmAiFill}
+              exporting={exportingScope !== null}
+              disabled={false}
+            />
+            <TemplateBatchSection
+              text={batchText}
+              rowsCount={pastedBatchRows.length}
+              busy={exportingScope !== null}
+              disabled={false}
+              onText={setBatchText}
+              onExport={() => void handleBatchExport()}
+            />
+            <TemplateExtractSection disabled={readOnly} busy={extracting} onFile={(f) => void handleExtractFromPdf(f)} />
               </div>
-            </div>
-          </div>
+            </aside>
+          )}
+
+          <A4PagedPreview
+            source={previewHtml}
+            layout={previewLayout}
+            landscape={data.landscape}
+            editable={inlineEditMode && !readOnly}
+            fields={templateFields}
+            onField={handleInlineField}
+            title="A4 自定义 HTML 1:1 预览"
+          />
         </div>
       ) : (
       /* Split-Pane Studio: Left Structured Form | Right A4 Vector Live Preview */
@@ -1350,6 +1337,7 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                   <input
                     type="text"
                     disabled={readOnly}
+                    data-tp-field="docTitle"
                     value={data.docTitle}
                     onChange={(e) => commitData((p) => ({ ...p, docTitle: e.target.value }))}
                     className={inputClass}
@@ -1681,258 +1669,41 @@ export function PdfTemplateEditor({ doc, readOnly = false }: { doc: DocItem; rea
                 </label>
               </div>
             </section>
+            <TemplateLayoutSection layout={layout} readOnly={readOnly} onChange={updateLayout} onError={layoutError} />
+            <TemplateAiFillSection
+              fields={fillFields}
+              targets={aiTargets}
+              target={aiFillTarget}
+              onTarget={pickAiFillTarget}
+              bots={aiFillBots}
+              bot={aiFillBot}
+              onBot={setAiFillBotPick}
+              request={aiFillRequest}
+              onRequest={setAiFillRequest}
+              onSend={() => void sendAiFill()}
+              sending={aiFillSending}
+              waiting={aiFillSent !== null}
+              rows={aiFillRows}
+              previewIndex={aiFillPreview}
+              onPreview={previewAiFill}
+              onConfirm={confirmAiFill}
+              exporting={exportingScope !== null}
+              disabled={false}
+            />
+            <TemplateBatchSection
+              text={batchText}
+              rowsCount={pastedBatchRows.length}
+              busy={exportingScope !== null}
+              disabled={false}
+              onText={setBatchText}
+              onExport={() => void handleBatchExport()}
+            />
+            <TemplateExtractSection disabled={readOnly} busy={extracting} onFile={(f) => void handleExtractFromPdf(f)} />
           </div>
         </aside>
 
-        {/* Right Pane: Crisp Fixed-Layout A4 Vector Preview */}
-        <div
-          className="flex flex-1 min-w-0 flex-col items-center overflow-auto px-8 py-8"
-          style={{
-            background: isDark ? "#0E0F12" : "#ECEEF2",
-          }}
-        >
-          <div className="mb-3 flex items-center gap-2 text-[11px]" style={{ color: "var(--ink-tertiary)" }}>
-            <span className="tp-tabular">
-              {data.landscape ? "A4 横向 · 297mm × 210mm" : "A4 纵向 · 210mm × 297mm"}
-            </span>
-            <span>·</span>
-            <span>矢量实时预览（所见即所得）</span>
-          </div>
-
-          {/* True A4 Aspect-Ratio Vector Sheet with Dashed Page-Break Guides */}
-          <div
-            ref={sheetRef}
-            className="relative flex shrink-0 flex-col justify-between rounded-[3px] bg-white text-[#111827]"
-            style={{
-              width: data.landscape ? "min(100%, 840px)" : "min(100%, 640px)",
-              minHeight: singlePageHeightPx > 0 ? singlePageHeightPx : data.landscape ? 594 : 905,
-              padding: "44px 46px 36px",
-              boxShadow: isDark
-                ? "0 18px 48px rgba(0,0,0,0.55), 0 0 0 0.5px rgba(255,255,255,0.08)"
-                : "0 14px 36px rgba(15,23,42,0.12), 0 0 0 0.5px rgba(15,23,42,0.08)",
-              fontFamily: '"PingFang SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
-            }}
-          >
-            {pageBreakOffsets.map((topPx, idx) => (
-              <div
-                key={`pb-${idx}`}
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 z-20 flex items-center justify-center"
-                style={{
-                  top: topPx,
-                  borderTop: "1.5px dashed color-mix(in srgb, var(--ink-primary) 55%, transparent)",
-                }}
-              >
-                <span
-                  className="-translate-y-1/2 rounded-full px-2.5 py-0.5 text-[10px] font-medium"
-                  style={{
-                    background: "var(--bg-raised)",
-                    color: "var(--ink-primary)",
-                    border: "0.5px solid rgba(29, 78, 216, 0.25)",
-                  }}
-                >
-                  A4 分页参考线 · 第 {idx + 1} / {idx + 2} 页
-                </span>
-              </div>
-            ))}
-            <div>
-              {/* Sheet Header */}
-              <div
-                className="flex items-start justify-between gap-4 pb-3.5"
-                style={{ borderBottom: "1.5px solid #111827" }}
-              >
-                <div className="min-w-0">
-                  <div
-                    className="uppercase tracking-[0.14em]"
-                    style={{ fontSize: 9.5, fontWeight: 600, color: "#6B7280" }}
-                  >
-                    {data.docSubtitle || "DOCUMENT"}
-                  </div>
-                  <h2
-                    className="mt-1 m-0"
-                    style={{ fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em", color: "#111827" }}
-                  >
-                    {data.docTitle || "未命名模板"}
-                  </h2>
-                </div>
-                <div className="tp-tabular shrink-0 text-right" style={{ fontSize: 10.5, lineHeight: 1.65, color: "#374151" }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 650, color: "#111827" }}>{data.docNo}</div>
-                  <div>签发日期：{data.issueDate}</div>
-                  {data.dueDate ? (
-                    <div>
-                      {isWeekly ? "下周节点" : "截止 / 有效期"}：{data.dueDate}
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-
-              {/* Parties Card */}
-              <div
-                className="mt-4 grid grid-cols-2 gap-5 rounded-[7px] px-3.5 py-2.5"
-                style={{ background: "#F9FAFB", border: "0.5px solid #E5E7EB" }}
-              >
-                <div className="min-w-0">
-                  <div style={{ fontSize: 9.5, fontWeight: 600, color: "#6B7280", letterSpacing: "0.04em" }}>
-                    {isWeekly ? "汇报团队 / 发起方" : "开票 / 发起方 FROM"}
-                  </div>
-                  <div className="mt-1" style={{ fontSize: 12, fontWeight: 600, color: "#111827" }}>
-                    {data.issuerName || "—"}
-                  </div>
-                  <div className="mt-0.5 whitespace-pre-wrap" style={{ fontSize: 10, color: "#4B5563", lineHeight: 1.5 }}>
-                    {data.issuerMeta}
-                  </div>
-                </div>
-                <div className="min-w-0">
-                  <div style={{ fontSize: 9.5, fontWeight: 600, color: "#6B7280", letterSpacing: "0.04em" }}>
-                    {isWeekly ? "抄送 / 审阅方" : "客户 / 接收方 TO"}
-                  </div>
-                  <div className="mt-1" style={{ fontSize: 12, fontWeight: 600, color: "#111827" }}>
-                    {data.recipientName || "—"}
-                  </div>
-                  <div className="mt-0.5 whitespace-pre-wrap" style={{ fontSize: 10, color: "#4B5563", lineHeight: 1.5 }}>
-                    {data.recipientMeta}
-                  </div>
-                </div>
-              </div>
-
-              {/* Optional Summary / Contract Clauses */}
-              {data.summaryText.trim() ? (
-                <div
-                  className="mt-3.5 whitespace-pre-wrap px-3.5 py-2.5"
-                  style={{
-                    borderLeft: "2.5px solid #111827",
-                    background: "#FAFAFA",
-                    fontSize: 10.5,
-                    lineHeight: 1.65,
-                    color: "#374151",
-                  }}
-                >
-                  {data.summaryText.trim()}
-                </div>
-              ) : null}
-
-              {/* Items Table */}
-              <table className="mt-4 w-full border-collapse" style={{ fontSize: 10.5 }}>
-                <thead>
-                  <tr
-                    style={{
-                      background: "#F3F4F6",
-                      borderTop: "0.75px solid #D1D5DB",
-                      borderBottom: "0.75px solid #D1D5DB",
-                    }}
-                  >
-                    <th className="w-7 px-2 py-1.5 text-left font-semibold text-[#374151]">#</th>
-                    <th className="px-2 py-1.5 text-left font-semibold text-[#374151]">
-                      {isWeekly ? "重点事项 / 交付模块" : "项目名称与规格描述"}
-                    </th>
-                    {isWeekly ? (
-                      <th className="w-24 px-2 py-1.5 text-right font-semibold text-[#374151]">完成进度</th>
-                    ) : (
-                      <>
-                        <th className="w-14 px-2 py-1.5 text-right font-semibold text-[#374151]">数量</th>
-                        <th className="w-24 px-2 py-1.5 text-right font-semibold text-[#374151]">单价</th>
-                        <th className="w-24 px-2 py-1.5 text-right font-semibold text-[#374151]">小计</th>
-                      </>
-                    )}
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.items.map((item, idx) => {
-                    const lineTotal = (Number(item.qty) || 0) * (Number(item.unitPrice) || 0);
-                    return (
-                      <tr key={item.id} style={{ borderBottom: "0.5px solid #E5E7EB" }}>
-                        <td className="tp-tabular px-2 py-2 align-top text-[#9CA3AF]">{idx + 1}</td>
-                        <td className="px-2 py-2 align-top">
-                          <div style={{ fontWeight: 550, color: "#111827" }}>{item.name || "—"}</div>
-                          {item.spec ? (
-                            <div className="mt-0.5" style={{ fontSize: 9.5, color: "#6B7280", lineHeight: 1.4 }}>
-                              {item.spec}
-                            </div>
-                          ) : null}
-                        </td>
-                        {isWeekly ? (
-                          <td className="tp-tabular px-2 py-2 text-right align-top font-semibold text-[#111827]">
-                            {Math.max(0, Math.min(100, Math.round(Number(item.qty) || 0)))}%
-                          </td>
-                        ) : (
-                          <>
-                            <td className="tp-tabular px-2 py-2 text-right align-top text-[#374151]">{item.qty}</td>
-                            <td className="tp-tabular px-2 py-2 text-right align-top text-[#374151]">
-                              {formatMoney(item.unitPrice, data.currency)}
-                            </td>
-                            <td className="tp-tabular px-2 py-2 text-right align-top font-semibold text-[#111827]">
-                              {formatMoney(lineTotal, data.currency)}
-                            </td>
-                          </>
-                        )}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-
-              {/* Totals Block */}
-              {!isWeekly ? (
-                <div className="mt-3 flex justify-end">
-                  <div className="w-[210px]" style={{ fontSize: 10.5 }}>
-                    <div className="flex justify-between py-1 text-[#4B5563]">
-                      <span>小计 Subtotal</span>
-                      <span className="tp-tabular">{formatMoney(totals.subtotal, data.currency)}</span>
-                    </div>
-                    {data.taxRate > 0 ? (
-                      <div className="flex justify-between py-1 text-[#4B5563]">
-                        <span>税费 Tax ({data.taxRate}%)</span>
-                        <span className="tp-tabular">{formatMoney(totals.taxAmount, data.currency)}</span>
-                      </div>
-                    ) : null}
-                    <div
-                      className="mt-1 flex justify-between pt-1.5 font-bold text-[#111827]"
-                      style={{ borderTop: "1.25px solid #111827", fontSize: 13 }}
-                    >
-                      <span>总计 Total</span>
-                      <span className="tp-tabular">{formatMoney(totals.grandTotal, data.currency)}</span>
-                    </div>
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Notes */}
-              {data.notes.trim() ? (
-                <div className="mt-5 pt-2.5" style={{ borderTop: "0.5px solid #E5E7EB", fontSize: 9.5, color: "#6B7280", lineHeight: 1.6 }}>
-                  <div className="mb-0.5 font-semibold text-[#374151]">备注说明</div>
-                  <div className="whitespace-pre-wrap">{data.notes.trim()}</div>
-                </div>
-              ) : null}
-            </div>
-
-            {/* Bottom Signatures & Footer */}
-            <div>
-              <div className="mt-6 grid grid-cols-2 gap-10">
-                <div
-                  className="flex justify-between pb-1 pt-7"
-                  style={{ borderBottom: "0.75px solid #9CA3AF", fontSize: 9.5, color: "#6B7280" }}
-                >
-                  <span>{data.signatureLeftLabel || "甲方签章"}</span>
-                  <span>日期：____ / __ / __</span>
-                </div>
-                <div
-                  className="flex justify-between pb-1 pt-7"
-                  style={{ borderBottom: "0.75px solid #9CA3AF", fontSize: 9.5, color: "#6B7280" }}
-                >
-                  <span>{data.signatureRightLabel || "乙方签章"}</span>
-                  <span>日期：____ / __ / __</span>
-                </div>
-              </div>
-              <div
-                className="mt-4 flex justify-between pt-2"
-                style={{ borderTop: "0.5px solid #F3F4F6", fontSize: 8.5, color: "#9CA3AF" }}
-              >
-                <span>Generated by 3pace Vector PDF Studio</span>
-                <span className="tp-tabular">{data.docNo}</span>
-              </div>
-            </div>
-          </div>
-        </div>
+        {/* Right Pane: the real export HTML, rendered in the opaque-origin A4 sandbox */}
+        <A4PagedPreview source={previewHtml} layout={previewLayout} landscape={data.landscape} title="A4 模板实时预览" />
       </div>
       )}
     </div>

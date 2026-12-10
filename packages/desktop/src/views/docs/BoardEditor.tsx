@@ -1,722 +1,479 @@
-import type { BoardNode, DocItem } from "@3pace/shared";
-import { EditorShellToolbar, useEditorShellHistory } from "./shell/editorShellBridge.tsx";
-import { Badge, Button } from "@3pace/ui";
-import { Link2, Plus, Trash2, ZoomIn, ZoomOut } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+/**
+ * Track 4 · free whiteboard. Excalidraw kernel (lazy) inside the 44px EditorShell: one tool capsule in the shell
+ * bar, history owned by the shell, AI through structured selection capsules, AI changes shown as a ghost layer
+ * until the user lands them. Storage stays the legacy `boardNodes` field (carriers, see @3pace/shared board/legacy).
+ */
+import { ghostMark, toLegacyCapsule, type BoardElement, type DocItem } from "@3pace/shared";
+import { Button, IconButton } from "@3pace/ui";
+import {
+  Brush,
+  Circle,
+  Diamond,
+  Download,
+  Group,
+  Hand,
+  LayoutGrid,
+  Magnet,
+  Maximize,
+  Minus,
+  MousePointer2,
+  MoveUpRight,
+  Pencil,
+  Plus,
+  Sparkles,
+  Square,
+  Type,
+  Ungroup,
+  Workflow,
+} from "lucide-react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { BOARD_AI_ACTIONS, buildBoardAiPrompt, type BoardAiAction } from "./board/boardAi.ts";
+import type { BoardCanvasHandle, BoardTool } from "./board/BoardCanvas.tsx";
+import { buildBoardCapsule, selectionNodeIds } from "./board/boardCapsule.ts";
+import { publishBoardSelection } from "./board/boardSelectionStore.ts";
+import {
+  addNodeAt,
+  autoLayoutScene,
+  boardBaseVersions,
+  boardFullKey,
+  boardPersistNodes,
+  boardSceneFromDoc,
+  boardSceneKey,
+  pendingGhostGroups,
+} from "./board/boardModel.ts";
+import { isCanvasSupported } from "./board/canvasSupport.ts";
+import { GhostLayer } from "./board/GhostLayer.tsx";
+import { EditorShellPopover, EditorShellToolbar, isInEditorShellPopover, useEditorShellHistory } from "./shell/editorShellBridge.tsx";
+import { useHeadVersionId } from "./shell/headVersion.ts";
 
-const BOARD_SHAPES: Array<{ id: BoardNode["kind"]; label: string }> = [
-  { id: "rect", label: "矩形" },
-  { id: "pill", label: "胶囊" },
-  { id: "note", label: "便签" },
+const BoardCanvas = lazy(() => import("./board/BoardCanvas.tsx"));
+
+const SAVE_DEBOUNCE_MS = 600;
+
+const TOOLS: Array<{ id: BoardTool; label: string; key: string; icon: ReactNode }> = [
+  { id: "selection", label: "选择", key: "V", icon: <MousePointer2 size={14} strokeWidth={1.7} /> },
+  { id: "hand", label: "抓手", key: "H", icon: <Hand size={14} strokeWidth={1.7} /> },
+  { id: "rectangle", label: "矩形", key: "R", icon: <Square size={14} strokeWidth={1.7} /> },
+  { id: "ellipse", label: "椭圆", key: "O", icon: <Circle size={14} strokeWidth={1.7} /> },
+  { id: "diamond", label: "菱形", key: "D", icon: <Diamond size={14} strokeWidth={1.7} /> },
+  { id: "arrow", label: "箭头", key: "A", icon: <MoveUpRight size={14} strokeWidth={1.7} /> },
+  { id: "line", label: "直线", key: "L", icon: <Minus size={14} strokeWidth={1.7} /> },
+  { id: "freedraw", label: "画笔", key: "P", icon: <Pencil size={14} strokeWidth={1.7} /> },
+  { id: "text", label: "文本", key: "T", icon: <Type size={14} strokeWidth={1.7} /> },
 ];
 
+type Menu = "ai" | "mermaid" | "export" | null;
+
+function download(name: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const safeName = (title: string) => (title || "白板").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80);
+
 export function BoardEditor({ doc, readOnly = false }: { doc: DocItem; readOnly?: boolean }) {
-  const { updateDocOptimistic, setDocsSelectionLabel } = useAppState();
-  const [nodes, setNodes] = useState<BoardNode[]>(() => (Array.isArray(doc.boardNodes) ? doc.boardNodes : []));
-  const [selectedId, setSelectedId] = useState<string>(() => doc.boardNodes?.[0]?.id ?? "");
-  const [inlineEditingId, setInlineEditingId] = useState<string | null>(null);
-  const [inlineDraft, setInlineDraft] = useState("");
-  const [inlineSubDraft, setInlineSubDraft] = useState("");
-  const [zoom, setZoom] = useState<number>(100);
-  const [saveStatus, setSaveStatus] = useState<"saved" | "saving">("saved");
-  const [historyState, setHistoryState] = useState<{ past: BoardNode[][]; future: BoardNode[][] }>({
-    past: [],
-    future: [],
-  });
+  const app = useAppState();
+  const { updateDocOptimistic, setDocsSelectionLabel } = app;
+  const reviews = app.snapshot?.reviewDiffs;
+  const canvasOk = useMemo(() => isCanvasSupported(), []);
+  // head version for the AI capsule (only where the canvas can run)
+  const headVersionId = useHeadVersionId(canvasOk ? doc.id : null);
+  const boardReviews = useMemo(() => (reviews ?? []).filter((r) => r.kind === "board" && r.docId === doc.id), [reviews, doc.id]);
+  const docScene = useMemo(() => boardSceneFromDoc(doc, boardReviews), [doc, boardReviews]);
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<{
-    id: string;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    origX: number;
-    origY: number;
-    snapshotBeforeDrag: BoardNode[];
-    moved: boolean;
-  } | null>(null);
-  const nodesRef = useRef<BoardNode[]>(nodes);
-  nodesRef.current = nodes;
+  const canvasRef = useRef<BoardCanvasHandle | null>(null);
+  const [scene, setScene] = useState<BoardElement[]>(docScene);
+  const [tool, setTool] = useState<BoardTool>("selection");
+  const [roughness, setRoughness] = useState<0 | 1>(0);
+  const [snap, setSnap] = useState(true);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [menu, setMenu] = useState<Menu>(null);
+  const [aiInput, setAiInput] = useState("");
+  const [mermaid, setMermaid] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [history, setHistory] = useState({ edits: 0, undone: 0 });
+
+  // sync bookkeeping
+  const savedLiveKeyRef = useRef(boardSceneKey(docScene));
+  const canvasFullKeyRef = useRef(boardFullKey(docScene));
+  const pendingRef = useRef<BoardElement[] | null>(null);
+  /** element versions this client last saw from / sent to the server (base of the server's per-element merge) */
+  const baseRef = useRef(boardBaseVersions(docScene));
+  const timerRef = useRef<number | null>(null);
   const docIdRef = useRef(doc.id);
-  const prevReadOnlyRef = useRef(readOnly);
-  const saveTimerRef = useRef<number | null>(null);
-  const dirtyRef = useRef(false);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
 
-  const flushSave = useCallback(
-    (targetDocId: string, payload: BoardNode[]) => {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
+  const flush = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const els = pendingRef.current;
+    pendingRef.current = null;
+    setSaving(false);
+    if (!els || readOnlyRef.current) return;
+    savedLiveKeyRef.current = boardSceneKey(els);
+    const boardBase = baseRef.current;
+    baseRef.current = boardBaseVersions(els);
+    void updateDocOptimistic(docIdRef.current, { boardNodes: boardPersistNodes(els), boardBase });
+  }, [updateDocOptimistic]);
+
+  // flush a pending save when the editor goes away (doc switch remounts by key)
+  useEffect(() => () => flush(), [flush]);
+
+  /** live key last reported by the canvas (the kernel reports on every render; only real changes count) */
+  const canvasLiveKeyRef = useRef(boardSceneKey(docScene));
+  /** the next live change comes from the shell undo / redo (not a new edit) */
+  const historyStepRef = useRef(false);
+
+  const onSceneChange = useCallback(
+    (els: BoardElement[]) => {
+      canvasFullKeyRef.current = boardFullKey(els);
+      const live = boardSceneKey(els);
+      if (live === canvasLiveKeyRef.current) return;
+      canvasLiveKeyRef.current = live;
+      if (readOnlyRef.current) return;
+      if (historyStepRef.current) historyStepRef.current = false;
+      else setHistory((h) => ({ edits: h.edits + 1, undone: 0 }));
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+      if (live === savedLiveKeyRef.current) {
+        // back to what is saved (e.g. undo of an unsaved edit)
+        pendingRef.current = null;
+        setSaving(false);
+        return;
       }
-      dirtyRef.current = false;
-      void updateDocOptimistic(targetDocId, { boardNodes: payload });
-      setSaveStatus("saved");
+      pendingRef.current = els;
+      setSaving(true);
+      timerRef.current = window.setTimeout(flush, SAVE_DEBOUNCE_MS);
     },
-    [updateDocOptimistic],
+    [flush],
   );
 
-  // Sync on doc switch or external update when not actively editing/dragging
+  // external changes (server ghosts, landed proposals, peers): authoritative unless a local save is pending,
+  // in which case only the server-owned ghost layer is refreshed (the pending save is merged server-side)
   useEffect(() => {
-    if (docIdRef.current !== doc.id) {
-      if (dirtyRef.current && !prevReadOnlyRef.current) {
-        flushSave(docIdRef.current, nodesRef.current);
-      } else if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-        dirtyRef.current = false;
-      }
-      docIdRef.current = doc.id;
-      prevReadOnlyRef.current = readOnly;
-      const incoming = Array.isArray(doc.boardNodes) ? doc.boardNodes : [];
-      setNodes(incoming);
-      setSelectedId(incoming[0]?.id ?? "");
-      setInlineEditingId(null);
-      setHistoryState({ past: [], future: [] });
-      setSaveStatus("saved");
+    const full = boardFullKey(docScene);
+    if (full === canvasFullKeyRef.current) return;
+    const handle = canvasRef.current;
+    let next: BoardElement[];
+    if (pendingRef.current && handle) {
+      const local = handle.getScene().filter((e) => !ghostMark(e));
+      next = [...local, ...docScene.filter((e) => ghostMark(e))];
+    } else {
+      next = docScene;
+      savedLiveKeyRef.current = boardSceneKey(docScene);
+      baseRef.current = boardBaseVersions(docScene);
+    }
+    canvasFullKeyRef.current = boardFullKey(next);
+    canvasLiveKeyRef.current = boardSceneKey(next);
+    setScene(next);
+    handle?.replaceScene(next, { silent: true });
+  }, [docScene]);
+
+  const ghostGroups = useMemo(() => pendingGhostGroups(scene, boardReviews), [scene, boardReviews]);
+
+  /* ---------------- history (owned by the shell) ---------------- */
+
+  useEditorShellHistory({
+    canUndo: !readOnly && history.edits > 0,
+    canRedo: !readOnly && history.undone > 0,
+    onUndo: () => {
+      historyStepRef.current = true;
+      canvasRef.current?.undo();
+      setHistory((h) => ({ edits: Math.max(0, h.edits - 1), undone: h.undone + 1 }));
+    },
+    onRedo: () => {
+      historyStepRef.current = true;
+      canvasRef.current?.redo();
+      setHistory((h) => ({ edits: h.edits + 1, undone: Math.max(0, h.undone - 1) }));
+    },
+    saving,
+  });
+
+  /* ---------------- selection → shell label ---------------- */
+
+  const onSelectionChange = useCallback(
+    (ids: Record<string, boolean>) => {
+      setSelected(ids);
+      const n = selectionNodeIds(canvasRef.current?.getScene() ?? scene, ids).length;
+      setDocsSelectionLabel(n ? `${n} 个节点` : "");
+    },
+    [scene, setDocsSelectionLabel],
+  );
+
+  // the marquee selection as a structured capsule for every AI entry (side panel plain send included)
+  useEffect(() => {
+    const els = canvasRef.current?.getScene() ?? scene;
+    const ids = selectionNodeIds(els, selected);
+    publishBoardSelection(doc.id, ids.length ? buildBoardCapsule({ doc, scene: els, selectedIds: selected, headVersionId }) : null);
+  }, [doc, scene, selected, headVersionId]);
+  useEffect(() => () => publishBoardSelection(doc.id, null), [doc.id]);
+
+  /* ---------------- actions ---------------- */
+
+  const currentScene = () => canvasRef.current?.getScene() ?? scene;
+
+  const replace = (next: BoardElement[]) => {
+    setScene(next);
+    canvasRef.current?.replaceScene(next);
+  };
+
+  const pickTool = (t: BoardTool) => {
+    setTool(t);
+    canvasRef.current?.setTool(t);
+  };
+
+  const addNode = () => {
+    const at = canvasRef.current?.viewportCenter() ?? { x: 240, y: 160 };
+    const count = currentScene().filter((e) => !e.isDeleted && !ghostMark(e) && e.type === "rectangle").length;
+    replace(addNodeAt(currentScene(), at, `新节点 ${count + 1}`, () => `node_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`));
+  };
+
+  const autoLayout = () => {
+    const els = currentScene();
+    const next = autoLayoutScene(els, selectionNodeIds(els, canvasRef.current?.getSelectedIds() ?? selected));
+    if (next) replace(next);
+    else setNotice("当前内容无法自动布局");
+  };
+
+  const sendAi = async (action: BoardAiAction) => {
+    const def = BOARD_AI_ACTIONS.find((a) => a.id === action)!;
+    if (def.needsInput && !aiInput.trim()) {
+      setNotice("先用一句话描述要画什么");
       return;
     }
-    if (readOnly && !prevReadOnlyRef.current && dirtyRef.current) {
-      flushSave(docIdRef.current, nodesRef.current);
+    const els = currentScene();
+    const cap = buildBoardCapsule({ doc, scene: els, selectedIds: canvasRef.current?.getSelectedIds() ?? selected, headVersionId });
+    setDocsSelectionLabel(cap.label);
+    app.setCapsuleDetached(false);
+    app.setDocsAiPanelOpen(true);
+    const threadId = app.docsAiThreadId || "";
+    if (!threadId) {
+      setNotice("请先在 AI 面板选择群聊或 Bot，选好后再发送");
+      return;
     }
-    prevReadOnlyRef.current = readOnly;
-    if (!dragRef.current && !dirtyRef.current && saveTimerRef.current === null) {
-      const incoming = Array.isArray(doc.boardNodes) ? doc.boardNodes : [];
-      setNodes(incoming);
-    }
-  }, [doc.id, doc.boardNodes, flushSave, readOnly]);
-
-  // Flush pending debounced save on unmount
-  useEffect(() => {
-    return () => {
-      if (dirtyRef.current && !prevReadOnlyRef.current) {
-        flushSave(docIdRef.current, nodesRef.current);
-      } else if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-    };
-  }, [flushSave]);
-
-  const selectedNode = nodes.find((n) => n.id === selectedId) ?? nodes[0];
-
-  useEffect(() => {
-    setDocsSelectionLabel(selectedNode ? `节点:${selectedNode.label}` : "画布");
-  }, [selectedNode, setDocsSelectionLabel]);
-
-  const scheduleCommitNodes = useCallback(
-    (next: BoardNode[], immediate = false, recordHistory = true) => {
-      if (readOnly) return;
-      if (recordHistory) {
-        const prevSnapshot = nodesRef.current;
-        setHistoryState((h) => ({
-          past: [...h.past.slice(-39), prevSnapshot],
-          future: [],
-        }));
-      }
-      setNodes(next);
-      nodesRef.current = next;
-      if (immediate) {
-        flushSave(doc.id, next);
-        return;
-      }
-      dirtyRef.current = true;
-      setSaveStatus("saving");
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-      }
-      const targetDocId = doc.id;
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null;
-        dirtyRef.current = false;
-        void updateDocOptimistic(targetDocId, { boardNodes: nodesRef.current });
-        setSaveStatus("saved");
-      }, 250);
-    },
-    [doc.id, flushSave, readOnly, updateDocOptimistic],
-  );
-
-  const handleUndo = useCallback(() => {
-    if (readOnly) return;
-    setHistoryState((h) => {
-      if (h.past.length === 0) return h;
-      const prev = h.past[h.past.length - 1]!;
-      const cur = nodesRef.current;
-      scheduleCommitNodes(prev, false, false);
-      return { past: h.past.slice(0, -1), future: [cur, ...h.future.slice(0, 39)] };
-    });
-  }, [readOnly, scheduleCommitNodes]);
-
-  const handleRedo = useCallback(() => {
-    if (readOnly) return;
-    setHistoryState((h) => {
-      if (h.future.length === 0) return h;
-      const next = h.future[0]!;
-      const cur = nodesRef.current;
-      scheduleCommitNodes(next, false, false);
-      return { past: [...h.past.slice(-39), cur], future: h.future.slice(1) };
-    });
-  }, [readOnly, scheduleCommitNodes]);
-  useEditorShellHistory({
-    canUndo: !readOnly && historyState.past.length > 0,
-    canRedo: !readOnly && historyState.future.length > 0,
-    onUndo: handleUndo,
-    onRedo: handleRedo,
-    saving: saveStatus === "saving",
-  });
-
-  const handleDeleteNode = useCallback(
-    (nodeId: string) => {
-      if (readOnly) return;
-      const next = nodesRef.current
-        .filter((n) => n.id !== nodeId)
-        .map((n) =>
-          n.connectToIds?.includes(nodeId)
-            ? { ...n, connectToIds: n.connectToIds.filter((id) => id !== nodeId) }
-            : n,
-        );
-      if (inlineEditingId === nodeId) setInlineEditingId(null);
-      setSelectedId(next[0]?.id ?? "");
-      scheduleCommitNodes(next, true, true);
-    },
-    [inlineEditingId, readOnly, scheduleCommitNodes],
-  );
-
-  // Keyboard shortcuts: Delete/Backspace to remove selected node, ⌘Z / ⇧⌘Z for Undo/Redo
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      // EditorShell may have already applied this ⌘Z (listener order flips after remount)
-      if (readOnly || e.defaultPrevented) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (containerRef.current && target && !containerRef.current.contains(target) && target !== document.body) {
-        return;
-      }
-      const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
-        return;
-      }
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedNode && !inlineEditingId) {
-        e.preventDefault();
-        handleDeleteNode(selectedNode.id);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [readOnly, selectedNode, inlineEditingId, handleDeleteNode, handleUndo, handleRedo]);
-
-  const commitInlineEdit = (nodeId: string) => {
-    const trimmedLabel = inlineDraft.trim();
-    const trimmedSub = inlineSubDraft.trim();
-    setInlineEditingId(null);
-    if (readOnly) return;
-    const next = nodesRef.current.map((n) =>
-      n.id === nodeId
-        ? {
-            ...n,
-            label: trimmedLabel || n.label,
-            sublabel: trimmedSub,
-          }
-        : n,
-    );
-    scheduleCommitNodes(next, true, true);
+    setMenu(null);
+    await app.sendMessage(threadId, buildBoardAiPrompt(action, aiInput), { contextCapsule: toLegacyCapsule(cap), contextCapsules: [cap] });
+    setAiInput("");
   };
 
-  const toggleConnection = (srcId: string, targetId: string) => {
-    if (readOnly || srcId === targetId) return;
-    const next = nodesRef.current.map((n) => {
-      if (n.id !== srcId) return n;
-      const existing = n.connectToIds ?? [];
-      const has = existing.includes(targetId);
-      return {
-        ...n,
-        connectToIds: has ? existing.filter((id) => id !== targetId) : [...existing, targetId],
-      };
-    });
-    scheduleCommitNodes(next, true, true);
+  const importMermaid = async () => {
+    const r = await canvasRef.current?.importMermaid(mermaid);
+    if (!r) return;
+    if (r.ok) {
+      setMenu(null);
+      setMermaid("");
+    } else setNotice(`Mermaid 导入失败：${r.reason}`);
   };
 
-  // Dynamic SVG & canvas bounds so dragged nodes never clip connectors
-  const canvasBounds = useMemo(() => {
-    let maxRight = 960;
-    let maxBottom = 580;
-    for (const n of nodes) {
-      maxRight = Math.max(maxRight, n.x + n.w + 160);
-      maxBottom = Math.max(maxBottom, n.y + n.h + 160);
-    }
-    return { width: Math.ceil(maxRight), height: Math.ceil(maxBottom) };
-  }, [nodes]);
+  const exportAs = async (kind: "svg" | "png") => {
+    const handle = canvasRef.current;
+    if (!handle) return;
+    setMenu(null);
+    if (kind === "svg") download(`${safeName(doc.title)}.svg`, new Blob([await handle.exportSvg()], { type: "image/svg+xml" }));
+    else download(`${safeName(doc.title)}.png`, await handle.exportPng());
+  };
 
-  const scale = zoom / 100;
+  // close popovers on outside click
+  const menuRootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node | null;
+      if (menuRootRef.current?.contains(t) || isInEditorShellPopover(t)) return;
+      setMenu(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [menu]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+
+  const hasSelection = selectionNodeIds(scene, selected).length > 0 || Object.values(selected).some(Boolean);
+  const toggle = (m: Exclude<Menu, null>) => setMenu((cur) => (cur === m ? null : m));
 
   return (
-    <div
-      ref={containerRef}
-      tabIndex={-1}
-      className="flex flex-1 min-h-0 flex-col overflow-hidden outline-none"
-      style={{ background: "var(--bg-canvas)" }}
-    >
-      {/* Top Toolbar — portaled into the 44px EditorShell bar when hosted by the shell */}
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
       <EditorShellToolbar
-        className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5"
+        containerRef={menuRootRef}
+        className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5"
         style={{ background: "var(--bg-panel)", borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1">
           {!readOnly ? (
             <>
-              <Button
-                size="xs"
-                variant="secondary"
-                onClick={() => {
-                  const id = `node-${Date.now()}`;
-                  const next: BoardNode = {
-                    id,
-                    kind: "rect",
-                    x: 80 + (nodes.length % 4) * 90,
-                    y: 90 + (nodes.length % 3) * 60,
-                    w: 192,
-                    h: 72,
-                    label: `新模块 ${nodes.length + 1}`,
-                    sublabel: "双击编辑说明",
-                  };
-                  scheduleCommitNodes([...nodes, next], true, true);
-                  setSelectedId(id);
-                }}
-              >
+              <Button size="xs" variant="secondary" onClick={addNode}>
                 <Plus size={12} /> 添加节点
               </Button>
-
+              <span aria-hidden="true" className="mx-1 h-4" style={{ width: 0.5, background: "var(--edge-hairline)" }} />
+              {TOOLS.map((t) => (
+                <IconButton key={t.id} label={`${t.label} (${t.key})`} size="sm" active={tool === t.id} onClick={() => pickTool(t.id)}>
+                  {t.icon}
+                </IconButton>
+              ))}
+              <span aria-hidden="true" className="mx-1 h-4" style={{ width: 0.5, background: "var(--edge-hairline)" }} />
+              <IconButton label={roughness ? "手绘风格（点击切换为矢量）" : "矢量风格（点击切换为手绘）"} size="sm" active={roughness === 1} onClick={() => setRoughness(roughness ? 0 : 1)}>
+                <Brush size={14} strokeWidth={1.7} />
+              </IconButton>
+              <IconButton label="吸附对齐" size="sm" active={snap} onClick={() => setSnap(!snap)}>
+                <Magnet size={14} strokeWidth={1.7} />
+              </IconButton>
+              <IconButton label="组合 (⌘G)" size="sm" disabled={!hasSelection} onClick={() => canvasRef.current && sendShortcut("g", false)}>
+                <Group size={14} strokeWidth={1.7} />
+              </IconButton>
+              <IconButton label="取消组合 (⇧⌘G)" size="sm" disabled={!hasSelection} onClick={() => canvasRef.current && sendShortcut("g", true)}>
+                <Ungroup size={14} strokeWidth={1.7} />
+              </IconButton>
+              <IconButton label="自动布局" size="sm" onClick={autoLayout}>
+                <LayoutGrid size={14} strokeWidth={1.7} />
+              </IconButton>
             </>
           ) : null}
-
-          {selectedNode && !readOnly ? (
-            <>
-              <input
-                type="text"
-                value={selectedNode.label}
-                placeholder="节点标题"
-                onChange={(e) =>
-                  scheduleCommitNodes(
-                    nodes.map((n) => (n.id === selectedNode.id ? { ...n, label: e.target.value } : n)),
-                    false,
-                    true,
-                  )
-                }
-                className="rounded px-2 py-1 outline-none"
-                style={{
-                  width: 132,
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  fontSize: 12,
-                  color: "var(--ink-primary)",
-                }}
-              />
-              <input
-                type="text"
-                value={selectedNode.sublabel ?? ""}
-                placeholder="副标题 / 说明"
-                onChange={(e) =>
-                  scheduleCommitNodes(
-                    nodes.map((n) => (n.id === selectedNode.id ? { ...n, sublabel: e.target.value } : n)),
-                    false,
-                    true,
-                  )
-                }
-                className="rounded px-2 py-1 outline-none"
-                style={{
-                  width: 140,
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  fontSize: 11.5,
-                  color: "var(--ink-secondary)",
-                }}
-              />
-
-              {/* Shape Switcher: rect | pill | note */}
-              <div
-                className="inline-flex items-center rounded-[7px] p-0.5"
-                style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-              >
-                {BOARD_SHAPES.map((sh) => {
-                  const active = (selectedNode.kind ?? "rect") === sh.id;
-                  return (
-                    <button
-                      key={sh.id}
-                      type="button"
-                      onClick={() =>
-                        scheduleCommitNodes(
-                          nodes.map((n) => (n.id === selectedNode.id ? { ...n, kind: sh.id } : n)),
-                          true,
-                          true,
-                        )
-                      }
-                      className="h-6 rounded-[5px] px-2 text-[11px] cursor-pointer border-0"
-                      style={{
-                        background: active ? "var(--bg-elevated)" : "transparent",
-                        color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
-                        fontWeight: active ? 600 : 450,
-                      }}
-                    >
-                      {sh.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => handleDeleteNode(selectedNode.id)}
-                title="删除选中节点 (Delete)"
-              >
-                <Trash2 size={12} /> 删除
-              </Button>
-            </>
-          ) : null}
+          <IconButton label="适应画布" size="sm" onClick={() => canvasRef.current?.scrollToContent()}>
+            <Maximize size={14} strokeWidth={1.7} />
+          </IconButton>
         </div>
 
-        {/* Zoom Controls (50% - 150%) + Status */}
-        <div className="flex items-center gap-2">
-          <div
-            className="inline-flex items-center gap-0.5 rounded-[7px] p-0.5"
-            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-          >
-            <button
-              type="button"
-              title="缩小"
-              disabled={zoom <= 50}
-              onClick={() => setZoom((z) => Math.max(50, z - 25))}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              <ZoomOut size={12} />
-            </button>
-            <button
-              type="button"
-              title="重置缩放 100%"
-              onClick={() => setZoom(100)}
-              className="tp-tabular h-6 min-w-[40px] rounded-[5px] border-0 bg-transparent px-1 text-[11px] font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--ink-primary)" }}
-            >
-              {zoom}%
-            </button>
-            <button
-              type="button"
-              title="放大"
-              disabled={zoom >= 150}
-              onClick={() => setZoom((z) => Math.min(150, z + 25))}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] border-0 bg-transparent cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              <ZoomIn size={12} />
-            </button>
+        <div className="flex items-center gap-1">
+          {!readOnly ? (
+            <div className="relative">
+              <IconButton label="Mermaid 导入" size="sm" active={menu === "mermaid"} onClick={() => toggle("mermaid")}>
+                <Workflow size={14} strokeWidth={1.7} />
+              </IconButton>
+              {menu === "mermaid" ? (
+                <EditorShellPopover align="right" className="tp-popover flex w-80 flex-col gap-2 p-3">
+                  <textarea
+                    aria-label="Mermaid 源码"
+                    value={mermaid}
+                    onChange={(e) => setMermaid(e.target.value)}
+                    placeholder={"flowchart LR\n  A[用户] --> B[网关]"}
+                    rows={6}
+                    className="w-full resize-none p-2 outline-none"
+                    style={{ fontFamily: "var(--font-mono)", fontSize: 12, background: "var(--bg-subtle)", color: "var(--ink-primary)", border: "0.5px solid var(--edge-hairline)", borderRadius: 12 }}
+                  />
+                  <div className="flex justify-end">
+                    <Button size="xs" variant="primary" disabled={!mermaid.trim()} onClick={() => void importMermaid()}>
+                      转为白板
+                    </Button>
+                  </div>
+                </EditorShellPopover>
+              ) : null}
+            </div>
+          ) : null}
+          <div className="relative">
+            <IconButton label="导出" size="sm" active={menu === "export"} onClick={() => toggle("export")}>
+              <Download size={14} strokeWidth={1.7} />
+            </IconButton>
+            {menu === "export" ? (
+              <EditorShellPopover align="right" role="menu" className="tp-popover w-44 p-1">
+                <MenuItem onClick={() => void exportAs("svg")}>导出 SVG（矢量）</MenuItem>
+                <MenuItem onClick={() => void exportAs("png")}>导出 PNG（3× 高清）</MenuItem>
+              </EditorShellPopover>
+            ) : null}
           </div>
-          <Badge>{readOnly ? "只读共享白板" : "拖拽 · 双击编辑 · Del 删除"}</Badge>
+          {!readOnly ? (
+            <div className="relative">
+              <Button size="xs" variant={menu === "ai" ? "primary" : "secondary"} aria-label="AI 白板助手" onClick={() => toggle("ai")}>
+                <Sparkles size={12} /> AI
+              </Button>
+              {menu === "ai" ? (
+                <EditorShellPopover align="right" className="tp-popover flex w-80 flex-col gap-2 p-3">
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                    {selectionNodeIds(scene, selected).length ? `针对选中的 ${selectionNodeIds(scene, selected).length} 个节点` : "针对整个白板"} · 改动先进入幽灵层
+                  </span>
+                  <textarea
+                    aria-label="一句话描述"
+                    value={aiInput}
+                    onChange={(e) => setAiInput(e.target.value)}
+                    placeholder="一句话描述，例如：电商下单链路的微服务架构"
+                    rows={3}
+                    className="w-full resize-none p-2 outline-none"
+                    style={{ fontSize: 12.5, background: "var(--bg-subtle)", color: "var(--ink-primary)", border: "0.5px solid var(--edge-hairline)", borderRadius: 12 }}
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {BOARD_AI_ACTIONS.map((a) => (
+                      <Button key={a.id} size="xs" variant={a.needsInput ? "secondary" : "ghost"} onClick={() => void sendAi(a.id)}>
+                        {a.label}
+                      </Button>
+                    ))}
+                  </div>
+                </EditorShellPopover>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </EditorShellToolbar>
 
-      {/* Multi-Connection Toggle Strip for Selected Node */}
-      {selectedNode && !readOnly && nodes.length > 1 ? (
-        <div
-          className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 py-1.5 text-[11px]"
-          style={{ background: "var(--bg-subtle)", borderBottom: "0.5px solid var(--edge-hairline)" }}
-        >
-          <span className="inline-flex items-center gap-1 font-medium" style={{ color: "var(--ink-tertiary)" }}>
-            <Link2 size={11.5} />
-            从「{selectedNode.label}」连线至（可多选）：
-          </span>
-          {nodes
-            .filter((n) => n.id !== selectedNode.id)
-            .map((target) => {
-              const connected = Boolean(selectedNode.connectToIds?.includes(target.id));
-              return (
-                <button
-                  key={target.id}
-                  type="button"
-                  onClick={() => toggleConnection(selectedNode.id, target.id)}
-                  className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] cursor-pointer transition-colors"
-                  style={{
-                    background: connected ? "var(--accent)" : "var(--bg-elevated)",
-                    color: connected ? "var(--accent-ink)" : "var(--ink-secondary)",
-                    border: connected ? "0.5px solid var(--ink-primary)" : "0.5px solid var(--edge-hairline)",
-                    fontWeight: connected ? 600 : 450,
-                  }}
-                >
-                  <span>{connected ? "✓" : "+"}</span>
-                  <span>{target.label}</span>
-                </button>
-              );
-            })}
-        </div>
-      ) : null}
-
-      {/* Scrollable Infinite-Feeling Zoomable Canvas */}
-      <div
-        className="relative flex-1 overflow-auto select-none"
-        style={{
-          background: "var(--bg-canvas)",
-          backgroundImage: "radial-gradient(var(--edge-strong) 0.75px, transparent 0.75px)",
-          backgroundSize: `${20 * scale}px ${20 * scale}px`,
-        }}
-      >
-        {nodes.length === 0 ? (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-8 text-center">
-            <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
-              空白白板画布
-            </div>
-            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              {readOnly ? "该共享白板暂无节点。" : "点击顶部栏「添加节点」开始绘制流程或架构图。"}
-            </div>
-          </div>
+      <div className="relative min-h-0 flex-1">
+        {canvasOk ? (
+          <Suspense fallback={<CanvasNote>正在加载白板…</CanvasNote>}>
+            <BoardCanvas
+              ref={canvasRef}
+              scene={scene}
+              readOnly={readOnly}
+              theme={app.theme === "dark" ? "dark" : "light"}
+              roughness={roughness}
+              snap={snap}
+              onSceneChange={onSceneChange}
+              onSelectionChange={onSelectionChange}
+            />
+          </Suspense>
         ) : (
-          <div
-            style={{
-              width: Math.ceil(canvasBounds.width * scale),
-              height: Math.ceil(canvasBounds.height * scale),
-              position: "relative",
-            }}
-          >
-            <div
-              style={{
-                width: canvasBounds.width,
-                height: canvasBounds.height,
-                transform: `scale(${scale})`,
-                transformOrigin: "top left",
-                position: "relative",
-              }}
-            >
-              <svg
-                className="pointer-events-none absolute top-0 left-0"
-                width={canvasBounds.width}
-                height={canvasBounds.height}
-              >
-                <defs>
-                  <marker id="tp-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-                    <path d="M0,0 L8,4 L0,8 Z" fill="var(--ink-secondary)" />
-                  </marker>
-                </defs>
-                {nodes.flatMap((src) =>
-                  (src.connectToIds ?? []).map((dstId) => {
-                    const dst = nodes.find((n) => n.id === dstId);
-                    if (!dst) return null;
-                    const x1 = src.x + src.w;
-                    const y1 = src.y + src.h / 2;
-                    const x2 = dst.x;
-                    const y2 = dst.y + dst.h / 2;
-                    const mx = (x1 + x2) / 2;
-                    return (
-                      <path
-                        key={`${src.id}-${dst.id}`}
-                        d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
-                        fill="none"
-                        stroke="var(--ink-secondary)"
-                        strokeWidth={1.35}
-                        markerEnd="url(#tp-arrow)"
-                      />
-                    );
-                  }),
-                )}
-              </svg>
-
-              {nodes.map((node) => {
-                const active = node.id === selectedNode?.id;
-                const isEditingThis = inlineEditingId === node.id;
-                return (
-                  <div
-                    key={node.id}
-                    onPointerDown={(e) => {
-                      setSelectedId(node.id);
-                      if (readOnly || isEditingThis) return;
-                      e.currentTarget.setPointerCapture(e.pointerId);
-                      dragRef.current = {
-                        id: node.id,
-                        pointerId: e.pointerId,
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        origX: node.x,
-                        origY: node.y,
-                        snapshotBeforeDrag: nodesRef.current,
-                        moved: false,
-                      };
-                    }}
-                    onPointerMove={(e) => {
-                      const d = dragRef.current;
-                      if (!d || d.id !== node.id || readOnly) return;
-                      const dx = (e.clientX - d.startX) / scale;
-                      const dy = (e.clientY - d.startY) / scale;
-                      if (!d.moved && Math.hypot(dx, dy) > 2) {
-                        d.moved = true;
-                      }
-                      const nx = Math.max(16, Math.round(d.origX + dx));
-                      const ny = Math.max(16, Math.round(d.origY + dy));
-                      const updated = nodesRef.current.map((n) =>
-                        n.id === d.id ? { ...n, x: nx, y: ny } : n,
-                      );
-                      setNodes(updated);
-                      nodesRef.current = updated;
-                    }}
-                    onPointerUp={(e) => {
-                      const d = dragRef.current;
-                      if (!d || d.id !== node.id) return;
-                      try {
-                        e.currentTarget.releasePointerCapture(d.pointerId);
-                      } catch {
-                        // ignore if already released
-                      }
-                      dragRef.current = null;
-                      if (d.moved && !readOnly) {
-                        setHistoryState((h) => ({
-                          past: [...h.past.slice(-39), d.snapshotBeforeDrag],
-                          future: [],
-                        }));
-                        scheduleCommitNodes(nodesRef.current, false, false);
-                      }
-                    }}
-                    onPointerCancel={(e) => {
-                      const d = dragRef.current;
-                      if (!d || d.id !== node.id) return;
-                      try {
-                        e.currentTarget.releasePointerCapture(d.pointerId);
-                      } catch {
-                        // ignore
-                      }
-                      dragRef.current = null;
-                    }}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      if (readOnly) return;
-                      dragRef.current = null;
-                      setSelectedId(node.id);
-                      setInlineEditingId(node.id);
-                      setInlineDraft(node.label);
-                      setInlineSubDraft(node.sublabel ?? "");
-                    }}
-                    className="group"
-                    style={{
-                      position: "absolute",
-                      left: node.x,
-                      top: node.y,
-                      width: node.w,
-                      minHeight: node.h,
-                      borderRadius: node.kind === "pill" ? 999 : node.kind === "note" ? 6 : 10,
-                      background: node.kind === "note" ? "var(--bg-subtle)" : "var(--bg-elevated)",
-                      border: active ? "1.5px solid var(--ink-primary)" : "0.5px solid var(--edge-strong)",
-                      boxShadow: "var(--shadow-xs)",
-                      padding: node.kind === "pill" ? "10px 18px" : "10px 14px",
-                      cursor: readOnly ? "default" : isEditingThis ? "text" : "grab",
-                      display: "flex",
-                      flexDirection: "column",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      {isEditingThis ? (
-                        <div
-                          className="flex w-full flex-col gap-1"
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onBlur={(e) => {
-                            if (!e.currentTarget.contains(e.relatedTarget)) commitInlineEdit(node.id);
-                          }}
-                        >
-                          <input
-                            autoFocus
-                            type="text"
-                            value={inlineDraft}
-                            onChange={(e) => setInlineDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                e.preventDefault();
-                                commitInlineEdit(node.id);
-                              } else if (e.key === "Escape") {
-                                setInlineEditingId(null);
-                              }
-                            }}
-                            className="w-full rounded bg-transparent px-1 py-0.5 outline-none"
-                            style={{
-                              fontSize: 12.5,
-                              fontWeight: 600,
-                              color: "var(--ink-primary)",
-                              border: "0.5px solid var(--edge-strong)",
-                            }}
-                          />
-                          <input
-                            type="text"
-                            value={inlineSubDraft}
-                            placeholder="副标题…"
-                            onChange={(e) => setInlineSubDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                e.preventDefault();
-                                commitInlineEdit(node.id);
-                              } else if (e.key === "Escape") {
-                                setInlineEditingId(null);
-                              }
-                            }}
-                            className="w-full rounded bg-transparent px-1 py-0.5 outline-none"
-                            style={{
-                              fontSize: 11,
-                              color: "var(--ink-secondary)",
-                              border: "0.5px solid var(--edge-hairline)",
-                            }}
-                          />
-                        </div>
-                      ) : (
-                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>{node.label}</span>
-                      )}
-                      {!isEditingThis ? (
-                        <div className="flex shrink-0 items-center gap-1">
-                          {node.connectToIds?.length ? (
-                            <span
-                              className="inline-flex items-center gap-0.5 text-[10px]"
-                              style={{ color: "var(--ink-muted)" }}
-                              title={`已连接 ${node.connectToIds.length} 个节点`}
-                            >
-                              <Link2 size={11} />
-                              {node.connectToIds.length > 1 ? node.connectToIds.length : null}
-                            </span>
-                          ) : null}
-                          {!readOnly && active ? (
-                            <button
-                              type="button"
-                              aria-label="删除节点"
-                              title="删除节点"
-                              onPointerDown={(e) => e.stopPropagation()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleDeleteNode(node.id);
-                              }}
-                              className="inline-flex h-4 w-4 items-center justify-center rounded border-0 bg-transparent p-0 opacity-60 hover:opacity-100 cursor-pointer"
-                              style={{ color: "var(--ink-secondary)" }}
-                            >
-                              <Trash2 size={10.5} />
-                            </button>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-                    {!isEditingThis && node.sublabel ? (
-                      <div style={{ fontSize: 11, color: "var(--ink-tertiary)", marginTop: 2 }}>
-                        {node.sublabel}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <CanvasNote>当前环境不支持白板画布</CanvasNote>
         )}
+        <GhostLayer docId={doc.id} groups={ghostGroups} readOnly={readOnly} />
+        {notice ? (
+          <div
+            role="status"
+            className="absolute left-1/2 top-3 z-10 -translate-x-1/2 px-3 py-1.5"
+            style={{ fontSize: 12, background: "var(--bg-elevated)", color: "var(--ink-secondary)", border: "0.5px solid var(--edge-strong)", borderRadius: 999, boxShadow: "var(--shadow-popover)" }}
+          >
+            {notice}
+          </div>
+        ) : null}
       </div>
+    </div>
+  );
+}
+
+/** Excalidraw group / ungroup are keyboard actions (⌘G / ⇧⌘G) on the focused canvas. */
+function sendShortcut(key: string, shift: boolean) {
+  const target = document.querySelector<HTMLElement>(".tp-board .excalidraw");
+  if (!target) return;
+  const mac = /Mac/i.test(navigator.platform);
+  target.dispatchEvent(new KeyboardEvent("keydown", { key, code: `Key${key.toUpperCase()}`, shiftKey: shift, metaKey: mac, ctrlKey: !mac, bubbles: true, cancelable: true }));
+}
+
+function MenuItem({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      className="tp-press flex w-full cursor-pointer items-center border-0 bg-transparent px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+      style={{ fontSize: 12.5, color: "var(--ink-primary)", borderRadius: 8 }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function CanvasNote({ children }: { children: ReactNode }) {
+  return (
+    <div className="absolute inset-0 flex items-center justify-center" style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}>
+      {children}
     </div>
   );
 }

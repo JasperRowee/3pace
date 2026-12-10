@@ -1,0 +1,11 @@
+{
+  "name": "fractional-indexing",
+  "version": "3.2.0-3pace.1",
+  "private": true,
+  "description": "3pace MIT replacement for the order-key surface Excalidraw uses (generateKeyBetween / generateNKeysBetween), same key format.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": "./index.js",
+  "sideEffects": false
+}

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check, ChevronDown, ChevronRight, X } from "lucide-react";
-import type { InlineDiffHunk, ReviewDiffItem } from "@3pace/shared";
+import type { DocKind, InlineDiffHunk, ReviewDiffItem } from "@3pace/shared";
 import { docVaultApi } from "../../../lib/docVaultApi";
 
 /** Human label for where a hunk lives (line range / cell / nodes). */
@@ -46,12 +46,15 @@ function DiffLines({ text, tone }: { text: string; tone: "add" | "del" }) {
  * Per-hunk accept / reject strip for AI edits on the active doc (shown under the EditorShell bar).
  * Stale hunks (doc changed since the AI write) surface the server's DIFF_STALE message instead of writing.
  */
-export function InlineDiffGutter({ reviews }: { reviews: ReviewDiffItem[] }) {
+/** Editors that render per-hunk accept / reject inside the editor itself; the shell strip would duplicate it. */
+export const KINDS_WITH_IN_EDITOR_HUNK_REVIEW: ReadonlySet<DocKind> = new Set<DocKind>(["code"]);
+
+export function InlineDiffGutter({ reviews, docKind }: { reviews: ReviewDiffItem[]; docKind?: DocKind }) {
   const [open, setOpen] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pending = reviews.flatMap((r) => (r.hunks ?? []).filter((h) => h.status === "pending").map((h) => ({ review: r, hunk: h })));
-  if (pending.length === 0) return null;
+  if (pending.length === 0 || (docKind && KINDS_WITH_IN_EDITOR_HUNK_REVIEW.has(docKind))) return null;
 
   const decide = async (reviewId: string, hunkId: string, decision: "accept" | "reject") => {
     setBusy(hunkId);

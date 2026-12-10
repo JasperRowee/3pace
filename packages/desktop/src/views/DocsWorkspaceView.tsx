@@ -26,21 +26,25 @@ import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import { copyItemsToSystemClipboard, desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { ArchiveFileViewer } from "./docs/ArchiveFileViewer.tsx";
-import { SlideEditor } from "./docs/BoardAndSlideEditors.tsx";
 import { BoardEditor } from "./docs/BoardEditor.tsx";
 import { CodeIdeEditor } from "./docs/CodeIdeEditor.tsx";
 import { CodeInteractiveEditor } from "./docs/CodeInteractiveEditor.tsx";
 import { DocEditor } from "./docs/DocEditor.tsx";
 import { DocsAiSidePanel } from "./docs/DocsAiSidePanel.tsx";
 import { DocsCardWall } from "./docs/DocsCardWall.tsx";
+import { SlideEditorRoot, requestSlideExport } from "./docs/slide/SlideEditorRoot.tsx";
 import { DocsLeftTree, isDocReadOnlyForLocalUser, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
-import { MediaDirectorStudio } from "./docs/MediaDirectorStudio.tsx";
+import { MediaEditorRoot } from "./docs/media/MediaEditorRoot.tsx";
 import { PdfFileViewer } from "./docs/PdfFileViewer.tsx";
 import { PdfTemplateEditor } from "./docs/PdfTemplateEditor.tsx";
 import { SheetEditor } from "./docs/SheetEditor.tsx";
 import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
+import { ImageEditor } from "./docs/design/ImageEditor.tsx";
+import { editableImageOf } from "./docs/design/imageModel.ts";
+import { newDesignContent } from "./docs/design/newDesignScene.ts";
 import { EditorShell } from "./docs/shell/EditorShell.tsx";
 import { InlineDiffGutter } from "./docs/shell/InlineDiffGutter.tsx";
+import { docUsesInPlaceReview } from "./docs/doc/reviewEntry.ts";
 import { VersionsPopover } from "./docs/shell/VersionsPopover.tsx";
 import { useEditorShellHistoryHost } from "./docs/shell/editorShellBridge.tsx";
 import { useHeadVersionId } from "./docs/shell/headVersion.ts";
@@ -341,7 +345,9 @@ export function DocsWorkspaceView() {
 
   const handleCreateFromEmpty = useCallback(
     async (kind: DocKind) => {
-      const payload = getDefaultDocCreatePayload(kind);
+      const base = getDefaultDocCreatePayload(kind);
+      // design docs start as an empty vector scene (canonical JSONL), not the legacy starter HTML
+      const payload = kind === "design" ? { ...base, content: newDesignContent() } : base;
       const created = await desktopApi.createDoc(payload);
       await refreshSnapshot();
       if (created?.id) {
@@ -463,7 +469,8 @@ export function DocsWorkspaceView() {
   const activeDocReviews = useMemo(
     () =>
       activeDoc
-        ? (snapshot.reviewDiffs ?? []).filter((r) => r.docId === activeDoc.id && (r.status === "pending" || r.status === "partial"))
+        ? // pending design / image-layer proposals are reviewed in the editor's Before / After layer, not as text lines
+          (snapshot.reviewDiffs ?? []).filter((r) => r.docId === activeDoc.id && !r.pendingApply && (r.status === "pending" || r.status === "partial"))
         : [],
     [snapshot.reviewDiffs, activeDoc?.id],
   );
@@ -503,6 +510,13 @@ export function DocsWorkspaceView() {
       ? []
       : [
           { id: "copy", label: "复制文件", onSelect: () => void handleCopyActiveDoc() },
+          // slides: the open editor saves first, then downloads (PPTX: editable text / shapes / notes; PDF: vector)
+          ...(activeDoc.kind === "slide"
+            ? [
+                { id: "download" as const, label: "导出 PPTX", onSelect: () => requestSlideExport(activeDoc.id, "pptx") },
+                { id: "export_pdf" as const, label: "导出 PDF", onSelect: () => requestSlideExport(activeDoc.id, "pdf") },
+              ]
+            : []),
           ...(!activeDocIsRemote
             ? [{ id: "delete" as const, label: deletingDoc ? "删除中…" : "移入回收站", danger: true, onSelect: () => void handleDeleteActiveDoc() }]
             : []),
@@ -783,7 +797,8 @@ export function DocsWorkspaceView() {
             onRestored={() => void refreshSnapshot()}
           />
         ) : null}
-        {!isCodeMode && activeDoc && !activeDocReadOnly ? <InlineDiffGutter reviews={activeDocReviews} /> : null}
+        {/* docs review in place inside DocEditor (single review entry); other editors keep the shell bar */}
+        {!isCodeMode && activeDoc && !activeDocReadOnly && !docUsesInPlaceReview(activeDoc.kind) && activeDoc.kind !== "design" ? <InlineDiffGutter reviews={activeDocReviews} docKind={activeDoc.kind} /> : null}
 
         {workspaceNotice ? (
           <div
@@ -822,6 +837,8 @@ export function DocsWorkspaceView() {
             <SheetEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "pdf" ? (
             <PdfFileViewer doc={activeDoc} readOnly={activeDocReadOnly} />
+          ) : editableImageOf(activeDoc) ? (
+            <ImageEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : isFileDoc(activeDoc) ? (
             <ArchiveFileViewer
               key={activeDoc.id}
@@ -833,13 +850,13 @@ export function DocsWorkspaceView() {
           ) : activeDoc.kind === "board" ? (
             <BoardEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "design" ? (
-            <UiDesignCanvas doc={activeDoc} readOnly={activeDocReadOnly} />
+            <UiDesignCanvas key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "code" ? (
-            <CodeInteractiveEditor doc={activeDoc} readOnly={activeDocReadOnly} />
+            <CodeInteractiveEditor doc={activeDoc} readOnly={activeDocReadOnly} headVersionId={headVersionId} />
           ) : activeDoc.kind === "slide" ? (
-            <SlideEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
+            <SlideEditorRoot key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "media" ? (
-            <MediaDirectorStudio key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
+            <MediaEditorRoot key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} headVersionId={headVersionId} />
           ) : (
             <DocEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           )
@@ -897,7 +914,8 @@ export function DocsWorkspaceView() {
           isOwner={activeDocMeta?.isOwner ?? !activeDocIsRemote}
           onClose={() => setShareOpen(false)}
           onSaved={async ({ visibility, accessGrants }) => {
-            await updateDocOptimistic(activeDoc.id, { visibility, grants: accessGrants });
+            // the share route already persisted it; media projects never take grants through the generic PATCH
+            if (activeDoc.kind !== "media") await updateDocOptimistic(activeDoc.id, { visibility, grants: accessGrants });
             await refreshSnapshot();
           }}
         />

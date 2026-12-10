@@ -1,0 +1,200 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import {
+  boardNodesToElements,
+  elementsToBoardNodes,
+  ghostMark,
+  liveElements,
+  sanitizeBoardScene,
+  type Bot,
+  type BoardElement,
+  type BoardNode,
+  type DocItem,
+  type ReviewDiffItem,
+} from "@3pace/shared";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ThreePaceStore } from "../db.ts";
+import { upsertIncomingDocIntoSnapshot } from "../p2p/sync.ts";
+import { createRequestHandler } from "../routes.ts";
+import { MCP_SESSION_HEADER, issueMcpSessionToken } from "../runtime/mcp-session.ts";
+import { RemoteAccessManager } from "../runtime/remote-access.ts";
+import { invokeRegisteredTool } from "../tool-registry.ts";
+
+/**
+ * Astra REJECT round 2 · #1: board bodies and AI proposal content in every snapshot path (full bootstrap /
+ * snapshot, slim bootstrap, doc list) are filtered by the server-resolved caller BEFORE serialization / caching:
+ * unpaired LAN callers and bots without read rights get no board content or board review text; the local owner and
+ * a paired client keep it.
+ *
+ * (harness shared with round 1)
+ * Astra REJECT round 1 · board reads / writes through the generic doc routes resolve the caller from the request
+ * context only (loopback / pair token / signed MCP session), enforce the doc ACL incl. bot limits (denial = approval
+ * card, never a silent 403), AI ghost decisions stay referentially valid, several proposals may target one node,
+ * and concurrent saves (desktop / mobile / P2P) merge per element instead of overwriting each other.
+ */
+const BOT_RO = "bot_board_ro";
+const BOT_RW = "bot_board_rw";
+const BOT_BLIND = "bot_board_blind";
+const LAN = { "x-test-remote-ip": "192.168.1.20" };
+let tmpDir: string;
+let store: ThreePaceStore;
+let server: http.Server;
+let baseUrl: string;
+let remote: RemoteAccessManager;
+const saved = { seed: process.env.THREE_PACE_DEMO_SEED, test: process.env.THREE_PACE_TEST_MODE };
+
+function botOf(id: string, name: string, read: boolean, write: boolean): Bot {
+  return {
+    id,
+    name,
+    ownerId: store.getSnapshot().me.id,
+    dmThreadId: `th_dm_${id}`,
+    busy: false,
+    skillIds: [],
+    callPolicy: {
+      allowedCallers: ["*"],
+      allowChatAndRead: read,
+      allowDocAndSheetWrite: write,
+      allowShellExecution: false,
+      allowMiniAppWrite: false,
+      allowBrowserControl: false,
+      exposeOwnerPrivateMemoryInGroups: false,
+    },
+    createdAt: Date.now(),
+  } as unknown as Bot;
+}
+
+beforeEach(async () => {
+  process.env.THREE_PACE_TEST_MODE = "1";
+  process.env.THREE_PACE_DEMO_SEED = "0";
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "3pace-board-acl-"));
+  store = new ThreePaceStore(tmpDir);
+  store.mutate("seed_bots", (snap) => {
+    snap.bots.push(botOf(BOT_RW, "白板 Bot", true, true), botOf(BOT_RO, "只读白板 Bot", true, false), botOf(BOT_BLIND, "无读权限 Bot", false, false));
+  });
+  let port = 0;
+  remote = new RemoteAccessManager(tmpDir, () => port, { autoStart: false });
+  const handler = createRequestHandler(store, () => port, undefined, remote);
+  server = http.createServer((req, res) => {
+    // simulate an unpaired LAN peer (the outer gate lets it through while requireLanAuth is off, the default)
+    const spoof = req.headers["x-test-remote-ip"];
+    if (typeof spoof === "string") Object.defineProperty(req.socket, "remoteAddress", { value: spoof, configurable: true });
+    void handler(req, res);
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const addr = server.address();
+  port = typeof addr === "object" && addr ? addr.port : 0;
+  baseUrl = `http://127.0.0.1:${port}`;
+});
+afterEach(async () => {
+  await new Promise<void>((r) => server.close(() => r()));
+  fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  for (const [k, v] of [["THREE_PACE_DEMO_SEED", saved.seed], ["THREE_PACE_TEST_MODE", saved.test]] as const) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+});
+
+const SEED: BoardNode[] = [
+  { id: "n_a", kind: "rect", x: 0, y: 0, w: 160, h: 60, label: "A", connectToIds: ["n_b"] },
+  { id: "n_b", kind: "rect", x: 300, y: 0, w: 160, h: 60, label: "B" },
+];
+
+async function call<T = Record<string, unknown>>(method: string, p: string, body?: unknown, headers: Record<string, string> = {}) {
+  const res = await fetch(`${baseUrl}${p}`, {
+    method,
+    headers: { "content-type": "application/json", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: res.status, json: (await res.json()) as T };
+}
+const session = (botId: string) => ({ [MCP_SESSION_HEADER]: issueMcpSessionToken(botId, null) });
+
+async function createBoard(over: Record<string, unknown> = {}): Promise<DocItem> {
+  const r = await call<{ doc: DocItem }>("POST", "/api/docs", { title: "白板", kind: "board", boardNodes: SEED, ...over });
+  return r.json.doc;
+}
+const docOf = (id: string) => store.getSnapshot().docs.find((d) => d.id === id)!;
+const sceneOf = (id: string) => boardNodesToElements(docOf(id).boardNodes);
+const headOf = (id: string) => store.vault?.getHead(id)?.versionId ?? null;
+const versionsOf = (els: readonly BoardElement[]) => Object.fromEntries(els.filter((e) => !ghostMark(e)).map((e) => [e.id, e.version]));
+const bump = (e: BoardElement, patch: Partial<BoardElement>): BoardElement => ({ ...e, ...patch, version: e.version + 1, versionNonce: e.versionNonce + 1, updated: Date.now() });
+
+function dangling(els: readonly BoardElement[]): string[] {
+  const live = liveElements([...els]);
+  const has = new Set(live.map((e) => e.id));
+  const bad: string[] = [];
+  for (const e of live) {
+    for (const end of [e.startBinding?.elementId, e.endBinding?.elementId]) if (end && !has.has(end)) bad.push(`${e.id}→${end}`);
+    if (e.containerId && !has.has(e.containerId)) bad.push(`${e.id}∈${e.containerId}`);
+    for (const b of e.boundElements ?? []) if (!has.has(b.id)) bad.push(`${e.id}∋${b.id}`);
+  }
+  return bad;
+}
+
+function propose(docId: string, ops: unknown[], botId = BOT_RW): ReviewDiffItem {
+  const res = invokeRegisteredTool(store, { tool: "board_apply_ops", botId, args: { docId, baseVersionId: headOf(docId), ops } });
+  if (!res.ok) throw new Error(String(res.reason));
+  return (res.data as { reviewDiff: ReviewDiffItem }).reviewDiff;
+}
+
+const SECRET = "机密拓扑-ZETA";
+async function boardWithProposal() {
+  const doc = await createBoard({ boardNodes: [{ id: "n_s", kind: "rect", x: 0, y: 0, w: 160, h: 60, label: SECRET }] });
+  await new Promise((r) => setTimeout(r, 50)); // vault baseline backfill
+  const review = propose(doc.id, [{ op: "add_node", tempId: "p", label: "提案-OMEGA" }]);
+  return { doc, review };
+}
+const PATHS = ["/api/bootstrap", "/api/snapshot", "/api/bootstrap?slim=1", "/api/snapshot?slim=1", "/api/docs", "/api/docs?slim=1"];
+
+describe("snapshot paths · board bodies and board reviews follow the read ACL", () => {
+  it("an unpaired LAN caller never receives board content or board proposal text on any snapshot path", async () => {
+    const { doc, review } = await boardWithProposal();
+    for (const p of PATHS) {
+      const r = await call("GET", p, undefined, LAN);
+      const text = JSON.stringify(r.json);
+      expect(text, p).not.toContain(SECRET);
+      expect(text, p).not.toContain("提案-OMEGA");
+      expect(text, p).not.toContain(review.id);
+      // the board doc itself is not leaked with its body
+      const docs = ((r.json as { docs?: DocItem[] }).docs ?? []) as DocItem[];
+      const d = docs.find((x) => x.id === doc.id);
+      expect(d?.boardNodes ?? []).toEqual([]);
+    }
+  });
+
+  it("a bot session without read rights gets the board without its body and without its reviews (slim cache included)", async () => {
+    const { doc, review } = await boardWithProposal();
+    // warm the slim cache as the owner first: a cached owner payload must not be served to the bot
+    const owner = await call("GET", "/api/bootstrap?slim=1");
+    expect(JSON.stringify(owner.json)).toContain(review.id);
+    for (const p of PATHS) {
+      const r = await call("GET", p, undefined, session(BOT_BLIND));
+      const text = JSON.stringify(r.json);
+      expect(text, p).not.toContain(SECRET);
+      expect(text, p).not.toContain("提案-OMEGA");
+      expect(text, p).not.toContain(review.id);
+      const d = (((r.json as { docs?: DocItem[] }).docs ?? []) as DocItem[]).find((x) => x.id === doc.id);
+      expect(d?.boardNodes ?? []).toEqual([]);
+    }
+    // the owner's next slim read is still complete (the bot's filtered view never poisons the shared cache)
+    expect(JSON.stringify((await call("GET", "/api/bootstrap?slim=1")).json)).toContain(review.id);
+  });
+
+  it("the local owner, a read-enabled bot and a paired client keep board content and reviews", async () => {
+    const { doc, review } = await boardWithProposal();
+    const paired = { authorization: `Bearer ${remote.getConfig().pairToken}`, ...LAN };
+    for (const headers of [{}, session(BOT_RO), paired]) {
+      const full = await call("GET", "/api/bootstrap", undefined, headers);
+      expect(JSON.stringify(full.json)).toContain(SECRET);
+      expect(((full.json as { reviewDiffs: ReviewDiffItem[] }).reviewDiffs ?? []).some((r) => r.id === review.id)).toBe(true);
+      const slim = await call("GET", "/api/bootstrap?slim=1", undefined, headers);
+      expect(JSON.stringify(slim.json)).toContain(review.id);
+      const list = await call("GET", "/api/docs", undefined, headers);
+      const d = (((list.json as { docs?: DocItem[] }).docs ?? []) as DocItem[]).find((x) => x.id === doc.id);
+      expect(JSON.stringify(d?.boardNodes ?? [])).toContain(SECRET);
+    }
+  });
+});

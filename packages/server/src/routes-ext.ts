@@ -89,6 +89,7 @@ import {
   queryImPluginMessages,
 } from "./runtime/im-plugins.ts";
 import { getCachedAccountsRiskCheck, runAccountsRiskCheck } from "./runtime/account-risk-check.ts";
+import { listArenaSolveChallenges, verifyArenaSolveSubmission } from "./runtime/arena-solve.ts";
 import { loadSentMailSync } from "./runtime/celine-watchlist.ts";
 import {
   addHeartbeatFeedbackRule,
@@ -919,6 +920,10 @@ export async function handleExtendedGetRoute(
     await refreshLiveEngineQuotas(store.dataDir, forceRefresh ? { force: true } : undefined);
     return { handled: true, status: 200, payload: { ok: true, engines: getEngineStatuses(store.dataDir, store) } };
   }
+  if (cleanPath === "/_arena-solve/challenges" || cleanPath === "/api/arena-solve/challenges") {
+    const res = listArenaSolveChallenges();
+    return { handled: true, status: res.ok ? 200 : 500, payload: res };
+  }
   if (cleanPath === "/api/engines/accounts/risk-check") {
     const accountId = query?.get("accountId")?.trim() || null;
     const engine = (query?.get("engine")?.trim() || null) as AiEngineId | null;
@@ -1594,6 +1599,11 @@ export async function handleExtendedMutationRoute(
         : {}),
     } satisfies AddEngineAccountInput);
     return { handled: true, status: 200, payload: created };
+  }
+
+  if (method === "POST" && (pathname === "/_arena-solve/verify" || pathname === "/api/arena-solve/verify")) {
+    const res = await verifyArenaSolveSubmission(body);
+    return { handled: true, status: res.status, payload: res.payload };
   }
 
   if (method === "POST" && pathname === "/api/engines/accounts/risk-check") {

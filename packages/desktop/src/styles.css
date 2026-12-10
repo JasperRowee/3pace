@@ -442,3 +442,10 @@ html[data-chat-width="wide"] .max-w-\[43rem\] {
 .tp-msg-jump-highlight {
   animation: tp-msg-jump-highlight 1.5s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+
+/* Track 1 · editor shell: every focusable tool gets an explicit monochrome keyboard ring (never the UA blue). */
+[data-editor-shell-bar] :is(button, a, input, select, textarea, [role="button"], [tabindex]:not([tabindex="-1"])):focus-visible,
+[data-editor-shell-popover-layer] :is(button, a, input, select, textarea, [role="button"], [role="menuitem"], [tabindex]:not([tabindex="-1"])):focus-visible {
+  outline: 1.5px solid var(--ink-secondary);
+  outline-offset: 1px;
+}

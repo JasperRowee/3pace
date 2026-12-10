@@ -1,0 +1,10 @@
+{
+  "name": "pako",
+  "version": "1.0.11-3pace.1",
+  "private": true,
+  "description": "3pace MIT replacement: the raw Deflate / Inflate streaming surface jszip uses, implemented on fflate.",
+  "license": "MIT",
+  "main": "./index.js",
+  "dependencies": { "fflate": "^0.8.2" },
+  "sideEffects": false
+}

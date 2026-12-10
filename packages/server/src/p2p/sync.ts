@@ -31,6 +31,8 @@ import {
   canFileAccessManage,
   canFileAccessWrite,
   normalizeFileAccessLevel,
+  mergeIncomingBoard,
+  sanitizeBoardTombstones,
 } from "@3pace/shared";
 import { getEngineStatuses } from "../ai/engines.ts";
 import {
@@ -78,6 +80,7 @@ import {
   type RemoteControlActionResult,
   type ScreenCaptureResult,
 } from "../runtime/remote-control.ts";
+import { stampPeerCapsule } from "../tool-doc-ops.ts";
 import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
 
 /**
@@ -1099,6 +1102,7 @@ function sanitizeDocForP2p(
     content: doc.content,
     ...(doc.sheets ? { sheets: doc.sheets } : {}),
     ...(doc.boardNodes ? { boardNodes: doc.boardNodes } : {}),
+    ...(doc.kind === "board" ? { boardTombstones: doc.boardTombstones ?? {} } : {}),
     ...(doc.slides ? { slides: doc.slides } : {}),
     createdBy: doc.createdBy,
     createdByBotId: doc.createdByBotId ?? null,
@@ -1322,8 +1326,16 @@ export function upsertIncomingDocIntoSnapshot(
         return null;
       }
     }
+    // Track 4 · board: merge the board per element (with delete records) BEFORE the whole-doc clock gate, so an
+    // older snapshot still contributes its element edits and replicas converge in any arrival order.
+    const board =
+      existing.kind === "board" && kind === "board" ? mergeIncomingBoard(existing, { boardNodes: item.boardNodes, boardTombstones: item.boardTombstones, updatedAt }) : null;
+    if (board) {
+      existing.boardNodes = board.boardNodes;
+      existing.boardTombstones = board.boardTombstones;
+    }
     if (typeof existing.updatedAt === "number" && Number.isFinite(existing.updatedAt) && updatedAt < existing.updatedAt) {
-      return null;
+      return board ? existing : null;
     }
     existing.title = title;
     existing.kind = kind;
@@ -1388,7 +1400,7 @@ export function upsertIncomingDocIntoSnapshot(
     }
     if (typeof item.content === "string") existing.content = item.content;
     if (Array.isArray(item.sheets)) existing.sheets = item.sheets;
-    if (Array.isArray(item.boardNodes)) existing.boardNodes = item.boardNodes;
+    if (Array.isArray(item.boardNodes) && existing.kind !== "board") existing.boardNodes = item.boardNodes; // boards: merged above
     if (Array.isArray(item.slides)) existing.slides = item.slides;
     existing.updatedAt = Math.max(existing.updatedAt, updatedAt);
     return existing;
@@ -1460,6 +1472,7 @@ export function upsertIncomingDocIntoSnapshot(
     content: typeof item.content === "string" ? item.content : "",
     ...(Array.isArray(item.sheets) ? { sheets: item.sheets } : {}),
     ...(Array.isArray(item.boardNodes) ? { boardNodes: item.boardNodes } : {}),
+    ...(kind === "board" && item.boardTombstones ? { boardTombstones: sanitizeBoardTombstones(item.boardTombstones) } : {}),
     ...(Array.isArray(item.slides) ? { slides: item.slides } : {}),
     createdBy: item.createdBy === "bot" ? "bot" : "person",
     createdByBotId: typeof item.createdByBotId === "string" ? item.createdByBotId : null,
@@ -9242,6 +9255,11 @@ export class P2pSyncCoordinator {
         ...(externalizedMsgSenderAvatar !== undefined ? { senderAvatarUrl: externalizedMsgSenderAvatar } : {}),
         ...(externalizedExtraAvatar !== undefined ? ({ avatarUrl: externalizedExtraAvatar } as Record<string, unknown>) : {}),
         ...(hydratedAttachments ? { attachments: hydratedAttachments } : {}),
+        // A peer's capsule stamp is never trusted: readable only on behalf of the transport-verified HUMAN sender
+        // (Track 7); the forged reader list and head version are dropped (Track 1).
+        ...(msg.contextCapsule
+          ? { contextCapsule: stampPeerCapsule(msg.contextCapsule, isRemoteHuman ? (friend?.id ?? fromRawId) : "") }
+          : {}),
         threadId: resolvedThread.id,
         role: normalizedRole,
         senderUserId:

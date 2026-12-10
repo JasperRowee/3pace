@@ -271,7 +271,10 @@ export class IrohP2pEngine {
   }
 
   public async start(): Promise<void> {
-    if (process.env.THREE_PACE_TEST_MODE === "1") return;
+    // Never bind a real network endpoint from tests: a late bind rewrites `me.irohNodeId` mid-test (flaky
+    // v042) and reaches the public relays. THREE_PACE_TEST_MODE alone is not enough — whether it is set
+    // depends on which test files ran earlier in the same vitest worker.
+    if (process.env.THREE_PACE_TEST_MODE === "1" || process.env.VITEST) return;
     try {
       const req = createRequire(import.meta.url);
       let iroh: IrohModuleLike;

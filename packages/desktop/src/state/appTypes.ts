@@ -5,6 +5,7 @@ import type {
   ChatAttachment,
   DiscussionChannelState,
   DocItem,
+  EditorSelectionCapsule,
   FileContextCapsule,
   Group,
   GroupRecipientRouting,
@@ -68,8 +69,12 @@ export interface AppStateValue {
     text: string,
     opts?: {
       replyToId?: string | null;
+      /** Caller-chosen message id (`msg_…`), so the caller can bind replies (`replyToId`) to this exact request. */
+      clientMsgId?: string;
       attachments?: ChatAttachment[];
       contextCapsule?: FileContextCapsule | null;
+      /** Every structured capsule of a multi-file / multi-block request (Track 0 contract). */
+      contextCapsules?: EditorSelectionCapsule[] | null;
       skillShare?: SkillItem | null;
       workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
       workflowTopMode?: WorkflowTopMode;
@@ -86,6 +91,12 @@ export interface AppStateValue {
   togglePinMessage: (threadId: string, messageId: string, pinned: boolean) => Promise<void>;
   resolveActionCard: (cardId: string, decision: Exclude<ActionCardPayload["status"], "pending">) => Promise<void>;
   resolveReview: (reviewId: string, decision: "accepted" | "reverted") => Promise<void>;
+  /** Track 3: atomic per-hunk resolve of a local file review (409 DIFF_STALE → nothing written, still pending) */
+  resolveLocalReview: (
+    reviewId: string,
+    rejectHunkIds: string[],
+    expectedSha256?: string,
+  ) => Promise<{ ok: true; decision: "accepted" | "reverted"; text: string } | { ok: false; code: string }>;
   updateGroup: (groupId: string, patch: Partial<Group>) => Promise<void>;
   updateProject: (projectId: string, patch: Partial<Project>) => Promise<void>;
   updateBot: (botId: string, patch: Partial<Bot>) => Promise<void>;

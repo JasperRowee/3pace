@@ -52,6 +52,12 @@ export const docVaultApi = {
       method: "PATCH",
       body: JSON.stringify({ pinned }),
     }),
+  /** "加入项目上下文": pin hosted docs into a project's knowledge base. Denials come back as FORBIDDEN_NEEDS_APPROVAL. */
+  addToProjectContext: (projectId: string, docIds: string[]) =>
+    call<{ added: string[]; rejected: Array<{ docId: string; reason: string }> }>("/api/docs/project-context", {
+      method: "POST",
+      body: JSON.stringify({ projectId, docIds }),
+    }),
   listTrash: () => call<{ items: TrashMetadata[] }>("/api/trash"),
   restoreTrash: (docId: string) =>
     call<{ restoredIds: string[]; alreadyRestored: boolean }>(`/api/trash/${enc(docId)}/restore`, { method: "POST", body: "{}" }),

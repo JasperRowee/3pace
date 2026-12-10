@@ -4,6 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   inferMiniAppKind,
+  isMediaV2Content,
   normalizeMiniAppPermissions,
   type AppBootstrapSnapshot,
   type CoreWorkflowRhythm,
@@ -23,10 +24,11 @@ import {
   type TaskLineItem,
   type ThinkingModulePreset,
 } from "@3pace/shared";
+import { deckToLegacySlides, isSlideContent, legacyToDeck, parseDeck } from "@3pace/canvas-core";
 import { buildBundledAaModels, hasLegacyFakeAaScores, sanitizeModelDomainPrefs } from "./ai/aa-sync.ts";
 import { externalizeInlineAvatar } from "./attachments.ts";
 import { createBuiltInMcpPresets, createInitialSeed } from "./seed.ts";
-import { DocVault, isVaultPlanEmpty, type ProvenanceRow, type TrashStage, type VaultPlan, type VaultWriteContext, type VersionMeta } from "./vault/doc-vault.ts";
+import { DocVault, inferActorKind, isVaultPlanEmpty, type ProvenanceRow, type TrashStage, type VaultPlan, type VaultWriteContext, type VersionMeta } from "./vault/doc-vault.ts";
 import { migrateVault } from "./vault/schema-v1.ts";
 
 export { externalizeInlineAvatar } from "./attachments.ts";
@@ -564,6 +566,15 @@ const ENTITY_COLLECTIONS = [
   "miniApps", "routines", "skills", "thinkingPresets", "workflows", "mcpServers", "models", "inbox", "wakeups",
 ] as const;
 
+/** A write reached a ThreePaceStore after close() (e.g. a late timer / stream callback). */
+export class StoreClosedError extends Error {
+  readonly code = "STORE_CLOSED";
+  constructor(reason: string) {
+    super(`store is closed (write "${reason}" after close)`);
+    this.name = "StoreClosedError";
+  }
+}
+
 export interface PendingCardOp {
   kind:
     | "file_share_grant"
@@ -622,6 +633,8 @@ export interface StoreHelpers {
   untrashDocs: (docIds: string[]) => void;
   /** Track 0: stages legacy-archive provenance rows; written in the same transaction as the docs. */
   recordProvenance: (rows: ProvenanceRow[]) => void;
+  /** kv_state write committed in the SAME transaction as this mutate (unlike store.setKv). */
+  setKv: (key: string, value: unknown) => void;
   /** Track 0: true when the vault (versions/trash) is available. */
   vaultEnabled: boolean;
   /**
@@ -836,6 +849,42 @@ export function cleanupHistoricalMessagesOnBoot(snap: AppBootstrapSnapshot): boo
   return changed;
 }
 
+/** A first v1→v2 media write while the original v1 body cannot be checkpointed (version store unavailable). */
+export class MediaCheckpointUnavailableError extends Error {
+  readonly status = 503;
+  readonly statusCode = 503;
+  readonly code = "MEDIA_CHECKPOINT_UNAVAILABLE";
+  constructor(title: string) {
+    super(`版本库不可用，无法为《${title}》保存原始 v1 分镜检查点，已拒绝转换为 v2（原内容未改动）`);
+    this.name = "MediaCheckpointUnavailableError";
+  }
+}
+
+/** A first legacy → deck slide write while the original cannot be checkpointed (version store unavailable). */
+export class SlideCheckpointUnavailableError extends Error {
+  readonly status = 503;
+  readonly statusCode = 503;
+  readonly code = "SLIDE_CHECKPOINT_UNAVAILABLE";
+  constructor(title: string) {
+    super(`版本库不可用，无法为《${title}》保存旧版幻灯片检查点，已拒绝升级（原内容未改动）`);
+    this.name = "SlideCheckpointUnavailableError";
+  }
+}
+
+/** A legacy slide doc the deck model cannot hold losslessly: every legacy → deck write is refused (original kept). */
+export class SlideMigrationLossyError extends Error {
+  readonly status = 409;
+  readonly statusCode = 409;
+  readonly code = "SLIDE_MIGRATION_LOSSY";
+  constructor(
+    title: string,
+    readonly losses: string[],
+  ) {
+    super(`旧版幻灯片《${title}》无法无损升级（${losses.join("；")}），已保留原稿并拒绝写入新格式`);
+    this.name = "SlideMigrationLossyError";
+  }
+}
+
 export class ThreePaceStore {
   public readonly dataDir: string;
   public readonly dbPath: string;
@@ -856,6 +905,7 @@ export class ThreePaceStore {
   >();
   private persistCacheValid = false;
   private closed = false;
+  private readonly closeListeners = new Set<() => void>();
   /** Track 0 doc vault (null when the v1 migration was aborted, e.g. backup failed). */
   public readonly vault: DocVault | null = null;
   private schemaVersion = 0;
@@ -913,6 +963,7 @@ export class ThreePaceStore {
       externalizeSnapshotAvatars(initial.snapshot, this.dataDir);
       this.snapshot = initial.snapshot;
       this.persistFullSnapshot(initial.snapshot, initial.reviewSheetSnapshots);
+      this.bindSeedReviewBaselines(initial.reviewSheetSnapshots);
     } else {
       this.snapshot = this.loadFromSqlite();
       // Boot migration: clear stale legacy solo+requirePlanApproval on groups with no workflow configured
@@ -1064,6 +1115,7 @@ export class ThreePaceStore {
   }
 
   public setKv(key: string, value: unknown): void {
+    if (this.closed) throw new StoreClosedError(`setKv:${key}`);
     const now = Date.now();
     const json = JSON.stringify(value);
     this.db
@@ -1132,6 +1184,7 @@ export class ThreePaceStore {
   }
 
   public mutate<T>(reason: string, fn: (snap: AppBootstrapSnapshot, helpers: StoreHelpers) => T): T {
+    if (this.closed) throw new StoreClosedError(reason);
     const lowerReason = reason.toLowerCase();
     const shouldDeepCloneStateData =
       lowerReason.includes("miniapp") ||
@@ -1143,6 +1196,7 @@ export class ThreePaceStore {
     const stagedReviewSheets = new Map<string, SheetTab[]>();
     const stagedCardOps = new Map<string, PendingCardOp>();
     const poppedCardIds = new Set<string>();
+    const stagedKv = new Map<string, string>();
     const vaultCtx: VaultWriteContext = { reason, metaByDoc: new Map(), trash: [], untrash: [] };
     const vaultEnabled = this.vault !== null;
     const checkpointEvents: ServerEvent[] = [];
@@ -1170,6 +1224,9 @@ export class ThreePaceStore {
       },
       recordProvenance: (rows) => {
         (vaultCtx.provenance ??= []).push(...rows.map((r) => ({ ...r })));
+      },
+      setKv: (key, value) => {
+        stagedKv.set(key, JSON.stringify(value));
       },
       untrashDocs: (docIds) => {
         if (!vaultEnabled) return;
@@ -1210,6 +1267,8 @@ export class ThreePaceStore {
     };
 
     const result = fn(draft, helpers);
+    this.checkpointMediaMigrations(draft, vaultCtx, checkpointEvents);
+    this.checkpointSlideMigrations(draft, vaultCtx, checkpointEvents);
     normalizeSnapshotEntities(draft, this.dataDir);
     const didPersistChanges = this.persistFullSnapshot(
       draft,
@@ -1217,6 +1276,7 @@ export class ThreePaceStore {
       stagedCardOps,
       poppedCardIds,
       vaultCtx,
+      stagedKv,
     );
     this.snapshot = draft;
     const vaultEvents = this.pendingVaultEvents;
@@ -1235,12 +1295,88 @@ export class ThreePaceStore {
     return result;
   }
 
+  /**
+   * Seeded sheet reviews describe a workbook that IS the AI result: link each to the version the seed just wrote, so
+   * a whole revert checks the full workbook (values, formats, structure) like any sheet_apply_ops review instead of
+   * having no trusted baseline at all.
+   */
+  private bindSeedReviewBaselines(reviewSheets: Record<string, SheetTab[]>): void {
+    if (!this.vault) return;
+    let bound = false;
+    for (const review of this.snapshot.reviewDiffs ?? []) {
+      if (review.kind !== "sheet" || review.afterVersionId || !review.docId || !reviewSheets[review.id]) continue;
+      const head = this.vault.getHead(review.docId);
+      if (!head) continue;
+      review.afterVersionId = head.versionId;
+      bound = true;
+    }
+    if (bound) this.persistFullSnapshot(this.snapshot);
+  }
+
+  /**
+   * Track 8 · the ONE write boundary for media projects: whatever entry point turns a stored v1 storyboard (or other
+   * non-v2 body) into v2 content — generic PATCH, cut / director routes, AI proposal normalization, tools, P2P —
+   * the committed original body is checkpointed first (`media_migrate_v2`), so it can always be restored.
+   */
+  private checkpointMediaMigrations(draft: AppBootstrapSnapshot, vaultCtx: VaultWriteContext, events: ServerEvent[]): void {
+    const committed = new Map<string, AppBootstrapSnapshot["docs"][number]>();
+    for (const d of this.snapshot.docs ?? []) if (d.kind === "media") committed.set(d.id, d);
+    if (committed.size === 0) return;
+    for (const next of draft.docs ?? []) {
+      const prev = committed.get(next.id);
+      // cheap checks first: only a changed media body is parsed (never every media doc on every mutate)
+      if (!prev || next.kind !== "media" || next.content === prev.content || !prev.content?.trim()) continue;
+      if (isMediaV2Content(prev.content) || !isMediaV2Content(next.content)) continue;
+      // no version store (schema degraded / unavailable): the original cannot be kept, so the conversion is refused
+      // and the whole mutate is discarded — never a v2 body without its restorable v1 original
+      if (!this.vault) throw new MediaCheckpointUnavailableError(next.title);
+      const meta = vaultCtx.metaByDoc.get(next.id) ?? vaultCtx.defaultMeta ?? { actorKind: inferActorKind(vaultCtx.reason) };
+      // the original body (a no-op when it already is the head version) …
+      const out = this.vault.checkpoint(structuredClone(prev), "media_migrate_v2", { kind: meta.actorKind, id: meta.actorId ?? null });
+      if (out.event) events.push(out.event);
+      // … and the first v2 body always gets its own version (never coalesced into the v1 head)
+      vaultCtx.metaByDoc.set(next.id, { ...meta, force: true });
+    }
+  }
+
+  /**
+   * Track 6 · the ONE write boundary for slide decks (PATCH, slide_apply_ops accept, P2P / cloud sync, tools):
+   *   - a slide doc whose committed body is a legacy format (doc.slides / `<section>` HTML / JSON / Markdown / raw) and
+   *     whose new body is a canonical deck gets its original checkpointed first (`slide_migrate_v1`, content + slides),
+   *     and the first deck body always becomes its own version;
+   *   - `doc.slides` of a deck body is always DERIVED from the deck (never a client's copy), so search, P2P peers,
+   *     old clients and text exports stay in sync.
+   * Without a version store the conversion is refused and the whole mutate is discarded (original untouched).
+   */
+  private checkpointSlideMigrations(draft: AppBootstrapSnapshot, vaultCtx: VaultWriteContext, events: ServerEvent[]): void {
+    const committed = new Map<string, AppBootstrapSnapshot["docs"][number]>();
+    for (const d of this.snapshot.docs ?? []) if (d.kind === "slide") committed.set(d.id, d);
+    for (const next of draft.docs ?? []) {
+      if (next.kind !== "slide" || !isSlideContent(next.content)) continue;
+      const prev = committed.get(next.id);
+      if (prev && prev.content === next.content && prev.slides === next.slides) continue;
+      next.slides = deckToLegacySlides(parseDeck(next.content).deck);
+      if (!prev || prev.content === next.content || isSlideContent(prev.content)) continue;
+      const hadLegacy = Boolean(prev.content?.trim()) || (prev.slides?.length ?? 0) > 0;
+      if (!hadLegacy) continue;
+      // never replace a legacy body the deck cannot carry in full (too many slides, over-long notes, lost text)
+      const losses = legacyToDeck({ content: prev.content, slides: prev.slides }).losses;
+      if (losses.length) throw new SlideMigrationLossyError(next.title, losses);
+      if (!this.vault) throw new SlideCheckpointUnavailableError(next.title);
+      const meta = vaultCtx.metaByDoc.get(next.id) ?? vaultCtx.defaultMeta ?? { actorKind: inferActorKind(vaultCtx.reason) };
+      const out = this.vault.checkpoint(structuredClone(prev), "slide_migrate_v1", { kind: meta.actorKind, id: meta.actorId ?? null });
+      if (out.event) events.push(out.event);
+      vaultCtx.metaByDoc.set(next.id, { ...meta, force: true });
+    }
+  }
+
   private persistFullSnapshot(
     snap: AppBootstrapSnapshot,
     reviewSheets: Record<string, SheetTab[]> = {},
     cardOps: Map<string, PendingCardOp> = new Map(),
     poppedCardIds: Set<string> = new Set(),
     vaultCtx: VaultWriteContext = { reason: "seed", metaByDoc: new Map(), trash: [], untrash: [] },
+    stagedKv: Map<string, string> = new Map(),
   ): boolean {
     const now = Date.now();
     const useDifferential = this.persistCacheValid;
@@ -1398,7 +1534,8 @@ export class ThreePaceStore {
       messagesToDelete.length > 0 ||
       Object.keys(reviewSheets).length > 0 ||
       cardOps.size > 0 ||
-      poppedCardIds.size > 0;
+      poppedCardIds.size > 0 ||
+      stagedKv.size > 0;
 
     if (!hasAnyDbChange) {
       this.persistenceStats = {
@@ -1459,12 +1596,14 @@ export class ThreePaceStore {
       for (const [revId, sheets] of Object.entries(reviewSheets)) upsertReviewSnap.run(revId, JSON.stringify(sheets), now);
       for (const [cardId, op] of cardOps.entries()) upsertCardOp.run(cardId, JSON.stringify(op), now);
       for (const cardId of poppedCardIds) deleteCardOp.run(cardId);
+      for (const [key, json] of stagedKv) upsertKv.run(key, json, now);
       if (vaultPlan && this.vault) this.vault.apply(vaultPlan, now);
       this.db.exec("COMMIT");
       if (vaultPlan && this.vault) this.pendingVaultEvents = this.vault.commit(vaultPlan);
 
       // Update caches ONLY AFTER COMMIT succeeds
       this.lastKvJsonByKey = nextKvMap;
+      for (const [key, json] of stagedKv) if (this.lastKvJsonByKey.has(key)) this.lastKvJsonByKey.set(key, json);
       this.lastEntityJsonByKey = nextEntityMap;
       this.lastMessageJsonById = nextMessageMap;
       this.lastMiniAppStateCache = nextMiniAppStateCache;
@@ -1765,8 +1904,33 @@ export class ThreePaceStore {
     return loaded;
   }
 
+  /** True once close() ran; every later write throws StoreClosedError. */
+  public get isClosed(): boolean {
+    return this.closed;
+  }
+
+  /**
+   * Registers a hook run synchronously at the start of close(), BEFORE the database closes — owners of
+   * timers / streams / AI runs bound to this store cancel them here. Returns an unsubscribe function.
+   */
+  public onClose(listener: () => void): () => void {
+    this.closeListeners.add(listener);
+    return () => {
+      this.closeListeners.delete(listener);
+    };
+  }
+
   public close(): void {
+    if (this.closed) return;
     this.closed = true;
+    for (const listener of [...this.closeListeners]) {
+      try {
+        listener();
+      } catch {
+        // a failing hook must not keep the database open
+      }
+    }
+    this.closeListeners.clear();
     for (const t of this.vaultTimers) clearTimeout(t);
     this.vaultTimers = [];
     this.db.close();

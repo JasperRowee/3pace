@@ -14,6 +14,7 @@ import type {
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { saveEngineConfig } from "./ai/engines.ts";
 import { buildSystemContext, runSinglePrompt, startThreadAiRun, stopThreadAiRun } from "./ai/runner.ts";
+import { postThreadMessage } from "./chat-engine.ts";
 import { handleEntityMutations } from "./crud-handlers.ts";
 import {
   type RunningThreePaceServer,
@@ -22,12 +23,15 @@ import {
   startThreePaceServer,
 } from "./index.ts";
 import { createActionCardAndNeedsYou } from "./permissions.ts";
+import type { ToolInvokeInput } from "./tool-registry.ts";
 import { resetLocalWorkspace, saveUserSettings, upsertVaultKey } from "./runtime/settings-store.ts";
 import { evaluateMiniAppDomPolicy } from "./tool-miniapp-ops.ts";
 
 describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog", () => {
   let tmpDir: string;
   let srv: RunningThreePaceServer;
+  /** server-internal tool call with a server-derived caller (HTTP `callerUserId` claims are ignored by design) */
+  const trustedInvoke = <T,>(input: ToolInvokeInput) => ({ status: 200, body: invokeRegisteredTool(srv.store, input) as unknown as T });
   let savedDemoSeed: string | undefined;
   let savedTestMode: string | undefined;
 
@@ -59,6 +63,16 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
       headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     });
     return { status: res.status, body: (await res.json()) as T };
+  }
+
+  /**
+   * A friend's message reaches the engine through the transport-verified P2P path (sender = verified peer). The HTTP
+   * message route no longer accepts a body `senderUserId` (Track 1: sender = authenticated request), so friend
+   * traffic is simulated through the same in-process entry point P2P ingestion uses.
+   */
+  function postAsVerifiedPeer<T>(threadId: string, body: Record<string, unknown>): { status: number; body: T } {
+    const result = postThreadMessage(srv.store, threadId, body as Parameters<typeof postThreadMessage>[2]);
+    return { status: 200, body: JSON.parse(JSON.stringify(result)) as T };
   }
 
   it("1. Fresh empty workspace safety: posting '高危' / '居中' and CRUD ops with empty miniApps/docs/bots/threads causes 0 crashes", async () => {
@@ -181,14 +195,11 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
     });
 
     // External friend fr_sam calls bot_iris in chat -> HTTP 200 + ActionCard + NeedsYouItem (never 403)
-    const blockedChat = await api<{ ok: boolean; actionCard: ActionCardPayload }>(
-      srv.baseUrl,
-      "/api/threads/thr_bot_iris/messages",
-      {
-        method: "POST",
-        body: JSON.stringify({ senderUserId: "fr_sam", senderName: "Sam", text: "@Iris 帮我检查下接口状态" }),
-      },
-    );
+    const blockedChat = postAsVerifiedPeer<{ ok: boolean; actionCard: ActionCardPayload }>("thr_bot_iris", {
+      senderUserId: "fr_sam",
+      senderName: "Sam",
+      text: "@Iris 帮我检查下接口状态",
+    });
     expect(blockedChat.status).toBe(200);
     expect(blockedChat.body.actionCard?.id).toBeTruthy();
 
@@ -212,14 +223,11 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
     expect(iris.currentActivity).toBeNull();
 
     // Friend's NEXT chat call succeeds immediately with ZERO ActionCard deadlocks!
-    const nextChat = await api<{ ok: boolean; actionCard?: ActionCardPayload; botMessages: Message[] }>(
-      srv.baseUrl,
-      "/api/threads/thr_bot_iris/messages",
-      {
-        method: "POST",
-        body: JSON.stringify({ senderUserId: "fr_sam", senderName: "Sam", text: "@Iris 现在可以正常对话了吗？" }),
-      },
-    );
+    const nextChat = postAsVerifiedPeer<{ ok: boolean; actionCard?: ActionCardPayload; botMessages: Message[] }>("thr_bot_iris", {
+      senderUserId: "fr_sam",
+      senderName: "Sam",
+      text: "@Iris 现在可以正常对话了吗？",
+    });
     expect(nextChat.status).toBe(200);
     expect(nextChat.body.actionCard).toBeUndefined();
     expect(nextChat.body.botMessages[0]?.kind).toBe("text");
@@ -234,19 +242,13 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
         grants: [{ id: "g_sam", targetKind: "friend", targetId: "fr_sam", targetName: "Sam", access: "write" }],
       }),
     });
-    const blockedWrite = await api<{ ok: boolean; code: string; actionCard: ActionCardPayload }>(
-      srv.baseUrl,
-      "/api/tools/invoke",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          tool: "doc_edit",
-          botId: "bot_iris",
-          callerUserId: "fr_sam",
-          args: { docId: sharedDoc.body.doc.id, append: "第一段内容" },
-        }),
-      },
-    );
+    const blockedWrite = trustedInvoke<{ ok: boolean; code: string; actionCard: ActionCardPayload }>({
+      // the friend's identity comes from the server (the bot run's requester), never from an HTTP body
+      tool: "doc_edit",
+      botId: "bot_iris",
+      callerUserId: "fr_sam",
+      args: { docId: sharedDoc.body.doc.id, append: "第一段内容" },
+    });
     expect(blockedWrite.status).toBe(200);
     expect(blockedWrite.body.ok).toBe(false);
     expect(blockedWrite.body.code).toBe("BOT_CALL_POLICY");
@@ -256,14 +258,11 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
       body: JSON.stringify({ resolution: "approved_always" }),
     });
 
-    const unblockedWrite = await api<{ ok: boolean; status: string }>(srv.baseUrl, "/api/tools/invoke", {
-      method: "POST",
-      body: JSON.stringify({
+    const unblockedWrite = trustedInvoke<{ ok: boolean; status: string }>({
         tool: "doc_edit",
         botId: "bot_iris",
         callerUserId: "fr_sam",
         args: { docId: sharedDoc.body.doc.id, append: "授权后成功写入" },
-      }),
     });
     expect(unblockedWrite.status).toBe(200);
     expect(unblockedWrite.body.ok).toBe(true);
@@ -421,17 +420,13 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
     const sheetId = sheetRes.body.doc.id;
 
     // Lena asks in chat to center the read-only sheet -> emits ActionCard (FILE_ACCESS_REQUIRED)
-    const msgBlocked = await api<{ ok: boolean; actionCard: ActionCardPayload; reviewDiff: ReviewDiffItem | null }>(
-      srv.baseUrl,
-      "/api/threads/thr_grp_3pace_dev/messages",
+    const msgBlocked = postAsVerifiedPeer<{ ok: boolean; actionCard: ActionCardPayload; reviewDiff: ReviewDiffItem | null }>(
+      "thr_grp_3pace_dev",
       {
-        method: "POST",
-        body: JSON.stringify({
-          senderUserId: "fr_lena",
-          senderName: "Lena",
-          text: "@Iris 请帮我把这张表全部居中对齐",
-          contextCapsule: { targetKind: "sheet", targetId: sheetId, title: "Q4 渠道私密分成表", selectionLabel: "A1:B2" },
-        }),
+        senderUserId: "fr_lena",
+        senderName: "Lena",
+        text: "@Iris 请帮我把这张表全部居中对齐",
+        contextCapsule: { targetKind: "sheet", targetId: sheetId, title: "Q4 渠道私密分成表", selectionLabel: "A1:B2" },
       },
     );
     expect(msgBlocked.status).toBe(200);
@@ -477,19 +472,13 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
       method: "POST",
       body: JSON.stringify({ title: "内部审计草稿", kind: "doc", content: "初始段落" }),
     });
-    const privBlocked = await api<{ ok: boolean; code: string; actionCard: ActionCardPayload }>(
-      srv.baseUrl,
-      "/api/tools/invoke",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          tool: "doc_edit",
-          botId: "bot_iris",
-          callerUserId: "fr_lena",
-          args: { docId: privDoc.body.doc.id, append: "补充审计结论" },
-        }),
-      },
-    );
+    const privBlocked = trustedInvoke<{ ok: boolean; code: string; actionCard: ActionCardPayload }>({
+      // the friend's identity comes from the server (the bot run's requester), never from an HTTP body
+      tool: "doc_edit",
+      botId: "bot_iris",
+      callerUserId: "fr_lena",
+      args: { docId: privDoc.body.doc.id, append: "补充审计结论" },
+    });
     expect(privBlocked.body.code).toBe("FILE_ACCESS_REQUIRED");
 
     await api(srv.baseUrl, `/api/action-cards/${privBlocked.body.actionCard.id}/resolve`, {
@@ -497,14 +486,11 @@ describe("Zero-Deadlock Permissions, Empty-Workspace Safety & Anti-Hang Watchdog
       body: JSON.stringify({ resolution: "approved_once" }),
     });
 
-    const privEditOk = await api<{ ok: boolean; data: { doc: DocItem } }>(srv.baseUrl, "/api/tools/invoke", {
-      method: "POST",
-      body: JSON.stringify({
+    const privEditOk = trustedInvoke<{ ok: boolean; data: { doc: DocItem } }>({
         tool: "doc_edit",
         botId: "bot_iris",
         callerUserId: "fr_lena",
         args: { docId: privDoc.body.doc.id, append: "补充审计结论" },
-      }),
     });
     expect(privEditOk.body.ok).toBe(true);
     expect(privEditOk.body.data.doc.content).toContain("补充审计结论");

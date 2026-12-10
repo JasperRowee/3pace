@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
-import type { DocItem, DocKind, Friend, Project, ProjectContentPolicy, ReviewDiffItem } from "@3pace/shared";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { docContentFingerprint, type DocItem, type DocKind, type Friend, type Project, type ProjectContentPolicy, type ReviewDiffItem } from "@3pace/shared";
 import {
   ArrowLeft,
   Check,
@@ -22,20 +22,28 @@ import {
   Video,
 } from "lucide-react";
 import { appendAuthTokenToUrl, type MobileApiClient } from "../api.ts";
+import { MobileBoardViewer } from "../components/MobileBoardViewer.tsx";
+import { MobileSlideViewer } from "../components/MobileSlideViewer.tsx";
+import { isSlideContent } from "@3pace/canvas-core";
+import { MobileCodeMirrorView } from "../components/MobileCodeMirrorView.tsx";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { computeSimpleDiff } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
 import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
+import { downloadTrustedFile } from "../lib/trustedFileBlob.ts";
+import { publicFileUrl } from "../lib/trustedFileUrl.ts";
 import { buildDocClipboardItem, copyMobileFilesToClipboard, openDocExportPdf } from "../lib/mobileClipboard.ts";
 import { MobileRichFileBody } from "./MobileRichFileBody.tsx";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
+// Shared with desktop by path (desktop already depends on @3pace/mobile, so a package dependency would cycle).
+import { DocRichView, MobileDocEditor, type MobileDocEditorHandle } from "@3pace/ui/doc";
 
 const KIND_BADGE_LABELS: Record<DocKind, string> = {
   doc: "文档",
   sheet: "表格",
   pdf: "PDF",
   pdf_template: "PDF 模板",
-  board: "UI 画布",
+  board: "白板",
   slide: "幻灯片",
   design: "UI 画布",
   code: "代码",
@@ -137,6 +145,29 @@ function fmtMobileMoney(amount: number, currency?: string): string {
   return `${sym}${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+export interface DocBodyVersion {
+  content: string;
+  updatedAt: number;
+}
+
+/**
+ * Latest server body of `doc`: the snapshot body (when the snapshot carries it), the host cache, a refetch or our
+ * own confirmed save — whichever has the newest `updatedAt` (the snapshot wins ties, it is the latest delivery).
+ * `stale` = the snapshot advanced past every body we hold (slim snapshot) → refetch.
+ */
+export function resolveServerBody(
+  doc: Pick<DocItem, "content" | "updatedAt">,
+  others: Array<DocBodyVersion | null | undefined>,
+): { body: DocBodyVersion; stale: boolean } {
+  const fromSnapshot = typeof doc.content === "string" && doc.content.length > 0 ? { content: doc.content, updatedAt: doc.updatedAt ?? 0 } : null;
+  let best: DocBodyVersion | null = fromSnapshot;
+  for (const o of others) {
+    if (o && (!best || o.updatedAt > best.updatedAt)) best = o;
+  }
+  if (!best) return { body: { content: doc.content ?? "", updatedAt: doc.updatedAt ?? 0 }, stale: true };
+  return { body: best, stale: !fromSnapshot && best.updatedAt < (doc.updatedAt ?? 0) };
+}
+
 export interface DocAndCodeViewerProps {
   doc?: DocItem;
   localFile?: { filePath: string; title: string; folderId?: string };
@@ -148,10 +179,55 @@ export interface DocAndCodeViewerProps {
   projects?: Project[];
   matchingDiff?: ReviewDiffItem;
   api: MobileApiClient;
-  docContentOverride?: string;
-  onSaveDocLocal: (docId: string, content: string) => void;
+  /**
+   * Host cache of the full doc body (slim snapshots carry `content: ""`), tagged with the server `updatedAt` it
+   * belongs to. It never masks a newer server body: the newest body by `updatedAt` wins.
+   */
+  docContentCache?: DocBodyVersion;
+  /** body known to be on the server at `updatedAt` (fetched or just saved) — for the host cache */
+  onSaveDocLocal: (docId: string, content: string, updatedAt?: number) => void;
   onRevertDiffLocal: (diffId: string, status: ReviewDiffItem["status"]) => void;
   onBack: () => void;
+}
+
+/**
+ * Doc images on mobile. The pair token is a credential for the paired desktop: it is attached ONLY to attachment
+ * URLs whose normalised origin is the API origin and whose normalised path stays under `/api/attachments/`.
+ * Third-party http(s) images load without credentials (and without a referrer); anything else is dropped.
+ */
+export function resolveDocImageUrl(src: string, apiBase: string): string | null {
+  const raw = src.trim();
+  if (!raw) return null;
+  if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(raw)) return raw;
+  let base: URL;
+  let url: URL;
+  try {
+    base = new URL(apiBase);
+    url = new URL(raw, base);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const absolute = /^https?:\/\//i.test(raw);
+  const relativeToApi = raw.startsWith("/") && !raw.startsWith("//");
+  let decodedSegments: string[] = [];
+  try {
+    decodedSegments = decodeURIComponent(url.pathname).split("/");
+  } catch {
+    return null;
+  }
+  const attachment =
+    (absolute || relativeToApi) &&
+    url.origin === base.origin &&
+    url.pathname.startsWith("/api/attachments/") &&
+    !decodedSegments.includes("..") &&
+    !decodedSegments.includes(".");
+  if (attachment) {
+    url.searchParams.delete("token");
+    return appendAuthTokenToUrl(url.toString());
+  }
+  // never credentialed: external images as-is, other server paths are not rendered
+  return absolute ? url.toString() : null;
 }
 
 export function DocAndCodeViewer({
@@ -165,16 +241,35 @@ export function DocAndCodeViewer({
   projects = [],
   matchingDiff,
   api,
-  docContentOverride,
+  docContentCache,
   onSaveDocLocal,
   onRevertDiffLocal,
   onBack,
 }: DocAndCodeViewerProps) {
-  const initialText = doc ? (docContentOverride ?? doc.content) : (matchingDiff?.afterText ?? "");
+  /** bodies fetched / confirmed-saved by this viewer (keyed to the doc they belong to) */
+  const [fetchedBody, setFetchedBody] = useState<(DocBodyVersion & { docId: string }) | null>(null);
+  const [savedBody, setSavedBody] = useState<(DocBodyVersion & { docId: string }) | null>(null);
+  const server = useMemo(
+    () =>
+      doc
+        ? resolveServerBody(doc, [
+            docContentCache,
+            fetchedBody?.docId === doc.id ? fetchedBody : null,
+            savedBody?.docId === doc.id ? savedBody : null,
+          ])
+        : null,
+    [doc, docContentCache, fetchedBody, savedBody],
+  );
+  const serverContent = server?.body.content ?? "";
+  const initialText = doc ? serverContent : (matchingDiff?.afterText ?? "");
   const [mode, setMode] = useState<"read" | "edit" | "diff">(matchingDiff && !doc ? "diff" : "read");
   const [draft, setDraft] = useState(initialText);
   const [remoteCode, setRemoteCode] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  /** 保存 was refused because a remote update conflicts with local edits (resolve in the banner first) */
+  const [saveBlocked, setSaveBlocked] = useState(false);
+  /** the server refused the save (base moved) or it failed — the draft is kept for a retry */
+  const [saveFailed, setSaveFailed] = useState(false);
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [sharingPdf, setSharingPdf] = useState(false);
@@ -191,7 +286,24 @@ export function DocAndCodeViewer({
   const fetchedFullDocIdRef = useRef<string | null>(null);
   const lastSyncedRef = useRef<string>(initialText);
   const draftRef = useRef<string>(draft);
+  /** transient status-feedback timers (已保存 / 冲突 / 复制 / PDF); all cancelled on unmount */
+  const feedbackTimersRef = useRef(new Set<ReturnType<typeof setTimeout>>());
+  const feedbackLater = (fn: () => void, ms: number) => {
+    const id = setTimeout(() => {
+      feedbackTimersRef.current.delete(id);
+      fn();
+    }, ms);
+    feedbackTimersRef.current.add(id);
+  };
+  useEffect(() => {
+    const timers = feedbackTimersRef.current;
+    return () => {
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
+    };
+  }, []);
   draftRef.current = draft;
+  const docEditorRef = useRef<MobileDocEditorHandle | null>(null);
 
   const readOnly = doc
     ? isDocReadOnly({
@@ -211,7 +323,7 @@ export function DocAndCodeViewer({
 
   useEffect(() => {
     if (!doc) return;
-    const incoming = docContentOverride ?? doc.content;
+    const incoming = serverContent;
     if (lastDocIdRef.current !== doc.id) {
       lastDocIdRef.current = doc.id;
       lastSyncedRef.current = incoming;
@@ -230,40 +342,31 @@ export function DocAndCodeViewer({
         setDraft(incoming);
       }
     }
-  }, [doc?.id, doc?.content, docContentOverride]);
+  }, [doc?.id, serverContent]);
 
+  // Slim snapshots carry no body: (re)fetch the full doc whenever the server version moved past every body we hold.
+  const needsFetch = Boolean(doc && server?.stale && doc.kind !== "pdf" && doc.kind !== "file" && doc.kind !== "folder");
+  const fetchKey = doc ? `${doc.id}@${doc.updatedAt ?? 0}` : "";
   useEffect(() => {
     let active = true;
-    if (
-      !doc ||
-      doc.kind === "pdf" ||
-      doc.kind === "file" ||
-      doc.kind === "folder"
-    ) {
+    if (!doc || !needsFetch) {
       setLoadingFullDoc(false);
       return;
     }
-    const existing = docContentOverride ?? doc.content ?? "";
-    if (existing.length > 0) {
-      setLoadingFullDoc(false);
-      return;
-    }
-    if (fetchedFullDocIdRef.current === doc.id) {
-      return;
-    }
-    fetchedFullDocIdRef.current = doc.id;
+    if (fetchedFullDocIdRef.current === fetchKey) return;
+    fetchedFullDocIdRef.current = fetchKey;
     setLoadingFullDoc(true);
+    const docId = doc.id;
+    const fallbackUpdatedAt = doc.updatedAt ?? 0;
     void api
-      .fetchDoc(doc.id)
+      .fetchDoc(docId)
       .then((fullDoc) => {
         if (!active || !fullDoc) return;
         const fullContent = typeof fullDoc.content === "string" ? fullDoc.content : "";
-        if (fullContent.length > 0 && draftRef.current === lastSyncedRef.current) {
-          lastSyncedRef.current = fullContent;
-          draftRef.current = fullContent;
-          setDraft(fullContent);
-          onSaveDocLocal(doc.id, fullContent);
-        }
+        const updatedAt = typeof fullDoc.updatedAt === "number" ? fullDoc.updatedAt : fallbackUpdatedAt;
+        // the server body goes to the engine as `serverContent`; local typing is merged, never replaced
+        setFetchedBody({ docId, content: fullContent, updatedAt });
+        onSaveDocLocal(docId, fullContent, updatedAt);
       })
       .finally(() => {
         if (active) setLoadingFullDoc(false);
@@ -271,7 +374,8 @@ export function DocAndCodeViewer({
     return () => {
       active = false;
     };
-  }, [api, doc?.id, doc?.kind, doc?.content, docContentOverride, onSaveDocLocal]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, fetchKey, needsFetch, onSaveDocLocal]);
 
   useEffect(() => {
     let active = true;
@@ -285,14 +389,72 @@ export function DocAndCodeViewer({
     };
   }, [api, localFile]);
 
-  const handleSave = async () => {
+  /**
+   * Network save with the server base it was edited from. Only an explicit server success advances the local
+   * base / cache; a refusal (409 DIFF_STALE: a remote update not merged yet) or failure rejects, so the engine keeps
+   * the draft dirty and the next SSE update is merged before a retry.
+   */
+  const plainSaveRef = useRef<{ content: string; result: Promise<void> } | null>(null);
+  const saveWithBase = async (content: string, base: string) => {
+    if (!doc) throw new Error("no doc");
+    const res = await api.saveDocContent(doc.id, content, docContentFingerprint(base));
+    if (!res.ok) throw new Error(res.code ?? res.error ?? "save failed");
+    lastSyncedRef.current = content;
+    if (typeof res.updatedAt === "number") {
+      setSavedBody({ docId: doc.id, content, updatedAt: res.updatedAt });
+      onSaveDocLocal(doc.id, content, res.updatedAt);
+    }
+  };
+
+  /** network save of a structured doc (called by the editor through its conflict gate) */
+  const persistDoc = async (markdown: string, base: string) => {
+    await saveWithBase(markdown, base);
+    draftRef.current = markdown;
+    setDraft(markdown);
+  };
+
+  const handleSave = async (content: string = draft) => {
     if (!doc || readOnly) return;
-    const savedDraft = draft;
-    lastSyncedRef.current = savedDraft;
-    onSaveDocLocal(doc.id, savedDraft);
-    await api.updateDoc(doc.id, { content: savedDraft });
+    if (doc.kind === "doc" && mode === "edit" && docEditorRef.current) {
+      // structured doc editor: same conflict gate as desktop — never serialise over an unmerged remote update
+      const res = await docEditorRef.current.save();
+      if (!res.ok) {
+        setSaveBlocked(res.reason === "conflict");
+        setSaveFailed(res.reason === "failed");
+        if (res.reason === "conflict") feedbackLater(() => setSaveBlocked(false), 2400);
+        return;
+      }
+      setSaveBlocked(false);
+      setSaveFailed(false);
+      setSaved(true);
+      feedbackLater(() => setSaved(false), 1400);
+      return;
+    }
+    // code editor ⌘S hands its latest text in directly (React state may not have caught up yet)
+    const savedDraft = content;
+    draftRef.current = savedDraft;
+    if (savedDraft !== draft) setDraft(savedDraft);
+    // single flight: a click while the same draft is still on its way shares that request's outcome
+    const running = plainSaveRef.current;
+    const attempt =
+      running && running.content === savedDraft
+        ? running.result
+        : (async () => {
+            if (running) await running.result.catch(() => {});
+            return saveWithBase(savedDraft, lastSyncedRef.current);
+          })();
+    if (!running || running.content !== savedDraft) plainSaveRef.current = { content: savedDraft, result: attempt };
+    try {
+      await attempt;
+    } catch {
+      setSaveFailed(true); // draft kept; the base is unchanged so a retry after the next update is safe
+      return;
+    } finally {
+      if (plainSaveRef.current?.result === attempt) plainSaveRef.current = null;
+    }
+    setSaveFailed(false);
     setSaved(true);
-    setTimeout(() => setSaved(false), 1400);
+    feedbackLater(() => setSaved(false), 1400);
   };
 
   const handleDiffDecision = async (decision: "reverted" | "accepted") => {
@@ -316,7 +478,7 @@ export function DocAndCodeViewer({
       const res = await copyMobileFilesToClipboard([item], { apiBase: api.baseUrl });
       if (res.ok) {
         setCopiedDoc(true);
-        window.setTimeout(() => setCopiedDoc(false), 2000);
+        feedbackLater(() => setCopiedDoc(false), 2000);
       }
     } finally {
       setCopyingDoc(false);
@@ -330,7 +492,7 @@ export function DocAndCodeViewer({
     try {
       openDocExportPdf(doc.id, api.baseUrl);
       setPdfFeedback("已导出 PDF");
-      setTimeout(() => setPdfFeedback(null), 2200);
+      feedbackLater(() => setPdfFeedback(null), 2200);
     } finally {
       setExportingPdf(false);
     }
@@ -350,8 +512,18 @@ export function DocAndCodeViewer({
           ? `/api/files/raw?attachmentId=${encodeURIComponent(docWithFileMeta.attachmentId)}`
           : `/api/files/raw?docId=${encodeURIComponent(doc.id)}`)
     : "";
-  const resolvedPdfUrl = rawPdfCandidate ? resolveMobileFileUrl(rawPdfCandidate, api.baseUrl) : "";
-  const downloadPdfUrl = rawPdfCandidate ? buildMobileDownloadUrl(rawPdfCandidate, api.baseUrl) : "";
+  const resolveDocImageSrc = React.useCallback((src: string) => resolveDocImageUrl(src, api.baseUrl), [api.baseUrl]);
+  // token-free: bytes go through the no-redirect credential gate (see trustedFileBlob)
+  const resolvedPdfUrl = rawPdfCandidate ? publicFileUrl(resolveMobileFileUrl(rawPdfCandidate, api.baseUrl), api.baseUrl) : "";
+  const downloadPdfUrl = rawPdfCandidate ? publicFileUrl(buildMobileDownloadUrl(rawPdfCandidate, api.baseUrl), api.baseUrl) : "";
+  const handleDownloadPdf = async () => {
+    try {
+      await downloadTrustedFile(downloadPdfUrl || resolvedPdfUrl, { apiBase: api.baseUrl, fileName: pdfFileName });
+    } catch {
+      setPdfFeedback("下载失败");
+      feedbackLater(() => setPdfFeedback(null), 2200);
+    }
+  };
   const pdfFileName = isRichFileDoc && doc
     ? doc.pdfFileName ||
       docWithFileMeta?.fileName ||
@@ -373,10 +545,10 @@ export function DocAndCodeViewer({
         apiBase: api.baseUrl,
       });
       if (!res.ok && !res.cancelled && (downloadPdfUrl || resolvedPdfUrl)) {
-        window.open(downloadPdfUrl || resolvedPdfUrl, "_blank", "noopener,noreferrer");
+        await handleDownloadPdf();
       } else if (!res.cancelled && res.message) {
         setPdfFeedback(res.message);
-        window.setTimeout(() => setPdfFeedback(null), 2200);
+        feedbackLater(() => setPdfFeedback(null), 2200);
       }
     } finally {
       setSharingPdf(false);
@@ -532,7 +704,7 @@ export function DocAndCodeViewer({
                 }}
               >
                 {saved ? <Check size={13} /> : null}
-                <span>{saved ? "已保存" : "保存"}</span>
+                <span role={saveBlocked || saveFailed ? "alert" : undefined}>{saveBlocked ? "先处理冲突" : saveFailed ? "未保存，重试" : saved ? "已保存" : "保存"}</span>
               </button>
             ) : readOnly && doc ? (
               <span
@@ -574,7 +746,8 @@ export function DocAndCodeViewer({
             >
               {localFile ? "代码阅读" : "阅读"}
             </button>
-            {doc && !readOnly && !isRichFileDoc && (
+            {/* Code docs edit in place through MobileCodeMirrorView (「轻改」), not the textarea mode */}
+            {doc && !readOnly && !isRichFileDoc && doc.kind !== "code" && (
               <button
                 type="button"
                 onClick={() => setMode("edit")}
@@ -729,11 +902,9 @@ export function DocAndCodeViewer({
                   {sharingPdf ? <Loader2 size={12} className="animate-spin" /> : <ExternalLink size={12} />}
                   <span>分享</span>
                 </button>
-                <a
-                  href={downloadPdfUrl || resolvedPdfUrl}
-                  download={pdfFileName}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadPdf()}
                   aria-label="下载文件"
                   style={{
                     width: 30,
@@ -745,12 +916,11 @@ export function DocAndCodeViewer({
                     display: "inline-flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    textDecoration: "none",
                     flexShrink: 0,
                   }}
                 >
                   <Download size={13} />
-                </a>
+                </button>
               </div>
             )}
           </div>
@@ -764,6 +934,7 @@ export function DocAndCodeViewer({
             docId={doc?.id}
             attachmentId={doc?.pdfAttachmentId ?? docWithFileMeta?.attachmentId}
             sizeBytes={doc?.pdfSizeBytes ?? undefined}
+            annotationsJson={doc?.kind === "pdf" ? doc.content : null}
           />
         </div>
       ) : (
@@ -851,7 +1022,19 @@ export function DocAndCodeViewer({
               ))}
             </pre>
           </div>
-        ) : mode === "edit" && doc ? (
+        ) : mode === "edit" && doc?.kind === "doc" ? (
+          <MobileDocEditor
+            doc={doc}
+            serverContent={serverContent}
+            draft={draft}
+            draftBase={lastSyncedRef.current}
+            readOnly={readOnly}
+            onDraft={setDraft}
+            onSave={persistDoc}
+            handleRef={docEditorRef}
+            resolveImageSrc={resolveDocImageSrc}
+          />
+        ) : mode === "edit" && doc && doc.kind !== "code" ? (
           <textarea
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
@@ -873,6 +1056,11 @@ export function DocAndCodeViewer({
           (() => {
             const rawCode = localFile ? effectiveCodeText : draft;
             const isRunnableHtml = !localFile && /<(?:!doctype|html|div|section|canvas|svg|style|script)\b/i.test(rawCode);
+            const codeLanguage = localFile
+              ? (localFile.filePath.split(".").pop() ?? "").toLowerCase()
+              : isRunnableHtml
+                ? "html"
+                : "tsx";
             return (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {isRunnableHtml && (
@@ -916,33 +1104,21 @@ export function DocAndCodeViewer({
                     />
                   </div>
                 ) : (
-                  <pre
-                    style={{
-                      margin: 0,
-                      padding: 13,
-                      borderRadius: 14,
-                      border: "1px solid var(--m-border)",
-                      background: "var(--m-card-soft)",
-                      fontFamily: "var(--font-mono)",
-                      fontSize: 12,
-                      lineHeight: 1.6,
-                      overflowX: "auto",
-                      userSelect: "text",
-                    }}
-                  >
-                    {rawCode.split("\n").map((ln, idx) => (
-                      <div key={idx} style={{ display: "flex", gap: 12 }}>
-                        <span style={{ minWidth: 28, textAlign: "right", color: "var(--m-ink-3)", userSelect: "none" }}>
-                          {idx + 1}
-                        </span>
-                        <span>{ln}</span>
-                      </div>
-                    ))}
-                  </pre>
+                  <MobileCodeMirrorView
+                    key={doc?.id ?? localFile?.filePath ?? "code"}
+                    value={rawCode}
+                    language={codeLanguage}
+                    readOnly={Boolean(localFile) || readOnly}
+                    onChange={localFile || readOnly ? undefined : setDraft}
+                    onSave={localFile || readOnly ? undefined : (next) => void handleSave(next)}
+                  />
                 )}
               </div>
             );
           })()
+        ) : doc?.kind === "board" ? (
+          // Track 4: vector board view (pinch zoom, light annotation through the ACL-checked annotate route)
+          <MobileBoardViewer doc={doc} api={api} readOnly={readOnly} />
         ) : doc?.kind === "design" ? (
           (() => {
             const hasHtml = /<[a-z][\s\S]*>/i.test(draft);
@@ -1013,6 +1189,8 @@ export function DocAndCodeViewer({
               </div>
             );
           })()
+        ) : doc?.kind === "slide" && isSlideContent(doc.content) ? (
+          <MobileSlideViewer doc={doc} />
         ) : doc?.kind === "slide" ? (
           (() => {
             const slides = doc.slides && doc.slides.length > 0 ? doc.slides : [];
@@ -1470,16 +1648,21 @@ export function DocAndCodeViewer({
                 ))}
               </div>
             )}
-            <div
-              style={{
-                whiteSpace: "pre-wrap",
-                fontSize: 15,
-                lineHeight: 1.7,
-                color: "var(--m-ink)",
-              }}
-            >
-              {draft}
-            </div>
+            {doc?.kind === "doc" ? (
+              // Track 1: structured rich text through the renderer shared with the desktop editor
+              <DocRichView markdown={draft} resolveImageSrc={resolveDocImageSrc} />
+            ) : (
+              <div
+                style={{
+                  whiteSpace: "pre-wrap",
+                  fontSize: 15,
+                  lineHeight: 1.7,
+                  color: "var(--m-ink)",
+                }}
+              >
+                {draft}
+              </div>
+            )}
           </div>
         )}
       </div>

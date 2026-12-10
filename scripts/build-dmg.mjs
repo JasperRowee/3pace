@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { bundleServer } from "./server-bundle.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -162,22 +163,11 @@ fs.writeFileSync(
 );
 
 // Bundle @3pace/server CLI into a single self-contained ESM file at packages/server/dist/server-bundle.mjs
-// so relative paths inside server (../../desktop/dist, ../../package.json, ../../../../dist-native/...) match cleanly
+// so relative paths inside server (../../desktop/dist, ../../package.json, ../../../../dist-native/...) match cleanly.
+// The same step emits the worker entries next to it (xlsx-import-worker.mjs: untrusted workbooks are parsed in a
+// terminable worker, never on the server's main thread) and fails the build when one is missing.
 const serverBundleOut = path.join(appDir, "packages/server/dist/server-bundle.mjs");
-fs.mkdirSync(path.dirname(serverBundleOut), { recursive: true });
-const esbuild = loadEsbuild();
-await esbuild.build({
-  entryPoints: [path.join(REPO_ROOT, "packages/server/src/cli.ts")],
-  bundle: true,
-  platform: "node",
-  target: "node22",
-  format: "esm",
-  outfile: serverBundleOut,
-  external: ["node:*", "@number0/iroh", "@number0/iroh-*"],
-  banner: {
-    js: 'import { createRequire as __bundleCreateRequire } from "node:module"; const require = __bundleCreateRequire(import.meta.url);',
-  },
-});
+await bundleServer({ repoRoot: REPO_ROOT, outDir: path.join(appDir, "packages/server/dist"), esbuild: loadEsbuild() });
 
 // Copy standalone stdio MCP server script into bundled server dist/mcp/
 const publicMcpSrc = path.join(REPO_ROOT, "packages/server/src/mcp/public-mcp-server.mjs");

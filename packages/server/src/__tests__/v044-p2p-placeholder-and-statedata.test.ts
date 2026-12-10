@@ -250,19 +250,32 @@ describe("v0.4.4 P2P empty-placeholder deduplication & MiniApp stateData hot-pat
       snap.miniApps.push(miniApp);
     });
 
-    // Run 50 unrelated mutations (simulating chat messages / P2P heartbeats / read receipts)
-    const start = performance.now();
-    for (let i = 0; i < 50; i += 1) {
-      store.mutate("p2p_peer_heartbeat", (snap) => {
-        const friend = snap.friends.find((f) => f.id === "fr_peer_alpha");
-        if (friend) {
-          friend.lastSeenAt = now + i + 1;
-        }
-      });
+    // Run 50 unrelated mutations (simulating chat messages / P2P heartbeats / read receipts).
+    // Best of 3 rounds of this worker's CPU time (forks pool: own process). A real regression (cloning /
+    // re-serializing stateData on every mutate) costs CPU in every round; wall time on a loaded machine would also
+    // count the time spent waiting for a core (full-suite runs measured 157 ms wall for ~22 ms of actual work).
+    // Deterministic guard (independent of machine load): the hot path shares stateData by reference, never clones it
+    const stateRef = store.getSnapshot().miniApps.find((a) => a.id === "app_mask_lab")?.stateData;
+    expect(stateRef).toBeDefined();
+    let elapsedMs = Number.POSITIVE_INFINITY;
+    let seq = 0;
+    for (let round = 0; round < 3; round += 1) {
+      const start = process.cpuUsage();
+      for (let i = 0; i < 50; i += 1) {
+        seq += 1;
+        store.mutate("p2p_peer_heartbeat", (snap) => {
+          const friend = snap.friends.find((f) => f.id === "fr_peer_alpha");
+          if (friend) {
+            friend.lastSeenAt = now + seq;
+          }
+        });
+      }
+      const used = process.cpuUsage(start);
+      elapsedMs = Math.min(elapsedMs, (used.user + used.system) / 1000);
     }
-    const elapsedMs = performance.now() - start;
 
     expect(elapsedMs).toBeLessThan(150);
+    expect(store.getSnapshot().miniApps.find((a) => a.id === "app_mask_lab")?.stateData).toBe(stateRef);
 
     // Ensure the last unrelated mutation did not needlessly rewrite the miniApp entity
     const stats = store.getPersistenceStats();

@@ -18,6 +18,8 @@ export interface VoiceStatus {
   ready: boolean;
   engine: VoiceEngineKind;
   pythonPath?: string;
+  /** Python module behind `pythonPath` (word timestamps need `faster_whisper`) */
+  pythonModule?: "faster_whisper" | "whisper" | "mlx_audio";
   cliPath?: string;
   hasOpenAiFallback: boolean;
 }
@@ -278,6 +280,7 @@ export function getVoiceStatus(forceRefresh = false): VoiceStatus {
     ready: rt.engine !== "none",
     engine: rt.engine,
     ...(rt.pythonPath ? { pythonPath: rt.pythonPath } : {}),
+    ...(rt.pythonModule ? { pythonModule: rt.pythonModule } : {}),
     ...(rt.cliPath ? { cliPath: rt.cliPath } : {}),
     hasOpenAiFallback: rt.hasOpenAiFallback,
   };

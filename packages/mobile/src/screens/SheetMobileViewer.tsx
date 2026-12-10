@@ -1,10 +1,31 @@
-import React, { useEffect, useRef, useState } from "react";
-import type { CellAlign, DocItem, Friend, Project, ProjectContentPolicy, SheetCell, SheetTab } from "@3pace/shared";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  applySheetOps,
+  buildSheetSave,
+  colToLetters,
+  createSheetEngine,
+  evaluateConditionalFormats,
+  filterHiddenRows,
+  formatA1Cell,
+  migrateSheetColors,
+  usedSize,
+  type CellAlign,
+  type CellDecoration,
+  type DocItem,
+  type Friend,
+  type Project,
+  type ProjectContentPolicy,
+  type SheetCell,
+  type SheetEngine,
+  type SheetFill,
+  type SheetInk,
+  type SheetOp,
+  type SheetTab,
+} from "@3pace/shared";
 import { IconButton } from "@3pace/ui";
 import { AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, Copy, Download, FileDown, Loader2, Lock, Share2 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
-import { colIndexToLetter, evaluateSheetCell } from "../format.ts";
 import { isDocReadOnly } from "../lib/docPermissions.ts";
 import { copyMobileFilesToClipboard, formatSheetTabsAsTsv, openDocExportPdf } from "../lib/mobileClipboard.ts";
 import { MobileShareSheet } from "./MobileShareSheet.tsx";
@@ -150,49 +171,72 @@ export function SheetMobileViewer({
     };
   }, [api, doc.id, doc.sheets, sheetOverrides, onSaveSheetsLocal]);
 
+  /** a draft to keep across one server-driven cell change (conflict: the latest value is shown, the draft stays) */
+  const keepDraftRef = useRef<string | null>(null);
   useEffect(() => {
+    if (keepDraftRef.current !== null) {
+      setCellDraft(keepDraftRef.current);
+      keepDraftRef.current = null;
+      return;
+    }
     setCellDraft(activeCell.raw);
   }, [activeTab.id, sel.r, sel.c, activeCell.raw]);
 
-  const colCount = Math.max(4, ...activeTab.rows.map((r) => r.length));
+  // shared engine (same formulas, cross-sheet refs and formats as desktop); legacy hex colours shown as tokens
+  const viewTabs = useMemo(() => migrateSheetColors(tabs), [tabs]);
+  const engine = useMemo(() => createSheetEngine(viewTabs), [viewTabs]);
+  const viewTab = viewTabs.find((t) => t.id === activeTab.id) ?? viewTabs[0]!;
+  const decorations = useMemo(() => evaluateConditionalFormats(viewTabs, viewTab.id, engine), [viewTabs, viewTab.id, engine]);
+  const filteredRows = useMemo(() => filterHiddenRows(viewTabs, viewTab.id, engine), [viewTabs, viewTab.id, engine]);
+  const [editError, setEditError] = useState<string | null>(null);
 
-  const mutateCell = (patch: Partial<SheetCell>): SheetTab[] | null => {
-    if (readOnly) return null;
-    const nextTabs = tabs.map((tab) => {
-      if (tab.id !== activeTab.id) return tab;
-      const nextRows = tab.rows.map((row) => [...row]);
-      while (nextRows.length <= sel.r) nextRows.push([]);
-      const targetRow = nextRows[sel.r]!;
-      while (targetRow.length <= sel.c) targetRow.push({ raw: "" });
-      targetRow[sel.c] = { ...targetRow[sel.c]!, ...patch };
-      return { ...tab, rows: nextRows };
-    });
-    setTabs(nextTabs);
-    onSaveSheetsLocal(doc.id, nextTabs);
-    return nextTabs;
+  /** One atomic edit through the shared ops (same validation as desktop / AI writes): all or nothing. */
+  const applyOps = async (ops: SheetOp[]): Promise<boolean> => {
+    if (readOnly) return false;
+    const res = applySheetOps(tabs, ops);
+    if (!res.ok) {
+      setEditError(res.code === "BAD_OPS" && /formula|公式|parse/i.test(res.reason) ? "公式有误，请检查后再提交" : `无法保存：${res.reason}`);
+      return false;
+    }
+    // saved only once the server confirms: until then the grid keeps the server state and the draft stays in the
+    // input, so a refusal (approval card / policy / network) can be retried without losing what was typed. The save
+    // is a per-cell patch naming the values it was made from: the desktop's edits to other cells are kept.
+    let out: Awaited<ReturnType<MobileApiClient["saveSheet"]>> | null = null;
+    try {
+      out = await api.saveSheet(doc.id, buildSheetSave(tabs, res.sheets));
+    } catch {
+      out = null;
+    }
+    if (!out?.ok) {
+      if (out?.conflict && out.sheets) {
+        // the same cell(s) changed on another device: show the latest workbook, keep the draft for a retry
+        keepDraftRef.current = cellDraftRef.current;
+        setTabs(out.sheets);
+        setEditError(`${out.conflicts?.length ? `${out.conflicts.join("、")} ` : ""}已被其他端修改，已显示最新内容；草稿已保留，可重试`);
+      } else setEditError("保存失败，服务端未确认这次修改；草稿已保留，可重试");
+      return false;
+    }
+    const merged = out.sheets ?? res.sheets;
+    setEditError(null);
+    setTabs(merged);
+    onSaveSheetsLocal(doc.id, merged);
+    return true;
   };
 
   const handleCommitDraft = async () => {
-    if (readOnly) return;
-    const nextTabs = mutateCell({ raw: cellDraft });
-    if (!nextTabs) return;
-    await api.updateDoc(doc.id, { sheets: nextTabs });
+    if (readOnly || cellDraft === activeCell.raw) return;
+    const ok = await applyOps([{ op: "set_cells", sheet: { id: activeTab.id }, range: formatA1Cell(sel.r, sel.c), values: [[cellDraft]] }]);
+    if (!ok) return;
     setSaved(true);
     setTimeout(() => setSaved(false), 1400);
   };
 
   const handleSetAlign = async (align: CellAlign) => {
-    if (readOnly) return;
-    const nextTabs = mutateCell({ align });
-    if (!nextTabs) return;
-    await api.updateDoc(doc.id, { sheets: nextTabs });
+    await applyOps([{ op: "set_format", sheet: { id: activeTab.id }, range: formatA1Cell(sel.r, sel.c), style: { align } }]);
   };
 
   const handleToggleBold = async () => {
-    if (readOnly) return;
-    const nextTabs = mutateCell({ bold: !activeCell.bold });
-    if (!nextTabs) return;
-    await api.updateDoc(doc.id, { sheets: nextTabs });
+    await applyOps([{ op: "set_format", sheet: { id: activeTab.id }, range: formatA1Cell(sel.r, sel.c), style: { bold: !activeCell.bold } }]);
   };
 
   const handleCopySheet = async () => {
@@ -249,7 +293,7 @@ export function SheetMobileViewer({
     }
   };
 
-  const coordLabel = `${colIndexToLetter(sel.c)}${sel.r + 1}`;
+  const coordLabel = formatA1Cell(sel.r, sel.c);
 
   return (
     <SwipeBackScreen onBack={onBack}>
@@ -510,9 +554,15 @@ export function SheetMobileViewer({
             onBlur={() => {
               isEditingCellRef.current = false;
             }}
-            onChange={(e) => setCellDraft(e.target.value)}
+            aria-label="编辑单元格"
+            enterKeyHint="done"
+            onChange={(e) => {
+              setEditError(null);
+              setCellDraft(e.target.value);
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void handleCommitDraft();
+              // IME: Enter confirms the composition, it must not commit the cell
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) void handleCommitDraft();
             }}
             placeholder="输入数值或 =SUM(...) 公式"
             style={{
@@ -532,50 +582,19 @@ export function SheetMobileViewer({
         </div>
       </div>
 
-      <div className="tp-sheet-scroll tp-safe-bottom">
-        <table className="tp-sheet-table">
-          <thead>
-            <tr>
-              {Array.from({ length: colCount }).map((_, cIdx) => (
-                <th
-                  key={cIdx}
-                  className={cIdx === 0 ? "tp-sheet-frozen-col" : undefined}
-                  style={{ minWidth: activeTab.colWidths[cIdx] ?? (cIdx === 0 ? 132 : 108) }}
-                >
-                  {colIndexToLetter(cIdx)}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {activeTab.rows.map((row, rIdx) => (
-              <tr key={rIdx}>
-                {Array.from({ length: colCount }).map((_, cIdx) => {
-                  const cell = row[cIdx];
-                  const isSelected = sel.r === rIdx && sel.c === cIdx;
-                  const display = evaluateSheetCell(cell, activeTab.rows);
-                  return (
-                    <td
-                      key={cIdx}
-                      onClick={() => setSel({ r: rIdx, c: cIdx })}
-                      className={cIdx === 0 ? "tp-sheet-frozen-col" : undefined}
-                      style={{
-                        textAlign: cell?.align ?? "left",
-                        fontWeight: cell?.bold || rIdx === 0 ? 600 : 400,
-                        outline: isSelected ? "1.5px solid var(--m-ink)" : "none",
-                        outlineOffset: "-1.5px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      {display}
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {editError ? (
+        <div role="alert" style={{ padding: "6px 14px", fontSize: 12, color: "var(--m-ink)", background: "var(--m-subtle)" }}>
+          {editError}
+        </div>
+      ) : null}
+      <MobileSheetGrid
+        tab={viewTab}
+        engine={engine}
+        decorations={decorations}
+        hiddenRows={filteredRows}
+        sel={sel}
+        onSelect={(r, c) => setSel({ r, c })}
+      />
         </>
       )}
 
@@ -592,5 +611,198 @@ export function SheetMobileViewer({
         onClose={() => setShareSheetOpen(false)}
       />
     </SwipeBackScreen>
+  );
+}
+
+/* ------------------------------------------------------------------------------------------------------------ */
+/* Virtual grid: only the visible row window is in the DOM (100k+ rows), first column and header sticky.          */
+/* ------------------------------------------------------------------------------------------------------------ */
+
+/** ≥ 44 pt touch target per row (and so per cell). */
+const M_ROW_H = 44;
+const M_HEAD_H = 32;
+const M_OVERSCAN = 8;
+/** Wider sheets render a horizontal column window instead of every column. */
+const M_COL_WINDOW_MIN = 40;
+const M_COL_OVERSCAN = 3;
+
+const M_INK: Record<SheetInk, string> = {
+  "ink-primary": "var(--m-ink)",
+  "ink-secondary": "var(--m-ink-2)",
+  "ink-tertiary": "var(--m-ink-3)",
+  "status-ok": "var(--status-online, #1f9d55)",
+  "status-warn": "var(--status-warning, #c27a12)",
+  "status-danger": "var(--status-danger, #d93a3a)",
+};
+const M_FILL: Record<Exclude<SheetFill, "none">, string> = {
+  subtle: "var(--m-subtle)",
+  card: "var(--m-card-soft)",
+  raised: "var(--m-subtle-hover)",
+  "ok-soft": "color-mix(in srgb, var(--status-online, #1f9d55) 16%, transparent)",
+  "warn-soft": "color-mix(in srgb, var(--status-warning, #c27a12) 16%, transparent)",
+  "danger-soft": "color-mix(in srgb, var(--status-danger, #d93a3a) 16%, transparent)",
+};
+
+function MobileSheetGrid({
+  tab,
+  engine,
+  decorations,
+  hiddenRows,
+  sel,
+  onSelect,
+}: {
+  tab: SheetTab;
+  engine: SheetEngine;
+  decorations: ReadonlyMap<string, CellDecoration>;
+  hiddenRows: ReadonlySet<number>;
+  sel: { r: number; c: number };
+  onSelect: (r: number, c: number) => void;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewH, setViewH] = useState(720);
+  const [scrollLeft, setScrollLeft] = useState(0);
+  const [viewW, setViewW] = useState(390);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const read = () => {
+      if (el.clientHeight) setViewH(el.clientHeight);
+      if (el.clientWidth) setViewW(el.clientWidth);
+    };
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const used = usedSize(tab);
+  const colCount = Math.max(4, used.cols);
+  const frozenCount = Math.max(0, Math.min(tab.frozenRows ?? 0, used.rows));
+  const { frozen, rows } = useMemo(() => {
+    const extraHidden = new Set(tab.hiddenRows ?? []);
+    const visible = (r: number) => !hiddenRows.has(r) && !extraHidden.has(r);
+    const fz: number[] = [];
+    const out: number[] = [];
+    for (let r = 0; r < used.rows; r++) if (visible(r)) (r < frozenCount ? fz : out).push(r);
+    return { frozen: fz, rows: out };
+  }, [used.rows, hiddenRows, tab.hiddenRows, frozenCount]);
+  const widths = useMemo(() => Array.from({ length: colCount }, (_, c) => tab.colWidths?.[c] ?? (c === 0 ? 132 : 108)), [colCount, tab.colWidths]);
+  // prefix offsets: lefts[c] = x of column c
+  const lefts = useMemo(() => {
+    const out = new Array<number>(colCount + 1);
+    out[0] = 0;
+    for (let c = 0; c < colCount; c++) out[c + 1] = out[c]! + widths[c]!;
+    return out;
+  }, [colCount, widths]);
+  const totalW = lefts[colCount]!;
+  const frozenH = frozen.length * M_ROW_H;
+  const first = Math.max(0, Math.floor(scrollTop / M_ROW_H) - M_OVERSCAN);
+  const last = Math.min(rows.length - 1, Math.ceil((scrollTop + viewH) / M_ROW_H) + M_OVERSCAN);
+
+  // horizontal window: wide sheets only keep the visible columns (+ overscan) in the DOM; column A stays pinned
+  const windowed = colCount > M_COL_WINDOW_MIN;
+  const colRange = useMemo(() => {
+    if (!windowed) return { from: 1, to: colCount - 1 };
+    const x0 = scrollLeft + widths[0]!;
+    const x1 = scrollLeft + viewW;
+    let from = 1;
+    while (from < colCount - 1 && lefts[from + 1]! <= x0) from++;
+    let to = from;
+    while (to < colCount - 1 && lefts[to]! < x1) to++;
+    return { from: Math.max(1, from - M_COL_OVERSCAN), to: Math.min(colCount - 1, to + M_COL_OVERSCAN) };
+  }, [windowed, scrollLeft, viewW, colCount, widths, lefts]);
+  const cols = useMemo(() => {
+    const out = [0];
+    for (let c = colRange.from; c <= colRange.to; c++) out.push(c);
+    return out;
+  }, [colRange]);
+  const leadGap = lefts[colRange.from]! - widths[0]!; // width of the skipped columns between A and the window
+
+  const cellStyle = (w: number, c: number): React.CSSProperties => ({
+    width: w,
+    minWidth: w,
+    height: "100%",
+    padding: "0 10px",
+    display: "flex",
+    alignItems: "center",
+    overflow: "hidden",
+    whiteSpace: "nowrap",
+    borderRight: "0.5px solid var(--m-hairline)",
+    // first column stays pinned while panning horizontally (mobile reading position)
+    ...(c === 0 ? { position: "sticky", left: 0, zIndex: 1, background: "var(--m-card-soft)", boxShadow: "1px 0 0 0 var(--m-hairline)" } : {}),
+  });
+  const gap = (key: string) => (leadGap > 0 ? <div key={key} aria-hidden style={{ width: leadGap, minWidth: leadGap, flexShrink: 0 }} /> : null);
+
+  const renderRow = (r: number, style: React.CSSProperties) => (
+    <div key={r} data-row={r + 1} role="row" style={{ height: M_ROW_H, width: totalW, display: "flex", borderBottom: "0.5px solid var(--m-hairline)", fontSize: 13, ...style }}>
+      {cols.map((c, i) => {
+        const w = widths[c]!;
+        const cell = tab.rows[r]?.[c];
+        const deco = decorations.get(`${r}:${c}`);
+        const text = cell && cell.raw !== "" ? engine.display(tab.id, r, c, cell.displayFormat ?? cell.format) : "";
+        const numeric = cell && cell.raw !== "" ? typeof engine.getValue(tab.id, r, c) === "number" : false;
+        const fill = deco?.fill ?? cell?.bgColor;
+        const selected = sel.r === r && sel.c === c;
+        const align = cell?.align ?? (numeric ? "right" : "left");
+        const node = (
+          <div
+            key={c}
+            data-cell={formatA1Cell(r, c)}
+            role="gridcell"
+            aria-selected={selected}
+            onClick={() => onSelect(r, c)}
+            style={{
+              ...cellStyle(w, c),
+              justifyContent: align === "right" ? "flex-end" : align === "center" ? "center" : "flex-start",
+              fontWeight: cell?.bold || deco?.bold || r < frozenCount ? 600 : 400,
+              fontStyle: cell?.italic ? "italic" : undefined,
+              fontVariantNumeric: "tabular-nums",
+              color: deco?.ink ? M_INK[deco.ink] : cell?.textColor ? M_INK[cell.textColor] : "var(--m-ink)",
+              ...(fill && fill !== "none" && c !== 0 ? { background: M_FILL[fill] } : {}),
+              ...(r < frozenCount && c !== 0 ? { background: "var(--m-canvas)" } : {}),
+              outline: selected ? "1.5px solid var(--m-ink)" : "none",
+              outlineOffset: "-1.5px",
+              cursor: "pointer",
+            }}
+          >
+            {text}
+          </div>
+        );
+        return i === 0 ? [node, gap(`gap_${r}`)] : node;
+      })}
+    </div>
+  );
+
+  return (
+    <div
+      ref={ref}
+      data-sheet-scroll=""
+      className="tp-sheet-scroll tp-safe-bottom"
+      onScroll={(e) => {
+        setScrollTop(e.currentTarget.scrollTop);
+        setScrollLeft(e.currentTarget.scrollLeft);
+      }}
+      style={{ position: "relative", overscrollBehavior: "contain" }}
+    >
+      <div style={{ position: "relative", width: totalW, height: M_HEAD_H + frozenH + rows.length * M_ROW_H }}>
+        {/* column letters + frozen data rows stay pinned at the top while the body scrolls */}
+        <div data-frozen-rows="" style={{ position: "sticky", top: 0, zIndex: 3, width: totalW, background: "var(--m-card-soft)" }}>
+          <div style={{ display: "flex", height: M_HEAD_H, borderBottom: "0.5px solid var(--m-hairline)", fontSize: 11, fontWeight: 600, color: "var(--m-ink-3)" }}>
+            {cols.map((c, i) => {
+              const head = (
+                <div key={c} data-col-head={colToLetters(c)} style={{ ...cellStyle(widths[c]!, c), justifyContent: "center", ...(c === 0 ? { zIndex: 4, background: "var(--m-subtle)" } : {}) }}>
+                  {colToLetters(c)}
+                </div>
+              );
+              return i === 0 ? [head, gap("gap_head")] : head;
+            })}
+          </div>
+          {frozen.map((r) => renderRow(r, { position: "relative", boxShadow: r === frozen[frozen.length - 1] ? "0 0.5px 0 0 var(--m-hairline)" : undefined }))}
+        </div>
+        {rows.slice(first, last + 1).map((r, i) => renderRow(r, { position: "absolute", top: M_HEAD_H + frozenH + (first + i) * M_ROW_H, left: 0 }))}
+      </div>
+    </div>
   );
 }

@@ -5,18 +5,32 @@ import {
   Check,
   Copy,
   Download,
+  FileText,
+  Folder,
   Forward,
   Loader2,
   Share2,
 } from "lucide-react";
 import {
-  getAuthHeaders,
   type ArtifactPreviewMeta,
   type MobileApiClient,
 } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
+import { downloadTrustedFile } from "../lib/trustedFileBlob.ts";
+import { publicFileUrl, trustedFileFetch } from "../lib/trustedFileUrl.ts";
+import {
+  appendWindowPage,
+  decodeAlignedPage,
+  prependWindowPage,
+  windowEnd,
+  windowStart,
+  windowText,
+  type TextPage,
+  type TextWindow,
+} from "../lib/textWindow.ts";
 import { copyMobileFilesToClipboard } from "../lib/mobileClipboard.ts";
+import { CSV_SCAN_START, scanCsvPage, type CsvScanState } from "../lib/csvRecordScan.ts";
 import { classifyUnifiedPreviewKind } from "../lib/nativeQuickLook.ts";
 import { MobileRichFileBody } from "./MobileRichFileBody.tsx";
 
@@ -35,6 +49,464 @@ export interface MobileFilePreviewSheetProps {
   onClose: () => void;
 }
 
+/**
+ * Track 9 archive preview: lists ZIP (central directory) and TAR / TAR.GZ entries in-app from the raw file.
+ * Replaces the old `/api/archives/list` call — that route never existed on the server.
+ * Unsafe entry paths (absolute, `..`, NUL) are dropped and counted; entry count and download size are capped.
+ * Kept inside this file because mobile cannot depend on desktop modules (Track 9 file boundary).
+ */
+export const MOBILE_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024;
+const MOBILE_ARCHIVE_MAX_ENTRIES = 10_000;
+
+export interface MobileArchiveEntry {
+  path: string;
+  size: number;
+  type: "file" | "dir";
+}
+
+function safeEntryPath(raw: string): string | null {
+  if (!raw || raw.includes("\0")) return null;
+  const p = raw.replace(/\\/g, "/");
+  if (p.startsWith("/") || /^[a-zA-Z]:/.test(p)) return null;
+  const segs = p.split("/").filter((x) => x && x !== ".");
+  if (segs.length === 0 || segs.includes("..")) return null;
+  return segs.join("/");
+}
+
+function listZip(b: Uint8Array): { entries: MobileArchiveEntry[]; rejected: number } {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let eocd = -1;
+  for (let i = b.length - 22; i >= Math.max(0, b.length - 65_557); i -= 1) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("不是有效的 ZIP 文件");
+  const count = dv.getUint16(eocd + 10, true);
+  let off = dv.getUint32(eocd + 16, true);
+  if (count === 0xffff || off === 0xffffffff) throw new Error("ZIP64 压缩包暂不支持在线预览，请下载查看");
+  if (count > MOBILE_ARCHIVE_MAX_ENTRIES) throw new Error(`条目超过 ${MOBILE_ARCHIVE_MAX_ENTRIES} 个，请下载查看`);
+  const dec = new TextDecoder();
+  const entries: MobileArchiveEntry[] = [];
+  let rejected = 0;
+  for (let i = 0; i < count; i += 1) {
+    if (off + 46 > b.length || dv.getUint32(off, true) !== 0x02014b50) throw new Error("ZIP 目录已损坏");
+    const size = dv.getUint32(off + 24, true);
+    const nameLen = dv.getUint16(off + 28, true);
+    const extraLen = dv.getUint16(off + 30, true);
+    const commentLen = dv.getUint16(off + 32, true);
+    const name = dec.decode(b.subarray(off + 46, off + 46 + nameLen));
+    off += 46 + nameLen + extraLen + commentLen;
+    if (name.startsWith("__MACOSX/") || name.endsWith(".DS_Store")) continue;
+    const safe = safeEntryPath(name);
+    if (!safe) {
+      rejected += 1;
+      continue;
+    }
+    entries.push({ path: safe, size, type: name.endsWith("/") ? "dir" : "file" });
+  }
+  return { entries, rejected };
+}
+
+function listTar(b: Uint8Array): { entries: MobileArchiveEntry[]; rejected: number } {
+  const dec = new TextDecoder();
+  const str = (o: number, n: number) => {
+    let e = o;
+    while (e < o + n && b[e] !== 0) e += 1;
+    return dec.decode(b.subarray(o, e));
+  };
+  const entries: MobileArchiveEntry[] = [];
+  let rejected = 0;
+  let off = 0;
+  let longName: string | null = null;
+  while (off + 512 <= b.length) {
+    let zero = true;
+    for (let i = off; i < off + 512; i += 1) if (b[i] !== 0) { zero = false; break; }
+    if (zero) break;
+    const size = parseInt(str(off + 124, 12).trim() || "0", 8) || 0;
+    const type = String.fromCharCode(b[off + 156] || 48);
+    const next = off + 512 + Math.ceil(size / 512) * 512;
+    if (type === "L") {
+      longName = str(off + 512, size);
+      off = next;
+      continue;
+    }
+    if (type === "0" || type === "5" || type === "7") {
+      if (entries.length + rejected >= MOBILE_ARCHIVE_MAX_ENTRIES) throw new Error(`条目超过 ${MOBILE_ARCHIVE_MAX_ENTRIES} 个，请下载查看`);
+      let name = str(off, 100);
+      const prefix = str(off + 257, 6).startsWith("ustar") ? str(off + 345, 155) : "";
+      if (prefix) name = `${prefix}/${name}`;
+      if (longName) name = longName;
+      const safe = safeEntryPath(name);
+      if (!safe) rejected += 1;
+      else entries.push({ path: safe, size: type === "5" ? 0 : size, type: type === "5" ? "dir" : "file" });
+    }
+    longName = null;
+    off = next;
+  }
+  return { entries, rejected };
+}
+
+async function gunzipCapped(b: Uint8Array): Promise<Uint8Array> {
+  const reader = new Blob([b as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > MOBILE_ARCHIVE_MAX_BYTES * 4) {
+      await reader.cancel().catch(() => {});
+      throw new Error("解压后体积过大，请下载查看");
+    }
+    parts.push(value);
+  }
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+
+export async function listMobileArchive(bytes: Uint8Array, fileName: string): Promise<{ entries: MobileArchiveEntry[]; rejected: number }> {
+  if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b) return listZip(bytes);
+  const isGz = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+  if (isGz) return listTar(await gunzipCapped(bytes));
+  if (/\.tar$/i.test(fileName) || (bytes.length > 262 && new TextDecoder().decode(bytes.subarray(257, 262)) === "ustar")) return listTar(bytes);
+  throw new Error("暂不支持该压缩格式，请下载查看");
+}
+
+export function MobileArchivePreview({ url, apiBase, fileName, sizeBytes }: { url: string; apiBase: string; fileName: string; sizeBytes?: number }) {
+  const [state, setState] = useState<{ entries: MobileArchiveEntry[]; rejected: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setState(null);
+    setError(null);
+    if (sizeBytes && sizeBytes > MOBILE_ARCHIVE_MAX_BYTES) {
+      setError("压缩包较大，请下载后查看");
+      return;
+    }
+    void (async () => {
+      try {
+        const res = await trustedFileFetch(url, { apiBase, signal: ctrl.signal });
+        if (!res.ok) throw new Error(`读取失败 (${res.status})`);
+        const { bytes, ended } = await readBodyWindow(res, 0, MOBILE_ARCHIVE_MAX_BYTES + 1);
+        if (!ended || bytes.length > MOBILE_ARCHIVE_MAX_BYTES) throw new Error("压缩包较大，请下载后查看");
+        const listing = await listMobileArchive(bytes, fileName);
+        if (!ctrl.signal.aborted) setState(listing);
+      } catch (err) {
+        if (!ctrl.signal.aborted) setError(err instanceof Error ? err.message : "解析失败");
+      }
+    })();
+    return () => ctrl.abort();
+  }, [url, apiBase, fileName, sizeBytes]);
+
+  if (error) {
+    return <div style={{ padding: 24, textAlign: "center", fontSize: 13, color: "var(--m-ink-3)" }}>{error}</div>;
+  }
+  if (!state) {
+    return (
+      <div style={{ padding: 24, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, fontSize: 13, color: "var(--m-ink-3)" }}>
+        <Loader2 size={16} className="animate-spin" /> 正在读取压缩包目录…
+      </div>
+    );
+  }
+  return (
+    <div style={{ padding: "8px 0 24px" }}>
+      <div className="tp-tabular" style={{ padding: "4px 16px 8px", fontSize: 12, color: "var(--m-ink-3)" }}>
+        {state.entries.length} 项{state.rejected > 0 ? ` · 已拦截 ${state.rejected} 个不安全路径` : ""}
+      </div>
+      {state.entries.slice(0, 2000).map((e) => (
+        <div
+          key={e.path}
+          data-archive-entry={e.path}
+          style={{
+            minHeight: 44,
+            padding: "0 16px",
+            paddingLeft: 16 + Math.min(6, e.path.split("/").length - 1) * 12,
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            borderBottom: "0.5px solid var(--m-hairline)",
+            fontSize: 13.5,
+            color: "var(--m-ink)",
+          }}
+        >
+          {e.type === "dir" ? <Folder size={15} style={{ color: "#D97706", flexShrink: 0 }} /> : <FileText size={15} style={{ color: "var(--m-ink-3)", flexShrink: 0 }} />}
+          <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{e.path.split("/").pop()}</span>
+          {e.type === "file" ? <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>{formatBytes(e.size)}</span> : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Track 9 bounded text reading: text / log / JSON previews are fetched page by page with HTTP Range and kept under
+ * a fixed in-memory cap; a server that ignores Range is read only up to the page and then cancelled.
+ */
+export const MOBILE_TEXT_PAGE_BYTES = 256 * 1024;
+/** Sliding-window cap: at most this many decoded bytes are held / rendered, at any offset of the file. */
+export const MOBILE_TEXT_MAX_BYTES = 2 * 1024 * 1024;
+
+/** Reads at most `skip + take` bytes of a body, returns the `take` part and cancels the rest of the download. */
+async function readBodyWindow(res: Response, skip: number, take: number): Promise<{ bytes: Uint8Array; ended: boolean }> {
+  const parts: Uint8Array[] = [];
+  let fill = 0;
+  let seen = 0;
+  let ended = true;
+  if (res.body) {
+    const reader = res.body.getReader();
+    for (;;) {
+      if (fill >= take) {
+        ended = false;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      const from = Math.max(0, skip - seen);
+      seen += value.length;
+      if (from >= value.length) continue;
+      const part = value.subarray(from, from + (take - fill));
+      parts.push(part);
+      fill += part.length;
+    }
+  }
+  const bytes = new Uint8Array(fill);
+  let o = 0;
+  for (const p of parts) {
+    bytes.set(p, o);
+    o += p.length;
+  }
+  return { bytes, ended };
+}
+
+export async function fetchTextPage(
+  url: string,
+  start: number,
+  pageBytes: number,
+  signal?: AbortSignal,
+  apiBase = "",
+): Promise<{ bytes: Uint8Array; totalBytes: number | null; eof: boolean }> {
+  // same credential gate as preview / download: Bearer only for the paired server's file routes, no redirects
+  const res = await trustedFileFetch(url, {
+    apiBase,
+    headers: { Range: `bytes=${start}-${start + pageBytes - 1}` },
+    ...(signal ? { signal } : {}),
+  });
+  if (res.status === 416) return { bytes: new Uint8Array(), totalBytes: start, eof: true };
+  if (!res.ok) throw new Error(`读取失败 (${res.status})`);
+  if (res.status === 206) {
+    const m = /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "");
+    const total = m ? Number(m[1]) : null;
+    const { bytes, ended } = await readBodyWindow(res, 0, pageBytes);
+    const eof = total !== null ? start + bytes.length >= total : ended && bytes.length < pageBytes;
+    return { bytes, totalBytes: total, eof };
+  }
+  const len = Number(res.headers.get("content-length") ?? "");
+  const total = Number.isFinite(len) && len > 0 ? len : null;
+  const { bytes, ended } = await readBodyWindow(res, start, pageBytes);
+  return { bytes, totalBytes: total, eof: total !== null ? start + bytes.length >= total : ended };
+}
+
+/** CSV rows rendered at once (DOM bound); more are revealed on demand. */
+export const MOBILE_CSV_RENDER_ROWS = 500;
+
+function detectCsvDelimiter(sample: string): string {
+  const first = sample.split(/\r?\n/, 1)[0] ?? "";
+  let best = ",";
+  let bestCount = 0;
+  for (const d of ["\t", ";", ","]) {
+    const c = first.split(d).length - 1;
+    if (c > bestCount) {
+      best = d;
+      bestCount = c;
+    }
+  }
+  return best;
+}
+
+/**
+ * RFC 4180 CSV / TSV for the paged preview: complete rows only; the trailing incomplete row is held back until
+ * `eof` (the next page completes it).
+ */
+export function parseCsvPreview(text: string, eof: boolean): { delimiter: string; header: string[]; rows: string[][] } {
+  const d = detectCsvDelimiter(text);
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else inQuotes = false;
+      } else field += ch;
+      continue;
+    }
+    if (ch === '"' && field === "") inQuotes = true;
+    else if (ch === d) {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else field += ch;
+  }
+  if (eof && (field !== "" || row.length > 0)) {
+    row.push(field);
+    rows.push(row);
+  }
+  const [header = [], ...body] = rows;
+  return { delimiter: d, header, rows: body };
+}
+
+function MobileCsvTable({ text, eof }: { text: string; eof: boolean }) {
+  const parsed = useMemo(() => parseCsvPreview(text, eof), [text, eof]);
+  const [limit, setLimit] = useState(MOBILE_CSV_RENDER_ROWS);
+  const shown = parsed.rows.slice(0, limit);
+  const cell = { padding: "7px 10px", fontSize: 12.5, whiteSpace: "nowrap" as const, borderBottom: "0.5px solid var(--m-border)", textAlign: "left" as const };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ overflow: "auto", maxHeight: "62vh", borderRadius: 12, border: "0.5px solid var(--m-border)", WebkitOverflowScrolling: "touch" }}>
+        <table data-mobile-csv-table style={{ borderCollapse: "separate", borderSpacing: 0, minWidth: "100%", fontVariantNumeric: "tabular-nums" }}>
+          <thead>
+            <tr>
+              {parsed.header.map((h, i) => (
+                <th key={i} style={{ ...cell, position: "sticky", top: 0, background: "var(--m-subtle)", color: "var(--m-ink)", fontWeight: 600 }}>
+                  {h}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {shown.map((r, ri) => (
+              <tr key={ri}>
+                {r.map((c, ci) => (
+                  <td key={ci} style={{ ...cell, color: "var(--m-ink)", background: "var(--m-card-soft)" }}>
+                    {c}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+        {parsed.rows.length} 行{eof ? "" : "（已读取部分）"} · {parsed.header.length} 列
+      </div>
+      {parsed.rows.length > limit ? (
+        <button
+          type="button"
+          data-mobile-csv-more
+          onClick={() => setLimit((n) => n + MOBILE_CSV_RENDER_ROWS)}
+          style={{ minHeight: 44, borderRadius: 999, border: "0.5px solid var(--m-border)", background: "var(--m-card-soft)", color: "var(--m-ink-2)", fontSize: 13 }}
+        >
+          再显示 {Math.min(MOBILE_CSV_RENDER_ROWS, parsed.rows.length - limit)} 行
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * CSV logical-record index of the pages read so far (forward, in file order): for each page (keyed by its start
+ * byte) the char index of the first record that starts in it. The sliding window is only ever cut there, so a
+ * quoted field with embedded newlines that straddles an eviction boundary is never split into half-records.
+ * O(pages) memory, independent of the row count.
+ */
+interface CsvPaging {
+  delimiter: string;
+  pages: ReadonlyMap<number, { end: number; recStart: number }>;
+  /** scanner state at the end of the furthest page scanned */
+  tail: { end: number; state: CsvScanState };
+}
+
+interface TextPaging {
+  url: string;
+  total: number | null;
+  loading: boolean;
+  win: TextWindow;
+  /** first logical record of the file (CSV header, may span lines), kept while the window slides */
+  headerLine: string | null;
+  csv: CsvPaging | null;
+}
+
+/** Records a forward page in the CSV index (only the page right after the furthest scanned one can be scanned). */
+/**
+ * Fixed memory cap of the CSV record-start index (one entry per forward page). The oldest entries — farthest
+ * behind the reader — are dropped; paging back past them falls back to the byte-window cut.
+ */
+export const MOBILE_CSV_PAGE_INDEX_MAX = 64;
+
+function withCsvPage(csv: CsvPaging | null, page: TextPage): CsvPaging | null {
+  if (!csv || csv.pages.has(page.start) || page.start !== csv.tail.end) return csv;
+  const scan = scanCsvPage(page.text, csv.delimiter, csv.tail.state);
+  const pages = new Map(csv.pages);
+  pages.set(page.start, { end: page.end, recStart: scan.firstRecordStart });
+  // Map keeps insertion order = forward reading order: evict from the front
+  while (pages.size > MOBILE_CSV_PAGE_INDEX_MAX) pages.delete(pages.keys().next().value as number);
+  return { ...csv, pages, tail: { end: page.end, state: scan.state } };
+}
+
+function firstPaging(url: string, page: { bytes: Uint8Array; totalBytes: number | null; eof: boolean }): TextPaging {
+  const aligned = decodeAlignedPage(page.bytes, 0, page.eof);
+  const delimiter = detectCsvDelimiter(aligned.text);
+  const scan = scanCsvPage(aligned.text, delimiter, CSV_SCAN_START);
+  return {
+    url,
+    total: page.totalBytes,
+    loading: false,
+    win: { pages: [aligned], eof: page.eof },
+    headerLine: scan.firstRecordAfterBreak >= 0 ? aligned.text.slice(0, scan.firstRecordAfterBreak) : null,
+    csv: {
+      delimiter,
+      pages: new Map([[aligned.start, { end: aligned.end, recStart: 0 }]]),
+      tail: { end: aligned.end, state: scan.state },
+    },
+  };
+}
+
+/** Test-only access to the pure CSV paging helpers (index growth / cap). */
+export const csvPagingForTests = {
+  first: firstPaging,
+  /** Appends the next contiguous forward page (starting at the index tail). */
+  add(paging: TextPaging, text: string, start: number): TextPaging {
+    const page = decodeAlignedPage(new TextEncoder().encode(text), paging.csv?.tail.end ?? start, false);
+    return { ...paging, csv: withCsvPage(paging.csv, page) };
+  },
+};
+
+/** CSV window text: header + the window cut at its first logical record start (null when the index can't tell). */
+function csvWindowText(paging: TextPaging): string | null {
+  const { csv, win } = paging;
+  if (!csv) return null;
+  for (let k = 0; k < win.pages.length; k += 1) {
+    const page = win.pages[k]!;
+    const meta = csv.pages.get(page.start);
+    if (!meta || meta.end !== page.end) return null;
+    if (meta.recStart >= 0) {
+      return `${paging.headerLine ?? ""}${page.text.slice(meta.recStart)}${win.pages
+        .slice(k + 1)
+        .map((p) => p.text)
+        .join("")}`;
+    }
+  }
+  // the whole window lies inside one record (a giant quoted field): no complete row to show here
+  return paging.headerLine ?? "";
+}
+
 function formatBytes(bytes?: number): string {
   if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -50,11 +522,15 @@ export function MobileFilePreviewSheet({
 }: MobileFilePreviewSheetProps) {
   const [meta, setMeta] = useState<ArtifactPreviewMeta | null>(null);
   const [textBody, setTextBody] = useState<string | null>(null);
+  /** Paged text source (null when the text came from a preview API instead of the raw file). */
+  const [textPaging, setTextPaging] = useState<TextPaging | null>(null);
+  const textAbortRef = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [copying, setCopying] = useState(false);
   const [sharing, setSharing] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -88,8 +564,9 @@ export function MobileFilePreviewSheet({
     if (target?.attachment?.id) return `/api/files/raw?attachmentId=${encodeURIComponent(target.attachment.id)}`;
     return "";
   }, [meta?.rawUrl, target?.resolvedUrl, target?.attachment?.url, target?.attachment?.id, target?.localFilePath]);
-  const rawUrl = useMemo(() => resolveMobileFileUrl(rawCandidate, api.baseUrl), [rawCandidate, api.baseUrl]);
-  const downloadUrl = useMemo(() => buildMobileDownloadUrl(rawCandidate, api.baseUrl), [rawCandidate, api.baseUrl]);
+  // Token-free: file bytes are fetched through the credential gate (Bearer, no redirects), never via a token URL.
+  const rawUrl = useMemo(() => publicFileUrl(resolveMobileFileUrl(rawCandidate, api.baseUrl), api.baseUrl), [rawCandidate, api.baseUrl]);
+  const downloadUrl = useMemo(() => publicFileUrl(buildMobileDownloadUrl(rawCandidate, api.baseUrl), api.baseUrl), [rawCandidate, api.baseUrl]);
 
   const previewKind = useMemo(() => {
     if (target?.localFilePath && !target.attachment && !target.artifact) {
@@ -104,7 +581,11 @@ export function MobileFilePreviewSheet({
     let cancelled = false;
     setMeta(null);
     setTextBody(null);
+    setTextPaging(null);
     setError(null);
+    textAbortRef.current?.abort();
+    const textAbort = new AbortController();
+    textAbortRef.current = textAbort;
 
     const run = async () => {
       setLoading(true);
@@ -129,20 +610,17 @@ export function MobileFilePreviewSheet({
             setLoading(false);
             return;
           }
-          const content = await api.fetchLocalFileContent(target.localFilePath);
-          if (cancelled) return;
-          if (typeof content === "string") {
-            setMeta({
-              ok: true,
-              title: fileName,
-              filePath: target.localFilePath,
-              textContent: content,
-            });
-            setTextBody(content);
-            setLoading(false);
-            return;
+          // On-demand: first page via HTTP Range on the raw route (same paging as attachments), never the whole file.
+          const localUrl = `${api.baseUrl}/api/files/raw?path=${encodeURIComponent(target.localFilePath)}`;
+          try {
+            const page = await fetchTextPage(localUrl, 0, MOBILE_TEXT_PAGE_BYTES, textAbort.signal, api.baseUrl);
+            if (cancelled) return;
+            setMeta({ ok: true, title: fileName, filePath: target.localFilePath });
+            setTextPaging(firstPaging(localUrl, page));
+            setTextBody("");
+          } catch {
+            if (!cancelled) setError("无法读取该本地文件（可能不在已挂载工作区目录中）");
           }
-          setError("无法读取该本地文件（可能不在已挂载工作区目录中）");
           setLoading(false);
           return;
         }
@@ -153,6 +631,20 @@ export function MobileFilePreviewSheet({
           if (cancelled) return;
           if (fetched && fetched.ok) {
             setMeta(fetched);
+            // the server's text is a 512 KiB SUMMARY (`truncated: true`): with a usable raw URL continue into Range
+            // paging from byte 0 (bounded window) instead of stopping at the summary
+            const pagedUrl = fetched.truncated
+              ? resolveMobileFileUrl(fetched.rawUrl || target.resolvedUrl || target.attachment?.url, api.baseUrl)
+              : "";
+            if (pagedUrl) {
+              const page = await fetchTextPage(pagedUrl, 0, MOBILE_TEXT_PAGE_BYTES, textAbort.signal, api.baseUrl);
+              if (!cancelled) {
+                setTextPaging(firstPaging(pagedUrl, page));
+                setTextBody("");
+                setLoading(false);
+              }
+              return;
+            }
             if (typeof fetched.textContent === "string") {
               setTextBody(fetched.textContent);
               setLoading(false);
@@ -169,10 +661,10 @@ export function MobileFilePreviewSheet({
           } else {
             const directUrl = resolveMobileFileUrl(target.resolvedUrl || target.attachment?.url, api.baseUrl);
             if (directUrl) {
-              const res = await fetch(directUrl, { headers: { ...getAuthHeaders() } });
-              if (!cancelled && res.ok) {
-                const txt = await res.text();
-                setTextBody(txt);
+              const page = await fetchTextPage(directUrl, 0, MOBILE_TEXT_PAGE_BYTES, textAbort.signal, api.baseUrl);
+              if (!cancelled) {
+                setTextPaging(firstPaging(directUrl, page));
+                setTextBody("");
               }
             }
           }
@@ -189,11 +681,76 @@ export function MobileFilePreviewSheet({
     void run();
     return () => {
       cancelled = true;
+      textAbort.abort();
     };
   }, [target, lookupId, api, fileName, initialMime, rawUrl]);
 
+  // Forward: next aligned page, oldest pages dropped beyond the window cap.
+  const loadMoreText = async () => {
+    const paging = textPaging;
+    const ctrl = textAbortRef.current;
+    if (!paging || paging.win.eof || paging.loading || !ctrl) return;
+    setTextPaging({ ...paging, loading: true });
+    try {
+      const from = windowEnd(paging.win);
+      const page = await fetchTextPage(paging.url, from, MOBILE_TEXT_PAGE_BYTES, ctrl.signal, api.baseUrl);
+      if (ctrl.signal.aborted) return;
+      const eof = page.eof || page.bytes.length === 0;
+      const aligned = decodeAlignedPage(page.bytes, from, eof);
+      setTextPaging({
+        ...paging,
+        total: page.totalBytes ?? paging.total,
+        win: appendWindowPage(paging.win, aligned, eof, MOBILE_TEXT_MAX_BYTES),
+        csv: withCsvPage(paging.csv, aligned),
+        loading: false,
+      });
+    } catch {
+      if (!ctrl.signal.aborted) setTextPaging({ ...paging, loading: false });
+    }
+  };
+  // Backward: the page before the window (ends on the window's character boundary), newest pages dropped.
+  const loadPrevText = async () => {
+    const paging = textPaging;
+    const ctrl = textAbortRef.current;
+    const start = paging ? windowStart(paging.win) : 0;
+    if (!paging || start <= 0 || paging.loading || !ctrl) return;
+    setTextPaging({ ...paging, loading: true });
+    try {
+      // CSV: re-read exactly the indexed forward page that ends here, so its record-start index applies verbatim
+      let from = Math.max(0, start - MOBILE_TEXT_PAGE_BYTES);
+      if (paging.csv) {
+        for (const [pageStart, meta] of paging.csv.pages) {
+          if (meta.end === start) {
+            from = pageStart;
+            break;
+          }
+        }
+      }
+      const page = await fetchTextPage(paging.url, from, start - from, ctrl.signal, api.baseUrl);
+      if (ctrl.signal.aborted) return;
+      const aligned = decodeAlignedPage(page.bytes.subarray(0, start - from), from, true);
+      setTextPaging({ ...paging, win: prependWindowPage(paging.win, aligned, MOBILE_TEXT_MAX_BYTES), loading: false });
+    } catch {
+      if (!ctrl.signal.aborted) setTextPaging({ ...paging, loading: false });
+    }
+  };
+
   const isJson = /\.json$/i.test(fileName) || effectiveMime.toLowerCase().includes("json");
+  const isCsv = /\.(csv|tsv)$/i.test(fileName) || /text\/(csv|tab-separated-values)/i.test(effectiveMime);
+  // Paged text = the current window; a CSV window past the start begins at a whole LOGICAL record (quoted fields
+  // may contain newlines) and keeps the header.
+  const pagedText = useMemo(() => {
+    if (!textPaging) return null;
+    const raw = windowText(textPaging.win);
+    if (!isCsv || windowStart(textPaging.win) === 0) return raw;
+    const cut = csvWindowText(textPaging);
+    if (cut !== null) return cut;
+    const nl = raw.indexOf("\n");
+    return `${textPaging.headerLine ?? ""}${nl >= 0 ? raw.slice(nl + 1) : ""}`;
+  }, [textPaging, isCsv]);
+  const shownText = pagedText ?? textBody;
   const formattedText = useMemo(() => {
+    const textBody = shownText;
     if (textBody === null) return null;
     if (isJson) {
       try {
@@ -203,7 +760,7 @@ export function MobileFilePreviewSheet({
       }
     }
     return textBody;
-  }, [textBody, isJson]);
+  }, [shownText, isJson]);
 
   if (!target) return null;
 
@@ -217,7 +774,7 @@ export function MobileFilePreviewSheet({
             url: rawCandidate || "",
             mimeType: effectiveMime || undefined,
             fileName,
-            fallbackText: formattedText ?? rawUrl ?? fileName,
+            fallbackText: formattedText ?? (rawUrl ? publicFileUrl(rawUrl, api.baseUrl) : fileName),
           },
         ],
         { apiBase: api.baseUrl },
@@ -251,6 +808,19 @@ export function MobileFilePreviewSheet({
       }
     } finally {
       setSharing(false);
+    }
+  };
+
+  const handleDownload = async () => {
+    const url = downloadUrl || rawUrl;
+    if (downloading || !url) return;
+    setDownloading(true);
+    try {
+      await downloadTrustedFile(url, { apiBase: api.baseUrl, fileName });
+    } catch {
+      showShareToast("下载失败");
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -341,9 +911,9 @@ export function MobileFilePreviewSheet({
                   minHeight: 30,
                   padding: "0 12px",
                   borderRadius: 999,
-                  border: "none",
-                  background: copied ? "rgba(16, 185, 129, 0.92)" : "var(--m-capsule-bg)",
-                  color: copied ? "#FFFFFF" : "var(--m-capsule-ink)",
+                  border: "0.5px solid var(--m-border)",
+                  background: "var(--m-surface)",
+                  color: copied ? "var(--status-online)" : "var(--m-ink)",
                   fontSize: 12,
                   fontWeight: 550,
                   gap: 4,
@@ -434,6 +1004,8 @@ export function MobileFilePreviewSheet({
             >
               <span>{error}</span>
             </div>
+          ) : previewKind === "archive" && rawUrl ? (
+            <MobileArchivePreview url={rawUrl} apiBase={api.baseUrl} fileName={fileName} sizeBytes={effectiveSize} />
           ) : formattedText !== null ? (
             <div style={{ padding: "14px 16px 24px", display: "flex", flexDirection: "column", gap: 10 }}>
               {meta?.truncated && (
@@ -449,6 +1021,20 @@ export function MobileFilePreviewSheet({
                   文件较大，当前展示前 512 KB 内容。
                 </div>
               )}
+              {textPaging && windowStart(textPaging.win) > 0 ? (
+                <button
+                  type="button"
+                  data-mobile-text-prev
+                  disabled={textPaging.loading}
+                  onClick={() => void loadPrevText()}
+                  style={{ minHeight: 44, borderRadius: 999, border: "0.5px solid var(--m-border)", background: "var(--m-card-soft)", color: "var(--m-ink-2)", fontSize: 13 }}
+                >
+                  {textPaging.loading ? "正在读取…" : "加载前面的内容"}
+                </button>
+              ) : null}
+              {isCsv && shownText !== null ? (
+                <MobileCsvTable text={shownText} eof={!textPaging || textPaging.win.eof} />
+              ) : (
               <pre
                 style={{
                   margin: 0,
@@ -467,6 +1053,31 @@ export function MobileFilePreviewSheet({
               >
                 {formattedText}
               </pre>
+              )}
+              {textPaging && !textPaging.win.eof ? (
+                <button
+                  type="button"
+                  data-mobile-text-more
+                  disabled={textPaging.loading}
+                  onClick={() => void loadMoreText()}
+                  style={{
+                    minHeight: 44,
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-card-soft)",
+                    color: "var(--m-ink-2)",
+                    fontSize: 13,
+                  }}
+                >
+                  {textPaging.loading ? "正在读取…" : "继续加载"}
+                </button>
+              ) : null}
+              {textPaging && (windowStart(textPaging.win) > 0 || !textPaging.win.eof) ? (
+                <div data-mobile-text-window className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                  当前显示 {formatBytes(windowStart(textPaging.win)) || "0 B"} – {formatBytes(windowEnd(textPaging.win))}
+                  {textPaging.total ? ` / ${formatBytes(textPaging.total)}` : ""}（最多同时保留 {formatBytes(MOBILE_TEXT_MAX_BYTES)}）
+                </div>
+              ) : null}
             </div>
           ) : (
             <MobileRichFileBody
@@ -532,9 +1143,9 @@ export function MobileFilePreviewSheet({
               minHeight: 40,
               padding: "0 12px",
               borderRadius: 12,
-              border: "none",
-              background: copied ? "rgba(16, 185, 129, 0.92)" : "var(--m-capsule-bg)",
-              color: copied ? "#FFFFFF" : "var(--m-capsule-ink)",
+              border: "0.5px solid var(--m-border)",
+              background: "var(--m-surface)",
+              color: copied ? "var(--status-online)" : "var(--m-ink)",
               fontSize: 13,
               fontWeight: 600,
               gap: 5,
@@ -604,11 +1215,10 @@ export function MobileFilePreviewSheet({
           </button>
 
           {(downloadUrl || rawUrl) && (
-            <a
-              href={downloadUrl || rawUrl}
-              download={fileName}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={() => void handleDownload()}
               aria-label="下载文件"
               className="tp-tap"
               style={{
@@ -621,14 +1231,14 @@ export function MobileFilePreviewSheet({
                 color: "var(--m-ink)",
                 fontSize: 13,
                 fontWeight: 500,
-                textDecoration: "none",
+                opacity: downloading ? 0.65 : 1,
                 gap: 5,
                 flexShrink: 0,
               }}
             >
-              <Download size={14} />
+              {downloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
               <span>下载</span>
-            </a>
+            </button>
           )}
         </div>
       </div>

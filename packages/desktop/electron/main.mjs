@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   app,
@@ -22,6 +22,7 @@ import {
 } from "electron";
 import { createBrowserHost, isBrowserHostWindow } from "./browser-host.mjs";
 import { createHeadlessMiniAppPool } from "./miniapp-pool.mjs";
+import { fencePrintSession, pdfPrintWebPreferences } from "./pdf-print-isolation.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -1939,6 +1940,7 @@ function registerIpcHandlers() {
   ipcMain.handle("threePace:printToPdf", async (event, payload = {}) => {
     const html = typeof payload?.html === "string" ? payload.html : "";
     const landscape = Boolean(payload?.landscape);
+    const isolated = payload?.isolated === true;
     const rawFilename = typeof payload?.filename === "string" ? payload.filename.trim() : "";
     const baseName = (rawFilename || "document").replace(/[/\\?%*:|"<>]/g, "_").replace(/\.pdf$/i, "");
     const safeFilename = `${baseName || "document"}.pdf`;
@@ -1955,10 +1957,10 @@ function registerIpcHandlers() {
         show: false,
         width: landscape ? 1123 : 794,
         height: landscape ? 794 : 1123,
-        webPreferences: {
-          sandbox: true,
-        },
+        // template exports: JavaScript off + own session with a request fence (no template script, no egress)
+        webPreferences: pdfPrintWebPreferences(isolated),
       });
+      if (isolated) fencePrintSession(hiddenWin.webContents.session, pathToFileURL(tmpHtmlPath).href);
       await hiddenWin.loadFile(tmpHtmlPath);
       await new Promise((r) => setTimeout(r, 120));
       const pdfBuffer = await hiddenWin.webContents.printToPDF({

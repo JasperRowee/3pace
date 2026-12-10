@@ -393,7 +393,7 @@ function MonochromeTag({ children }: { children: React.ReactNode }) {
 }
 
 const MONOGRAM_TONES: ReadonlyArray<{ bg: string; fg: string; border: string }> = [
-  { bg: "rgba(37, 99, 235, 0.09)", fg: "#1D4ED8", border: "rgba(37, 99, 235, 0.16)" },
+  { bg: "var(--bg-subtle)", fg: "var(--ink-secondary)", border: "var(--edge-hairline)" },
   { bg: "rgba(15, 23, 42, 0.07)", fg: "#1E293B", border: "rgba(15, 23, 42, 0.13)" },
   { bg: "rgba(13, 148, 136, 0.09)", fg: "#0F766E", border: "rgba(13, 148, 136, 0.16)" },
   { bg: "rgba(124, 58, 237, 0.09)", fg: "#6D28D9", border: "rgba(124, 58, 237, 0.16)" },

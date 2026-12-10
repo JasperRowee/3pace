@@ -28,6 +28,7 @@ import {
   saveAssistantHeartbeatConfig,
 } from "../runtime/assistant-heartbeat.ts";
 import { writeComposioConfig } from "../runtime/composio.ts";
+import { gmailQueryAware } from "./gmail-mock-query.ts";
 
 const servers: RunningThreePaceServer[] = [];
 const tempDirs: string[] = [];
@@ -516,7 +517,7 @@ describe("v0.6.8 Track 1: Non-Destructive Compaction, Inbox Overhaul, Bot Concur
     });
 
     const http = await import("node:http");
-    const mockSrv = http.createServer((req, res) => {
+    const mockSrv = http.createServer(gmailQueryAware((req, res) => {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       const send = (status: number, payload: unknown) => {
         res.writeHead(status, { "Content-Type": "application/json" });
@@ -554,7 +555,7 @@ describe("v0.6.8 Track 1: Non-Destructive Compaction, Inbox Overhaul, Bot Concur
         });
       }
       return send(404, { error: "not found" });
-    });
+    }));
     await new Promise<void>((resolve) => mockSrv.listen(0, "127.0.0.1", () => resolve()));
     const addr = mockSrv.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;

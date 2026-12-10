@@ -3,6 +3,7 @@
  * Mounted from routes.ts before the generic `/api/docs/:docId` matcher.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { decideBoardReviewChecked, isBoardReview } from "./vault/board-decision.ts";
 import type { DocActorRef, DocItem } from "@3pace/shared";
 import type { ThreePaceStore } from "./db.ts";
 import type { RemoteAccessConfig } from "./runtime/remote-access.ts";
@@ -18,11 +19,20 @@ import {
   type VaultFailure,
 } from "./vault/doc-vault-ops.ts";
 import { decideReviewHunk } from "./vault/review-hunks.ts";
-import { archiveLegacyWorkbench } from "./vault/legacy-workbench-archive.ts";
+import { addDocsToProjectContext } from "./vault/project-context.ts";
+import { decideFileOpHunk, evaluateFileOpWrite, fileOpDocId, proposeFileOpsReview } from "./vault/file-ops-review.ts";
+import { archiveLegacyWorkbench, LEGACY_ARCHIVE_FOLDER_TITLE } from "./vault/legacy-workbench-archive.ts";
 import {
+  authorizeSheetReviewDecision,
   evaluateDocAccess,
   requestDocApproval,
   resolveRequestActor,
+  ApprovalNoLongerValidError,
+  spendBotOperationApproval,
+  evaluateArchiveImportAccess,
+  LEGACY_ARCHIVE_OPERATION,
+  lookupBotOperationApproval,
+  requestBotWriteApproval,
   type VaultAccessLevel,
   type VaultActor,
 } from "./vault/doc-access.ts";
@@ -39,6 +49,8 @@ export interface VaultRouteContext {
   matchPath: (pathname: string, pattern: string) => Record<string, string> | null;
   /** Outer remote-access config; used to tell loopback / paired callers from unpaired LAN ones. */
   remoteAccess: RemoteAccessConfig;
+  /** Home directory holding `.harness3/workbench` (tests inject a temp dir; defaults to os.homedir()). */
+  legacyHomeDir?: string;
   /** Pushes a (restored) doc to P2P peers; optional */
   onDocsRestored?: (docs: DocItem[]) => void;
 }
@@ -254,6 +266,43 @@ export async function handleVaultRoute(ctx: VaultRouteContext): Promise<boolean>
     return true;
   }
 
+  // Track 9: "加入项目上下文" — pin hosted docs into a project's knowledge base (authorized, all-or-nothing).
+  if (method === "POST" && pathname === "/api/docs/project-context") {
+    if (rejectUntrusted()) return true;
+    const input = await body();
+    const out = addDocsToProjectContext(store, { projectId: input.projectId, docIds: input.docIds, actor: requestActor() });
+    if (!out.ok && out.code === "FORBIDDEN_NEEDS_APPROVAL") {
+      sendJson(res, 200, requestDocApproval(store, out.doc, requestActor(), "write", out.message), req);
+      return true;
+    }
+    if (!out.ok) {
+      sendJson(res, out.status, { ok: false, code: out.code, message: out.message, error: out.message }, req);
+      return true;
+    }
+    if (out.added.length) {
+      const set = new Set(out.added);
+      ctx.onDocsRestored?.(store.getSnapshot().docs.filter((d) => set.has(d.id)));
+    }
+    sendJson(res, 200, out, req);
+    return true;
+  }
+
+  // Track 9: batch rename / move proposal (desktop tidy plan). Bots use the `propose_file_ops` tool.
+  if (method === "POST" && pathname === "/api/reviews/file-ops") {
+    if (rejectUntrusted()) return true;
+    const input = await body();
+    const out = proposeFileOpsReview(store, {
+      ops: input.ops,
+      threadId: typeof input.threadId === "string" ? input.threadId : null,
+      botId: actor.botId ?? null,
+      summary: typeof input.summary === "string" ? input.summary : undefined,
+      actor: requestActor(),
+    });
+    if (!out.ok) return failure(ctx, out);
+    sendJson(res, 200, out, req);
+    return true;
+  }
+
   if (method === "POST" && (params = matchPath(pathname, "/api/reviews/:reviewId/hunks/:hunkId"))) {
     if (rejectUntrusted()) return true;
     const input = await body();
@@ -262,16 +311,66 @@ export async function handleVaultRoute(ctx: VaultRouteContext): Promise<boolean>
       ctx.sendJson(res, 400, { ok: false, code: "BAD_REQUEST", message: "decision must be 'accept' or 'reject'" }, req);
       return true;
     }
-    const reviewDocId = snapNow().reviewDiffs.find((r) => r.id === params!.reviewId)?.docId ?? null;
+    const opDocId = fileOpDocId(snapNow(), params.reviewId!, params.hunkId!);
+    if (opDocId) {
+      // Every applied op is a write to its own doc: authorize that doc with the request actor (approval card for
+      // a bot without doc-write). Rejecting writes nothing but still requires a trusted caller.
+      // Accept = write on the source doc, write on the target folder and the project content policy of both;
+      // the same check runs again inside the commit (a race cannot slip a write through).
+      const opActor = requestActor();
+      if (decision === "accept") {
+        if (!authorize(ctx, opActor, opDocId, "write")) return true;
+        const op = snapNow().reviewDiffs.find((r) => r.id === params!.reviewId)?.fileOps?.find((o) => o.hunkId === params!.hunkId);
+        const denied = op ? evaluateFileOpWrite(snapNow(), op, opActor) : null;
+        if (denied) {
+          sendJson(res, 200, requestDocApproval(store, denied.doc, opActor, "write", denied.reason), req);
+          return true;
+        }
+      }
+      const out = decideFileOpHunk(store, params.reviewId!, params.hunkId!, decision, decision === "accept" ? opActor : undefined);
+      if (!out.ok && out.code === "FORBIDDEN_NEEDS_APPROVAL") {
+        const doc = findDocForAccess(store, opDocId);
+        if (doc) {
+          sendJson(res, 200, requestDocApproval(store, doc, opActor, "write", out.message), req);
+          return true;
+        }
+      }
+      if (!out.ok) {
+        sendJson(res, out.status, { ...out, error: out.message }, req);
+        return true;
+      }
+      if (out.doc) ctx.onDocsRestored?.([out.doc]);
+      sendJson(res, 200, { ok: true, review: out.review }, req);
+      return true;
+    }
+    // board proposals: the one checked decision path (identity, ACL, project policy, explicit scope, base versions)
+    if (isBoardReview(store, params.reviewId!)) {
+      const decided = decideBoardReviewChecked(store, requestActor(), { reviewId: params.reviewId!, decision, scope: [params.hunkId!] });
+      if (decided.doc) ctx.onDocsRestored?.([decided.doc]);
+      sendJson(res, decided.status, decided.payload, req);
+      return true;
+    }
+    const reviewNow = snapNow().reviewDiffs.find((r) => r.id === params!.reviewId);
+    const reviewDocId = reviewNow?.docId ?? null;
+    if (reviewNow?.kind === "sheet" && reviewDocId) {
+      // sheet cells: same gate as the batch and whole-review decisions (ACL + project sheet_write policy)
+      const sheetDoc = snapNow().docs.find((d) => d.id === reviewDocId);
+      const refused = sheetDoc ? authorizeSheetReviewDecision(store, requestActor(), sheetDoc) : null;
+      if (refused) {
+        sendJson(res, refused.status, refused.body, req);
+        return true;
+      }
+    }
     if (reviewDocId && !authorize(ctx, requestActor(), reviewDocId, "write")) return true;
-    const out = decideReviewHunk(store, params.reviewId!, params.hunkId!, decision);
+    const out = decideReviewHunk(store, params.reviewId!, params.hunkId!, decision, requestActor().id);
     if (!out.ok) {
       sendJson(res, out.status, { ...out, error: out.message }, req);
       return true;
     }
     const docId = out.review.docId;
     const doc = docId ? store.getSnapshot().docs.find((d) => d.id === docId) : undefined;
-    if (doc && decision === "reject") ctx.onDocsRestored?.([doc]);
+    // a board decision changes the board on accept too (the ghost lands)
+    if (doc && (decision === "reject" || out.review.kind === "board")) ctx.onDocsRestored?.([doc]);
     sendJson(res, 200, out, req);
     return true;
   }
@@ -279,7 +378,56 @@ export async function handleVaultRoute(ctx: VaultRouteContext): Promise<boolean>
   if (method === "POST" && pathname === "/api/legacy/workbench/archive") {
     if (rejectUntrusted()) return true;
     const input = await body();
-    const out = archiveLegacyWorkbench(store, { dryRun: input.dryRun !== false, confirm: input.confirm === true });
+    const dryRun = input.dryRun !== false;
+    const confirm = input.confirm === true;
+    // A real import copies attachments and creates docs: authorize it (same doc-write rule as the vault write
+    // routes) BEFORE scanning or writing. Dry-run previews stay read-only and need no approval.
+    let approvedCardId: string | null = null;
+    if (!dryRun && confirm) {
+      const decision = evaluateArchiveImportAccess(snapNow(), actor);
+      if (!decision.allowed) {
+        if (!actor.botId) {
+          sendJson(res, 403, { ok: false, code: "ARCHIVE_FORBIDDEN", message: decision.reason, error: decision.reason }, req);
+          return true;
+        }
+        const presented = typeof input.approvedCardId === "string" ? input.approvedCardId.trim() : "";
+        const lookup = presented ? lookupBotOperationApproval(snapNow(), actor.botId, presented, LEGACY_ARCHIVE_OPERATION) : "unusable";
+        if (lookup === "denied") {
+          const message = "你已拒绝该 Bot 导入旧工作台，未写入任何文档或附件。";
+          sendJson(res, 409, { ok: false, code: "APPROVAL_DENIED", message, error: message, actionCardId: presented }, req);
+          return true;
+        }
+        if (lookup === "pending") {
+          const message = "导入旧工作台仍在等待你的确认。";
+          sendJson(res, 200, { ok: false, status: "confirmation_required", code: "APPROVAL_PENDING", message, error: message, actionCardId: presented }, req);
+          return true;
+        }
+        if (lookup !== "approved") {
+          const botActor = { ...actor, botId: actor.botId };
+          sendJson(res, 200, requestBotWriteApproval(store, botActor, LEGACY_ARCHIVE_FOLDER_TITLE, decision.reason, LEGACY_ARCHIVE_OPERATION), req);
+          return true;
+        }
+        approvedCardId = presented;
+      }
+    }
+    // The one-time approval is re-checked and spent INSIDE the import transaction: docs, provenance, the run
+    // marker and the spent card commit together, and a failed import leaves the card usable for a retry.
+    const spend = approvedCardId && actor.botId ? { botId: actor.botId, cardId: approvedCardId } : null;
+    let out: ReturnType<typeof archiveLegacyWorkbench>;
+    try {
+      out = archiveLegacyWorkbench(store, {
+        dryRun,
+        confirm,
+        ...(ctx.legacyHomeDir ? { homeDir: ctx.legacyHomeDir } : {}),
+        ...(spend ? { onCommit: (snap) => spendBotOperationApproval(snap, spend.botId, spend.cardId, LEGACY_ARCHIVE_OPERATION) } : {}),
+      });
+    } catch (err) {
+      if (err instanceof ApprovalNoLongerValidError) {
+        sendJson(res, 409, { ok: false, code: err.code, message: err.message, error: err.message, actionCardId: approvedCardId }, req);
+        return true;
+      }
+      throw err;
+    }
     if (!out.ok) {
       sendJson(res, out.status, { ...out, error: out.message }, req);
       return true;

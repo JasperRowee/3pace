@@ -15,7 +15,7 @@ import type {
   Project,
   RuntimeEnvironmentStatus,
 } from "@3pace/shared";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   SUPPORTED_VENDORS,
   buildDefaultModelTierRouting,
@@ -41,6 +41,11 @@ import { clearLiveQuotaCache, parseAgyUsageCommandJson, parseClaudeOauthUsage, p
 import { CONTEXT_COMPACT_DIVIDER_TEXT } from "./chat-engine.ts";
 import { ThreePaceStore } from "./db.ts";
 import { startThreePaceServer, type RunningThreePaceServer } from "./index.ts";
+import { installCliProbeFixture } from "./test-support/cliProbeFixture.ts";
+
+// default Claude / Codex accounts are asserted below: detectable CLIs in any environment (empty HOME, minimal PATH)
+const cliProbe = installCliProbeFixture(["claude", "codex"]);
+afterAll(() => cliProbe.dispose());
 
 describe("Attachments, Engine Quotas, Message Retry/Compact, and AA Routing", () => {
   let tmpDir: string;

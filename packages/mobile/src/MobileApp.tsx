@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useDocContentCache } from "./lib/docContentCache.ts";
 import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
@@ -121,7 +122,7 @@ export function MobileApp({
   const [botPolicyOverrides, setBotPolicyOverrides] = useState<Record<string, BotCallPolicy>>({});
   const [localFriends, setLocalFriends] = useState<Friend[]>([]);
   const [sheetOverrides, setSheetOverrides] = useState<Record<string, SheetTab[]>>({});
-  const [docContentOverrides, setDocContentOverrides] = useState<Record<string, string>>({});
+  const docBodies = useDocContentCache();
   const [routineEnabledOverrides, setRoutineEnabledOverrides] = useState<Record<string, boolean>>({});
   const [routineLastRunOverrides, setRoutineLastRunOverrides] = useState<Record<string, number>>({});
   const [miniAppSignedInOverrides, setMiniAppSignedInOverrides] = useState<Record<string, boolean>>({});
@@ -1047,8 +1048,8 @@ export function MobileApp({
             .map((d) => ({ ...d, status: diffStatusOverrides[d.id] ?? d.status }))
             .find((d) => d.docId === activeDoc.id)}
           api={api}
-          docContentOverride={docContentOverrides[activeDoc.id]}
-          onSaveDocLocal={(docId, content) => setDocContentOverrides((p) => ({ ...p, [docId]: content }))}
+          docContentCache={docBodies.cacheFor(activeDoc.id)}
+          onSaveDocLocal={docBodies.remember}
           onRevertDiffLocal={(id, st) => setDiffStatusOverrides((p) => ({ ...p, [id]: st }))}
           onBack={popScreen}
         />

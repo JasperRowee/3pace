@@ -90,6 +90,7 @@ import {
 } from "./runtime/im-plugins.ts";
 import { getCachedAccountsRiskCheck, runAccountsRiskCheck } from "./runtime/account-risk-check.ts";
 import { listArenaSolveChallenges, verifyArenaSolveSubmission } from "./runtime/arena-solve.ts";
+import { handleMailHubApi } from "./runtime/mail-hub.ts";
 import { loadSentMailSync } from "./runtime/celine-watchlist.ts";
 import {
   addHeartbeatFeedbackRule,
@@ -920,6 +921,9 @@ export async function handleExtendedGetRoute(
     await refreshLiveEngineQuotas(store.dataDir, forceRefresh ? { force: true } : undefined);
     return { handled: true, status: 200, payload: { ok: true, engines: getEngineStatuses(store.dataDir, store) } };
   }
+  if (cleanPath && (cleanPath.startsWith("/_mail-lab/") || cleanPath.startsWith("/api/mail-hub/"))) {
+    return handleMailHubApi(store.dataDir, "GET", cleanPath, {});
+  }
   if (cleanPath === "/_arena-solve/challenges" || cleanPath === "/api/arena-solve/challenges") {
     const res = listArenaSolveChallenges();
     return { handled: true, status: res.ok ? 200 : 500, payload: res };
@@ -1308,7 +1312,28 @@ export async function handleExtendedGetRoute(
               const ts = parseTs(rawDate);
               const dateStr = ts ? new Date(ts).toISOString() : String(rawDate || new Date().toISOString());
               const snippetVal = String(previewObj?.body ?? m.snippet ?? m.bodyPreview ?? "").trim();
-              const bodyRaw = m.messageText ?? m.body ?? m.text ?? snippetVal ?? "";
+              const extractMimeHtml = (node: unknown): string => {
+                if (!node || typeof node !== "object") return "";
+                const rec = node as Record<string, unknown>;
+                const mime = String(rec.mimeType ?? "").toLowerCase();
+                const bodyObj = rec.body && typeof rec.body === "object" ? (rec.body as Record<string, unknown>) : null;
+                if (mime === "text/html" && typeof bodyObj?.data === "string" && bodyObj.data.trim()) {
+                  try {
+                    return Buffer.from(bodyObj.data.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+                  } catch {
+                    return "";
+                  }
+                }
+                if (Array.isArray(rec.parts)) {
+                  for (const part of rec.parts) {
+                    const found = extractMimeHtml(part);
+                    if (found) return found;
+                  }
+                }
+                return "";
+              };
+              const mimeHtml = extractMimeHtml(payloadObj);
+              const bodyRaw = mimeHtml || m.messageText || m.body || m.text || snippetVal || "";
               const bodyStr =
                 typeof bodyRaw === "object" && bodyRaw !== null
                   ? String((bodyRaw as Record<string, unknown>).content ?? JSON.stringify(bodyRaw))
@@ -1322,7 +1347,7 @@ export async function handleExtendedGetRoute(
                 ...(msgSubject ? { subject: msgSubject } : {}),
                 date: dateStr,
                 ...(ts !== undefined ? { timestampMs: ts } : {}),
-                body: bodyStr.slice(0, 4000),
+                body: bodyStr.slice(0, 200_000),
                 isSent: labelIds.includes("SENT"),
               };
 
@@ -1599,6 +1624,201 @@ export async function handleExtendedMutationRoute(
         : {}),
     } satisfies AddEngineAccountInput);
     return { handled: true, status: 200, payload: created };
+  }
+
+  if (pathname.startsWith("/_mail-lab/") || pathname.startsWith("/api/mail-hub/")) {
+    return handleMailHubApi(store.dataDir, method, pathname, body);
+  }
+
+  if (method === "POST" && pathname === "/api/inbox/import-history") {
+    const days = Math.max(1, Math.min(365, Number(body.days) || 30));
+    const limit = Math.max(10, Math.min(100, Number(body.limit) || 50));
+    try {
+      const cfg = loadComposioConfig(store);
+      const gmailSlots = (cfg.accountSlots ?? []).filter(
+        (s) => s.status === "connected" && String(s.appSlug ?? "").trim().toLowerCase() === "gmail",
+      );
+      const accountsToQuery: Array<{ connectedAccountId?: string | null; id?: string | null; label?: string }> =
+        gmailSlots.length > 0 ? gmailSlots : [{}];
+
+      const extractHeaderVal = (headers: unknown, target: string): string => {
+        if (!Array.isArray(headers)) return "";
+        const lower = target.toLowerCase();
+        for (const h of headers) {
+          if (h && typeof h === "object") {
+            const rec = h as Record<string, unknown>;
+            if (String(rec.name ?? "").toLowerCase() === lower) return String(rec.value ?? "").trim();
+          }
+        }
+        return "";
+      };
+
+      const extractMimePart = (node: unknown, wantMime: "text/html" | "text/plain"): string => {
+        if (!node || typeof node !== "object") return "";
+        const rec = node as Record<string, unknown>;
+        const mime = String(rec.mimeType ?? "").toLowerCase();
+        const bodyObj = rec.body && typeof rec.body === "object" ? (rec.body as Record<string, unknown>) : null;
+        if (mime === wantMime && typeof bodyObj?.data === "string" && bodyObj.data.trim()) {
+          try {
+            const b64 = bodyObj.data.replace(/-/g, "+").replace(/_/g, "/");
+            const decoded = Buffer.from(b64, "base64").toString("utf8").trim();
+            if (decoded) return decoded;
+          } catch {
+            // ignore decode failure
+          }
+        }
+        if (Array.isArray(rec.parts)) {
+          for (const part of rec.parts) {
+            const found = extractMimePart(part, wantMime);
+            if (found) return found;
+          }
+        }
+        return "";
+      };
+
+      const unwrapList = (raw: unknown): Array<Record<string, unknown>> => {
+        if (!raw || typeof raw !== "object") return [];
+        const obj = raw as Record<string, unknown>;
+        const d = obj.data && typeof obj.data === "object" ? (obj.data as Record<string, unknown>) : obj;
+        const candidates = [d.messages, d.emails, d.items, d.results, obj.messages, obj.emails, obj.items];
+        for (const c of candidates) {
+          if (Array.isArray(c)) return c.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"));
+        }
+        return [];
+      };
+
+      const parseTs = (val: unknown): number => {
+        if (typeof val === "number" && Number.isFinite(val)) return val > 1e12 ? val : val * 1000;
+        if (typeof val === "string" && val.trim()) {
+          const n = Number(val);
+          if (Number.isFinite(n) && n > 1e9) return n > 1e12 ? n : n * 1000;
+          const p = Date.parse(val);
+          if (Number.isFinite(p)) return p;
+        }
+        return Date.now();
+      };
+
+      const fetched: Array<{
+        msgId: string;
+        threadId?: string;
+        from: string;
+        to?: string;
+        subject: string;
+        body: string;
+        snippet: string;
+        ts: number;
+        accountId?: string;
+        accountLabel?: string;
+      }> = [];
+
+      const seenMsgIds = new Set<string>();
+      for (const acc of accountsToQuery) {
+        const targetAccountId = acc.connectedAccountId || acc.id || undefined;
+        const res = await executeComposioAppTool(
+          store,
+          "gmail",
+          "GMAIL_FETCH_EMAILS",
+          { query: `-in:trash -in:spam newer_than:${days}d`, max_results: limit, include_payload: true },
+          targetAccountId,
+        ).catch(() => ({ ok: false, data: null }));
+        if (!res.ok) continue;
+        for (const m of unwrapList(res.data)) {
+          const labelIds = Array.isArray(m.labelIds) ? m.labelIds.map((l) => String(l).toUpperCase()) : [];
+          if (labelIds.includes("TRASH") || labelIds.includes("SPAM")) continue;
+          const msgId = String(m.messageId ?? m.id ?? "").trim();
+          if (!msgId || seenMsgIds.has(msgId)) continue;
+          seenMsgIds.add(msgId);
+
+          const payloadObj = m.payload && typeof m.payload === "object" ? (m.payload as Record<string, unknown>) : null;
+          const headers = payloadObj?.headers ?? m.headers;
+          const previewObj = m.preview && typeof m.preview === "object" ? (m.preview as Record<string, unknown>) : null;
+
+          const from = String(m.sender ?? (typeof m.from === "string" ? m.from : "") ?? extractHeaderVal(headers, "from") ?? "").trim() || "Email";
+          const to = String(m.to ?? extractHeaderVal(headers, "to") ?? "").trim() || undefined;
+          const subject = String(m.subject ?? m.title ?? extractHeaderVal(headers, "subject") ?? "(无主题)").trim();
+          const threadId = String(m.threadId ?? m.conversationId ?? "").trim() || undefined;
+          const snippet = String(previewObj?.body ?? m.snippet ?? m.bodyPreview ?? "").trim();
+          const htmlBody = extractMimePart(payloadObj, "text/html");
+          const plainBody = extractMimePart(payloadObj, "text/plain");
+          const rawBody =
+            htmlBody ||
+            (typeof m.messageText === "string" && m.messageText.trim() ? m.messageText.trim() : "") ||
+            (typeof m.body === "string" && m.body.trim() ? m.body.trim() : "") ||
+            plainBody ||
+            snippet;
+          const ts = parseTs(m.messageTimestamp ?? m.internalDate ?? m.date ?? extractHeaderVal(headers, "date"));
+
+          fetched.push({
+            msgId,
+            threadId,
+            from,
+            to,
+            subject,
+            body: rawBody.slice(0, 200_000),
+            snippet: snippet.slice(0, 400),
+            ts,
+            accountId: targetAccountId,
+            accountLabel: acc.label || "Gmail",
+          });
+        }
+      }
+
+      let importedCount = 0;
+      let skippedCount = 0;
+      store.mutate("inbox_import_history", (snap) => {
+        const inbox = (snap.inbox ??= []);
+        const existingSourceIds = new Set<string>();
+        for (const it of inbox) {
+          const rec = it as InboxItem & { emailMessageId?: string; sourceMessageId?: string; meta?: Record<string, unknown> };
+          if (typeof rec.emailMessageId === "string") existingSourceIds.add(rec.emailMessageId);
+          if (typeof rec.sourceMessageId === "string") existingSourceIds.add(rec.sourceMessageId);
+          if (typeof rec.meta?.sourceMessageId === "string") existingSourceIds.add(rec.meta.sourceMessageId);
+          if (typeof rec.meta?.emailMessageId === "string") existingSourceIds.add(rec.meta.emailMessageId);
+        }
+        for (const em of fetched) {
+          if (existingSourceIds.has(em.msgId)) {
+            skippedCount += 1;
+            continue;
+          }
+          existingSourceIds.add(em.msgId);
+          const item = {
+            id: makeId("inbox"),
+            kind: "email",
+            bucket: "mail",
+            sourceChannel: "gmail",
+            fromNodeId: em.accountId || "gmail",
+            fromName: em.from,
+            title: em.subject,
+            summary: em.snippet || em.body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180),
+            body: em.body,
+            read: true,
+            status: "resolved",
+            createdAt: em.ts,
+            emailMessageId: em.msgId,
+            ...(em.threadId ? { emailThreadId: em.threadId } : {}),
+            emailFrom: em.from,
+            ...(em.to ? { emailTo: em.to } : {}),
+            emailSubject: em.subject,
+            ...(em.accountId ? { emailAccountId: em.accountId } : {}),
+          } as unknown as InboxItem;
+          inbox.push(item);
+          importedCount += 1;
+        }
+        inbox.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+      });
+
+      return {
+        handled: true,
+        status: 200,
+        payload: { ok: true, fetchedCount: fetched.length, importedCount, skippedCount },
+      };
+    } catch (err) {
+      return {
+        handled: true,
+        status: 500,
+        payload: { ok: false, error: err instanceof Error ? err.message : String(err) },
+      };
+    }
   }
 
   if (method === "POST" && (pathname === "/_arena-solve/verify" || pathname === "/api/arena-solve/verify")) {

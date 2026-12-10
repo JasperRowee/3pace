@@ -1183,6 +1183,11 @@ registerWakeupDispatcher((store, wakeup, triggerSummary) => {
   }
 
   const isGroup = thread.kind === "group";
+  // Never interrupt or steer an already-busy bot with a scheduled/event wakeup;
+  // skipping when the bot is actively running prevents timer-wakeup self-interrupt loops.
+  if (bot.busy || isThreadAiRunActive(wakeup.threadId, bot.id)) {
+    return;
+  }
   const syntheticTriggerMsg: Message = {
     id: makeId("msg"),
     threadId: wakeup.threadId,

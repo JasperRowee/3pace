@@ -6291,8 +6291,9 @@ export function startThreadAiRun(
   const capsuleScope = authorizeCapsulesForRun(store, params);
   params = { ...params, contextCapsule: capsuleScope.legacy };
   const basePromptIn = params.promptText ?? params.userMsg.text;
+  const isSystemAutomatedTurn = params.userMsg?.role === "system" || Boolean(params.isWorkflowDeliveryTurn);
   const steer =
-    isFrontSession || params.allowConcurrentInThread
+    isFrontSession || params.allowConcurrentInThread || isSystemAutomatedTurn
       ? { steered: false, mergedPrompt: basePromptIn, previousPartial: "", previousCapsuleMessages: [] as Message[] }
       : steerThreadAiRun(store, params.threadId, basePromptIn, { mergeOnlyForBotId: params.bot.id });
   // capsule references of the merged turns, re-resolved NOW for THIS bot under CURRENT permissions

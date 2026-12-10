@@ -236,35 +236,102 @@ function hashSeed(str: string): number {
 
 function parseSender(raw: string): { name: string; email: string } {
   const trimmed = (raw || "").trim();
-  const angle = trimmed.match(/^"?([^"<]+?)"?\s*<([^>]+)>$/);
+  const angle = trimmed.match(/^"?([^"<]*?)"?\s*<([^>]+)>$/);
   if (angle) {
-    const name = angle[1]!.trim();
+    const name = angle[1]!.replace(/^["']|["']$/g, "").trim();
     const email = angle[2]!.trim().toLowerCase();
-    return { name: name || email, email };
+    return { name: name || email.split("@")[0] || email, email };
   }
-  if (trimmed.includes("@")) {
-    return { name: trimmed.split("@")[0] || trimmed, email: trimmed.toLowerCase() };
+  const bare = trimmed.replace(/^<|>$/g, "").trim();
+  if (bare.includes("@")) {
+    return { name: bare.split("@")[0] || bare, email: bare.toLowerCase() };
   }
-  return { name: trimmed || "未知发件人", email: trimmed.toLowerCase() };
+  return { name: bare || "未知发件人", email: bare.toLowerCase() };
+}
+
+const PERSONAL_MAIL_DOMAINS = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "qq.com",
+  "foxmail.com",
+  "163.com",
+  "126.com",
+  "yeah.net",
+  "sina.com",
+  "sohu.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "msn.com",
+  "yahoo.com",
+  "proton.me",
+  "protonmail.com",
+  "fastmail.com",
+]);
+
+function extractRootDomain(email: string): string | null {
+  const host = (email.split("@")[1] || "").trim().toLowerCase();
+  if (!host || !host.includes(".")) return null;
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length <= 2) return host;
+  const last2 = parts.slice(-2).join(".");
+  if (/^(co|com|org|net|edu|gov)\.(uk|jp|cn|au|hk|sg|tw|kr|in)$/.test(last2) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return last2;
 }
 
 function resolveBrandSlugFromEmail(email: string): string | null {
-  const domain = (email.split("@")[1] || "").toLowerCase();
-  if (!domain) return null;
-  if (domain.includes("github")) return "github";
-  if (domain.includes("stripe")) return "stripe";
-  if (domain.includes("apple")) return "apple";
-  if (domain.includes("linear")) return "linear";
-  if (domain.includes("openai")) return "chatgpt";
-  if (domain.includes("anthropic")) return "claude";
-  if (domain.includes("notion")) return "notion";
-  if (domain.includes("figma")) return "figma";
-  if (domain.includes("vercel")) return "vercel";
-  if (domain.includes("cloudflare")) return "cloudflare";
-  if (domain.includes("slack")) return "slack";
-  if (domain.includes("discord")) return "discord";
-  if (domain.includes("supabase")) return "supabase";
-  if (domain.includes("google") && !domain.includes("gmail")) return "google";
+  const host = (email.split("@")[1] || "").toLowerCase();
+  if (!host) return null;
+  if (host.includes("github")) return "github";
+  if (host.includes("stripe")) return "stripe";
+  if (host.includes("apple")) return "apple";
+  if (host.includes("linear")) return "linear";
+  if (host.includes("openai")) return "chatgpt";
+  if (host.includes("anthropic")) return "claude";
+  if (host.includes("notion")) return "notion";
+  if (host.includes("figma")) return "figma";
+  if (host.includes("vercel")) return "vercel";
+  if (host.includes("cloudflare")) return "cloudflare";
+  if (host.includes("slack")) return "slack";
+  if (host.includes("discord")) return "discord";
+  if (host.includes("supabase")) return "supabase";
+  if (host.includes("dribbble")) return "dribbble";
+  if (host.includes("godaddy")) return "godaddy";
+  if (host.includes("zoom.us") || host.includes("zoom.com")) return "zoom";
+  if (host.includes("pinterest")) return "pinterest";
+  if (host.includes("binance")) return "binance";
+  if (host.includes("paypal")) return "paypal";
+  if (host.includes("wise.com")) return "wise";
+  if (host.includes("shopify")) return "shopify";
+  if (host.includes("amazon") || host.includes("aws")) return "amazon";
+  if (host.includes("linkedin")) return "linkedin";
+  if (host.includes("reddit")) return "reddit";
+  if (host.includes("medium.com")) return "medium";
+  if (host.includes("substack")) return "substack";
+  if (host.includes("dropbox")) return "dropbox";
+  if (host.includes("gitlab")) return "gitlab";
+  if (host.includes("netlify")) return "netlify";
+  if (host.includes("postman")) return "postman";
+  if (host.includes("mongodb")) return "mongodb";
+  if (host.includes("docker")) return "docker";
+  if (host.includes("sentry")) return "sentry";
+  if (host.includes("cursor")) return "cursor";
+  if (host.includes("resend")) return "resend";
+  if (host.includes("twilio") || host.includes("sendgrid")) return "twilio";
+  if (host.includes("youtube")) return "youtube";
+  if (host.includes("spotify")) return "spotify";
+  if (host.includes("netflix")) return "netflix";
+  if (host.includes("airbnb")) return "airbnb";
+  if (host.includes("uber")) return "uber";
+  if (host.includes("telegram")) return "telegram";
+  if (host.includes("whatsapp")) return "whatsapp";
+  if (host.includes("x.com") || host.includes("twitter")) return "x";
+  if (host.includes("google") && !host.includes("gmail")) return "google";
   return null;
 }
 
@@ -538,6 +605,7 @@ function MailSenderAvatar({
   avatarUrl?: string;
   size?: number;
 }) {
+  const [faviconFailed, setFaviconFailed] = useState(false);
   const brandSlug = resolveBrandSlugFromEmail(email);
   if (brandSlug) {
     return (
@@ -561,6 +629,35 @@ function MailSenderAvatar({
   }
   if (avatarUrl) {
     return <PersonAvatar name={name || email} avatarUrl={avatarUrl} size={size} />;
+  }
+  const rootDomain = extractRootDomain(email);
+  if (rootDomain && !PERSONAL_MAIL_DOMAINS.has(rootDomain) && !faviconFailed) {
+    return (
+      <span
+        style={{
+          width: size,
+          height: size,
+          borderRadius: 999,
+          background: "#FFFFFF",
+          border: "1px solid rgba(15, 23, 42, 0.08)",
+          boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+          flexShrink: 0,
+        }}
+      >
+        <img
+          src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(rootDomain)}&sz=64`}
+          alt={name || rootDomain}
+          width={Math.round(size * 0.58)}
+          height={Math.round(size * 0.58)}
+          style={{ objectFit: "contain", borderRadius: 4, display: "block" }}
+          onError={() => setFaviconFailed(true)}
+        />
+      </span>
+    );
   }
   const tone = AVATAR_TONES[hashSeed(email || name || "mail") % AVATAR_TONES.length]!;
   return (
@@ -2337,42 +2434,35 @@ export function ChatMailShell() {
             </div>
           )}
 
-          {/* Pinned Compact Chat Row: 3pace System Notifications */}
+          {/* Pinned Centered Card: 3pace System Notifications (Matches Personal Assistant Card) */}
           <div
-            className="px-2 py-2"
+            className="flex justify-center px-3 py-2.5"
             style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
           >
             <button
               type="button"
               onClick={() => setSelectedKey("3pace-system")}
-              className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-2 text-left transition-colors hover:bg-[#f4f4f5]"
+              className="tp-press relative flex w-[136px] cursor-pointer flex-col items-center gap-1.5 rounded-[14px] border-0 py-2.5 transition-colors hover:bg-[#f4f4f5]"
               style={{
-                background: selectedKey === "3pace-system" ? "#ececef" : undefined,
+                background: selectedKey === "3pace-system" ? "#ececef" : "transparent",
               }}
             >
-              <div className="relative shrink-0">
-                <ThreePaceSystemMark size={36} />
+              <div className="relative">
+                <ThreePaceSystemMark size={44} />
                 {systemUnreadCount > 0 && (
                   <span
-                    className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white"
+                    className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white"
                     style={{ background: "#EF4444" }}
                   >
                     {systemUnreadCount}
                   </span>
                 )}
               </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-baseline justify-between gap-1.5">
-                  <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
-                    3pace 系统通知
-                  </span>
-                  <span className="shrink-0 rounded bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] font-medium text-[#71717A]">
-                    置顶
-                  </span>
-                </div>
-                <div className="mt-0.5 truncate text-[12px] text-[var(--ink-muted)]">
+              <div className="flex flex-col items-center">
+                <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">3pace</span>
+                <span className="text-[10.5px] text-[var(--ink-muted)]">
                   系统通知 · {systemNotifications.length} 条
-                </div>
+                </span>
               </div>
             </button>
           </div>

@@ -350,7 +350,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       const assistantThread = data.bots.find((b) => b.id === data.me.assistantBotId)?.dmThreadId;
       setActiveThreadId((p) => (p && data.threads.some((t) => t.id === p) ? p : assistantThread || data.threads[0]?.id || ""));
       setDocsAiThreadId((p) => p || data.groups[0]?.threadId || data.bots[0]?.dmThreadId || data.threads[0]?.id || "");
-      setActiveDocId((p) => (p !== null ? p : data.docs.find((d) => d.kind === "sheet")?.id ?? data.docs[0]?.id ?? null));
+      // Keep activeDocId null until the user explicitly opens a file so clicking 「文件」 lands on FilesHubShell.
+      setActiveDocId((p) => (p && data.docs.some((d) => d.id === p) ? p : null));
       setServerConnected(true);
     }
     setLoading(false);

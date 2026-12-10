@@ -7,7 +7,7 @@ import type {
   ModelBenchmarkEntry,
 } from "@3pace/shared";
 import { PersonAvatar } from "@3pace/ui";
-import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, Globe, Laptop, Loader2, Monitor, Moon, QrCode, RefreshCw, Send, Server, Settings, Smartphone, Sun, Trash2, Wifi, X } from "lucide-react";
+import { ArrowLeft, Bell, Camera, Check, ChevronRight, Copy, Cpu, FlaskConical, Globe, Laptop, Loader2, Monitor, Moon, QrCode, RefreshCw, Send, Server, Settings, Smartphone, Sun, Trash2, Wifi, X } from "lucide-react";
 import { getAuthHeaders, recordAlternateApiUrls, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
 import { MobileCloudSyncCard } from "../components/MobileCloudSyncCard.tsx";
 import { MobileUsageHeatmapCard } from "../components/MobileUsageHeatmapCard.tsx";
@@ -25,6 +25,7 @@ import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
 import { ProfileHomeScreen } from "../screens/ProfileHomeScreen.tsx";
 import { formatCurrencyAmount } from "./plans/types.ts";
+import { MobileModelLabSheet } from "./MobileModelLabSheet.tsx";
 import { RemoteControlSheet } from "./RemoteControlSheet.tsx";
 
 export interface MeTabProps {
@@ -1462,6 +1463,46 @@ export function MeTab({
           </button>
           <button
             type="button"
+            onClick={() => setModelLabOpen(true)}
+            className="tp-tap"
+            style={{
+              width: "100%",
+              minHeight: 52,
+              padding: "12px 16px",
+              border: "none",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+              background: "transparent",
+              color: "var(--m-ink)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 500 }}>
+              <span
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 10,
+                  background: "var(--m-subtle)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  color: "var(--m-ink-2)",
+                }}
+              >
+                <FlaskConical size={15.5} strokeWidth={1.9} />
+              </span>
+              <span>模型实验室</span>
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>
+              <span>排名与档位路由</span>
+              <ChevronRight size={15} />
+            </span>
+          </button>
+          <button
+            type="button"
             onClick={() => setSettingsOpen(true)}
             className="tp-tap"
             style={{
@@ -1515,7 +1556,7 @@ export function MeTab({
             gap: 6,
           }}
         >
-          <div>3pace Mobile · v0.6.7 · 本地优先</div>
+          <div>3pace Mobile · v0.8.3 · 本地优先</div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
             <a
               href="https://3pace.app/privacy"
@@ -1560,6 +1601,14 @@ export function MeTab({
             setRemoteControlOpen(false);
             void fetchMobileConnectInfo();
           }}
+        />
+      )}
+
+      {/* Mobile Model Lab & Tier Routing Sheet */}
+      {modelLabOpen && (
+        <MobileModelLabSheet
+          apiBase={apiBase}
+          onClose={() => setModelLabOpen(false)}
         />
       )}
 

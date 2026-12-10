@@ -2548,7 +2548,7 @@ export function StudioView() {
           >
             {(
               [
-                ["apps", isZh ? "连接应用" : t("studio.apps", "Connected Apps")],
+                ["apps", isZh ? "应用与插件" : t("studio.apps", "Apps & Plugins")],
                 ["im_plugins", isZh ? "消息插件" : t("studio.im_plugins", "IM Plugins")],
                 ["thinking", `${isZh ? "思考与技能" : t("studio.skills", "Skills")} (${snapshot.skills.length})`],
                 ["export", isZh ? "导出配置" : "Export"],

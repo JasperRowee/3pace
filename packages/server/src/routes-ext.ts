@@ -627,6 +627,441 @@ function truncateTextString(raw: string): { textContent: string; truncated: bool
   };
 }
 
+interface DocCardPreviewData {
+  kind: string;
+  sheetRows?: string[][];
+  sheetCount?: number;
+  heading?: string;
+  lines?: string[];
+  pageCount?: number;
+  slideBg?: string;
+  slideHeadline?: string;
+  slideSublines?: string[];
+  slideCount?: number;
+  boardBoxes?: Array<{ x: number; y: number; w: number; h: number; fill: string; stroke: string; rx: number }>;
+  itemCount?: number;
+  codeLines?: string[];
+  mediaThumbs?: string[];
+  mediaCount?: number;
+}
+
+function safeParsePreviewJson(raw?: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function readSheetCellText(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+    return String(val).trim();
+  }
+  if (typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    const candidate = obj.display ?? obj.v ?? obj.value ?? obj.text ?? obj.raw ?? "";
+    if (candidate !== null && candidate !== undefined && typeof candidate !== "object") {
+      return String(candidate).trim();
+    }
+  }
+  return "";
+}
+
+function extractSheetCardPreview(doc: DocItem): DocCardPreviewData {
+  // 1. Structured doc.sheets array
+  if (Array.isArray(doc.sheets) && doc.sheets.length > 0) {
+    const firstTab = doc.sheets[0];
+    const tabRows = Array.isArray(firstTab?.rows) ? firstTab.rows : [];
+    const grid: string[][] = [];
+    for (const row of tabRows.slice(0, 4)) {
+      if (!Array.isArray(row)) continue;
+      const cols = Array.from({ length: 4 }, (_, i) => readSheetCellText(row[i]).slice(0, 18));
+      grid.push(cols);
+    }
+    if (grid.some((r) => r.some(Boolean))) {
+      return { kind: "sheet", sheetRows: grid, sheetCount: doc.sheets.length };
+    }
+  }
+
+  const raw = (doc.content ?? "").trim();
+  if (!raw) {
+    return { kind: "sheet", sheetRows: [], sheetCount: doc.sheets?.length || 1 };
+  }
+
+  // 2. JSON sheet content (cells map, rows, sheets[0].cells, data)
+  const parsed = safeParsePreviewJson(raw);
+  if (parsed) {
+    const sheets = Array.isArray(parsed.sheets) ? parsed.sheets : null;
+    const firstSheet = (sheets?.[0] && typeof sheets[0] === "object" ? sheets[0] : parsed) as Record<string, unknown>;
+    const sheetCount = sheets && sheets.length > 0 ? sheets.length : doc.sheets?.length || 1;
+
+    const cells =
+      firstSheet.cells && typeof firstSheet.cells === "object" && !Array.isArray(firstSheet.cells)
+        ? (firstSheet.cells as Record<string, unknown>)
+        : null;
+    if (cells) {
+      const grid: string[][] = Array.from({ length: 4 }, () => ["", "", "", ""]);
+      let found = 0;
+      for (const [ref, val] of Object.entries(cells)) {
+        const m = ref.match(/^([A-D])([1-4])$/i);
+        if (!m) continue;
+        const c = m[1]!.toUpperCase().charCodeAt(0) - 65;
+        const r = Number(m[2]) - 1;
+        const text = readSheetCellText(val);
+        if (text) {
+          grid[r]![c] = text.slice(0, 18);
+          found += 1;
+        }
+      }
+      if (found > 0) {
+        return { kind: "sheet", sheetRows: grid, sheetCount };
+      }
+    }
+
+    const rowsArr = Array.isArray(firstSheet.rows)
+      ? firstSheet.rows
+      : Array.isArray(parsed.rows)
+        ? parsed.rows
+        : Array.isArray(parsed.data)
+          ? parsed.data
+          : null;
+    if (rowsArr && rowsArr.length > 0) {
+      const grid = rowsArr.slice(0, 4).map((row) =>
+        Array.isArray(row)
+          ? Array.from({ length: 4 }, (_, i) => readSheetCellText(row[i]).slice(0, 18))
+          : ["", "", "", ""],
+      );
+      if (grid.some((r) => r.some(Boolean))) {
+        return { kind: "sheet", sheetRows: grid, sheetCount };
+      }
+    }
+
+    return { kind: "sheet", sheetRows: [], sheetCount };
+  }
+
+  // 3. Markdown table or CSV/TSV fallback
+  const rawLines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (rawLines.length > 0) {
+    const isMdTable = rawLines.some((l) => l.includes("|"));
+    const grid: string[][] = [];
+    for (const line of rawLines) {
+      if (grid.length >= 4) break;
+      if (isMdTable) {
+        if (/^\|?[\s:-]+\|[\s|:-]*$/.test(line)) continue;
+        const parts = line
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim().slice(0, 18));
+        if (parts.some(Boolean)) {
+          grid.push(Array.from({ length: 4 }, (_, i) => parts[i] ?? ""));
+        }
+      } else {
+        const sep = line.includes("\t") ? "\t" : ",";
+        const parts = line
+          .split(sep)
+          .map((c) => c.trim().replace(/^["']|["']$/g, "").slice(0, 18));
+        if (parts.some(Boolean)) {
+          grid.push(Array.from({ length: 4 }, (_, i) => parts[i] ?? ""));
+        }
+      }
+    }
+    if (grid.some((r) => r.some(Boolean))) {
+      return { kind: "sheet", sheetRows: grid, sheetCount: 1 };
+    }
+  }
+
+  return { kind: "sheet", sheetRows: [], sheetCount: 1 };
+}
+
+function stripMarkupToLines(raw: string): string[] {
+  return raw
+    .replace(/<style[\s\S]*?<\/style>/gi, "\n")
+    .replace(/<script[\s\S]*?<\/script>/gi, "\n")
+    .replace(/<[^>]+>/g, "\n")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*\-\s]+/, "").replace(/[*`]/g, "").trim())
+    .filter(Boolean);
+}
+
+function extractRichDocCardPreview(doc: DocItem): DocCardPreviewData {
+  if (Array.isArray(doc.unifiedPages) && doc.unifiedPages.length > 0) {
+    const first = doc.unifiedPages[0];
+    const title = typeof first?.title === "string" ? first.title.trim() : "";
+    const content = typeof first?.content === "string" ? first.content : "";
+    const cleanLines = stripMarkupToLines(content);
+    return {
+      kind: doc.kind,
+      heading: (title || cleanLines[0] || "").slice(0, 48),
+      lines: (title ? cleanLines : cleanLines.slice(1)).slice(0, 4).map((l) => l.slice(0, 80)),
+      pageCount: doc.unifiedPages.length,
+    };
+  }
+
+  const raw = (doc.content ?? "").trim();
+  if (!raw) {
+    return { kind: doc.kind, heading: "", lines: [], pageCount: 1 };
+  }
+
+  const parsed = safeParsePreviewJson(raw);
+  if (parsed && Array.isArray(parsed.pages) && parsed.pages.length > 0) {
+    const first = parsed.pages[0] as Record<string, unknown>;
+    const title = typeof first?.title === "string" ? first.title.trim() : "";
+    const content = typeof first?.content === "string" ? first.content : "";
+    const cleanLines = stripMarkupToLines(content);
+    return {
+      kind: doc.kind,
+      heading: (title || cleanLines[0] || "").slice(0, 48),
+      lines: (title ? cleanLines : cleanLines.slice(1)).slice(0, 4).map((l) => l.slice(0, 80)),
+      pageCount: parsed.pages.length,
+    };
+  }
+
+  const cleanLines = stripMarkupToLines(raw);
+  return {
+    kind: doc.kind,
+    heading: (cleanLines[0] ?? "").slice(0, 48),
+    lines: cleanLines.slice(1, 5).map((l) => l.slice(0, 80)),
+    pageCount: 1,
+  };
+}
+
+function extractSlideOrDesignCardPreview(doc: DocItem): DocCardPreviewData {
+  if (doc.kind === "slide" && Array.isArray(doc.slides) && doc.slides.length > 0) {
+    const first = doc.slides[0] as unknown as Record<string, unknown>;
+    const bgRaw =
+      (typeof first.background === "string" && first.background) ||
+      (typeof first.bg === "string" && first.bg) ||
+      "#FFFFFF";
+    const slideBg =
+      bgRaw.startsWith("#") || bgRaw.startsWith("rgb") || bgRaw.startsWith("linear-gradient")
+        ? bgRaw
+        : "#FFFFFF";
+    const slideHeadline = typeof first.title === "string" ? first.title.trim().slice(0, 48) : "";
+    const bullets = Array.isArray(first.bullets)
+      ? first.bullets.map((b) => String(b ?? "").trim().slice(0, 60)).filter(Boolean).slice(0, 2)
+      : [];
+    return {
+      kind: doc.kind,
+      slideBg,
+      slideHeadline,
+      slideSublines: bullets,
+      slideCount: doc.slides.length,
+    };
+  }
+
+  const parsed = safeParsePreviewJson(doc.content);
+  if (!parsed) {
+    return { kind: doc.kind, slideBg: "#FFFFFF", slideHeadline: "", slideSublines: [], slideCount: 1 };
+  }
+  const slides = Array.isArray(parsed.slides) ? parsed.slides : null;
+  const artboards = Array.isArray(parsed.artboards)
+    ? parsed.artboards
+    : Array.isArray(parsed.frames)
+      ? parsed.frames
+      : null;
+  const pages = Array.isArray(parsed.pages) ? parsed.pages : null;
+  const list = slides ?? artboards ?? pages;
+  const first = (list?.[0] && typeof list[0] === "object" ? list[0] : parsed) as Record<string, unknown>;
+
+  const bgRaw =
+    (typeof first.background === "string" && first.background) ||
+    (typeof first.bg === "string" && first.bg) ||
+    (typeof first.fill === "string" && first.fill) ||
+    "#FFFFFF";
+  const slideBg =
+    bgRaw.startsWith("#") || bgRaw.startsWith("rgb") || bgRaw.startsWith("linear-gradient")
+      ? bgRaw
+      : "#FFFFFF";
+
+  const elements = (
+    Array.isArray(first.elements)
+      ? first.elements
+      : Array.isArray(first.objects)
+        ? first.objects
+        : Array.isArray(first.nodes)
+          ? first.nodes
+          : Array.isArray(parsed.nodes)
+            ? parsed.nodes
+            : []
+  ) as Array<Record<string, unknown>>;
+
+  let slideHeadline = typeof first.title === "string" ? first.title.trim().slice(0, 48) : "";
+  const slideSublines: string[] = [];
+  for (const el of elements) {
+    const txt = String(el.text ?? el.content ?? el.label ?? "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!txt) continue;
+    if (!slideHeadline) slideHeadline = txt.slice(0, 48);
+    else if (slideSublines.length < 2) slideSublines.push(txt.slice(0, 60));
+  }
+
+  return {
+    kind: doc.kind,
+    slideBg,
+    slideHeadline,
+    slideSublines,
+    slideCount: list ? list.length : 1,
+  };
+}
+
+function extractBoardCardPreview(doc: DocItem): DocCardPreviewData {
+  let nodes: Array<Record<string, unknown>> = [];
+  if (Array.isArray(doc.boardNodes) && doc.boardNodes.length > 0) {
+    nodes = doc.boardNodes as unknown as Array<Record<string, unknown>>;
+  } else {
+    const parsed = safeParsePreviewJson(doc.content);
+    if (parsed) {
+      nodes = (
+        Array.isArray(parsed.shapes)
+          ? parsed.shapes
+          : Array.isArray(parsed.elements)
+            ? parsed.elements
+            : Array.isArray(parsed.nodes)
+              ? parsed.nodes
+              : Array.isArray(parsed.paths)
+                ? parsed.paths
+                : []
+      ) as Array<Record<string, unknown>>;
+    }
+  }
+
+  if (nodes.length === 0) {
+    return { kind: "board", boardBoxes: [], itemCount: 0 };
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const rawBoxes: Array<{ x: number; y: number; w: number; h: number; fill: string; stroke: string; rx: number }> = [];
+
+  for (const n of nodes.slice(0, 24)) {
+    const bounds = n.bounds && typeof n.bounds === "object" ? (n.bounds as Record<string, unknown>) : undefined;
+    const x = Number(n.x ?? bounds?.x ?? 0);
+    const y = Number(n.y ?? bounds?.y ?? 0);
+    const w = Number(n.width ?? n.w ?? bounds?.width ?? 80);
+    const h = Number(n.height ?? n.h ?? bounds?.height ?? 48);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
+      const clampedW = Math.max(12, w);
+      const clampedH = Math.max(12, h);
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x + clampedW);
+      maxY = Math.max(maxY, y + clampedH);
+      rawBoxes.push({
+        x,
+        y,
+        w: clampedW,
+        h: clampedH,
+        fill: typeof n.fill === "string" && n.fill !== "none" ? n.fill : "#FFFFFF",
+        stroke: typeof n.stroke === "string" ? n.stroke : "#18181B",
+        rx: n.type === "ellipse" || n.kind === "ellipse" ? 999 : 6,
+      });
+    }
+  }
+
+  if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) {
+    return { kind: "board", boardBoxes: [], itemCount: nodes.length };
+  }
+
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(1, maxY - minY);
+  const pad = 12;
+  const vbW = 200;
+  const vbH = 110;
+  const scale = Math.min((vbW - pad * 2) / spanX, (vbH - pad * 2) / spanY);
+  const offX = (vbW - spanX * scale) / 2 - minX * scale;
+  const offY = (vbH - spanY * scale) / 2 - minY * scale;
+
+  return {
+    kind: "board",
+    boardBoxes: rawBoxes.map((b) => ({
+      ...b,
+      x: Math.round((b.x * scale + offX) * 10) / 10,
+      y: Math.round((b.y * scale + offY) * 10) / 10,
+      w: Math.round(Math.max(8, b.w * scale) * 10) / 10,
+      h: Math.round(Math.max(6, b.h * scale) * 10) / 10,
+    })),
+    itemCount: nodes.length,
+  };
+}
+
+function extractCodeCardPreview(doc: DocItem): DocCardPreviewData {
+  const raw = (doc.content ?? "").trim();
+  if (!raw) return { kind: "code", codeLines: [] };
+  const parsed = safeParsePreviewJson(raw);
+  const codeText =
+    parsed && typeof parsed.code === "string"
+      ? parsed.code
+      : parsed && typeof parsed.html === "string"
+        ? parsed.html
+        : raw;
+  const codeLines = codeText
+    .split(/\r?\n/)
+    .slice(0, 6)
+    .map((l) => l.slice(0, 120));
+  return { kind: "code", codeLines };
+}
+
+function extractMediaCardPreview(doc: DocItem): DocCardPreviewData {
+  const parsed = safeParsePreviewJson(doc.content);
+  if (!parsed) return { kind: "media", mediaThumbs: [], mediaCount: 0 };
+  const assets = (
+    Array.isArray(parsed.assets)
+      ? parsed.assets
+      : Array.isArray(parsed.mediaAssets)
+        ? parsed.mediaAssets
+        : Array.isArray(parsed.clips)
+          ? parsed.clips
+          : []
+  ) as Array<Record<string, unknown>>;
+  const mediaThumbs: string[] = [];
+  for (const a of assets) {
+    const candidate =
+      (typeof a.thumbnailUrl === "string" && a.thumbnailUrl) ||
+      (typeof a.posterUrl === "string" && a.posterUrl) ||
+      (typeof a.previewUrl === "string" && a.previewUrl) ||
+      (typeof a.url === "string" && /\.(png|jpe?g|webp|gif|svg)(\?|$)/i.test(a.url) ? a.url : "") ||
+      (typeof a.src === "string" && /\.(png|jpe?g|webp|gif|svg)(\?|$)/i.test(a.src) ? a.src : "");
+    if (candidate && mediaThumbs.length < 3) {
+      mediaThumbs.push(candidate);
+    }
+  }
+  return { kind: "media", mediaThumbs, mediaCount: assets.length };
+}
+
+function extractDocCardPreview(doc: DocItem): DocCardPreviewData {
+  switch (doc.kind) {
+    case "sheet":
+      return extractSheetCardPreview(doc);
+    case "doc":
+    case "pdf_template":
+      return extractRichDocCardPreview(doc);
+    case "slide":
+    case "design":
+      return extractSlideOrDesignCardPreview(doc);
+    case "board":
+      return extractBoardCardPreview(doc);
+    case "code":
+      return extractCodeCardPreview(doc);
+    case "media":
+      return extractMediaCardPreview(doc);
+    default:
+      return doc.content?.trim() ? extractRichDocCardPreview(doc) : { kind: doc.kind };
+  }
+}
+
 function renderDocPreviewContent(doc: DocItem): { text: string; mimeType: string } {
   if (doc.kind === "sheet" && Array.isArray(doc.sheets) && doc.sheets.length > 0) {
     const lines: string[] = [];
@@ -927,7 +1362,20 @@ export async function handleExtendedGetRoute(
     return handleMailHubApi(store.dataDir, "GET", cleanPath, {});
   }
   if (cleanPath === "/api/direct-apps") {
-    const apps = await listDirectApps(store.dataDir);
+    const composioCfg = loadComposioConfig(store);
+    const gmailAccounts = (composioCfg.accountSlots ?? [])
+      .filter(
+        (slot) =>
+          slot.status === "connected" &&
+          String(slot.appSlug ?? "").trim().toLowerCase() === "gmail",
+      )
+      .map((slot) => ({
+        id: slot.id,
+        email: slot.label?.trim() || "Gmail",
+        provider: "gmail_oauth",
+        label: slot.label?.trim() || "Gmail",
+      }));
+    const apps = await listDirectApps(store.dataDir, { gmailAccounts });
     return { handled: true, status: 200, payload: { ok: true, apps } };
   }
   if (cleanPath === "/_arena-solve/challenges" || cleanPath === "/api/arena-solve/challenges") {
@@ -1630,6 +2078,24 @@ export async function handleExtendedMutationRoute(
         : {}),
     } satisfies AddEngineAccountInput);
     return { handled: true, status: 200, payload: created };
+  }
+
+  if (method === "POST" && pathname === "/api/docs/previews") {
+    const rawIds = Array.isArray(body.docIds) ? body.docIds : [];
+    const docIds = rawIds
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      .slice(0, 80);
+    const snap = store.getSnapshot();
+    const byId = new Map<string, DocItem>();
+    for (const d of snap.docs ?? []) byId.set(d.id, d);
+    const previews: Record<string, DocCardPreviewData> = {};
+    for (const id of docIds) {
+      const doc = byId.get(id);
+      if (doc) {
+        previews[id] = extractDocCardPreview(doc);
+      }
+    }
+    return { handled: true, status: 200, payload: { ok: true, previews } };
   }
 
   if (pathname.startsWith("/_mail-lab/") || pathname.startsWith("/api/mail-hub/")) {

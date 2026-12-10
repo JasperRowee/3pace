@@ -33,6 +33,7 @@ export interface ImapEmailMessage {
   plainBody: string;
   htmlBody: string;
   isSent: boolean;
+  read?: boolean;
 }
 
 export interface CollabEntry {
@@ -401,6 +402,7 @@ async function verifyAndFetchImap(account: ImapAccountConfig, limit = 15): Promi
           plainBody: parts.plain.slice(0, 60_000),
           htmlBody: parts.html.slice(0, 200_000),
           isSent: fromParsed.email.toLowerCase() === account.email.toLowerCase(),
+          read: fromParsed.email.toLowerCase() === account.email.toLowerCase(),
         });
       } catch {
         // skip single malformed message
@@ -749,10 +751,16 @@ export async function handleMailHubApi(
       newAcc.lastSyncAt = Date.now();
 
       const state = loadState(dataDir);
+      const existingReadIds = new Set(
+        state.imapMessages.filter((m) => m.read).map((m) => m.id),
+      );
+      const mergedFetched = fetched.map((m) =>
+        existingReadIds.has(m.id) ? { ...m, read: true } : m,
+      );
       state.accounts = [...state.accounts.filter((a) => a.email !== email), newAcc];
       state.imapMessages = [
         ...state.imapMessages.filter((m) => m.accountEmail !== email),
-        ...fetched,
+        ...mergedFetched,
       ];
       saveState(dataDir, state);
 
@@ -778,8 +786,33 @@ export async function handleMailHubApi(
       return { handled: true, status: 200, payload: { ok: true, messages: state.imapMessages } };
     }
 
+    if (pathname === "/_mail-lab/messages/mark-read" && method === "POST") {
+      const rawIds = Array.isArray(body.ids) ? body.ids : [];
+      const idSet = new Set(
+        rawIds.map((v) => String(v || "").trim()).filter(Boolean),
+      );
+      if (idSet.size === 0) {
+        return { handled: true, status: 200, payload: { ok: true, updatedCount: 0 } };
+      }
+      const state = loadState(dataDir);
+      let updatedCount = 0;
+      for (const msg of state.imapMessages) {
+        if (idSet.has(msg.id) && !msg.read) {
+          msg.read = true;
+          updatedCount += 1;
+        }
+      }
+      if (updatedCount > 0) {
+        saveState(dataDir, state);
+      }
+      return { handled: true, status: 200, payload: { ok: true, updatedCount } };
+    }
+
     if (pathname === "/_mail-lab/sync" && method === "POST") {
       const state = loadState(dataDir);
+      const existingReadIds = new Set(
+        state.imapMessages.filter((m) => m.read).map((m) => m.id),
+      );
       let syncedAccounts = 0;
       let fetchedTotal = 0;
       const errors: string[] = [];
@@ -787,14 +820,17 @@ export async function handleMailHubApi(
       for (const acc of state.accounts) {
         try {
           const msgs = await verifyAndFetchImap(acc, 15);
+          const mergedMsgs = msgs.map((m) =>
+            existingReadIds.has(m.id) ? { ...m, read: true } : m,
+          );
           acc.lastSyncAt = Date.now();
           acc.lastError = undefined;
           state.imapMessages = [
             ...state.imapMessages.filter((m) => m.accountId !== acc.id),
-            ...msgs,
+            ...mergedMsgs,
           ];
           syncedAccounts += 1;
-          fetchedTotal += msgs.length;
+          fetchedTotal += mergedMsgs.length;
         } catch (err) {
           acc.lastError = err instanceof Error ? err.message : String(err);
           errors.push(`${acc.email}: ${acc.lastError}`);
@@ -877,6 +913,7 @@ export async function handleMailHubApi(
         plainBody: textBody,
         htmlBody: finalHtmlBody || "",
         isSent: true,
+        read: true,
       };
       state.imapMessages.push(sentMsg);
       saveState(dataDir, state);

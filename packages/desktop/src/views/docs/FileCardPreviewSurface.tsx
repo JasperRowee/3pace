@@ -2,6 +2,24 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { DocItem } from "@3pace/shared";
 import { getPdfjs } from "./pdf/pdfjsRuntime.ts";
 
+export interface DocCardPreviewData {
+  kind: string;
+  sheetRows?: string[][];
+  sheetCount?: number;
+  heading?: string;
+  lines?: string[];
+  pageCount?: number;
+  slideBg?: string;
+  slideHeadline?: string;
+  slideSublines?: string[];
+  slideCount?: number;
+  boardBoxes?: Array<{ x: number; y: number; w: number; h: number; fill: string; stroke: string; rx: number }>;
+  itemCount?: number;
+  codeLines?: string[];
+  mediaThumbs?: string[];
+  mediaCount?: number;
+}
+
 export type PreviewDocLike = DocItem & {
   fileUrl?: string | null;
   fileName?: string | null;
@@ -76,11 +94,19 @@ const PdfThumbPreview = memo(function PdfThumbPreview({
     let cancelled = false;
     void (async () => {
       try {
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const data = new Uint8Array(await res.arrayBuffer());
+        if (cancelled) return;
         const pdfjs = await getPdfjs();
-        const task = pdfjs.getDocument({ url });
+        const task = pdfjs.getDocument({ data });
         const pdf = await task.promise;
+        const destroyPdf = () => {
+          const maybeDestroy = (pdf as unknown as { destroy?: () => Promise<void> | void }).destroy;
+          if (typeof maybeDestroy === "function") void maybeDestroy.call(pdf);
+        };
         if (cancelled) {
-          void pdf.destroy?.();
+          destroyPdf();
           return;
         }
         const page = await pdf.getPage(1);
@@ -95,12 +121,12 @@ const PdfThumbPreview = memo(function PdfThumbPreview({
         if (ctx) {
           ctx.fillStyle = "#FFFFFF";
           ctx.fillRect(0, 0, canvas.width, canvas.height);
-          await page.render({ canvasContext: ctx, viewport }).promise;
+          await page.render({ canvas, viewport }).promise;
           const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
           pdfThumbCache.set(url, dataUrl);
           if (!cancelled) setThumbUrl(dataUrl);
         }
-        void pdf.destroy?.();
+        destroyPdf();
       } catch {
         // Keep clean fallback card on PDF load failure
       }
@@ -413,6 +439,7 @@ function extractRichDocPreview(raw?: string | null): { heading: string; lines: s
 
 export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
   doc,
+  preview,
   isImage,
   metaLabel,
   metaDot,
@@ -420,6 +447,7 @@ export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
   resolveAssetUrl,
 }: {
   doc: PreviewDocLike;
+  preview?: DocCardPreviewData | null;
   isImage: boolean;
   metaLabel: string;
   metaDot: string;
@@ -460,8 +488,11 @@ export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
   // 3. Code editor miniature dark IDE preview
   const codeLines = useMemo(() => {
     if (doc.kind !== "code") return null;
+    if (preview?.kind === "code" && Array.isArray(preview.codeLines) && preview.codeLines.length > 0) {
+      return preview.codeLines.slice(0, 6);
+    }
     const raw = (doc.content || "").trim();
-    if (!raw) return ["// 交互代码工作区", "export default function App() {", "  return <div>Hello 3pace</div>;", "}"];
+    if (!raw) return [];
     const parsed = safeParseJson(raw);
     const codeText =
       parsed && typeof parsed.code === "string"
@@ -470,7 +501,7 @@ export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
           ? parsed.html
           : raw;
     return codeText.split(/\r?\n/).slice(0, 6);
-  }, [doc.kind, doc.content]);
+  }, [doc.kind, doc.content, preview]);
 
   if (doc.kind === "code" && codeLines) {
     return (
@@ -483,23 +514,36 @@ export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
           </div>
           <span className="text-[9.5px] font-semibold tracking-wider text-[#A1A1AA]">CODE</span>
         </div>
-        <div className="flex-1 overflow-hidden font-mono text-[9.5px] leading-[1.55] text-[#D4D4D8]">
-          {codeLines.map((line, i) => (
-            <div key={i} className="truncate whitespace-pre">
-              <span className="mr-2 inline-block w-3 text-right text-[#52525B]">{i + 1}</span>
-              <span>{line || " "}</span>
-            </div>
-          ))}
-        </div>
+        {codeLines.length > 0 ? (
+          <div className="flex-1 overflow-hidden font-mono text-[9.5px] leading-[1.55] text-[#D4D4D8]">
+            {codeLines.map((line, i) => (
+              <div key={i} className="truncate whitespace-pre">
+                <span className="mr-2 inline-block w-3 text-right text-[#52525B]">{i + 1}</span>
+                <span>{line || " "}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-1 items-center justify-center font-mono text-[10px] text-[#71717A]">
+            空白代码文件
+          </div>
+        )}
       </div>
     );
   }
 
   // 4. Media Studio asset collage preview
-  const mediaPrev = useMemo(
-    () => (doc.kind === "media" ? extractMediaPreview(doc.content, resolveAssetUrl) : null),
-    [doc.kind, doc.content, resolveAssetUrl],
-  );
+  const mediaPrev = useMemo(() => {
+    if (doc.kind !== "media") return null;
+    if (preview?.kind === "media") {
+      const thumbs = (preview.mediaThumbs ?? [])
+        .map((u) => resolveAssetUrl(u))
+        .filter(Boolean)
+        .slice(0, 3);
+      return { thumbs, assetCount: preview.mediaCount ?? thumbs.length };
+    }
+    return extractMediaPreview(doc.content, resolveAssetUrl);
+  }, [doc.kind, doc.content, preview, resolveAssetUrl]);
   if (doc.kind === "media") {
     return (
       <div className="relative flex h-[136px] w-full flex-col justify-between overflow-hidden rounded-[15px] bg-gradient-to-br from-[#FDF2F8] via-[#FAF5FF] to-[#F4F4F5] p-2.5 transition-shadow duration-200 group-hover:shadow-[0_12px_28px_-10px_rgba(15,23,42,0.12)]">
@@ -538,16 +582,22 @@ export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
   }
 
   // 5. Spreadsheet miniature grid preview
-  const sheetGrid = useMemo(
-    () => (doc.kind === "sheet" ? extractSheetGrid(doc.content) : null),
-    [doc.kind, doc.content],
-  );
+  const sheetGrid = useMemo(() => {
+    if (doc.kind !== "sheet") return null;
+    if (preview?.kind === "sheet") {
+      const hasCells = Array.isArray(preview.sheetRows) && preview.sheetRows.some((r) => r.some((c) => Boolean(c?.trim())));
+      if (hasCells) {
+        return { rows: preview.sheetRows!, sheetCount: preview.sheetCount ?? 1 };
+      }
+      if (!doc.content) {
+        return { rows: [], sheetCount: preview.sheetCount ?? 1 };
+      }
+    }
+    return extractSheetGrid(doc.content);
+  }, [doc.kind, doc.content, preview]);
+
   if (doc.kind === "sheet") {
-    const rows = sheetGrid?.rows ?? [
-      ["项目", "负责人", "进度", "状态"],
-      ["—", "—", "—", "—"],
-      ["—", "—", "—", "—"],
-    ];
+    const hasRealRows = Boolean(sheetGrid && sheetGrid.rows.some((r) => r.some((c) => Boolean(c?.trim()))));
     return (
       <div className="relative flex h-[136px] w-full items-end justify-center overflow-hidden rounded-[15px] bg-[#F2FBF6] px-3 pt-3 transition-colors duration-200 group-hover:bg-[#E8F8EF]">
         <div
@@ -557,31 +607,63 @@ export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
           <div className="flex items-center justify-between border-b border-[#F4F4F5] px-2.5 py-1.5">
             <span className="text-[9.5px] font-semibold tracking-wider text-[#059669]">表格</span>
             <span className="tp-tabular text-[9.5px] text-[#A1A1AA]">
-              {sheetGrid ? `${sheetGrid.sheetCount} 表` : sizeText}
+              {sheetGrid && sheetGrid.sheetCount > 0 ? `${sheetGrid.sheetCount} 表` : sizeText}
             </span>
           </div>
-          <div className="grid flex-1 grid-cols-4 divide-x divide-y divide-[#F1F5F9] text-[9px]">
-            {rows.slice(0, 4).flatMap((row, rIdx) =>
-              Array.from({ length: 4 }, (_, cIdx) => (
-                <div
-                  key={`${rIdx}-${cIdx}`}
-                  className={`truncate px-1.5 py-1 ${rIdx === 0 ? "bg-[#F8FAFC] font-semibold text-[#3F3F46]" : "text-[#71717A]"}`}
-                >
-                  {row[cIdx] || ""}
-                </div>
-              )),
-            )}
-          </div>
+          {hasRealRows && sheetGrid ? (
+            <div className="grid flex-1 grid-cols-4 divide-x divide-y divide-[#F1F5F9] text-[9px]">
+              {sheetGrid.rows.slice(0, 4).flatMap((row, rIdx) =>
+                Array.from({ length: 4 }, (_, cIdx) => (
+                  <div
+                    key={`${rIdx}-${cIdx}`}
+                    className={`truncate px-1.5 py-1 ${rIdx === 0 ? "bg-[#F8FAFC] font-semibold text-[#3F3F46]" : "text-[#71717A]"}`}
+                  >
+                    {row[cIdx] || ""}
+                  </div>
+                )),
+              )}
+            </div>
+          ) : (
+            <div className="relative flex flex-1 flex-col">
+              <div className="grid grid-cols-4 divide-x divide-[#F1F5F9] border-b border-[#F1F5F9] bg-[#F8FAFC] text-center text-[8.5px] font-medium text-[#A1A1AA]">
+                {["A", "B", "C", "D"].map((col) => (
+                  <div key={col} className="py-0.5">
+                    {col}
+                  </div>
+                ))}
+              </div>
+              <div className="grid flex-1 grid-cols-4 grid-rows-3 divide-x divide-y divide-[#F4F4F5]">
+                {Array.from({ length: 12 }, (_, idx) => (
+                  <div key={idx} />
+                ))}
+              </div>
+              <div className="pointer-events-none absolute inset-x-0 bottom-2.5 flex justify-center">
+                <span className="rounded-full bg-white/90 px-2 py-0.5 text-[9.5px] text-[#A1A1AA]">
+                  空白表格
+                </span>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
   }
 
   // 6. Slide / UI Design miniature stage preview
-  const slidePrev = useMemo(
-    () => (doc.kind === "slide" || doc.kind === "design" ? extractSlideOrDesignPreview(doc.content) : null),
-    [doc.kind, doc.content],
-  );
+  const slidePrev = useMemo(() => {
+    if (doc.kind !== "slide" && doc.kind !== "design") return null;
+    if (preview && (preview.kind === "slide" || preview.kind === "design")) {
+      return {
+        bg: preview.slideBg || "#FFFFFF",
+        headline: preview.slideHeadline || "",
+        sublines: preview.slideSublines ?? [],
+        blocks: [],
+        count: preview.slideCount ?? 1,
+        countUnit: doc.kind === "design" ? "画板" : "页",
+      };
+    }
+    return extractSlideOrDesignPreview(doc.content);
+  }, [doc.kind, doc.content, preview]);
   if (doc.kind === "slide" || doc.kind === "design") {
     const isDarkBg =
       slidePrev?.bg &&
@@ -633,10 +715,17 @@ export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
   }
 
   // 7. Vector Board miniature SVG canvas preview
-  const boardPrev = useMemo(
-    () => (doc.kind === "board" ? extractBoardSvgPreview(doc.content) : null),
-    [doc.kind, doc.content],
-  );
+  const boardPrev = useMemo(() => {
+    if (doc.kind !== "board") return null;
+    if (preview?.kind === "board") {
+      return {
+        boxes: preview.boardBoxes ?? [],
+        paths: [],
+        itemCount: preview.itemCount ?? 0,
+      };
+    }
+    return extractBoardSvgPreview(doc.content);
+  }, [doc.kind, doc.content, preview]);
   if (doc.kind === "board") {
     return (
       <div
@@ -682,7 +771,16 @@ export const FileCardPreviewSurface = memo(function FileCardPreviewSurface({
   }
 
   // 8. Rich Document / Unified Doc / PDF Template miniature editorial paper preview
-  const docPrev = useMemo(() => extractRichDocPreview(doc.content), [doc.content]);
+  const docPrev = useMemo(() => {
+    if (preview && (preview.heading || (preview.lines && preview.lines.length > 0))) {
+      return {
+        heading: preview.heading ?? "",
+        lines: preview.lines ?? [],
+        pageCount: preview.pageCount ?? 1,
+      };
+    }
+    return extractRichDocPreview(doc.content);
+  }, [doc.content, preview]);
   return (
     <div className="relative flex h-[136px] w-full items-end justify-center overflow-hidden rounded-[15px] bg-[#F6F6F8] px-3.5 pt-3 transition-colors duration-200 group-hover:bg-[#F0F1F4]">
       <div

@@ -984,6 +984,13 @@ const toSlimDoc = (doc: DocItem): DocItem => {
 };
 
 const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
+                const slimInbox = (rawSnap.inbox ?? []).map((item) => {
+                  const rec = item as InboxItem & { body?: string };
+                  if (typeof rec.body === "string" && rec.body.length > 600) {
+                    return { ...rec, body: rec.body.slice(0, 600) };
+                  }
+                  return item;
+                });
                 const workflowNetRunsPayload = [...allWorkflowNetRuns]
                   .sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0))
                   .slice(0, 10)
@@ -1030,6 +1037,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
                   miniApps: slimMiniApps,
                   projects: slimProjects,
                   docs: slimDocs,
+                  inbox: slimInbox,
                   locale: i18nState.locale,
                   languagePacks: i18nState.packs,
                   assistantHeartbeat: loadAssistantHeartbeatConfig(store.dataDir),

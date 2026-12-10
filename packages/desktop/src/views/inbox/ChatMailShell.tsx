@@ -1,10 +1,12 @@
 import { BrandLogo } from "../studio/BrandLogo.tsx";
-import threePaceLogoUrl from "../../../assets/icon-1024.png";
+import { BrandWordmark } from "../../components/BrandWordmark.tsx";
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import {
   ArrowUp,
   Bell,
   Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Download,
   Filter,
@@ -12,6 +14,7 @@ import {
   Loader2,
   Lock,
   Mail,
+  Maximize2,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -87,6 +90,7 @@ interface ImapEmailMessage {
   plainBody: string;
   htmlBody: string;
   isSent: boolean;
+  read?: boolean;
 }
 
 interface CollabEntry {
@@ -738,41 +742,54 @@ function MailSenderAvatar({
 
 function ThreePaceSystemMark({ size = 44 }: { size?: number }) {
   return (
-    <img
-      src={threePaceLogoUrl}
-      alt="3pace"
+    <span
+      aria-label="3pace"
       style={{
         width: size,
         height: size,
-        borderRadius: Math.round(size * 0.28),
-        objectFit: "cover",
-        boxShadow: "0 2px 8px rgba(15, 23, 42, 0.12)",
+        borderRadius: Math.round(size * 0.26),
+        background: "#0D0D0F",
+        boxShadow: "0 2px 8px rgba(15, 23, 42, 0.16)",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
         flexShrink: 0,
-        display: "block",
       }}
-    />
+    >
+      <BrandWordmark height={Math.max(8, Math.round(size * 0.2))} style={{ color: "#FFFFFF" }} />
+    </span>
   );
 }
 
 type BotItem = NonNullable<ReturnType<typeof useAppState>["snapshot"]["bots"]>[number];
 
-/** Auto-resizing sandboxed HTML bubble frame with IntersectionObserver lazy-mounting */
+const COLLAPSED_HTML_HEIGHT = 400;
+const COLLAPSE_THRESHOLD_HEIGHT = 440;
+
+/** Auto-resizing sandboxed HTML bubble frame with proportional zoom, collapse/expand, and lazy-mounting */
 const HtmlEmailBubbleFrame = memo(function HtmlEmailBubbleFrame({
   html,
   id,
   eager = false,
+  collapsible = true,
   onHeightChange,
 }: {
   html: string;
   id: string;
   eager?: boolean;
+  collapsible?: boolean;
   onHeightChange?: () => void;
 }) {
   const [height, setHeight] = useState(220);
   const [mounted, setMounted] = useState(eager);
+  const [expanded, setExpanded] = useState(false);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const onHeightChangeRef = useRef(onHeightChange);
   onHeightChangeRef.current = onHeightChange;
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [id]);
 
   useEffect(() => {
     if (eager) {
@@ -819,28 +836,75 @@ const HtmlEmailBubbleFrame = memo(function HtmlEmailBubbleFrame({
 
   const wrappedDoc = useMemo(() => {
     if (!mounted) return "";
-    const resizer = `<style>html,body{margin:0!important;padding:12px 16px!important;background:#ffffff!important;overflow-x:auto!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}</style><script>(function(){function send(){var h=Math.max(document.body?document.body.scrollHeight:0,document.documentElement?document.documentElement.scrollHeight:0);parent.postMessage({__mailFrameId:${JSON.stringify(id)},height:h},"*");}window.addEventListener("load",send);setTimeout(send,80);setTimeout(send,360);setTimeout(send,1000);if(typeof ResizeObserver!=="undefined"){new ResizeObserver(send).observe(document.documentElement);}})();</script>`;
+    const resizer = `<style>html,body{margin:0!important;padding:12px 14px!important;background:#ffffff!important;box-sizing:border-box!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}</style><script>(function(){var lastSentH=0;var lastVw=0;var isMeasuring=false;var timerId=0;function measureAndSend(force){var docEl=document.documentElement;var body=document.body;if(!body||!docEl)return;var vw=docEl.clientWidth||window.innerWidth||0;if(vw<=0)return;isMeasuring=true;body.style.zoom="1";var sw=Math.max(body.scrollWidth||0,docEl.scrollWidth||0);var zoom=sw>vw+2?Math.max(0.68,Math.min(1,vw/sw)):1;zoom=Math.round(zoom*1000)/1000;body.style.zoom=zoom<1?String(zoom):"";var fits=sw*zoom<=vw+2;docEl.style.overflowX=fits?"hidden":"auto";body.style.overflowX=fits?"hidden":"auto";var rawH=Math.max(body.scrollHeight||0,docEl.scrollHeight||0);var rectH=body.getBoundingClientRect?Math.ceil(body.getBoundingClientRect().height):0;var h=zoom<1?Math.max(rectH,Math.ceil(rawH*zoom)):Math.max(rawH,rectH);if(force||Math.abs(h-lastSentH)>2||Math.abs(vw-lastVw)>2){lastSentH=h;lastVw=vw;parent.postMessage({__mailFrameId:${JSON.stringify(id)},height:h},"*");}requestAnimationFrame(function(){isMeasuring=false;});}function schedule(force){if(isMeasuring)return;if(timerId)clearTimeout(timerId);timerId=setTimeout(function(){timerId=0;measureAndSend(Boolean(force));},40);}window.addEventListener("load",function(){measureAndSend(true);});window.addEventListener("resize",function(){schedule(false);});setTimeout(function(){measureAndSend(true);},80);setTimeout(function(){measureAndSend(false);},360);setTimeout(function(){measureAndSend(false);},1000);if(typeof ResizeObserver!=="undefined"){new ResizeObserver(function(){schedule(false);}).observe(document.documentElement);}})();</script>`;
     if (/<\/head>/i.test(html)) {
       return html.replace(/<\/head>/i, `${resizer}</head>`);
     }
     return `${resizer}${html}`;
   }, [html, id, mounted]);
 
+  const isOverflowing = collapsible && height > COLLAPSE_THRESHOLD_HEIGHT;
+  const effectiveHeight = isOverflowing && !expanded ? COLLAPSED_HTML_HEIGHT : height;
+
   return (
     <div ref={hostRef} style={{ width: "100%", minHeight: mounted ? undefined : 180 }}>
       {mounted ? (
-        <iframe
-          title={`mail-html-${id}`}
-          sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
-          srcDoc={wrappedDoc}
-          style={{
-            width: "100%",
-            height,
-            border: "none",
-            display: "block",
-            background: "#ffffff",
-          }}
-        />
+        <>
+          <div
+            className="relative overflow-hidden"
+            style={{
+              height: effectiveHeight,
+              transition: "height 160ms ease",
+            }}
+          >
+            <iframe
+              title={`mail-html-${id}`}
+              sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+              srcDoc={wrappedDoc}
+              style={{
+                width: "100%",
+                height,
+                border: "none",
+                display: "block",
+                background: "#ffffff",
+              }}
+            />
+            {isOverflowing && !expanded && (
+              <div
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-16"
+                style={{
+                  background:
+                    "linear-gradient(to bottom, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.88) 65%, #ffffff 100%)",
+                }}
+              />
+            )}
+          </div>
+          {isOverflowing && (
+            <button
+              type="button"
+              onClick={() => {
+                setExpanded((v) => !v);
+                requestAnimationFrame(() => {
+                  onHeightChangeRef.current?.();
+                });
+              }}
+              className="flex w-full cursor-pointer items-center justify-center gap-1 border-0 bg-[#FAFAFA] py-1.5 text-[11.5px] font-medium text-[#52525B] transition-colors hover:bg-[#F4F4F5] hover:text-[#18181B]"
+              style={{ borderTop: "0.5px solid rgba(15, 23, 42, 0.06)" }}
+            >
+              {expanded ? (
+                <>
+                  <ChevronUp size={13} />
+                  <span>收起</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown size={13} />
+                  <span>展开全文</span>
+                </>
+              )}
+            </button>
+          )}
+        </>
       ) : (
         <div className="flex h-[180px] items-center justify-center bg-[#FAFAFA] text-[12px] text-[var(--ink-muted)]">
           正在加载 HTML 邮件原文…
@@ -914,6 +978,7 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
   forcePlain,
   eagerHtml,
   onToggleForcePlain,
+  onOpenReader,
   onHtmlHeightChange,
 }: {
   node: Extract<StreamEntry, { kind: "email" }>;
@@ -922,6 +987,11 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
   forcePlain: boolean;
   eagerHtml: boolean;
   onToggleForcePlain: (id: string) => void;
+  onOpenReader: (
+    node: Extract<StreamEntry, { kind: "email" }>,
+    htmlDoc: string | null,
+    plainText: string,
+  ) => void;
   onHtmlHeightChange: () => void;
 }) {
   const parsed = useMemo(
@@ -978,7 +1048,7 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
 
       <div
         className="min-w-0 flex-1"
-        style={{ maxWidth: showHtml ? "min(860px, 96%)" : "min(760px, 92%)" }}
+        style={{ maxWidth: showHtml ? "min(580px, 86%)" : "min(540px, 84%)" }}
       >
         <div className="mb-1 flex items-center justify-between gap-2 px-1">
           <div className="flex min-w-0 items-center gap-2">
@@ -991,16 +1061,27 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
               </span>
             )}
           </div>
-          {hasHtml && (
+          <div className="flex shrink-0 items-center gap-0.5">
+            {hasHtml && (
+              <button
+                type="button"
+                onClick={() => onToggleForcePlain(node.id)}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-1.5 py-0.5 text-[10.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <Code2 size={10.5} />
+                <span>{showHtml ? "切纯文字" : "看原文"}</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => onToggleForcePlain(node.id)}
+              onClick={() => onOpenReader(node, showHtml ? parsed.htmlDoc : null, fullPlainText || node.rawBody)}
+              title="放大阅读邮件全文"
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-1.5 py-0.5 text-[10.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
             >
-              <Code2 size={10.5} />
-              <span>{showHtml ? "切纯文字" : "看原文"}</span>
+              <Maximize2 size={10.5} />
+              <span>放大看</span>
             </button>
-          )}
+          </div>
         </div>
 
         <div
@@ -1661,6 +1742,18 @@ export function ChatMailShell() {
 
   // Per-bubble UI state
   const [forcePlainByBubble, setForcePlainByBubble] = useState<Record<string, boolean>>({});
+  const [readerModal, setReaderModal] = useState<{
+    id: string;
+    subject: string;
+    fromName: string;
+    fromEmail: string;
+    accountLabel: string;
+    timestampMs: number;
+    htmlDoc: string | null;
+    plainText: string;
+    avatarUrl?: string;
+  } | null>(null);
+  const markingReadIdsRef = useRef<Set<string>>(new Set());
 
   // Editable draft bubble local overrides + sending state
   const [draftEdits, setDraftEdits] = useState<
@@ -1709,6 +1802,36 @@ export function ChatMailShell() {
   const handleToggleForcePlain = useCallback((id: string) => {
     setForcePlainByBubble((p) => ({ ...p, [id]: !p[id] }));
   }, []);
+
+  const handleOpenReader = useCallback(
+    (
+      node: Extract<StreamEntry, { kind: "email" }>,
+      htmlDoc: string | null,
+      plainText: string,
+    ) => {
+      setReaderModal({
+        id: node.id,
+        subject: node.subject,
+        fromName: node.fromName,
+        fromEmail: node.fromEmail,
+        accountLabel: node.accountLabel,
+        timestampMs: node.timestampMs,
+        htmlDoc,
+        plainText,
+        avatarUrl: activeConvRef.current?.avatarUrl,
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!readerModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setReaderModal(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [readerModal]);
 
   const handleUpdateDraftEdit = useCallback(
     (entryId: string, next: { subject: string; body: string; fromAccount: string }) => {
@@ -1815,9 +1938,11 @@ export function ChatMailShell() {
       const peerEmail = msg.isSent ? parseSender(msg.to).email : msg.fromEmail;
       const peerName = msg.isSent ? parseSender(msg.to).name : msg.fromName;
       const key = (peerEmail || msg.fromEmail || "unknown").toLowerCase();
+      const isImapUnread = !msg.isSent && !msg.read;
       const existing = map.get(key);
       if (existing) {
         existing.imapMessages.push(msg);
+        if (isImapUnread) existing.unreadCount += 1;
       } else {
         map.set(key, {
           senderEmail: peerEmail || msg.fromEmail,
@@ -1829,7 +1954,7 @@ export function ChatMailShell() {
           latestTimestampMs: msg.timestampMs,
           latestSubject: msg.subject,
           latestBody: msg.plainBody || msg.htmlBody,
-          unreadCount: 0,
+          unreadCount: isImapUnread ? 1 : 0,
           previewText: "",
         });
       }
@@ -1914,26 +2039,93 @@ export function ChatMailShell() {
   useEffect(() => {
     setSendFeedback(null);
     setVisibleCount(STREAM_PAGE_SIZE);
-    const conv = activeConvRef.current;
-    if (!conv || selectedKey === "3pace-system") return;
-    void loadThreadsForConv(conv);
+  }, [selectedKey]);
 
-    const unreadIds = conv.items
-      .filter((i) => !i.read && !optimisticRead[i.id])
-      .map((i) => i.id);
-    if (unreadIds.length > 0) {
+  useEffect(() => {
+    if (!activeConversation || selectedKey === "3pace-system") return;
+    void loadThreadsForConv(activeConversation);
+  }, [selectedKey, activeConversation, loadThreadsForConv]);
+
+  // Mark unread items as read immediately when viewing a conversation OR 3pace-system
+  useEffect(() => {
+    const inFlight = markingReadIdsRef.current;
+
+    if (selectedKey === "3pace-system") {
+      const unreadSystemIds = systemNotifications
+        .filter((i) => !i.read && !optimisticRead[i.id] && !inFlight.has(i.id))
+        .map((i) => i.id);
+      if (unreadSystemIds.length === 0) return;
+
+      unreadSystemIds.forEach((id) => inFlight.add(id));
       setOptimisticRead((p) => {
         const next = { ...p };
-        unreadIds.forEach((id) => {
+        unreadSystemIds.forEach((id) => {
           next[id] = true;
         });
         return next;
       });
-      void desktopApi.markInboxRead({ ids: unreadIds }).then((ok) => {
-        if (ok) void refreshSnapshot();
-      });
+      void desktopApi
+        .markInboxRead({ ids: unreadSystemIds })
+        .then((ok) => {
+          if (ok) void refreshSnapshot();
+        })
+        .finally(() => {
+          unreadSystemIds.forEach((id) => inFlight.delete(id));
+        });
+      return;
     }
-  }, [selectedKey, loadThreadsForConv]);
+
+    if (!activeConversation) return;
+
+    const unreadInboxIds = activeConversation.items
+      .filter((i) => !i.read && !optimisticRead[i.id] && !inFlight.has(i.id))
+      .map((i) => i.id);
+    if (unreadInboxIds.length > 0) {
+      unreadInboxIds.forEach((id) => inFlight.add(id));
+      setOptimisticRead((p) => {
+        const next = { ...p };
+        unreadInboxIds.forEach((id) => {
+          next[id] = true;
+        });
+        return next;
+      });
+      void desktopApi
+        .markInboxRead({ ids: unreadInboxIds })
+        .then((ok) => {
+          if (ok) void refreshSnapshot();
+        })
+        .finally(() => {
+          unreadInboxIds.forEach((id) => inFlight.delete(id));
+        });
+    }
+
+    const unreadImapIds = activeConversation.imapMessages
+      .filter((m) => !m.isSent && !m.read && !optimisticRead[m.id] && !inFlight.has(m.id))
+      .map((m) => m.id);
+    if (unreadImapIds.length > 0) {
+      const imapIdSet = new Set(unreadImapIds);
+      unreadImapIds.forEach((id) => inFlight.add(id));
+      setOptimisticRead((p) => {
+        const next = { ...p };
+        unreadImapIds.forEach((id) => {
+          next[id] = true;
+        });
+        return next;
+      });
+      setImapMessages((prev) =>
+        prev.map((m) => (imapIdSet.has(m.id) ? { ...m, read: true } : m)),
+      );
+      void fetch(mailApiUrl("/api/mail-hub/messages/mark-read"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: unreadImapIds }),
+      })
+        .catch(() => null)
+        .finally(() => {
+          unreadImapIds.forEach((id) => inFlight.delete(id));
+        });
+    }
+  }, [selectedKey, activeConversation, systemNotifications, optimisticRead, refreshSnapshot]);
 
   // Build unified chronological stream (Emails + Internal @Bot Collab / AI Drafts)
   const unifiedStream = useMemo<StreamEntry[]>(() => {
@@ -2641,7 +2833,7 @@ export function ChatMailShell() {
             <button
               type="button"
               onClick={() => setSelectedKey("3pace-system")}
-              className="tp-press relative flex w-[136px] cursor-pointer flex-col items-center gap-1.5 rounded-[14px] border-0 py-2.5 transition-colors hover:bg-[#f4f4f5]"
+              className="tp-press relative flex w-[136px] cursor-pointer flex-col items-center gap-1.5 rounded-[14px] border-0 py-2.5 outline-none transition-colors hover:bg-[#f4f4f5]"
               style={{
                 background: selectedKey === "3pace-system" ? "#ececef" : "transparent",
               }}
@@ -2676,10 +2868,16 @@ export function ChatMailShell() {
               <div className="flex flex-col gap-0.5">
                 {filteredConversations.map((conv) => {
                   const key = conv.senderEmail.toLowerCase();
-                  const unreadCount = conv.items.reduce(
-                    (acc, item) => acc + (!item.read && !optimisticRead[item.id] ? 1 : 0),
-                    0,
-                  );
+                  const unreadCount =
+                    conv.items.reduce(
+                      (acc, item) => acc + (!item.read && !optimisticRead[item.id] ? 1 : 0),
+                      0,
+                    ) +
+                    conv.imapMessages.reduce(
+                      (acc, msg) =>
+                        acc + (!msg.isSent && !msg.read && !optimisticRead[msg.id] ? 1 : 0),
+                      0,
+                    );
                   return (
                     <MailConversationRow
                       key={key}
@@ -3012,7 +3210,7 @@ export function ChatMailShell() {
               onScroll={handleStreamScroll}
               className="flex-1 overflow-y-auto px-6 pt-5 pb-6"
             >
-              <div ref={streamContentRef} className="mx-auto flex max-w-[960px] flex-col gap-5">
+              <div ref={streamContentRef} className="mx-auto flex max-w-[820px] flex-col gap-5">
                 {hiddenEarlierCount > 0 && (
                   <div className="flex justify-center pb-1">
                     <button
@@ -3040,6 +3238,7 @@ export function ChatMailShell() {
                         forcePlain={Boolean(forcePlainByBubble[node.id])}
                         eagerHtml={eagerHtml}
                         onToggleForcePlain={handleToggleForcePlain}
+                        onOpenReader={handleOpenReader}
                         onHtmlHeightChange={handleHtmlHeightChange}
                       />
                     );
@@ -3470,6 +3669,80 @@ export function ChatMailShell() {
                 {bindLoading && <Loader2 size={12} className="animate-spin" />}
                 <span>{bindLoading ? "验证连接中…" : "验证并绑定"}</span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* Full-Size Email Reader Modal (Comfortable Newsletter/Receipt View) */}
+      {/* ================================================================== */}
+      {readerModal && (
+        <div
+          className="absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]"
+          onClick={() => setReaderModal(null)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[18px] bg-white shadow-2xl"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Reader Header */}
+            <div
+              className="flex shrink-0 items-start justify-between gap-3 bg-[#FAFAFA] px-5 py-3.5"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex min-w-0 items-start gap-2.5">
+                <div className="mt-0.5 shrink-0">
+                  <MailSenderAvatar
+                    email={readerModal.fromEmail}
+                    name={readerModal.fromName}
+                    avatarUrl={readerModal.avatarUrl}
+                    size={32}
+                  />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="m-0 truncate text-[14.5px] font-semibold text-[#18181B]">
+                    {readerModal.subject || "(无主题)"}
+                  </h3>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[#71717A]">
+                    <span className="font-medium text-[#3F3F46]">{readerModal.fromName}</span>
+                    <span className="truncate">&lt;{readerModal.fromEmail}&gt;</span>
+                    <span>·</span>
+                    <span>{readerModal.accountLabel}</span>
+                    <span>·</span>
+                    <span className="tp-tabular">{formatTimeShort(readerModal.timestampMs)}</span>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReaderModal(null)}
+                title="关闭全文阅读"
+                className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-[#E4E4E7]/70 text-[#52525B] hover:bg-[#E4E4E7] hover:text-[#18181B]"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {/* Reader Scrollable Body */}
+            <div className="flex-1 overflow-y-auto bg-white">
+              {readerModal.htmlDoc ? (
+                <HtmlEmailBubbleFrame
+                  html={readerModal.htmlDoc}
+                  id={`reader_${readerModal.id}`}
+                  eager
+                  collapsible={false}
+                />
+              ) : (
+                <div className="px-6 py-5 text-[14px] leading-[1.75] text-[var(--ink-primary)]">
+                  {readerModal.plainText ? (
+                    <Markdown text={readerModal.plainText} />
+                  ) : (
+                    <span className="text-[var(--ink-muted)]">（无正文内容）</span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>

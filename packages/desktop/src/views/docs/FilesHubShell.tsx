@@ -45,7 +45,7 @@ import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { isDocSharedWithMe } from "./DocsLeftTree.tsx";
 import { newDesignContent } from "./design/newDesignScene.ts";
-import { FileCardPreviewSurface } from "./FileCardPreviewSurface.tsx";
+import { type DocCardPreviewData, FileCardPreviewSurface } from "./FileCardPreviewSurface.tsx";
 import {
   getDefaultDocCreatePayload,
   getDocFileExtension,
@@ -366,11 +366,18 @@ function SculpturalFolderCard({
   );
 }
 
-function EditorialFileCardSurface({ doc }: { doc: ExtendedDoc }) {
+function EditorialFileCardSurface({
+  doc,
+  preview,
+}: {
+  doc: ExtendedDoc;
+  preview?: DocCardPreviewData | null;
+}) {
   const meta = getKindMeta(doc);
   return (
     <FileCardPreviewSurface
       doc={doc}
+      preview={preview}
       isImage={isImageDoc(doc)}
       metaLabel={meta.label}
       metaDot={meta.dot}
@@ -405,6 +412,8 @@ export function FilesHubShell({
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<ExtendedDoc | null>(null);
+  const [previewsById, setPreviewsById] = useState<Record<string, DocCardPreviewData>>({});
+  const fetchedPreviewRevRef = useRef<Map<string, number>>(new Map());
 
   // Action states
   const [uploading, setUploading] = useState(false);
@@ -691,6 +700,53 @@ export function FilesHubShell({
   }, [moveDoc, childrenByParent]);
 
   const currentFolder = currentFolderId ? docById.get(currentFolderId) ?? null : null;
+
+  // Fetch real lightweight card previews for visible non-folder docs (bootstrap strips doc.content)
+  useEffect(() => {
+    const missingIds: string[] = [];
+    for (const item of visibleItems) {
+      if (item.kind === "folder") continue;
+      if (item.kind === "pdf" || isImageDoc(item)) continue;
+      const rev = item.updatedAt ?? 0;
+      if (fetchedPreviewRevRef.current.get(item.id) === rev) continue;
+      missingIds.push(item.id);
+      if (missingIds.length >= 80) break;
+    }
+    if (missingIds.length === 0) return;
+
+    for (const id of missingIds) {
+      const item = docById.get(id);
+      fetchedPreviewRevRef.current.set(id, item?.updatedAt ?? 0);
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`${API_ORIGIN}/api/docs/previews`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ docIds: missingIds }),
+        });
+        if (!res.ok) {
+          for (const id of missingIds) fetchedPreviewRevRef.current.delete(id);
+          return;
+        }
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          previews?: Record<string, DocCardPreviewData>;
+        } | null;
+        if (!cancelled && data?.ok && data.previews) {
+          setPreviewsById((prev) => ({ ...prev, ...data.previews }));
+        }
+      } catch {
+        for (const id of missingIds) fetchedPreviewRevRef.current.delete(id);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [visibleItems, docById]);
 
   const goParentFolder = () => {
     if (!currentFolderId) return;
@@ -1666,7 +1722,7 @@ export function FilesHubShell({
                   {item.kind === "folder" ? (
                     <SculpturalFolderCard childrenDocs={kids} />
                   ) : (
-                    <EditorialFileCardSurface doc={item} />
+                    <EditorialFileCardSurface doc={item} preview={previewsById[item.id]} />
                   )}
                 </button>
 

@@ -17,6 +17,7 @@ const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
 interface DirectAppAccountSummary {
+  id?: string;
   email: string;
   provider: string;
   label?: string;
@@ -40,7 +41,85 @@ interface DirectAppItem {
   verifiedAt: number | null;
   canDisconnect: boolean;
   accounts?: DirectAppAccountSummary[];
+  gmailConnected?: boolean;
+  gmailAccounts?: DirectAppAccountSummary[];
 }
+
+type MailProviderId = "gmail" | "qq" | "163" | "outlook" | "icloud" | "custom";
+
+interface MailProviderPreset {
+  id: MailProviderId;
+  label: string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  placeholder: string;
+  hint: string;
+}
+
+const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
+  {
+    id: "gmail",
+    label: "Gmail",
+    imapHost: "imap.gmail.com",
+    imapPort: 993,
+    smtpHost: "smtp.gmail.com",
+    smtpPort: 465,
+    placeholder: "name@gmail.com",
+    hint: "需开启 Google 两步验证并生成 16 位应用专用密码 (App Password)",
+  },
+  {
+    id: "qq",
+    label: "QQ 邮箱",
+    imapHost: "imap.qq.com",
+    imapPort: 993,
+    smtpHost: "smtp.qq.com",
+    smtpPort: 465,
+    placeholder: "123456@qq.com",
+    hint: "QQ 邮箱设置 → 账户 → 开启 POP3/IMAP 并生成 16 位授权码",
+  },
+  {
+    id: "163",
+    label: "163 邮箱",
+    imapHost: "imap.163.com",
+    imapPort: 993,
+    smtpHost: "smtp.163.com",
+    smtpPort: 465,
+    placeholder: "name@163.com",
+    hint: "163 邮箱设置 → POP3/SMTP/IMAP → 开启并获取客户端授权密码",
+  },
+  {
+    id: "outlook",
+    label: "Outlook",
+    imapHost: "outlook.office365.com",
+    imapPort: 993,
+    smtpHost: "smtp.office365.com",
+    smtpPort: 587,
+    placeholder: "name@outlook.com",
+    hint: "支持 Outlook.com / Microsoft 365 账号密码或应用密码",
+  },
+  {
+    id: "icloud",
+    label: "iCloud",
+    imapHost: "imap.mail.me.com",
+    imapPort: 993,
+    smtpHost: "smtp.mail.me.com",
+    smtpPort: 587,
+    placeholder: "name@icloud.com",
+    hint: "前往 appleid.apple.com → 登录与安全 → 生成 App 专用密码",
+  },
+  {
+    id: "custom",
+    label: "自定义",
+    imapHost: "",
+    imapPort: 993,
+    smtpHost: "",
+    smtpPort: 465,
+    placeholder: "name@company.com",
+    hint: "填写企业邮箱或自建邮局的 IMAP / SMTP 服务器地址与端口",
+  },
+];
 
 const LOCAL_APPLE_APP_SLUGS = new Set([
   "apple_mail",
@@ -155,6 +234,106 @@ export function ConnectAppsPanel() {
   const [directLabelInput, setDirectLabelInput] = useState("");
   const [directModalError, setDirectModalError] = useState<string | null>(null);
   const [directSubmitting, setDirectSubmitting] = useState(false);
+
+  // Native Mail IMAP/SMTP Quick-Bind Modal state
+  const [mailModalOpen, setMailModalOpen] = useState(false);
+  const [mailProvider, setMailProvider] = useState<MailProviderId>("gmail");
+  const [mailEmail, setMailEmail] = useState("");
+  const [mailPassword, setMailPassword] = useState("");
+  const [mailLabel, setMailLabel] = useState("");
+  const [mailImapHost, setMailImapHost] = useState("imap.gmail.com");
+  const [mailImapPort, setMailImapPort] = useState("993");
+  const [mailSmtpHost, setMailSmtpHost] = useState("smtp.gmail.com");
+  const [mailSmtpPort, setMailSmtpPort] = useState("465");
+  const [mailSubmitting, setMailSubmitting] = useState(false);
+  const [mailError, setMailError] = useState<string | null>(null);
+  const [mailNotice, setMailNotice] = useState<string | null>(null);
+  const [mailDeletingId, setMailDeletingId] = useState<string | null>(null);
+
+  const applyMailPreset = (presetId: MailProviderId) => {
+    const preset = MAIL_PROVIDER_PRESETS.find((p) => p.id === presetId) ?? MAIL_PROVIDER_PRESETS[0]!;
+    setMailProvider(preset.id);
+    setMailImapHost(preset.imapHost);
+    setMailImapPort(String(preset.imapPort));
+    setMailSmtpHost(preset.smtpHost);
+    setMailSmtpPort(String(preset.smtpPort));
+    setMailError(null);
+  };
+
+  const openMailConfigModal = (presetId: MailProviderId = "gmail") => {
+    applyMailPreset(presetId);
+    setMailEmail("");
+    setMailPassword("");
+    setMailLabel("");
+    setMailError(null);
+    setMailModalOpen(true);
+  };
+
+  const handleSubmitMailAccount = async () => {
+    if (mailSubmitting) return;
+    const email = mailEmail.trim();
+    const password = mailPassword.trim();
+    const imapHost = mailImapHost.trim();
+    if (!email || !password || !imapHost) {
+      setMailError("请填写邮箱地址、授权码/密码和 IMAP 服务器地址");
+      return;
+    }
+    setMailSubmitting(true);
+    setMailError(null);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/mail-hub/accounts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: mailProvider,
+          label: mailLabel.trim() || email,
+          email,
+          password,
+          imapHost,
+          imapPort: Number(mailImapPort) || 993,
+          smtpHost: mailSmtpHost.trim() || imapHost.replace(/^imap\./i, "smtp."),
+          smtpPort: Number(mailSmtpPort) || 465,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as
+        | { ok?: boolean; fetchedCount?: number; error?: string }
+        | null;
+      if (!res.ok || !data?.ok) {
+        setMailError(data?.error ?? `邮箱验证失败 (HTTP ${res.status})`);
+        return;
+      }
+      setMailModalOpen(false);
+      setMailPassword("");
+      setMailNotice(
+        `已直连 ${email}${typeof data.fetchedCount === "number" ? `（已同步 ${data.fetchedCount} 封邮件）` : ""}`,
+      );
+      await loadDirectApps(true);
+    } catch {
+      setMailError("无法连接本机服务，请稍后重试");
+    } finally {
+      setMailSubmitting(false);
+    }
+  };
+
+  const handleDeleteMailAccount = async (acc: DirectAppAccountSummary) => {
+    if (!acc.id || mailDeletingId) return;
+    setMailDeletingId(acc.id);
+    setActionError(null);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/mail-hub/accounts/${encodeURIComponent(acc.id)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        setActionError(`解绑 ${acc.email} 失败 (HTTP ${res.status})`);
+        return;
+      }
+      await loadDirectApps(true);
+    } catch {
+      setActionError(`解绑 ${acc.email} 失败，无法连接本机服务`);
+    } finally {
+      setMailDeletingId(null);
+    }
+  };
 
   const loadDirectApps = useCallback(async (silent = false) => {
     if (!silent) setDirectLoading(true);
@@ -661,16 +840,21 @@ export function ConnectAppsPanel() {
             const isBusy = directBusySlug === app.slug;
             const isImap = app.authKind === "imap";
             const mailAccounts = Array.isArray(app.accounts) ? app.accounts : [];
+            const gmailAccounts = Array.isArray(app.gmailAccounts) ? app.gmailAccounts : [];
 
             return (
               <div
                 key={app.slug}
-                className="flex flex-col justify-between gap-2.5 rounded-[12px] px-3.5 py-3 transition-colors"
+                className={`flex flex-col justify-between gap-2.5 rounded-[12px] px-3.5 py-3 transition-colors${isImap ? " md:col-span-2" : ""}`}
                 style={{
-                  background: "var(--bg-card)",
+                  background: isImap
+                    ? "linear-gradient(135deg, var(--bg-card) 0%, color-mix(in srgb, var(--status-online) 4%, var(--bg-card)) 100%)"
+                    : "var(--bg-card)",
                   border: app.connected
-                    ? "0.5px solid color-mix(in srgb, var(--status-online) 35%, var(--edge-hairline))"
-                    : "0.5px solid var(--edge-hairline)",
+                    ? "0.5px solid color-mix(in srgb, var(--status-online) 40%, var(--edge-hairline))"
+                    : isImap
+                      ? "0.5px solid var(--edge-strong)"
+                      : "0.5px solid var(--edge-hairline)",
                 }}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -680,10 +864,23 @@ export function ConnectAppsPanel() {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
                           className="truncate font-medium"
-                          style={{ fontSize: 13.5, fontWeight: 560, color: "var(--ink-primary)" }}
+                          style={{ fontSize: isImap ? 14 : 13.5, fontWeight: isImap ? 600 : 560, color: "var(--ink-primary)" }}
                         >
                           {app.name}
                         </span>
+                        {isImap ? (
+                          <span
+                            className="inline-flex shrink-0 items-center rounded-full px-2 py-0.5"
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 600,
+                              background: "var(--ink-primary)",
+                              color: "var(--bg-canvas)",
+                            }}
+                          >
+                            推荐 · 置顶直连
+                          </span>
+                        ) : null}
                         <span
                           className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
                           style={{
@@ -703,6 +900,8 @@ export function ConnectAppsPanel() {
                               />
                               已直连 · 零中转
                             </>
+                          ) : isImap ? (
+                            "点击配置 IMAP / SMTP"
                           ) : (
                             "未连接"
                           )}
@@ -736,20 +935,21 @@ export function ConnectAppsPanel() {
 
                   <div className="flex shrink-0 items-center gap-1.5">
                     {isImap ? (
-                      <span
-                        className="inline-flex h-[26px] items-center gap-1 rounded-full px-2.5"
-                        title="前往左侧「收件箱 (Inbox) → + 邮箱」管理 IMAP/SMTP 邮箱"
+                      <button
+                        type="button"
+                        onClick={() => openMailConfigModal()}
+                        className="tp-press inline-flex h-[28px] items-center gap-1.5 rounded-full px-3.5 font-medium transition-colors cursor-pointer"
                         style={{
-                          background: "var(--bg-subtle)",
-                          border: "0.5px solid var(--edge-hairline)",
-                          color: "var(--ink-secondary)",
-                          fontSize: 11,
-                          fontWeight: 500,
+                          background: "var(--ink-primary)",
+                          color: "var(--bg-canvas)",
+                          border: "none",
+                          fontSize: 11.5,
+                          fontWeight: 550,
                         }}
                       >
-                        <Mail size={11} />
-                        <span>Inbox → + 邮箱</span>
-                      </span>
+                        <Mail size={11.5} />
+                        <span>{mailAccounts.length > 0 ? "添加邮箱" : "配置邮箱"}</span>
+                      </button>
                     ) : app.connected && app.canDisconnect ? (
                       <>
                         <button
@@ -803,12 +1003,50 @@ export function ConnectAppsPanel() {
                   </div>
                 </div>
 
-                {isImap && mailAccounts.length > 0 ? (
+                {isImap && (mailAccounts.length > 0 || gmailAccounts.length > 0 || mailNotice) ? (
                   <div className="flex flex-wrap items-center gap-1.5 pl-[44px]">
-                    {mailAccounts.map((acc) => (
+                    {mailAccounts.map((acc) => {
+                      const deleting = Boolean(acc.id && mailDeletingId === acc.id);
+                      return (
+                        <span
+                          key={acc.id || acc.email}
+                          className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5"
+                          style={{
+                            background: "color-mix(in srgb, var(--status-online) 8%, var(--bg-subtle))",
+                            border: "0.5px solid color-mix(in srgb, var(--status-online) 28%, var(--edge-hairline))",
+                            fontSize: 11,
+                            color: "var(--ink-secondary)",
+                          }}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ background: "var(--status-online)" }}
+                          />
+                          <span className="max-w-[200px] truncate" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+                            {acc.email}
+                          </span>
+                          <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+                            {acc.provider.toUpperCase()}
+                          </span>
+                          {acc.id ? (
+                            <button
+                              type="button"
+                              aria-label={`解绑 ${acc.email}`}
+                              title="解绑此邮箱"
+                              disabled={deleting}
+                              onClick={() => void handleDeleteMailAccount(acc)}
+                              className="ml-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)] cursor-pointer"
+                            >
+                              {deleting ? <Loader2 size={9} className="animate-spin" /> : <X size={9.5} />}
+                            </button>
+                          ) : null}
+                        </span>
+                      );
+                    })}
+                    {gmailAccounts.map((gAcc) => (
                       <span
-                        key={acc.email}
-                        className="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
+                        key={gAcc.id || gAcc.email}
+                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5"
                         style={{
                           background: "var(--bg-subtle)",
                           border: "0.5px solid var(--edge-hairline)",
@@ -820,9 +1058,17 @@ export function ConnectAppsPanel() {
                           className="h-1.5 w-1.5 rounded-full"
                           style={{ background: "var(--status-online)" }}
                         />
-                        <span className="max-w-[190px] truncate">{acc.email}</span>
+                        <span style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
+                          Gmail · {gAcc.label || gAcc.email}
+                        </span>
+                        <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>OAuth</span>
                       </span>
                     ))}
+                    {mailNotice ? (
+                      <span style={{ fontSize: 11, color: "var(--status-online)", fontWeight: 500 }}>
+                        {mailNotice}
+                      </span>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
@@ -1652,6 +1898,183 @@ export function ConnectAppsPanel() {
             ) : null}
           </div>
         ) : null}
+      </Modal>
+      <Modal
+        open={mailModalOpen}
+        onClose={() => {
+          if (mailSubmitting) return;
+          setMailModalOpen(false);
+          setMailError(null);
+        }}
+        title="配置原生邮箱直连（IMAP / SMTP）"
+        subtitle="直连官方邮局服务器收发邮件，凭证仅以本机文件保存，无需任何云端中转。"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={mailSubmitting}
+              onClick={() => {
+                setMailModalOpen(false);
+                setMailError(null);
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={mailSubmitting || !mailEmail.trim() || !mailPassword.trim() || !mailImapHost.trim()}
+              onClick={() => void handleSubmitMailAccount()}
+            >
+              {mailSubmitting ? (
+                <>
+                  <Loader2 size={12.5} className="animate-spin" />
+                  <span>正在验证并同步…</span>
+                </>
+              ) : (
+                "验证并绑定邮箱"
+              )}
+            </Button>
+          </>
+        }
+      >
+        {(() => {
+          const activePreset =
+            MAIL_PROVIDER_PRESETS.find((p) => p.id === mailProvider) ?? MAIL_PROVIDER_PRESETS[0]!;
+          return (
+            <div className="flex flex-col gap-3.5">
+              <div className="flex flex-col gap-1.5">
+                <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>选择邮箱服务商</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {MAIL_PROVIDER_PRESETS.map((preset) => {
+                    const active = mailProvider === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={mailSubmitting}
+                        onClick={() => applyMailPreset(preset.id)}
+                        className="tp-press rounded-full px-3 py-1 transition-colors cursor-pointer"
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: active ? 600 : 450,
+                          background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
+                          color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
+                          border: active ? "none" : "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{activePreset.hint}</span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="flex flex-col gap-1.5">
+                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>邮箱地址</span>
+                  <input
+                    autoFocus
+                    type="email"
+                    value={mailEmail}
+                    disabled={mailSubmitting}
+                    onChange={(e) => setMailEmail(e.target.value)}
+                    placeholder={activePreset.placeholder}
+                    className="tp-input"
+                  />
+                </label>
+                <label className="flex flex-col gap-1.5">
+                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>备注名称（可选）</span>
+                  <input
+                    type="text"
+                    value={mailLabel}
+                    disabled={mailSubmitting}
+                    onChange={(e) => setMailLabel(e.target.value)}
+                    placeholder="例如：工作邮箱 / 个人主号"
+                    className="tp-input"
+                  />
+                </label>
+              </div>
+
+              <label className="flex flex-col gap-1.5">
+                <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>授权码 / 应用专用密码</span>
+                <input
+                  type="password"
+                  value={mailPassword}
+                  disabled={mailSubmitting}
+                  onChange={(e) => setMailPassword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSubmitMailAccount();
+                    }
+                  }}
+                  placeholder="粘贴 IMAP / SMTP 授权码或应用密码"
+                  className="tp-input font-mono-code"
+                />
+              </label>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <label className="col-span-2 flex flex-col gap-1">
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>IMAP 服务器</span>
+                  <input
+                    type="text"
+                    value={mailImapHost}
+                    disabled={mailSubmitting}
+                    onChange={(e) => setMailImapHost(e.target.value)}
+                    placeholder="imap.example.com"
+                    className="tp-input font-mono-code"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>IMAP 端口</span>
+                  <input
+                    type="number"
+                    value={mailImapPort}
+                    disabled={mailSubmitting}
+                    onChange={(e) => setMailImapPort(e.target.value)}
+                    className="tp-input font-mono-code"
+                  />
+                </label>
+                <label className="col-span-2 flex flex-col gap-1">
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>SMTP 服务器</span>
+                  <input
+                    type="text"
+                    value={mailSmtpHost}
+                    disabled={mailSubmitting}
+                    onChange={(e) => setMailSmtpHost(e.target.value)}
+                    placeholder="smtp.example.com"
+                    className="tp-input font-mono-code"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>SMTP 端口</span>
+                  <input
+                    type="number"
+                    value={mailSmtpPort}
+                    disabled={mailSubmitting}
+                    onChange={(e) => setMailSmtpPort(e.target.value)}
+                    className="tp-input font-mono-code"
+                  />
+                </label>
+              </div>
+
+              {mailError ? (
+                <div
+                  className="rounded-[9px] px-3 py-2"
+                  style={{
+                    background: "color-mix(in srgb, var(--status-danger) 8%, transparent)",
+                    border: "0.5px solid color-mix(in srgb, var(--status-danger) 28%, transparent)",
+                    fontSize: 12,
+                    color: "var(--status-danger)",
+                  }}
+                >
+                  {mailError}
+                </div>
+              ) : null}
+            </div>
+          );
+        })()}
       </Modal>
     </div>
   );

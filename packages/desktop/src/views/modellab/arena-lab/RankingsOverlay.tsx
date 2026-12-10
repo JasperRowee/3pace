@@ -295,6 +295,7 @@ export function RankingsOverlay({
       >
         {/* Floating Top Header Row — 3 independent frosted pills directly over the rotating avatar background */}
         <div
+          className="arena-float-bar-enter"
           style={{
             display: "flex",
             alignItems: "center",
@@ -444,6 +445,7 @@ export function RankingsOverlay({
           <>
             {/* Floating Filter Strip — directly over transparent background */}
             <div
+              className="arena-float-bar-enter"
               style={{
                 display: "flex",
                 alignItems: "center",
@@ -452,6 +454,7 @@ export function RankingsOverlay({
                 flexWrap: "wrap",
                 flexShrink: 0,
                 background: "transparent",
+                animationDelay: "45ms",
               }}
             >
               <div
@@ -563,55 +566,164 @@ export function RankingsOverlay({
                   style={{
                     display: "grid",
                     gridTemplateColumns: `repeat(${top3.length}, minmax(0, 1fr))`,
-                    gap: 12,
-                    marginBottom: 14,
+                    gap: 14,
+                    marginBottom: 16,
                   }}
                 >
                   {top3.map((entry, idx) => {
                     const tier = tierBadgeMeta(entry.priceTier);
                     const vendor = vendorBadgeMeta(entry.vendor || entry.engine);
                     const score = entry.aaIntelligence ?? entry.aaCoding ?? 0;
+                    const stat = localArenaStats.get(entry.model.toLowerCase());
+                    const medal =
+                      idx === 0
+                        ? {
+                            color: "#D97706",
+                            bg: "rgba(217, 119, 6, 0.11)",
+                            border: "rgba(217, 119, 6, 0.26)",
+                            cardBorder: "rgba(217, 119, 6, 0.24)",
+                          }
+                        : idx === 1
+                          ? {
+                              color: "#64748B",
+                              bg: "rgba(100, 116, 139, 0.11)",
+                              border: "rgba(100, 116, 139, 0.24)",
+                              cardBorder: "rgba(100, 116, 139, 0.2)",
+                            }
+                          : {
+                              color: "#B45309",
+                              bg: "rgba(180, 83, 9, 0.11)",
+                              border: "rgba(180, 83, 9, 0.24)",
+                              cardBorder: "rgba(180, 83, 9, 0.2)",
+                            };
                     return (
                       <div
                         key={entry.id}
+                        className="arena-float-card-enter arena-float-card-hover"
                         style={{
-                          padding: "14px 16px",
-                          borderRadius: 18,
-                          background: idx === 0 ? "rgba(255, 255, 255, 0.9)" : "rgba(255, 255, 255, 0.84)",
+                          padding: "18px 20px",
+                          minHeight: 138,
+                          borderRadius: 20,
+                          background: idx === 0 ? "rgba(255, 255, 255, 0.9)" : "rgba(255, 255, 255, 0.86)",
                           backdropFilter: "blur(16px)",
                           WebkitBackdropFilter: "blur(16px)",
-                          border: idx === 0 ? "1px solid rgba(24, 24, 27, 0.16)" : "1px solid rgba(15, 23, 42, 0.07)",
-                          boxShadow: "0 8px 28px rgba(15, 23, 42, 0.05)",
+                          border: `1px solid ${medal.cardBorder}`,
+                          boxShadow:
+                            idx === 0
+                              ? "0 10px 32px rgba(15, 23, 42, 0.065), 0 1px 0 rgba(217, 119, 6, 0.08) inset"
+                              : "0 8px 26px rgba(15, 23, 42, 0.045)",
                           display: "flex",
                           flexDirection: "column",
-                          gap: 8,
+                          justifyContent: "space-between",
+                          gap: 12,
+                          animationDelay: `${Math.min(320, idx * 45)}ms`,
                         }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                          <span style={{ fontSize: 11.5, fontWeight: 750, color: idx === 0 ? "#18181b" : "#71717a" }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 800,
+                              letterSpacing: "0.02em",
+                              padding: "2px 9px",
+                              borderRadius: 999,
+                              color: medal.color,
+                              background: medal.bg,
+                              border: `1px solid ${medal.border}`,
+                            }}
+                          >
                             #{idx + 1}
                           </span>
-                          <span style={{ fontSize: 10, fontWeight: 600, padding: "1px 6px", borderRadius: 6, color: tier.color, background: tier.bg }}>
-                            {tier.code} {tier.label}
-                          </span>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            {stat && stat.matches > 0 && (
+                              <span
+                                title={`本机计分实测 ${stat.matches} 场 · 胜出 ${stat.wins} 场${stat.avgScore !== null ? ` · 均分 ${stat.avgScore}` : ""}`}
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 650,
+                                  padding: "2px 7px",
+                                  borderRadius: 999,
+                                  background: "rgba(24, 24, 27, 0.06)",
+                                  color: "#3f3f46",
+                                }}
+                              >
+                                实测 {stat.matches}场{stat.avgScore !== null ? ` · ${stat.avgScore}分` : ""}
+                              </span>
+                            )}
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 600,
+                                padding: "2px 7px",
+                                borderRadius: 999,
+                                color: tier.color,
+                                background: tier.bg,
+                              }}
+                            >
+                              {tier.code} {tier.label}
+                            </span>
+                          </div>
                         </div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+
+                        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
                           <BrandLogo
                             slug={resolveBrandSlug(entry.model, entry.engine, entry.vendor)}
                             name={entry.displayName}
-                            size={18}
-                            iconSize={15}
+                            size={22}
+                            iconSize={18}
                             bare
                           />
-                          <div style={{ fontSize: 14, fontWeight: 700, color: "#18181b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {cleanModelDisplayName(entry.displayName)}
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div
+                              style={{
+                                fontSize: 15,
+                                fontWeight: 750,
+                                letterSpacing: "-0.015em",
+                                color: "#18181b",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {cleanModelDisplayName(entry.displayName)}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: "#71717a", marginTop: 1 }}>
+                              {vendor.label}
+                              {entry.connected ? " · 已接入" : ""}
+                            </div>
                           </div>
                         </div>
-                        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginTop: 2 }}>
-                          <span style={{ fontSize: 11, color: "#71717a" }}>{vendor.label}</span>
-                          <span style={{ fontSize: 20, fontWeight: 800, color: "#18181b", letterSpacing: "-0.02em" }}>
-                            {score > 0 ? score : "—"}
-                            <span style={{ fontSize: 10, fontWeight: 500, color: "#71717a", marginLeft: 3 }}>AA</span>
+
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <span style={{ fontSize: 11, color: "#71717a" }}>
+                            {entry.contextWindow ? `${entry.contextWindow} ctx` : "综合基准"}
+                            {typeof entry.pricePer1MUsd === "number" && entry.pricePer1MUsd > 0
+                              ? ` · $${entry.pricePer1MUsd}/1M`
+                              : ""}
+                          </span>
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "baseline",
+                              gap: 4,
+                              padding: "3px 10px",
+                              borderRadius: 999,
+                              background: idx === 0 ? "rgba(24, 24, 27, 0.06)" : "rgba(15, 23, 42, 0.04)",
+                              border: "1px solid rgba(15, 23, 42, 0.06)",
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: 18,
+                                fontWeight: 800,
+                                color: "#18181b",
+                                letterSpacing: "-0.025em",
+                                lineHeight: 1.1,
+                              }}
+                            >
+                              {score > 0 ? score : "—"}
+                            </span>
+                            <span style={{ fontSize: 10, fontWeight: 600, color: "#71717a" }}>AA</span>
                           </span>
                         </div>
                       </div>
@@ -625,7 +737,7 @@ export function RankingsOverlay({
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  gap: 8,
+                  gap: 10,
                   background: "transparent",
                 }}
               >
@@ -636,6 +748,8 @@ export function RankingsOverlay({
                   const pct = Math.min(100, Math.round((score / AA_MAX) * 100));
                   const isDragging = dragRankModel === entry.model;
                   const isDropTarget = dropRankModel === entry.model && dragRankModel !== entry.model;
+                  const rankColor =
+                    idx === 0 ? "#D97706" : idx === 1 ? "#64748B" : idx === 2 ? "#B45309" : "#71717a";
                   return (
                     <div
                       key={entry.id}
@@ -658,21 +772,21 @@ export function RankingsOverlay({
                         setDragRankModel(null);
                         setDropRankModel(null);
                       }}
-                      className={`drag-row ${isDragging ? "is-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
+                      className={`drag-row arena-float-card-enter arena-float-card-hover ${isDragging ? "is-dragging" : ""} ${isDropTarget ? "is-drop-target" : ""}`}
                       style={{
                         display: "flex",
                         alignItems: "center",
                         gap: 10,
-                        padding: "11px 16px",
-                        borderRadius: 14,
-                        background: isDropTarget ? "rgba(255, 255, 255, 0.96)" : "rgba(255, 255, 255, 0.82)",
-                        backdropFilter: "blur(14px)",
-                        WebkitBackdropFilter: "blur(14px)",
-                        border: isDropTarget ? "1.5px solid #18181b" : "1px solid rgba(15, 23, 42, 0.07)",
-                        boxShadow: "0 4px 16px rgba(15, 23, 42, 0.035)",
+                        padding: "12px 16px",
+                        borderRadius: 15,
+                        background: isDropTarget ? "rgba(255, 255, 255, 0.96)" : "rgba(255, 255, 255, 0.86)",
+                        backdropFilter: "blur(16px)",
+                        WebkitBackdropFilter: "blur(16px)",
+                        border: isDropTarget ? "1.5px solid #18181b" : "1px solid rgba(15, 23, 42, 0.075)",
+                        boxShadow: "0 4px 16px rgba(15, 23, 42, 0.04)",
                         opacity: isDragging ? 0.55 : 1,
                         cursor: canDragRankings ? "grab" : "default",
-                        transition: "border-color 0.12s ease, background 0.12s ease, opacity 0.12s ease",
+                        animationDelay: `${Math.min(320, idx * 28)}ms`,
                       }}
                     >
                       {canDragRankings && (
@@ -680,10 +794,10 @@ export function RankingsOverlay({
                       )}
                       <span
                         style={{
-                          width: 22,
+                          width: 24,
                           fontSize: 12,
-                          fontWeight: idx < 3 ? 750 : 500,
-                          color: idx < 3 ? "#18181b" : "#71717a",
+                          fontWeight: idx < 3 ? 800 : 500,
+                          color: rankColor,
                           textAlign: "center",
                           flexShrink: 0,
                         }}
@@ -764,6 +878,7 @@ export function RankingsOverlay({
           <>
             {/* Floating Routing Domain Strip — directly over transparent background */}
             <div
+              className="arena-float-bar-enter"
               style={{
                 display: "flex",
                 alignItems: "center",
@@ -772,6 +887,7 @@ export function RankingsOverlay({
                 flexWrap: "wrap",
                 flexShrink: 0,
                 background: "transparent",
+                animationDelay: "45ms",
               }}
             >
               <div
@@ -865,7 +981,7 @@ export function RankingsOverlay({
                 alignContent: "start",
               }}
             >
-              {ROUTING_TIERS.map((tier) => {
+              {ROUTING_TIERS.map((tier, tierIdx) => {
                 const custom = activeRoutingMap[tier.id];
                 const inherited = routingDomain !== "default" && (!custom || custom.length === 0);
                 const slots = getEffectiveSlots(tier.id);
@@ -901,10 +1017,11 @@ export function RankingsOverlay({
                       e.preventDefault();
                       handleDropSlot(tier.id);
                     }}
+                    className="arena-float-card-enter arena-float-card-hover"
                     style={{
                       borderRadius: 18,
                       border: isCardDropZone ? "1.5px solid #18181b" : "1px solid rgba(15, 23, 42, 0.08)",
-                      background: isCardDropZone ? "rgba(255, 255, 255, 0.94)" : "rgba(255, 255, 255, 0.84)",
+                      background: isCardDropZone ? "rgba(255, 255, 255, 0.94)" : "rgba(255, 255, 255, 0.86)",
                       backdropFilter: "blur(16px)",
                       WebkitBackdropFilter: "blur(16px)",
                       boxShadow: "0 8px 28px rgba(15, 23, 42, 0.05)",
@@ -912,7 +1029,7 @@ export function RankingsOverlay({
                       display: "flex",
                       flexDirection: "column",
                       gap: 10,
-                      transition: "border-color 0.14s ease, background 0.14s ease",
+                      animationDelay: `${Math.min(320, tierIdx * 36)}ms`,
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>

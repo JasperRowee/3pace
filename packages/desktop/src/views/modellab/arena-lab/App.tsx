@@ -211,7 +211,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
   };
 
   const isBattle = view === "battle";
-  const isSubSurface = isBattle || rankingsOpen;
+  const isSubSurface = isBattle || rankingsOpen || historyOpen;
   const orbitPlayState = "running";
 
   return (
@@ -315,7 +315,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
             setView("lobby");
           }}
         />
-      ) : rankingsOpen ? null : (
+      ) : rankingsOpen || historyOpen ? null : (
         <>
           {/* Background Running / Pending-Judge Reminder Pill */}
           {(runningSessions.length > 0 || judgingSessions.length > 0) && (
@@ -440,7 +440,10 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
               <button
                 type="button"
                 className="side-entry-btn"
-                onClick={() => setRankingsOpen(true)}
+                onClick={() => {
+                  setHistoryOpen(false);
+                  setRankingsOpen(true);
+                }}
               >
                 <Trophy size={16} strokeWidth={2} />
                 <span>模型排名</span>
@@ -450,6 +453,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
                 type="button"
                 className="side-entry-btn"
                 onClick={() => {
+                  setRankingsOpen(false);
                   setSelectedSession(sessions[0] ?? null);
                   setHistoryOpen(true);
                 }}

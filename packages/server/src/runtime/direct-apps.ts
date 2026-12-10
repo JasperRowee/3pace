@@ -6,8 +6,8 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export type DirectAppSlug =
-  | "github"
   | "mail_native"
+  | "github"
   | "linear"
   | "notion"
   | "cloudflare"
@@ -17,6 +17,7 @@ export type DirectAppSlug =
 export type DirectAppSource = "token" | "cli" | "imap" | null;
 
 export interface DirectAppAccountSummary {
+  id?: string;
   email: string;
   provider: string;
   label?: string;
@@ -40,6 +41,8 @@ export interface DirectAppStatusItem {
   verifiedAt: number | null;
   canDisconnect: boolean;
   accounts?: DirectAppAccountSummary[];
+  gmailConnected?: boolean;
+  gmailAccounts?: DirectAppAccountSummary[];
 }
 
 interface DirectAppDefinition {
@@ -67,7 +70,15 @@ interface DirectAppsStoreFile {
   apps: Partial<Record<DirectAppSlug, StoredDirectAppRecord>>;
 }
 
-const DIRECT_APP_DEFINITIONS: readonly DirectAppDefinition[] = [
+export const DIRECT_APP_CATALOG: readonly DirectAppDefinition[] = [
+  {
+    slug: "mail_native",
+    name: "原生邮箱直连 · IMAP / SMTP + Gmail",
+    subtitle: "原生直连 · 本机收发",
+    description: "直连 Gmail / QQ / 163 / Outlook / iCloud 与企业邮箱，凭证仅存本机，与收件箱实时同步",
+    authKind: "imap",
+    iconSlug: "apple_mail",
+  },
   {
     slug: "github",
     name: "GitHub",
@@ -78,14 +89,6 @@ const DIRECT_APP_DEFINITIONS: readonly DirectAppDefinition[] = [
     tokenPlaceholder: "ghp_... 或 github_pat_...",
     tokenHelpUrl: "https://github.com/settings/tokens?type=beta",
     tokenHelpHint: "GitHub Settings → Developer settings → Personal access tokens",
-  },
-  {
-    slug: "mail_native",
-    name: "原生邮箱 IMAP / SMTP",
-    subtitle: "原生直连 · 本机收发",
-    description: "直连 Gmail / iCloud / QQ / 163 / Outlook 等邮箱，与 Inbox 实时同步",
-    authKind: "imap",
-    iconSlug: "apple_mail",
   },
   {
     slug: "linear",
@@ -145,7 +148,7 @@ const DIRECT_APP_DEFINITIONS: readonly DirectAppDefinition[] = [
 ];
 
 const DEFINITION_BY_SLUG = new Map<string, DirectAppDefinition>(
-  DIRECT_APP_DEFINITIONS.map((d) => [d.slug, d]),
+  DIRECT_APP_CATALOG.map((d) => [d.slug, d]),
 );
 
 const VERIFY_TIMEOUT_MS = 8000;
@@ -225,6 +228,7 @@ function readMailHubAccounts(dataDir: string): DirectAppAccountSummary[] {
         const email = String(rec.email ?? "").trim();
         if (!email) continue;
         out.push({
+          id: typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : undefined,
           email,
           provider: String(rec.provider ?? "imap").trim() || "imap",
           label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : undefined,
@@ -526,25 +530,40 @@ async function verifyProviderToken(
 function buildStatusItem(
   def: DirectAppDefinition,
   record: StoredDirectAppRecord | undefined,
-  extras: { ghCliUser?: string | null; mailAccounts?: DirectAppAccountSummary[] },
+  extras: {
+    ghCliUser?: string | null;
+    mailAccounts?: DirectAppAccountSummary[];
+    gmailAccounts?: DirectAppAccountSummary[];
+  },
 ): DirectAppStatusItem {
   if (def.slug === "mail_native") {
     const accounts = extras.mailAccounts ?? [];
-    const connected = accounts.length > 0;
+    const gmailAccounts = extras.gmailAccounts ?? [];
+    const gmailConnected = gmailAccounts.length > 0;
+    const totalCount = accounts.length + gmailAccounts.length;
+    const connected = totalCount > 0;
+    let accountLabel: string | null = null;
+    if (accounts.length > 0 && gmailConnected) {
+      accountLabel = `已直连 ${accounts.length} 个邮箱 · Gmail 已活跃`;
+    } else if (accounts.length > 0) {
+      accountLabel = `已直连 ${accounts.length} 个邮箱`;
+    } else if (gmailConnected) {
+      accountLabel = `Gmail 已活跃（${gmailAccounts.length} 个账号）· 可追加 IMAP / SMTP`;
+    } else {
+      accountLabel = "点击配置 IMAP / SMTP";
+    }
     return {
       ...def,
       connected,
       source: connected ? "imap" : null,
-      accountLabel: connected
-        ? accounts.length === 1
-          ? accounts[0]!.email
-          : `${accounts.length} 个已绑定邮箱`
-        : null,
+      accountLabel,
       tokenHint: null,
       avatarUrl: null,
       verifiedAt: null,
       canDisconnect: false,
       accounts,
+      gmailConnected,
+      gmailAccounts,
     };
   }
 
@@ -586,14 +605,18 @@ function buildStatusItem(
   };
 }
 
-export async function listDirectApps(dataDir: string): Promise<DirectAppStatusItem[]> {
+export async function listDirectApps(
+  dataDir: string,
+  options?: { gmailAccounts?: DirectAppAccountSummary[] },
+): Promise<DirectAppStatusItem[]> {
   const store = loadStore(dataDir);
   const mailAccounts = readMailHubAccounts(dataDir);
+  const gmailAccounts = options?.gmailAccounts ?? [];
   // Only run `gh auth status` when no saved GitHub PAT exists
   const ghCliUser = store.apps.github?.token ? null : await detectGhCliLogin();
 
-  return DIRECT_APP_DEFINITIONS.map((def) =>
-    buildStatusItem(def, store.apps[def.slug], { ghCliUser, mailAccounts }),
+  return DIRECT_APP_CATALOG.map((def) =>
+    buildStatusItem(def, store.apps[def.slug], { ghCliUser, mailAccounts, gmailAccounts }),
   );
 }
 

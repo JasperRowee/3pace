@@ -25,13 +25,14 @@ import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import { copyItemsToSystemClipboard, desktopApi, normalizeNodeId } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { ArchiveFileViewer } from "./docs/ArchiveFileViewer.tsx";
-import { BoardEditor } from "./docs/BoardEditor.tsx";
+import { VectorBoardEditor } from "./docs/board-vector/VectorBoardEditor.tsx";
 import { CodeIdeEditor } from "./docs/CodeIdeEditor.tsx";
 import { CodeInteractiveEditor } from "./docs/CodeInteractiveEditor.tsx";
 import { DocEditor } from "./docs/DocEditor.tsx";
 import { DocsAiSidePanel } from "./docs/DocsAiSidePanel.tsx";
 import { FilesHubShell } from "./docs/FilesHubShell.tsx";
 import { SlideEditorRoot, requestSlideExport } from "./docs/slide/SlideEditorRoot.tsx";
+import { UnifiedPresentUiEditor } from "./docs/present-ui/UnifiedPresentUiEditor.tsx";
 import { DocsLeftTree, isDocReadOnlyForLocalUser, isDocSharedWithMe, type DocsNavFilter } from "./docs/DocsLeftTree.tsx";
 import { MediaEditorRoot } from "./docs/media/MediaEditorRoot.tsx";
 import { UiDesignCanvas } from "./docs/UiDesignCanvas.tsx";
@@ -709,13 +710,11 @@ export function DocsWorkspaceView() {
               readOnly={activeDocReadOnly}
             />
           ) : activeDoc.kind === "board" ? (
-            <BoardEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
-          ) : activeDoc.kind === "design" ? (
-            <UiDesignCanvas key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
+            <VectorBoardEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
+          ) : activeDoc.kind === "design" || activeDoc.kind === "slide" ? (
+            <UnifiedPresentUiEditor key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "code" ? (
             <CodeInteractiveEditor doc={activeDoc} readOnly={activeDocReadOnly} headVersionId={headVersionId} />
-          ) : activeDoc.kind === "slide" ? (
-            <SlideEditorRoot key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} />
           ) : activeDoc.kind === "media" ? (
             <MediaEditorRoot key={activeDoc.id} doc={activeDoc} readOnly={activeDocReadOnly} headVersionId={headVersionId} />
           ) : (
@@ -726,16 +725,24 @@ export function DocsWorkspaceView() {
             <EmptyState
               icon={<FileText size={24} strokeWidth={1.6} />}
               title="还没有创作或办公文档"
-              body="文档、表格、PDF 模板、代码与演示、UI 画布和媒体导演都放在这里，也可以挂载本地代码目录。"
+              body="文档（文字/表格/PDF）、演示与 UI、矢量画板、代码 IDE 和媒体素材库都统一收在这里。"
               action={
                 <div className="flex flex-wrap justify-center gap-2">
-                  {(["doc", "sheet", "pdf_template", "slide", "board", "design", "media"] as const).map((kind) => (
+                  {(
+                    [
+                      ["doc", "文档"],
+                      ["slide", "演示与 UI"],
+                      ["board", "画板"],
+                      ["code", "代码"],
+                      ["media", "媒体"],
+                    ] as const
+                  ).map(([kind, label]) => (
                     <Button
                       key={kind}
                       variant={kind === "doc" ? "primary" : "secondary"}
                       onClick={() => void handleCreateFromEmpty(kind)}
                     >
-                      新建{KIND_LABEL[kind]}
+                      新建{label}
                     </Button>
                   ))}
                 </div>

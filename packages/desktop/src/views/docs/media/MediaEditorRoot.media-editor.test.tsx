@@ -104,9 +104,80 @@ async function mount(doc: DocItem, extra: Record<string, unknown> = {}) {
 
 const q = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel);
 
+describe("MediaEditorRoot · asset hub (default)", () => {
+  it("lands on 素材库 by default with 3-mode switcher, filters, search, inline image editor, and video -> cut navigation", async () => {
+    const p = applyMediaOps(
+      baseProject(),
+      [{ op: "add_asset", asset: { id: "ast_img", kind: "image", src: "/api/attachments/att_img/cover.png", name: "cover.png", durationMs: 0, hasAudio: false, hasVideo: false } }],
+      { trusted: true },
+    );
+    if (!p.ok) throw new Error(p.reason);
+    app.snapshot = {
+      ...EMPTY_SNAPSHOT,
+      reviewDiffs: [],
+      docs: [
+        {
+          id: "doc_img_ws",
+          title: "海报草图.png",
+          kind: "file",
+          fileAttachmentId: "att_ws_1",
+          fileMime: "image/png",
+          fileName: "poster.png",
+          ownerId: "u_me",
+          ownerName: "我",
+          visibility: "private",
+          grants: [],
+          content: "",
+          createdAt: 1,
+          updatedAt: 1,
+        } as unknown as DocItem,
+      ],
+    };
+    await mount(mediaDoc(p.project));
+
+    expect(q('[data-media-mode="assets"]')).toBeTruthy();
+    expect(q('[data-testid="mode-assets"]')?.textContent).toContain("素材库");
+    expect(q('[data-testid="mode-cut"]')?.textContent).toContain("剪辑");
+    expect(q('[data-testid="mode-director"]')?.textContent).toContain("导演");
+    expect(q('[data-testid="media-asset-hub"]')?.textContent).toContain("talk.mp4");
+    expect(q('[data-testid="media-asset-hub"]')?.textContent).toContain("cover.png");
+    expect(q('[data-testid="media-asset-hub"]')?.textContent).toContain("海报草图.png");
+
+    // Filter to images only
+    await act(async () => {
+      q<HTMLButtonElement>('[data-testid="asset-filter-image"]')!.click();
+    });
+    expect(q('[data-testid="media-asset-hub"]')?.textContent).not.toContain("talk.mp4");
+    expect(q('[data-testid="media-asset-hub"]')?.textContent).toContain("cover.png");
+
+    // Click an image opens inline ImageEditor with ← 返回素材库
+    await act(async () => {
+      q<HTMLButtonElement>('[data-testid="asset-card-image"]')!.click();
+    });
+    expect(q('[data-testid="media-inline-image-editor"]')).toBeTruthy();
+    expect(q('[data-testid="back-to-assets"]')?.textContent).toContain("返回素材库");
+
+    // Return to asset hub
+    await act(async () => {
+      q<HTMLButtonElement>('[data-testid="back-to-assets"]')!.click();
+    });
+    expect(q('[data-testid="media-asset-hub"]')).toBeTruthy();
+
+    // Filter back to all and click a video -> switches to cut mode
+    await act(async () => {
+      q<HTMLButtonElement>('[data-testid="asset-filter-all"]')!.click();
+    });
+    await act(async () => {
+      q<HTMLButtonElement>('[data-testid="asset-card-video"]')!.click();
+    });
+    expect(q('[data-media-mode="cut"]')).toBeTruthy();
+    expect(q('[data-testid="media-cut-workspace"]')).toBeTruthy();
+  });
+});
+
 describe("MediaEditorRoot · cut mode", () => {
   it("renders library / monitor / inspector / multitrack timeline on one project kernel", async () => {
-    await mount(mediaDoc(baseProject()));
+    await mount(mediaDoc(baseProject()), { initialMode: "cut" });
     expect(q('[data-media-mode="cut"]')).toBeTruthy();
     expect(q('[data-testid="media-library"]')?.textContent).toContain("talk.mp4");
     expect(q('[data-testid="media-monitor"]')).toBeTruthy();
@@ -118,7 +189,7 @@ describe("MediaEditorRoot · cut mode", () => {
 
   it("deleting transcript words cuts the video non-destructively, saves after the debounce, and can be restored", async () => {
     const doc = mediaDoc(baseProject());
-    await mount(doc);
+    await mount(doc, { initialMode: "cut" });
     const w2 = q('[data-word-id="w_2"]')!;
     await act(async () => {
       w2.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
@@ -155,7 +226,7 @@ describe("MediaEditorRoot · cut mode", () => {
     const hunks = diffLines(serializeMediaProject(before), serializeMediaProject(after.project), "rv_1");
     const review = { id: "rv_1", docId: "doc_m", botId: "bot_a", status: "pending", hunks, summary: "去气口", createdAt: 1 } as unknown as ReviewDiffItem;
     app.snapshot = { ...EMPTY_SNAPSHOT, reviewDiffs: [review] };
-    await mount(mediaDoc(after.project));
+    await mount(mediaDoc(after.project), { initialMode: "cut" });
     const ghost = q("[data-ghost-hunk]");
     expect(ghost).toBeTruthy();
     expect(ghost!.textContent).toContain("去气口");
@@ -166,7 +237,7 @@ describe("MediaEditorRoot · cut mode", () => {
   });
 
   it("export is disabled with a clear hint when the machine has no ffmpeg", async () => {
-    await mount(mediaDoc(baseProject()));
+    await mount(mediaDoc(baseProject()), { initialMode: "cut" });
     const btn = q<HTMLButtonElement>('[data-testid="media-export"]')!;
     expect(btn.disabled).toBe(true);
     expect(host.textContent).toContain("未检测到 FFmpeg");
@@ -174,7 +245,7 @@ describe("MediaEditorRoot · cut mode", () => {
 
   it("a time-range selection publishes a media capsule to the AI panel with the head version", async () => {
     app.docsAiThreadId = "th_ai";
-    await mount(mediaDoc(baseProject()));
+    await mount(mediaDoc(baseProject()), { initialMode: "cut" });
     await act(async () => {
       q<HTMLButtonElement>('[data-testid="ai-ask-selection"]')!.click();
     });

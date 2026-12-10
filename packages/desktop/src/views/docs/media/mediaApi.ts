@@ -54,4 +54,8 @@ export const mediaApi = {
   /** AI dub → a pending proposal (reviewDiff); `project` is the unchanged formal project */
   tts: (docId: string, body: { text: string; startMs?: number; endMs?: number; sceneId?: string; clipId?: string; voice?: string }) =>
     call<{ assetId: string; reviewDiff: ReviewDiffItem; project: MediaProjectV2 }>(`/api/docs/${enc(docId)}/media/tts`, post(body)),
+  generate: (body: { kind: "image" | "video"; prompt: string; docId?: string; aspect?: string; size?: string; durationSec?: number; style?: string }) =>
+    call<{ url?: string; imageUrl?: string; videoUrl?: string; imageDataUrl?: string; dataUrl?: string; filename?: string; durationSec?: number; provider?: string }>("/api/media/generate", post(body)),
+  generateFrame: (body: { docId?: string; prompt: string; style?: string; aspect?: string }) =>
+    call<{ imageDataUrl?: string; dataUrl?: string; imageUrl?: string; provider?: string; width?: number; height?: number }>("/api/media/generate-frame", post(body)),
 };

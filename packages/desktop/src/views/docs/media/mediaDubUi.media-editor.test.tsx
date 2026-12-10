@@ -94,7 +94,7 @@ afterEach(() => {
 
 async function mount(doc: DocItem, extra: Record<string, unknown> = {}) {
   await act(async () => {
-    root.render(<MediaEditorRoot doc={doc} readOnly={false} headVersionId="v_1" {...extra} />);
+    root.render(<MediaEditorRoot doc={doc} readOnly={false} headVersionId="v_1" initialMode="cut" {...extra} />);
   });
   await act(async () => {
     await Promise.resolve();

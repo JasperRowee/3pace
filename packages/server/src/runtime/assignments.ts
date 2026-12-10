@@ -1487,6 +1487,15 @@ function silentlyResumeLeadForTaskCard(
       },
     });
   } catch {
+    store.mutate("lead_resume_dispatch_failed", (draft) => {
+      const bot = draft.bots.find((b) => b.id === params.leadBotId);
+      if (bot) {
+        bot.busy = false;
+        bot.turnPhase = "idle";
+        bot.activeThreadId = null;
+        bot.currentActivity = null;
+      }
+    });
     finalizeLiveTaskCardOnLeadComplete(store, {
       taskLineId: params.taskLineId,
       parentThreadId: params.parentThreadId,

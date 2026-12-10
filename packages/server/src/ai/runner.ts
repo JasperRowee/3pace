@@ -5973,6 +5973,7 @@ export function steerThreadAiRun(
     const prevBot = snap.bots.find((b) => b.id === prev.botId);
     if (prevBot) {
       prevBot.busy = false;
+      prevBot.turnPhase = "idle";
       prevBot.activeThreadId = null;
       prevBot.currentActivity = null;
     }

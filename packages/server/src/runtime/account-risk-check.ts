@@ -229,14 +229,6 @@ function estimateMonthlyCostUsd(account: EngineAccountProfile): number {
   return raw;
 }
 
-function levelWeight(level: AccountRiskLevel): number {
-  return level === "high" ? 2 : level === "medium" ? 1 : 0;
-}
-
-function maxLevel(a: AccountRiskLevel, b: AccountRiskLevel): AccountRiskLevel {
-  return levelWeight(a) >= levelWeight(b) ? a : b;
-}
-
 export function getCachedAccountsRiskCheck(dataDir: string): AccountsRiskCheckResponse | null {
   const history = loadRiskHistory(dataDir);
   const results: AccountRiskCheckResult[] = [];
@@ -747,11 +739,14 @@ export async function runAccountsRiskCheck(
     }
 
     score = Math.max(0, Math.min(100, Math.round(score)));
-    const highestFactor = factors.reduce<AccountRiskLevel>((acc, f) => maxLevel(acc, f.level), "low");
+    // Hard red flags (restricted region, IP cross-country jump, multi-account IP collision, unofficial proxy, or severe quota burn)
+    // immediately elevate overall risk to "high"; standalone continuous_load with clean network & healthy quota stays "medium".
+    const hasHardHighFactor = factors.some((f) => f.level === "high" && f.id !== "continuous_load");
+    const hasAnyElevatedFactor = factors.some((f) => f.level === "high" || f.level === "medium");
     const level: AccountRiskLevel =
-      score >= 45 || highestFactor === "high"
+      score >= 45 || hasHardHighFactor
         ? "high"
-        : score >= 18 || highestFactor === "medium"
+        : score >= 18 || hasAnyElevatedFactor
           ? "medium"
           : "low";
 

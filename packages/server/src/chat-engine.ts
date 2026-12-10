@@ -734,6 +734,8 @@ function updateBotQueueActivity(store: ThreePaceStore, botId: string): void {
     bot.currentActivity = formatActivityWithQueue(bot.currentActivity, queueLen);
     if (queueLen > 0 && (!bot.turnPhase || bot.turnPhase === "idle")) {
       bot.turnPhase = "queued";
+    } else if (queueLen === 0 && !bot.busy && bot.turnPhase === "queued") {
+      bot.turnPhase = "idle";
     }
   });
 }
@@ -5079,6 +5081,7 @@ export function resolveActionCard(
 
     if (bot && !isThreadAiRunActive(targetMsg.threadId, bot.id)) {
       bot.busy = false;
+      bot.turnPhase = "idle";
       bot.activeThreadId = null;
       bot.currentActivity = null;
     }

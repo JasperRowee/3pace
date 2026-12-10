@@ -1310,8 +1310,12 @@ export function ChatStream({
 
   const isBotBusyForInput = useCallback((b: Bot | undefined): boolean => {
     if (!b) return false;
-    if (b.turnPhase === "waiting_approval" && !b.busy) return false;
-    return Boolean(b.busy || isActiveBotTurnPhase(b.turnPhase));
+    // Foreground has a single active turn slot: when b.busy is false, the foreground bot is idle
+    // (background workers never lock foreground) and user messages must NEVER be trapped in "排队待发"
+    // by a stale turnPhase.
+    if (!b.busy) return false;
+    if (b.turnPhase === "waiting_approval") return false;
+    return true;
   }, []);
 
   const isBotActiveInThread = useCallback(

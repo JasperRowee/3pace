@@ -1,5 +1,7 @@
+import type { BoardElement } from "./editor/board/scene.ts";
 import type { BotAvatarCrop, MausState } from "./avatar.ts";
-import type { DocActorRef, DocVersionSnapshot, InlineDiffHunk, TrashMetadata } from "./editor/contracts.ts";
+import type { DocActorRef, DocVersionSnapshot, EditorSelectionCapsule, InlineDiffHunk, TrashMetadata } from "./editor/contracts.ts";
+import type { MediaEntityRef } from "./editor/media-proposal.ts";
 
 export const SERVER_PORT = 19300;
 export const DESKTOP_VITE_PORT = 15300;
@@ -874,6 +876,15 @@ export interface FileContextCapsule {
   targetId: string;
   title: string;
   selectionLabel?: string; // e.g. "C2:G10" or "L340-370"
+  /** Track 0 structured selection (block ids, base version, excerpt); sanitised by the server on intake */
+  editor?: EditorSelectionCapsule;
+  /** Server-owned: doc head version stamped on intake (client values are discarded) */
+  serverHeadVersionId?: string | null;
+  /**
+   * Server-owned: every principal that must be allowed to read the target before its content may enter a bot turn
+   * (authenticated request identity, claimed sender, verified P2P peer). Client / peer supplied values are discarded.
+   */
+  authorizedReaders?: string[];
 }
 
 export interface ActionCardPayload {
@@ -998,6 +1009,11 @@ export interface Message {
   attachments?: ChatAttachment[];
   reviewDiffIds?: string[];
   contextCapsule?: FileContextCapsule | null;
+  /**
+   * Every structured capsule of a multi-file / multi-block AI request (Track 0 contract, validated by the server
+   * with `sanitizeEditorCapsules`). `contextCapsule` stays the legacy single-chip view of the first one.
+   */
+  contextCapsules?: EditorSelectionCapsule[] | null;
   actionCard?: ActionCardPayload | null;
   skillShare?: SkillSharePayload | null;
   liveTaskCard?: LiveTaskCardPayload | null;
@@ -1070,7 +1086,8 @@ export interface ReviewDiffItem {
   docId?: string | null;
   localFilePath?: string | null;
   targetTitle: string;
-  kind: "code" | "sheet" | "doc";
+  /** "file_ops": batch rename / move proposal (one hunk per op, applied server-side on accept). */
+  kind: "code" | "sheet" | "doc" | "file_ops" | "board";
   botId: string;
   botName: string;
   summary: string;
@@ -1090,7 +1107,35 @@ export interface ReviewDiffItem {
   baseVersionId?: string | null;
   /** Doc version produced by the AI write */
   afterVersionId?: string | null;
+  /**
+   * kind "board" (Track 4): hunks anchor node units; the proposed elements live in the doc as ghost elements
+   * (`customData.ghost`) until each hunk is landed (accept) or discarded (reject).
+   */
+  /** kind "file_ops": the structured op behind each hunk (same order / ids as `hunks`). */
+  fileOps?: FileOpProposal[];
+  /**
+   * Design / image-layer proposals: the official body is NOT written by the AI. `afterText` holds the pending
+   * After; accepting a hunk applies exactly its entities onto the current body (per-entity stale check, new
+   * version), rejecting writes nothing. No `afterVersionId` exists until something is accepted.
+   */
+  pendingApply?: boolean;
+  /**
+   * Track 8 · AI media proposal: the formal project was NOT changed; each hunk (one timeline entity, media time
+   * anchor) lands on accept. hunk id → the entity it changes.
+   */
+  mediaProposal?: { refs: Record<string, MediaEntityRef> };
   createdAt: number;
+}
+
+/** One reviewed file-center op. `before*` is the state the proposal was made against (stale check on accept). */
+export interface FileOpProposal {
+  hunkId: string;
+  docId: string;
+  op: "rename" | "move";
+  beforeTitle: string;
+  afterTitle: string;
+  beforeParentId: string | null;
+  afterParentId: string | null;
 }
 
 export interface ArtifactItem {
@@ -1160,6 +1205,20 @@ export interface EventTriggerRule {
   createdAt: number;
 }
 
+export type NotifyTarget = "owner_only" | "room_all" | "specific_members";
+
+export interface InboxEmailThreadMessage {
+  id: string;
+  threadId?: string;
+  from: string;
+  to?: string;
+  subject?: string;
+  date: string;
+  timestampMs?: number;
+  body: string;
+  isSent?: boolean;
+}
+
 export interface ScriptRoutineConfig {
   id: string;
   name: string;
@@ -1173,6 +1232,10 @@ export interface ScriptRoutineConfig {
   onFailureThreadId?: string | null;
   /** Notification mode on non-zero exit. Defaults to "inbox_only" to avoid spamming group chats. */
   notifyMode?: "inbox_only" | "chat_and_wake";
+  /** Recipient scope for alerts/notifications: owner only (private), whole room, or specific member DMs. */
+  notifyTarget?: NotifyTarget;
+  /** Target member friend IDs (or node IDs) when notifyTarget === "specific_members". */
+  notifyMemberIds?: string[];
   /** When true, failures do not create new script_routine_alert inbox items or push notifications */
   muted?: boolean;
   lastRunAt?: number | null;
@@ -1449,12 +1512,67 @@ export interface FileAccessGrant {
 export type CellAlign = "left" | "center" | "right";
 export type CellFormat = "plain" | "number" | "currency_usd" | "percent";
 
+/** Display format of a sheet cell (supersedes `format`; both are honoured, `displayFormat` wins). */
+export type SheetDisplayFormat = "plain" | "number" | "decimal" | "percent" | "currency_cny" | "currency_usd" | "date" | "datetime";
+/** Text colours: neutral ink + semantic status only (Swiss monochrome — no hex, no blue). */
+export type SheetInk = "ink-primary" | "ink-secondary" | "ink-tertiary" | "status-ok" | "status-warn" | "status-danger";
+/** Fill colours: neutral greys + soft semantic tints only. */
+export type SheetFill = "none" | "subtle" | "card" | "raised" | "ok-soft" | "warn-soft" | "danger-soft";
+export const SHEET_INKS: readonly SheetInk[] = ["ink-primary", "ink-secondary", "ink-tertiary", "status-ok", "status-warn", "status-danger"];
+export const SHEET_FILLS: readonly SheetFill[] = ["none", "subtle", "card", "raised", "ok-soft", "warn-soft", "danger-soft"];
+
 export interface SheetCell {
   raw: string; // value or formula starting with '='
   align?: CellAlign;
   bold?: boolean;
   format?: CellFormat;
   tone?: "default" | "muted" | "subtle";
+  italic?: boolean;
+  textColor?: SheetInk;
+  bgColor?: SheetFill;
+  displayFormat?: SheetDisplayFormat;
+  wrap?: boolean;
+}
+
+/** A merged block, A1 range without sheet prefix (e.g. "B2:D3"); the top-left cell holds the value. */
+export interface SheetMerge {
+  range: string;
+}
+
+export type SheetConditionalRule =
+  | { kind: "cell"; op: "gt" | "lt" | "gte" | "lte" | "eq" | "ne" | "between"; a: string; b?: string }
+  | { kind: "text_contains"; text: string }
+  | { kind: "duplicate" }
+  | { kind: "top_n"; n: number; bottom?: boolean }
+  | { kind: "data_bar" }
+  | { kind: "scale" };
+
+export interface SheetConditionalFormat {
+  id: string;
+  range: string;
+  rule: SheetConditionalRule;
+  style: { ink?: SheetInk; fill?: SheetFill; bold?: boolean };
+}
+
+export interface SheetFilterCriterion {
+  values?: string[];
+  op?: "gt" | "lt" | "gte" | "lte" | "eq" | "ne" | "contains";
+  arg?: string;
+}
+
+/** Auto-filter: header row = first row of `range`; criteria keyed by column offset inside the range. Never mutates data. */
+export interface SheetFilter {
+  range: string;
+  criteria: Record<number, SheetFilterCriterion>;
+}
+
+export interface SheetChart {
+  id: string;
+  kind: "bar" | "line" | "area" | "pie" | "scatter";
+  /** source range, optionally sheet-prefixed ("'销售 Q1'!B2:F40"); first row = series names, first column = categories */
+  source: string;
+  anchor: { row: number; col: number; w: number; h: number };
+  title?: string;
 }
 
 export interface SheetTab {
@@ -1464,11 +1582,24 @@ export interface SheetTab {
   frozenCols: number;
   colWidths: Record<number, number>;
   rows: SheetCell[][];
+  rowHeights?: Record<number, number>;
+  merges?: SheetMerge[];
+  conditionalFormats?: SheetConditionalFormat[];
+  filter?: SheetFilter | null;
+  charts?: SheetChart[];
+  hiddenRows?: number[];
+  hiddenCols?: number[];
 }
 
+/**
+ * Legacy board node. Track 4: each canvas element rides on one node (`el`); the other fields are its projection
+ * (containers keep id / kind / geometry / label / connections, arrows and bound labels are zero-size and unlabeled),
+ * so old clients, previews, search, the vault and P2P / cloud sync keep working on this field.
+ */
 export interface BoardNode {
   id: string;
-  kind: "rect" | "pill" | "note";
+  /** rect / pill / note: legacy node shapes; the rest only appear on Track 4 carriers */
+  kind: "rect" | "pill" | "note" | "ellipse" | "diamond" | "frame" | "text" | "edge" | "ink";
   x: number;
   y: number;
   w: number;
@@ -1476,6 +1607,14 @@ export interface BoardNode {
   label: string;
   sublabel?: string;
   connectToIds?: string[];
+  /** Track 4: the canvas element this node carries (packages/shared/src/editor/board) */
+  el?: BoardElement;
+}
+
+/** Legacy view of a connection (derived from `BoardNode.connectToIds`). */
+export interface BoardEdge {
+  from: string;
+  to: string;
 }
 
 export interface SlidePage {
@@ -1498,6 +1637,8 @@ export interface DocItem {
   isRemoteShared?: boolean;
   projectId?: string | null;
   groupId?: string | null;
+  /** Pinned into its project's knowledge base: always injected into the project's bot prompt context. */
+  pinned?: boolean;
   /** Optional user-defined document category (e.g. "产品宣传图", "合同发票") */
   category?: string;
   /** Optional parent folder doc ID (null/undefined = root level) */
@@ -1508,6 +1649,22 @@ export interface DocItem {
   content: string;
   sheets?: SheetTab[];
   boardNodes?: BoardNode[];
+  /**
+   * Track 4 · write-only transport field of a board save (PATCH): element id → version the client based its edit
+   * on, for the server's per-element three-way merge. Never persisted or returned.
+   */
+  boardBase?: Record<string, number>;
+  /**
+   * Track 4 · board delete records (element id → version at deletion), maintained by the server on every board
+   * commit and carried by P2P / cloud sync, so replicas merge per element and converge in any arrival order.
+   */
+  boardTombstones?: Record<string, number>;
+  /**
+   * Server revision of this doc state, stamped by the server when it serializes a doc (bootstrap, GET, PATCH /
+   * 409 replies): the vault's monotonic doc event sequence at read time. Orders bodies independently of the
+   * wall clock (several writes / a restore can share one millisecond). Never persisted; clients never send it.
+   */
+  docRev?: number;
   slides?: SlidePage[];
   /** Native uploaded / archived PDF file metadata when kind === "pdf" */
   pdfUrl?: string | null;
@@ -1540,6 +1697,8 @@ export interface LocalFileNode {
   absolutePath: string;
   kind: "file" | "dir";
   gitStatus?: "M" | "A" | "U" | null;
+  /** File size in bytes (files only; from the tree scan's stat). */
+  size?: number;
   children?: LocalFileNode[];
 }
 
@@ -1572,6 +1731,10 @@ export interface RoutineItem {
   channel: "in_app" | "telegram" | "webhook";
   prompt: string;
   enabled: boolean;
+  /** Recipient scope for routine outputs: owner only (private DM/inbox, no P2P broadcast), room_all, or specific_members. */
+  notifyTarget?: NotifyTarget;
+  /** Target member friend IDs (or node IDs) when notifyTarget === "specific_members". */
+  notifyMemberIds?: string[];
   lastRunAt?: number | null;
   lastStatus?: "ok" | "blocked_auth" | "failed" | null;
   lastSummary?: string | null;
@@ -2139,6 +2302,8 @@ export interface AssistantHeartbeatConfig {
   quietHoursEnd?: string | null;   // e.g. "08:00"
   includeRules: string[];
   excludeRules: string[];
+  /** Future-only email polling watermark (epoch ms). Emails with createdAt <= emailWatermarkAt are skipped. */
+  emailWatermarkAt?: number | null;
   lastRunAt?: number | null;
   lastSummary?: string | null;
 }
@@ -2198,4 +2363,30 @@ export interface TerminalActivityItem {
   exitCode: number | null;
   status: "running" | "done" | "error";
   at: number;
+}
+
+/** Track 5 · GET /api/system/fonts (family names only — never a path). */
+export interface SystemFontListResponse {
+  ok: true;
+  families: string[];
+  /** the scan hit its file cap */
+  truncated: boolean;
+  cachedAt: number;
+}
+
+/** Track 5 · POST /api/docs/:docId/image-revision (lossless PNG / WebP saved as a new attachment). */
+export interface ImageRevisionRequest {
+  /** lossless only: PNG (fully decoded) or lossless WebP / VP8L (container verified; lossy VP8 → LOSSY_WEBP) */
+  mime: "image/png" | "image/webp";
+  dataBase64: string;
+  /** REQUIRED: head the editing session is based on (null when the doc has no version yet); a mismatch → DIFF_STALE (409) */
+  baseVersionId: string | null;
+}
+export interface ImageRevisionResponse {
+  ok: true;
+  doc: DocItem;
+  attachmentId: string;
+  url: string;
+  width: number;
+  height: number;
 }

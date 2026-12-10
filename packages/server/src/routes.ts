@@ -6,10 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { gzip as gzipCallback, gzipSync } from "node:zlib";
+import { gzip as gzipCallback, gzipSync, inflateSync } from "node:zlib";
 
 const gzipAsync = promisify(gzipCallback);
 import type {
+  AppBootstrapSnapshot,
+  ReviewDiffItem,
   ActionCardPayload,
   DocItem,
   InboxItem,
@@ -18,10 +20,48 @@ import type {
   Message,
   MiniAppItem,
   ModuleRoutingRule,
+  Project,
   RemoteDebugApprovalRule,
   RemoteDebugPolicy,
 } from "@3pace/shared";
 import { saveModelDomainPrefs, syncArtificialAnalysisScoreboard } from "./ai/aa-sync.ts";
+import { authorizeSheetReviewDecision, evaluateDocAccess, projectSheetWriteGate, requestDocApproval, requestOwnerAction, resolveRequestActor, type VaultActor } from "./vault/doc-access.ts";
+import { appendBoardAnnotation, applyMediaDocOps, decideMediaReview, decideSheetHunksBatch, mergeClientBoardWrite, parseMediaApplyOpsArgs } from "./tool-doc-ops.ts";
+import { exportWorkbookXlsx, importWorkbookXlsx } from "./runtime/sheet/xlsx-exceljs.ts";
+import { decideBoardReviewChecked, isBoardReview, parseGenericBoardDecision } from "./vault/board-decision.ts";
+import { mediaManageDenial, mediaWriteDenial, requestMediaApproval } from "./vault/media-access.ts";
+import {
+  applyHunkDecisions,
+  applyMediaOps,
+  checkMediaContentIntegrity,
+  checkMediaV2Submission,
+  newMediaId,
+  parseAttachmentSrc as parseAttachmentSrcShared,
+  parseMediaContent,
+  serializeMediaProject,
+  type MediaAsset,
+  type MediaOp,
+  type MediaProjectV2,
+} from "@3pace/shared";
+import {
+  audioExtForMime,
+  computePeaks,
+  generateStoryboardFrame,
+  MediaDirectorError,
+  mediaSynthesizeEngine,
+  mediaTranscribeEngine,
+  probeMediaFile,
+  renderMediaTimeline,
+  renderStoryboardToMp4,
+  resolveFfmpegBinary,
+  resolveFfprobeBinary,
+  resolveMediaAssetPath,
+  sniffMediaContainer,
+  transcribeMediaFile,
+  trustedAttachmentsDir,
+  type StoryboardSceneInput,
+} from "./runtime/media-director.ts";
+import { decideReviewHunk } from "./vault/review-hunks.ts";
 import { detectLocalModels, ensureOpenCodeHarnessOnDemand, saveAaApiKey } from "./ai/engines.ts";
 import {
   type ModelLabArenaInput,
@@ -32,8 +72,9 @@ import {
   runSinglePrompt,
   sanitizeDebugLine,
   stopLocalBotTurn,
+  activeRunRequester,
 } from "./ai/runner.ts";
-import { saveUploadedAttachment, serveAttachmentFile, serveDirectAttachmentFile } from "./attachments.ts";
+import { resolveAttachmentById, saveUploadedAttachment, serveAttachmentFile, serveDirectAttachmentFile } from "./attachments.ts";
 import {
   clearOrCompactThread,
   deleteThreadMessage,
@@ -46,6 +87,9 @@ import {
   registerP2pMessagePusher,
   registerP2pWakeupPusher,
   resolveActionCard,
+  LocalReviewConflictError,
+  ReviewDecisionError,
+  resolveLocalCodeReview,
   resolveReviewDiff,
   retryOrEditThreadMessage,
   stopThreadAndClearQueues,
@@ -53,16 +97,51 @@ import {
 } from "./chat-engine.ts";
 import { renderBotAvatarSvg } from "./avatar-svg.ts";
 import { handleEntityMutations } from "./crud-handlers.ts";
-import { makeId } from "./permissions.ts";
-import type { ThreePaceStore } from "./db.ts";
+import { checkProjectContentPolicy, createActionCardAndNeedsYou, makeId } from "./permissions.ts";
+import { recordExportArtifact, removeExportArtifact } from "./runtime/pdf-export-access.ts";
+import { resolveSafeBot } from "./crud-studio.ts";
+import { publishBufferExclusive } from "./runtime/pdf-template-render.ts";
+import { checkDesignIntegrity, isDesignContent, parseScene } from "@3pace/canvas-core";
+import { decodeVp8l } from "./runtime/vp8l.ts";
+import { decidePendingDesignHunks, editableImageMime, isDesignTarget } from "./tool-doc-ops.ts";
+import {
+  SLIDE_BATCH_LIMIT,
+  SLIDE_PATCH_FIELDS,
+  SLIDE_PATCH_IDENTITY_FIELDS,
+  checkSlideContentSubmission,
+  decidePendingSlideHunks,
+  slideBatchAttachmentIds,
+  slideDeckOf,
+  slideExportAssets,
+  slidePptxParts,
+} from "./slide-doc-ops.ts";
+import { isSlideContent, serializeDeck, type DesignAsset, type SlideDeck } from "@3pace/canvas-core";
+import { MediaCheckpointUnavailableError, type ThreePaceStore } from "./db.ts";
 import { handleVaultRoute } from "./routes-vault.ts";
 import { isLegacyWorkbenchPath, legacyBlockedPayload } from "./legacy-paths.ts";
 import { isSensitivePathSegment } from "./sensitive-paths.ts";
+import {
+  attachmentRefFor,
+  authorizeAttachmentRead,
+  authorizeBatchDelete,
+  planBatchDelete,
+  inertFileHeaders,
+  authorizeDocRead,
+  authorizeUploadLocal,
+  checkMountedFileRead,
+  resolveMountedDirForListing,
+  requireTrustedActor,
+  requireTrustedReader,
+  resolveAttachmentFileOnDisk,
+  type GuardContext,
+} from "./file-center-guards.ts";
+import { ApprovalNoLongerValidError, requestBotWriteApproval, spendBotOperationApproval } from "./vault/doc-access.ts";
 import {
   type ExportSelectionOptions,
   assertNotProtectedAppBundle,
   buildSelectiveRedactedExport,
   getFileGitDiff,
+  readFileWithinBudget,
   resolveSafeMountedFile,
   scanMountedFolderTree,
 } from "./fs-ops.ts";
@@ -71,6 +150,8 @@ import { type IrohP2pEngine, normalizeFriendInput } from "./p2p/iroh.ts";
 import { type P2pSyncCoordinator, resolveAuthorizedDocFriendIds } from "./p2p/sync.ts";
 import { handleComposioGetRoute, handleComposioMutationRoute } from "./routes-composio.ts";
 import { handleExtendedGetRoute, handleExtendedMutationRoute } from "./routes-ext.ts";
+import { pickCompletionBot, runInlineCompletion } from "./runtime/inline-complete.ts";
+import { handleTerminalStreamRequest } from "./runtime/pty-stream.ts";
 import {
   buildMiniAppSdkJs,
   handleMiniAppProxyRequest,
@@ -92,7 +173,11 @@ import {
 } from "./runtime/archive-viewer.ts";
 import { getI18nState } from "./runtime/i18n-packs.ts";
 import { listImPlugins } from "./runtime/im-plugins.ts";
-import { exportDocToPdf, renderDocToPrintHtml, renderHtmlToPdfBuffer } from "./runtime/pdf-export.ts";
+import { exportDocToPdf, formatChromePdfDiagnostic, renderDocToPrintHtml, renderHtmlToPdfBuffer, TEMPLATE_EXPORT_CSP } from "./runtime/pdf-export.ts";
+import { PdfExportRefusedError, exportPdfTemplateToPdf } from "./runtime/pdf-template-render.ts";
+import { attachmentReadPolicy, attachmentRefsIn, authorizeArtifactDownload, authorizeDocExport, recordAttachmentSource } from "./runtime/pdf-export-access.ts";
+import { openRegularFileSync } from "./runtime/open-regular-file.ts";
+import { parseFontFamiliesFrom } from "@3pace/canvas-core";
 import { getOrGenerateDocPdfThumbnail } from "./runtime/pdf-thumbnail.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
 import {
@@ -100,6 +185,7 @@ import {
   encodeXlsx,
   extractSheetDataFromDoc,
   parseXlsxOrCsvPayload,
+  writeZip,
 } from "./runtime/xlsx-codec.ts";
 import {
   listMobilePushDevices,
@@ -115,8 +201,9 @@ import {
   checkApiBearerAuth,
   extractValidRequestToken,
   isValidRemoteToken,
+  type RemoteAccessConfig,
 } from "./runtime/remote-access.ts";
-import { resolveToolInvokeCaller } from "./runtime/mcp-session.ts";
+import { MCP_SESSION_HEADER, resolveToolInvokeCaller } from "./runtime/mcp-session.ts";
 import { RemoteControlManager } from "./runtime/remote-control.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
 import { controlThreadLoop } from "./runtime/loop-engine.ts";
@@ -143,6 +230,7 @@ const ALLOWED_ORIGINS = new Set([
   "capacitor://localhost",
   "ionic://localhost",
 ]);
+
 
 export function applyCorsHeaders(
   req: IncomingMessage,
@@ -185,6 +273,101 @@ export function applyCorsHeaders(
 
 const GZIP_MIN_BYTES = 4096;
 const resAcceptsGzipMap = new WeakMap<ServerResponse, boolean>();
+
+/** Fields a generic PATCH may assign on a board (plus `boardBase`, transport-only). */
+const BOARD_PATCH_FIELDS = new Set(["title", "category", "parentId", "boardNodes", "boardBase"]);
+/** Never taken from a board create body: ownership, provenance and delete records are server-decided. */
+const BOARD_CREATE_SERVER_FIELDS = [
+  "id",
+  "ownerId",
+  "ownerName",
+  "ownerNodeId",
+  "isRemoteShared",
+  "sharedByName",
+  "sharedByFriendId",
+  "createdBy",
+  "createdByBotId",
+  "boardTombstones",
+  "createdAt",
+  "updatedAt",
+] as const;
+
+/**
+ * Track 4 · board read ACL for every snapshot path: the boards the server-resolved caller may NOT read (null = the
+ * caller may read every board — the local owner / a paired client — and nothing is filtered). Unpaired callers and
+ * bot sessions are checked per board against the doc ACL incl. bot limits.
+ */
+export function unreadableBoardIds(snap: AppBootstrapSnapshot, actor: VaultActor): Set<string> | null {
+  if (!actor.untrusted && !actor.botId) return null;
+  const hidden = new Set<string>();
+  for (const d of snap.docs ?? []) {
+    if (d.kind === "board" && !evaluateDocAccess(snap, d, actor, "read").allowed) hidden.add(d.id);
+  }
+  return hidden.size ? hidden : null;
+}
+
+/** A hidden board keeps its listing metadata, never its body (canvas carriers, delete records, text). */
+function redactBoardDoc<T extends Partial<DocItem>>(doc: T): T {
+  const { boardNodes: _n, boardTombstones: _t, ...rest } = doc;
+  return { ...rest, content: "", boardNodes: [] } as unknown as T;
+}
+
+/** Drop hidden boards' bodies and every review (AI proposal text / ghost hunks) that targets them. */
+export function redactBoardsInPayload<T extends { docs?: unknown; reviewDiffs?: unknown }>(payload: T, hidden: Set<string> | null): T {
+  if (!hidden) return payload;
+  const out: T = { ...payload };
+  if (Array.isArray(payload.docs)) {
+    (out as { docs: unknown }).docs = (payload.docs as DocItem[]).map((d) => (d && hidden.has(d.id) ? redactBoardDoc(d) : d));
+  }
+  if (Array.isArray(payload.reviewDiffs)) {
+    (out as { reviewDiffs: unknown }).reviewDiffs = (payload.reviewDiffs as ReviewDiffItem[]).filter((r) => !(r && r.docId && hidden.has(r.docId)));
+  }
+  return out;
+}
+
+/**
+ * Track 5 · design / image-layer read ACL for every generic snapshot path: the design targets the server-resolved
+ * caller may NOT read (null = the caller reads everything — the local user on loopback or a paired client).
+ * Unpaired callers and bot sessions are checked per doc against the doc ACL incl. bot limits.
+ */
+export function unreadableDesignIds(snap: AppBootstrapSnapshot, actor: VaultActor): Set<string> | null {
+  if (!actor.untrusted && !actor.botId) return null;
+  const hidden = new Set<string>();
+  for (const d of snap.docs ?? []) {
+    // Track 6 · slide decks share the same read ACL path (bodies + derived slides + reviews hidden)
+    if ((isDesignTarget(d) || d.kind === "slide") && !evaluateDocAccess(snap, d, actor, "read").allowed) hidden.add(d.id);
+  }
+  return hidden.size ? hidden : null;
+}
+
+/** Hidden design bodies are dropped (listing metadata stays) together with every review that targets them. */
+export function redactDesignsInPayload<T extends { docs?: unknown; reviewDiffs?: unknown }>(payload: T, hidden: Set<string> | null): T {
+  if (!hidden) return payload;
+  const out: T = { ...payload };
+  if (Array.isArray(payload.docs)) {
+    (out as { docs: unknown }).docs = (payload.docs as DocItem[]).map((d) => (d && hidden.has(d.id) ? (d.kind === "slide" ? { ...d, content: "", slides: [] } : { ...d, content: "" }) : d));
+  }
+  if (Array.isArray(payload.reviewDiffs)) {
+    (out as { reviewDiffs: unknown }).reviewDiffs = (payload.reviewDiffs as ReviewDiffItem[]).filter((r) => !(r && r.docId && hidden.has(r.docId)));
+  }
+  return out;
+}
+
+/** Track 6 · slide decks the caller may not read (same rule as designs; null = nothing hidden). */
+export function unreadableSlideIds(snap: AppBootstrapSnapshot, actor: VaultActor): Set<string> | null {
+  if (!actor.untrusted && !actor.botId) return null;
+  const hidden = new Set<string>();
+  for (const d of snap.docs ?? []) if (d.kind === "slide" && !evaluateDocAccess(snap, d, actor, "read").allowed) hidden.add(d.id);
+  return hidden.size ? hidden : null;
+}
+
+/**
+ * Track 5 · the server revision of a serialized doc: the vault's monotonic doc event sequence, read BEFORE the doc
+ * is read (a lower bound of the state served), so bodies can be ordered independently of the wall clock.
+ */
+function withDocRev<T extends DocItem | Record<string, unknown>>(doc: T, rev: number | undefined): T {
+  return rev === undefined ? doc : ({ ...doc, docRev: rev } as T);
+}
 
 function appendVaryHeader(res: ServerResponse, token: string): void {
   const existing = res.getHeader("Vary");
@@ -473,6 +656,33 @@ export function createRequestHandler(
 
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const { pathname } = url;
+    const fcGuard: GuardContext = { store, req, url, remoteAccess: remoteAccessCfg };
+    /**
+     * Track 4 · board read / write gate for the generic doc routes: caller from the request context only (loopback,
+     * pair token or signed MCP session), doc ACL incl. bot read / write limits. Null = allowed.
+     */
+    const boardAccessGate = (doc: DocItem, level: "read" | "write"): { status: number; payload: Record<string, unknown> } | null => {
+      const snapRO = store.getSnapshotReadOnly();
+      const actor = resolveRequestActor(snapRO, req, url, remoteAccessCfg);
+      if (actor.untrusted) return { status: 401, payload: { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能访问白板" } };
+      const access = evaluateDocAccess(snapRO, doc, actor, level);
+      if (access.allowed) return null;
+      return { status: 200, payload: { ...requestDocApproval(store, doc, actor, level, access.reason) } };
+    };
+
+    /**
+     * Owner-only doc changes (share settings, ownership): caller from the request context only. Unpaired → 401;
+     * a bot session never changes access (informational card for the person). Null = continue to the
+     * resource-level owner / admin check of the CRUD layer (with the request identity).
+     */
+    const ownerActionGate = (docId: string, what: string): { status: number; payload: Record<string, unknown> } | null => {
+      const snapRO = store.getSnapshotReadOnly();
+      const actor = resolveRequestActor(snapRO, req, url, remoteAccessCfg);
+      if (actor.untrusted) return { status: 401, payload: { ok: false, code: "PAIRING_REQUIRED", error: `需要配对令牌才能${what}` } };
+      const doc = snapRO.docs.find((d) => d.id === docId);
+      if (doc && actor.botId) return { status: 200, payload: { ...requestOwnerAction(store, doc, actor, what) } };
+      return null;
+    };
 
     // Public/token-matched Webhook Event Trigger receiver (authenticated via EventTriggerRule.matchFilter)
     if (method === "POST") {
@@ -720,6 +930,23 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             }
           }
 
+          // Track 4 board + Track 5 design read ACL: the shared slim cache holds the owner view; a caller who may not
+          // read some boards / designs gets a per-request filtered copy (never cached, never the cached ETag)
+          const slimActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+          const slimBoardHidden = unreadableBoardIds(store.getSnapshotReadOnly(), slimActor);
+          const slimDesignHidden = unreadableDesignIds(store.getSnapshotReadOnly(), slimActor);
+          // Track 8 · media bodies / AI review texts only for callers that may read them (the shared cache is the
+          // local owner's view; anyone else gets a per-request redacted copy, never cached)
+          const slimScope = mediaReadScope(store, req, url, remoteAccessCfg);
+          if (slimBoardHidden || slimDesignHidden || slimScope) {
+            const full = JSON.parse(entry.jsonBuf.toString("utf8")) as { docs?: DocItem[]; reviewDiffs?: ReviewDiffItem[] };
+            const boardDesignFiltered = redactDesignsInPayload(redactBoardsInPayload(full, slimBoardHidden), slimDesignHidden);
+            const scopedDocs = (store.getSnapshotReadOnly().docs ?? []) as DocItem[];
+            res.setHeader("Cache-Control", "no-store");
+            await sendJsonAsync(res, 200, redactMediaForCaller(boardDesignFiltered, slimScope, scopedDocs), req, true);
+            return;
+          }
+
           const etag = `W/"slim-${entry.revision}"`;
           const ifNoneMatch = req.headers["if-none-match"];
           if (
@@ -756,7 +983,13 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         }
 
         const i18nState = getI18nState(store.dataDir);
-        const rawSnap = store.getSnapshot();
+        // Track 5 · revision first (lower bound), then the snapshot filtered by the board (Track 4) and design read ACLs
+        const bootRev = store.vault?.getDocSeq();
+        const bootActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        const unfiltered = redactBoardsInPayload(store.getSnapshot(), unreadableBoardIds(store.getSnapshotReadOnly(), bootActor));
+        const filteredSnap = redactDesignsInPayload(unfiltered, unreadableDesignIds(store.getSnapshotReadOnly(), bootActor));
+        // Track 8 · media bodies / reviews redacted for callers that may not read them
+        const rawSnap = redactMediaForCaller({ ...filteredSnap, docs: (filteredSnap.docs ?? []).map((d) => withDocRev(d, bootRev)) }, mediaReadScope(store, req, url, remoteAccessCfg));
         const allWorkflowNetRuns = listWorkflowNetRuns(store);
         await sendJsonAsync(
           res,
@@ -898,6 +1131,9 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         res.on("error", cleanup);
         return;
       }
+
+      // PTY terminal output stream (SSE, resumable by seq) — GET /api/ide/terminal/sessions/:id/stream?after=
+      if (handleTerminalStreamRequest(req, res, method, pathname, url.searchParams)) return;
 
       if (method === "GET" && pathname === "/api/tools") {
         sendJson(res, 200, { ok: true, tools: TOOL_DESCRIPTORS });
@@ -1278,24 +1514,49 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         return;
       }
 
+      if (method === "GET" && pathname === "/api/system/fonts") {
+        // Track 5: macOS font families for the design editor — trusted readers only (a bot without read permission
+        // gets an approval card); fixed roots, no symlinks, bounded scan, names only (never a path)
+        const gate = requireTrustedReader(fcGuard, "系统字体列表");
+        if (!gate.ok) return sendJson(res, gate.status, gate.payload);
+        const fonts = await cachedSystemFontFamilies();
+        return sendJson(res, 200, { ok: true, families: fonts.families, truncated: fonts.truncated, cachedAt: fonts.at });
+      }
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:attId/:filename"))) {
-        const served = serveAttachmentFile(store, params.attId!, params.filename!, req, res);
+        // identity / attachment ACL first (Track 9), then ONE resolution decides the file: it is authorized as an
+        // export artifact (Track 1 / 7 source re-check) and exactly that file is read
+        const gate = authorizeAttachmentRead(fcGuard, { attId: params.attId! });
+        if (!gate.ok) return sendJson(res, byteReadDenialStatus(gate.status), gate.payload);
+        // ONE resolution decides the file: it is authorized (artifact source) and then exactly that file is read
+        const target = resolveAttachmentById(store.dataDir, params.attId!);
+        if (!target) return sendJson(res, 404, { ok: false, error: "Attachment not found" });
+        const dl = authorizeArtifactDownload(store, target.storedName, resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg));
+        if (!dl.ok) return sendJson(res, dl.status, dl.body);
+        const served = serveAttachmentFile(store, params.attId!, params.filename!, req, res, target);
         if (!served) sendJson(res, 404, { ok: false, error: "Attachment not found" });
         return;
       }
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/attachments/:filename"))) {
+        const gate = authorizeAttachmentRead(fcGuard, { filename: params.filename! });
+        if (!gate.ok) return sendJson(res, byteReadDenialStatus(gate.status), gate.payload);
+        const dl = authorizeArtifactDownload(store, path.basename(params.filename!), resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg));
+        if (!dl.ok) return sendJson(res, dl.status, dl.body);
         const served = serveDirectAttachmentFile(store, params.filename!, req, res);
         if (!served) sendJson(res, 404, { ok: false, error: "Attachment not found" });
         return;
       }
       if (method === "GET" && pathname === "/api/docs") {
+        // sheets are listed per the authenticated caller (never a body / query identity): an unpaired request sees
+        // none, a bot session only what its call policy may read
+        const listActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        const listActorKey = listActor.untrusted ? "u" : listActor.botId ? `b:${listActor.botId}` : "l";
         const isSlim = url.searchParams.get("slim") === "1" || url.searchParams.get("slim") === "true";
         const projectIdFilter = url.searchParams.get("projectId")?.trim() || null;
         const categoryFilter = url.searchParams.get("category")?.trim() || null;
         const parentIdParam = url.searchParams.get("parentId");
         const kindFilter = url.searchParams.get("kind")?.trim() || null;
         if (isSlim) {
-          const docsEtag = `W/"docs-slim-${storeRevision}"`;
+          const docsEtag = `W/"docs-slim-${storeRevision}-${listActorKey}"`;
           const ifNoneMatch = req.headers["if-none-match"];
           if (
             typeof ifNoneMatch === "string" &&
@@ -1310,8 +1571,17 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           res.setHeader("ETag", docsEtag);
           res.setHeader("Cache-Control", "no-cache");
         }
-        const rawDocs = store.getSnapshot().docs ?? [];
+        // Track 5 · revision first (lower bound); Track 4 board + Track 5 design read ACL: hidden bodies are listed without their body
+        const listRev = store.vault?.getDocSeq();
+        const listSnap = store.getSnapshot();
+        const listReqActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        const listHidden = unreadableBoardIds(store.getSnapshotReadOnly(), listReqActor);
+        const listDesignHidden = unreadableDesignIds(store.getSnapshotReadOnly(), listReqActor);
+        const boardDesignDocs = (redactDesignsInPayload(redactBoardsInPayload({ docs: listSnap.docs ?? [] }, listHidden), listDesignHidden).docs as DocItem[]).map((d) => withDocRev(d, listRev));
+        // Track 8 · media read ACL: unreadable media bodies are listed without their body
+        const rawDocs = redactMediaForCaller({ docs: boardDesignDocs }, mediaReadScope(store, req, url, remoteAccessCfg)).docs ?? [];
         const filtered = rawDocs.filter((doc) => {
+          if (doc.kind === "sheet" && !evaluateDocAccess(listSnap, doc, listActor, "read").allowed) return false;
           if (projectIdFilter && doc.projectId !== projectIdFilter) return false;
           if (categoryFilter && doc.category !== categoryFilter) return false;
           if (parentIdParam !== null) {
@@ -1369,6 +1639,100 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         await sendJsonAsync(res, 200, { ok: true, slim: isSlim, docs }, req, false, 1);
         return;
       }
+      // the vault route and the design reject guard below share ONE read of the request body
+      let vaultBody: Promise<Record<string, unknown>> | null = null;
+      const readVaultBody = () => (vaultBody ??= readJsonBody(req));
+      if (method === "POST" && pathname.startsWith("/api/reviews/")) {
+        const batchRoute = matchPath(pathname, "/api/reviews/:reviewId/hunks-batch");
+        const hp = batchRoute ? null : matchPath(pathname, "/api/reviews/:reviewId/hunks/:hunkId");
+        const pendingId = batchRoute?.reviewId ?? hp?.reviewId;
+        const pendingReview = pendingId ? store.getSnapshotReadOnly().reviewDiffs.find((r) => r.id === pendingId) : undefined;
+        // a batch on a sheet cell review is Track 2's own route below (ACL + project sheet_write gate); every other
+        // batch (design proposals, legacy / missing reviews → 404) stays on the design path
+        if (pendingId && (batchRoute ? pendingReview?.kind !== "sheet" : pendingReview?.pendingApply)) {
+          // pending design proposals: per-hunk and batch decisions share the whole-review authorization path
+          const input = await readVaultBody();
+          const decision = input.decision === "accept" || input.decision === "reject" ? input.decision : null;
+          if (!decision) {
+            const message = "decision must be 'accept' or 'reject'";
+            return sendJson(res, 400, { ok: false, code: "BAD_REQUEST", message, error: message }, req);
+          }
+          const rawIds = input.hunkIds;
+          if (batchRoute) {
+            // validated as a whole BEFORE the transaction: a batch is settled exactly as sent or refused — never truncated
+            if (!Array.isArray(rawIds) || !rawIds.every((x) => typeof x === "string" && x.length > 0 && x.length <= 200)) {
+              const message = "hunkIds 必须是非空字符串数组";
+              return sendJson(res, 400, { ok: false, code: "BAD_REQUEST", message, error: message }, req);
+            }
+            if (rawIds.length > DESIGN_BATCH_LIMIT) {
+              const message = `一次最多裁决 ${DESIGN_BATCH_LIMIT} 处修改（收到 ${rawIds.length} 处），整批未写入`;
+              return sendJson(res, 400, { ok: false, code: "BATCH_TOO_LARGE", message, error: message, limit: DESIGN_BATCH_LIMIT }, req);
+            }
+          }
+          const scope = batchRoute ? (rawIds as string[]) : [hp!.hunkId!];
+          const pendingDoc = pendingReview?.docId ? store.getSnapshotReadOnly().docs.find((d) => d.id === pendingReview.docId) : undefined;
+          if (pendingDoc?.kind === "slide" && pendingReview?.pendingApply) {
+            // Track 6 · slide proposals: per hunk / per slide / batch / whole review share ONE checked transaction
+            const out = decidePendingSlideRoute(store, fcGuard, pendingId, scope, decision);
+            if (out.doc && out.changed) void p2pMiniApp.sync.pushDocUpdate(out.doc).catch(() => {});
+            return sendJson(res, out.status, out.payload, req);
+          }
+          const out = decidePendingDesignRoute(store, fcGuard, pendingId, scope, decision);
+          if (out.doc && decision === "accept") void p2pMiniApp.sync.pushDocUpdate(out.doc).catch(() => {});
+          return sendJson(res, out.status, out.payload, req);
+        }
+        if (hp) {
+          const input = await readVaultBody();
+          const gated = designReviewGate(store, fcGuard, hp.reviewId!);
+          if (gated) return sendJson(res, gated.status, gated.payload, req);
+          if (input.decision === "reject") {
+            const refused = designRejectGuard(store, fcGuard, hp.reviewId!, hp.hunkId!);
+            if (refused) return sendJson(res, 409, refused, req);
+          }
+        }
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/reviews/:reviewId/hunks-batch"))) {
+        // Track 2 ghost diff: accept / revert a column or region of sheet cell hunks in ONE atomic decision.
+        // Identity from the trusted request context only (a body actorUserId is ignored); a caller without write
+        // access gets an ActionCard + needsYou, never a silent 403.
+        const batchActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        if (batchActor.untrusted) {
+          const message = "需要手机配对令牌才能审阅表格改动";
+          sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", message, error: message }, req);
+          return;
+        }
+        const input = await readJsonBody(req);
+        const decision = input.decision === "accept" || input.decision === "reject" ? input.decision : null;
+        const hunkIds = Array.isArray(input.hunkIds) ? input.hunkIds : null;
+        if (!decision || !hunkIds) {
+          sendJson(res, 400, { ok: false, code: "BAD_REQUEST", message: "body must be { hunkIds: string[], decision: 'accept' | 'reject' }" }, req);
+          return;
+        }
+        const batchReview = store.getSnapshotReadOnly().reviewDiffs.find((r) => r.id === params!.reviewId);
+        const batchDoc = batchReview?.docId ? store.getSnapshotReadOnly().docs.find((d) => d.id === batchReview.docId) : undefined;
+        if (batchDoc) {
+          const refused = authorizeSheetReviewDecision(store, batchActor, batchDoc);
+          if (refused) {
+            sendJson(res, refused.status, refused.body, req);
+            return;
+          }
+        }
+        const out = decideSheetHunksBatch(store, params.reviewId!, hunkIds as string[], decision);
+        if (!out.ok) {
+          sendJson(res, out.status, { ...out, error: out.message }, req);
+          return;
+        }
+        if (out.doc) void p2pMiniApp.sync.pushDocUpdate(out.doc).catch(() => {});
+        sendJson(res, 200, { ok: true, review: out.review }, req);
+        return;
+      }
+      // Track 8 · the media guard may read the body of a review-hunk request and then hand it on to the vault route:
+      // the same single read as the design guard / vault route above (readVaultBody)
+      const readBodyOnce = readVaultBody;
+      if (pathname.startsWith("/api/media/") || (pathname.startsWith("/api/docs/") && pathname.includes("/media/")) || (method === "POST" && pathname.startsWith("/api/reviews/"))) {
+        const mediaOut = await handleMediaEditorRoute({ method, pathname, url, req, res, store, remoteAccess: remoteAccessCfg, readBody: readBodyOnce, onDocUpdated: (d) => void p2pMiniApp.sync.pushDocUpdate(d).catch(() => {}) });
+        if (mediaOut) return sendJson(res, mediaOut.status, mediaOut.payload, req);
+      }
       if (
         (pathname.startsWith("/api/docs/") ||
           pathname.startsWith("/api/trash") ||
@@ -1382,7 +1746,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           res,
           store,
           remoteAccess: remoteAccessCfg,
-          readBody: () => readJsonBody(req),
+          readBody: readVaultBody,
           sendJson,
           matchPath,
           onDocsRestored: (docs) => {
@@ -1399,12 +1763,52 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       }
       if (method === "GET" && (params = matchPath(pathname, "/api/docs/:docId"))) {
         const docId = params.docId!;
-        const doc = (store.getSnapshot().docs ?? []).find((d) => d.id === docId);
+        const getRev = store.vault?.getDocSeq();
+        const detailSnap = store.getSnapshot();
+        const doc = (detailSnap.docs ?? []).find((d) => d.id === docId);
         if (!doc) {
           sendJson(res, 404, { ok: false, error: `Doc not found: ${docId}` });
           return;
         }
-        sendJson(res, 200, { ok: true, doc });
+        if (doc.kind === "sheet") {
+          const detailActor = resolveRequestActor(detailSnap, req, url, remoteAccessCfg);
+          if (detailActor.untrusted) {
+            const message = "需要手机配对令牌才能读取表格";
+            sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", message, error: message }, req);
+            return;
+          }
+          const access = evaluateDocAccess(detailSnap, doc, detailActor, "read");
+          if (!access.allowed) {
+            sendJson(res, 200, requestDocApproval(store, doc, detailActor, "read", access.reason), req);
+            return;
+          }
+        }
+        if (doc.kind === "board") {
+          // Track 4 · board: caller from the request context only; doc read ACL incl. bot limits
+          const gate = boardAccessGate(doc, "read");
+          if (gate) return sendJson(res, gate.status, gate.payload);
+        }
+        if (isDesignTarget(doc)) {
+          // Track 5 · design / image-layer body: caller from the request context; doc read ACL incl. bot limits
+          // (unpaired → 401; denial → approval card, never a silent 403 and never the body)
+          const actor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+          if (actor.untrusted) return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能读取设计稿" });
+          const access = evaluateDocAccess(store.getSnapshotReadOnly(), doc, actor, "read");
+          if (!access.allowed) return sendJson(res, 200, { ...requestDocApproval(store, doc, actor, "read", access.reason) });
+        }
+        if (doc.kind === "slide") {
+          // Track 6 · deck body (+ derived slides): request identity + doc read ACL incl. bot limits
+          const actor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+          if (actor.untrusted) return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能读取幻灯片" });
+          const access = evaluateDocAccess(store.getSnapshotReadOnly(), doc, actor, "read");
+          if (!access.allowed) return sendJson(res, 200, { ...requestDocApproval(store, doc, actor, "read", access.reason) });
+        }
+        if (doc.kind === "media") {
+          // Track 8 · the project body (timeline, transcripts, storyboard) is read-gated by the request identity
+          const gate = mediaDocGate(store, req, url, remoteAccessCfg, doc, "read");
+          if (gate) return sendJson(res, gate.status, gate.payload);
+        }
+        sendJson(res, 200, { ok: true, doc: withDocRev(doc, getRev) });
         return;
       }
       if ((method === "GET" || method === "HEAD") && (params = matchPath(pathname, "/api/docs/:id/thumbnail"))) {
@@ -1453,6 +1857,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       if (method === "GET" && (params = matchPath(pathname, "/api/docs/:id/archive"))) {
         const docId = params.id!;
         const doc = store.getSnapshotReadOnly().docs.find((d) => d.id === docId);
+        const gate = authorizeDocRead(fcGuard, doc);
+        if (!gate.ok) return sendJson(res, gate.status, gate.payload);
         if (!doc) {
           sendJson(res, 404, { ok: false, error: `Doc not found: ${docId}` });
           return;
@@ -1494,6 +1900,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         const entryPath = url.searchParams.get("path") ?? "";
         const isDownload = url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
         const doc = store.getSnapshotReadOnly().docs.find((d) => d.id === docId);
+        const gate = authorizeDocRead(fcGuard, doc);
+        if (!gate.ok) return sendJson(res, gate.status, gate.payload);
         if (!doc) {
           sendJson(res, 404, { ok: false, error: `Doc not found: ${docId}` });
           return;
@@ -1534,6 +1942,11 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           sendJson(res, 404, { ok: false, error: `Doc not found: ${params.docId}` });
           return;
         }
+        if (doc.kind === "slide") {
+          // Track 6 · slide decks: request identity + read ACL + project export policy before anything is rendered
+          const slideExportAuth = authorizeDocExport(store, doc, resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg));
+          if (!slideExportAuth.ok) return sendJson(res, slideExportAuth.status, slideExportAuth.body);
+        }
         const format = (url.searchParams.get("format") || "pdf").trim().toLowerCase();
         const rawStem = path
           .basename((doc.title || doc.id || "document").trim())
@@ -1567,6 +1980,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             res.writeHead(200, {
               "Content-Type": "text/html; charset=utf-8",
               "Content-Length": String(htmlBuf.length),
+              "X-3pace-Pdf-Engine": "html_only",
+              "X-3pace-Pdf-Fallback-Reason": formatChromePdfDiagnostic(rendered.diagnostic),
               "Content-Disposition": buildDisposition(filename),
               "X-Export-Fallback": "html",
             });
@@ -1704,36 +2119,86 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       }
 
       if ((method === "GET" || method === "HEAD") && pathname === "/api/files/raw") {
-        await handleGetRawFile(store, url, req, res, p2pMiniApp.sync);
+        // identity first; the target is then resolved ONCE and the attachment / doc ACL (Track 9) and the export
+        // artifact source re-check (Track 1 / 7) both run on that same real path before the file is opened
+        const trusted = requireTrustedActor(fcGuard);
+        if (!trusted.ok) return sendJson(res, trusted.status, trusted.payload);
+        await handleGetRawFile(
+          store,
+          url,
+          req,
+          res,
+          p2pMiniApp.sync,
+          (target) => authorizeResolvedFile(fcGuard, store.dataDir, target),
+          (realPath) => {
+            const attRoot = path.resolve(store.dataDir, "attachments");
+            let realAtt = attRoot;
+            try {
+              realAtt = fs.realpathSync(attRoot);
+            } catch {
+              // no attachments dir: nothing to authorize
+            }
+            const rel = path.relative(realAtt, realPath);
+            if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return { ok: true };
+            return authorizeArtifactDownload(store, path.basename(realPath), resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg));
+          },
+        );
         return;
       }
 
       if (method === "GET" && pathname === "/api/files/preview-html") {
-        await handleGetPreviewHtml(store, url, res);
+        const previewDocId = url.searchParams.get("docId")?.trim();
+        const gate = previewDocId
+          ? authorizeDocRead(fcGuard, store.getSnapshotReadOnly().docs.find((d) => d.id === previewDocId))
+          : requireTrustedActor(fcGuard);
+        if (!gate.ok) return sendJson(res, gate.status, gate.payload);
+        await handleGetPreviewHtml(store, url, res, (target) => authorizeResolvedFile(fcGuard, store.dataDir, target));
         return;
       }
 
       if (method === "GET" && (params = matchPath(pathname, "/api/folders/:folderId/tree"))) {
+        const gate = requireTrustedActor(fcGuard);
+        if (!gate.ok) return sendJson(res, gate.status, gate.payload);
         const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
         if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
+        // `?path=` lists ONE level (any depth, fetched on demand); without it the bounded 4-level overview is kept.
+        if (url.searchParams.has("path")) {
+          const dir = resolveMountedDirForListing(folder.rootPath, url.searchParams.get("path") ?? "");
+          if (!dir.ok) return sendJson(res, dir.status, dir.payload);
+          // list through the in-mount path so relativePath stays relative to the mount root
+          const rootReal = fs.realpathSync(path.resolve(folder.rootPath));
+          const startAbs = path.join(path.resolve(folder.rootPath), path.relative(rootReal, dir.realPath));
+          const level = scanMountedFolderTree(folder, 1, startAbs);
+          sendJson(res, 200, { ok: true, folder, path: url.searchParams.get("path") ?? "", tree: level, nodes: level });
+          return;
+        }
         const tree = scanMountedFolderTree(folder, 4);
         sendJson(res, 200, { ok: true, folder, tree, nodes: tree });
         return;
       }
 
       if (method === "GET" && (params = matchPath(pathname, "/api/folders/:folderId/file"))) {
+        // file content: trusted caller + the bot's own read policy (checked before anything is opened)
+        const gate = requireTrustedReader(fcGuard, url.searchParams.get("path") || "文件");
+        if (!gate.ok) return sendJson(res, gate.status, gate.payload);
         const folder = store.getSnapshot().mountedFolders.find((f) => f.id === params!.folderId);
         if (!folder) return sendJson(res, 404, { ok: false, error: "Folder not found" });
         const reqPath = url.searchParams.get("path") || "";
         const resolved = resolveSafeMountedFile(folder, reqPath);
-        if (!fs.existsSync(resolved.absolutePath)) {
-          return sendJson(res, 404, { ok: false, error: "File not found" });
+        const checked = checkMountedFileRead(folder.rootPath, resolved.absolutePath);
+        if (!checked.ok) return sendJson(res, checked.status, checked.payload);
+        // ⇧⌘F search budget: with `maxBytes` the server refuses over-budget (413) / binary (415) files before
+        // reading or sending their body, and skips the git diff (search only needs text).
+        const maxBytesRaw = url.searchParams.get("maxBytes");
+        if (maxBytesRaw !== null) {
+          const maxBytes = /^\d+$/.test(maxBytesRaw) ? Number(maxBytesRaw) : Number.NaN;
+          if (!Number.isSafeInteger(maxBytes)) return sendJson(res, 400, { ok: false, error: "Invalid maxBytes" });
+          const read = readFileWithinBudget(checked.realPath, maxBytes);
+          if (read.kind === "tooLarge") return sendJson(res, 413, { ok: false, skipped: "tooLarge", size: read.size });
+          if (read.kind === "binary") return sendJson(res, 415, { ok: false, skipped: "binary", size: read.size });
+          return sendJson(res, 200, { ok: true, ...resolved, content: read.content, size: read.size });
         }
-        const stat = fs.statSync(resolved.absolutePath);
-        if (stat.isDirectory()) {
-          return sendJson(res, 400, { ok: false, error: "Target path is a directory" });
-        }
-        const content = fs.readFileSync(resolved.absolutePath, "utf8");
+        const content = fs.readFileSync(checked.realPath, "utf8");
         const gitDiff = getFileGitDiff(folder, resolved.relativePath);
         sendJson(res, 200, { ok: true, ...resolved, content, gitDiff });
         return;
@@ -2241,8 +2706,130 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           typeof body.color === "string" && body.color.trim() ? body.color.trim() : null;
         const senderAvatarUrl =
           typeof body.avatarUrl === "string" && body.avatarUrl.trim() ? body.avatarUrl.trim() : null;
+        const notifyTarget =
+          body.notifyTarget === "owner_only" ||
+          body.notifyTarget === "room_all" ||
+          body.notifyTarget === "specific_members"
+            ? body.notifyTarget
+            : undefined;
+        const notifyMemberIds = Array.isArray(body.notifyMemberIds)
+          ? Array.from(
+              new Set(
+                body.notifyMemberIds
+                  .map((id) => (typeof id === "string" ? id.trim() : ""))
+                  .filter((id) => id.length > 0),
+              ),
+            )
+          : [];
 
         const notifyOutcome = store.mutate("notifier_message", (snap, helpers) => {
+          const now = Date.now();
+          const makeNotifierMsg = (tid: string): Message => ({
+            id: `msg_notify_${crypto.randomBytes(6).toString("hex")}`,
+            threadId: tid,
+            role: "bot",
+            kind: "text",
+            isNotifier: true,
+            senderName,
+            notifierBadge,
+            notifierColor,
+            senderAvatarUrl,
+            text: rawText,
+            createdAt: now,
+          });
+          const pushOwnerInbox = () => {
+            const inbox = (snap.inbox ??= []);
+            inbox.unshift({
+              id: `inb_notify_${crypto.randomBytes(6).toString("hex")}`,
+              kind: "script_routine_alert",
+              title: senderName,
+              body: rawText,
+              summary: rawText.trim().slice(0, 180),
+              fromNodeId: "local_notifier",
+              fromName: senderName,
+              status: "info",
+              read: false,
+              bucket: "reminders",
+              sourceChannel: "internal",
+              createdAt: now,
+              metadata: { notifyTarget: notifyTarget ?? "owner_only" },
+            });
+            if (inbox.length > 200) inbox.length = 200;
+          };
+
+          if (notifyTarget === "owner_only") {
+            pushOwnerInbox();
+            const assistantBot =
+              (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+              snap.bots.find((b) => !b.isRemoteFriendBot) ??
+              snap.bots[0];
+            const ownerDm = assistantBot
+              ? snap.threads.find((t) => t.id === assistantBot.dmThreadId)
+              : snap.threads.find((t) => t.kind === "bot_dm");
+            if (ownerDm) {
+              const msg = makeNotifierMsg(ownerDm.id);
+              (snap.messagesByThread[ownerDm.id] ??= []).push(msg);
+              ownerDm.hidden = false;
+              ownerDm.lastMessagePreview = rawText.trim().slice(0, 120);
+              ownerDm.lastMessageAt = Math.max(ownerDm.lastMessageAt || 0, now);
+              helpers.emitMessage(msg);
+              return { ok: true as const, threadId: ownerDm.id, message: msg, p2pMessages: [] as Message[] };
+            }
+            return {
+              ok: true as const,
+              threadId: "inbox",
+              message: makeNotifierMsg("inbox"),
+              p2pMessages: [] as Message[],
+            };
+          }
+
+          if (notifyTarget === "specific_members") {
+            const wanted = new Set(notifyMemberIds.map((m) => m.toLowerCase()));
+            const matchedThreadIds: string[] = [];
+            const seen = new Set<string>();
+            for (const friend of snap.friends ?? []) {
+              const matched =
+                wanted.has(friend.id.toLowerCase()) ||
+                wanted.has(friend.irohNodeId.toLowerCase()) ||
+                wanted.has(friend.dmThreadId.toLowerCase()) ||
+                wanted.has(friend.name.trim().toLowerCase());
+              if (matched && friend.dmThreadId && !seen.has(friend.dmThreadId)) {
+                if (snap.threads.some((t) => t.id === friend.dmThreadId)) {
+                  seen.add(friend.dmThreadId);
+                  matchedThreadIds.push(friend.dmThreadId);
+                }
+              }
+            }
+            if (matchedThreadIds.length > 0) {
+              const delivered: Message[] = [];
+              for (const tid of matchedThreadIds) {
+                const thread = snap.threads.find((t) => t.id === tid);
+                if (!thread) continue;
+                const msg = makeNotifierMsg(tid);
+                (snap.messagesByThread[tid] ??= []).push(msg);
+                thread.hidden = false;
+                thread.lastMessagePreview = rawText.trim().slice(0, 120);
+                thread.lastMessageAt = Math.max(thread.lastMessageAt || 0, now);
+                helpers.emitMessage(msg);
+                delivered.push(msg);
+              }
+              return {
+                ok: true as const,
+                threadId: delivered[0]!.threadId,
+                message: delivered[0]!,
+                p2pMessages: delivered,
+              };
+            }
+            // Fallback to owner inbox if no member DM matched (never broadcast to group peers)
+            pushOwnerInbox();
+            return {
+              ok: true as const,
+              threadId: "inbox",
+              message: makeNotifierMsg("inbox"),
+              p2pMessages: [] as Message[],
+            };
+          }
+
           const resolveTargetThread = () => {
             if (rawThreadId) {
               const byId = snap.threads.find((t) => t.id === rawThreadId);
@@ -2288,37 +2875,30 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             return { ok: false as const, error: "Target thread or group not found" };
           }
 
-          const now = Date.now();
-          const msg: Message = {
-            id: `msg_notify_${crypto.randomBytes(6).toString("hex")}`,
-            threadId: targetThread.id,
-            role: "bot",
-            kind: "text",
-            isNotifier: true,
-            senderName,
-            notifierBadge,
-            notifierColor,
-            senderAvatarUrl,
-            text: rawText,
-            createdAt: now,
-          };
+          const msg = makeNotifierMsg(targetThread.id);
           const list = (snap.messagesByThread[targetThread.id] ??= []);
           list.push(msg);
           targetThread.hidden = false;
           targetThread.lastMessagePreview = rawText.trim().slice(0, 120);
           targetThread.lastMessageAt = Math.max(targetThread.lastMessageAt || 0, now);
           helpers.emitMessage(msg);
-          return { ok: true as const, threadId: targetThread.id, message: msg };
+          return { ok: true as const, threadId: targetThread.id, message: msg, p2pMessages: [msg] };
         });
 
         if (!notifyOutcome.ok) {
           sendJson(res, 404, notifyOutcome);
           return;
         }
-        // Sync to P2P peers if this thread belongs to a shared group/DM
-        pushMessageToP2pIfRegistered(store, notifyOutcome.threadId, notifyOutcome.message);
+        // Sync to P2P peers only for room_all / specific_members (never for owner_only)
+        for (const p2pMsg of notifyOutcome.p2pMessages) {
+          pushMessageToP2pIfRegistered(store, p2pMsg.threadId, p2pMsg);
+        }
         // NOTE: By default (triggerMentionWakeup !== true), NEVER wakes any AI bot (0 AI, 0 token cost).
-        sendJson(res, 200, notifyOutcome);
+        sendJson(res, 200, {
+          ok: true,
+          threadId: notifyOutcome.threadId,
+          message: notifyOutcome.message,
+        });
         return;
       }
 
@@ -2641,8 +3221,86 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       }
 
       if (method === "POST" && pathname === "/api/attachments") {
-        sendJson(res, 200, saveUploadedAttachment(store, body));
+        // Optional provenance: an upload FOR a doc (e.g. a template image) is recorded against that doc when the
+        // uploader may write it; bot renders later inline it by this provenance, never by template references.
+        const forDocId = typeof body.docId === "string" ? body.docId.trim() : "";
+        const forDoc = forDocId ? store.getSnapshotReadOnly().docs.find((d) => d.id === forDocId) : undefined;
+        const uploader = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        const saved = saveUploadedAttachment(store, body);
+        if (forDoc && evaluateDocAccess(store.getSnapshotReadOnly(), forDoc, uploader, "write").allowed) {
+          try {
+            if (saved.attachment.localPath) recordAttachmentSource(store.dataDir, path.basename(saved.attachment.localPath), { docId: forDoc.id });
+          } catch {
+            // without a record the image is simply not inlined for bots (fails closed)
+          }
+        }
+        sendJson(res, 200, saved);
         return;
+      }
+
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/image-revision"))) {
+        // Track 5 image editor: a lossless PNG / WebP (VP8L) revision of an image file doc (edit layers burned in). Order: write ACL
+        // and the project content policy (approval cards, never a silent refusal) → the editing session's base version
+        // is REQUIRED and must equal the head → the PNG is fully decoded (chunk CRCs, IHDR, exact inflated size, row
+        // filters, IEND, no trailing bytes). Only then is a NEW attachment written and the doc repointed after a
+        // checkpoint; any failure leaves the current attachment and version untouched.
+        const doc = store.getSnapshotReadOnly().docs.find((d) => d.id === params!.docId);
+        if (!doc) return sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: `Doc not found: ${params.docId}` });
+        const trusted = requireTrustedActor(fcGuard);
+        if (!trusted.ok) return sendJson(res, trusted.status, trusted.payload);
+        const decision = evaluateDocAccess(store.getSnapshotReadOnly(), doc, trusted.actor, "write");
+        if (!decision.allowed) {
+          return sendJson(res, 200, { ...requestDocApproval(store, doc, trusted.actor, "write", decision.reason) });
+        }
+        const policyCard = imageRevisionPolicyCard(store, doc, trusted.actor);
+        if (policyCard) return sendJson(res, 200, policyCard);
+        if (!("baseVersionId" in body) || (body.baseVersionId !== null && typeof body.baseVersionId !== "string")) {
+          return sendJson(res, 400, { ok: false, code: "BASE_REQUIRED", error: "保存图片修订必须提供编辑会话的 baseVersionId（打开时的版本，尚无版本时为 null）。" });
+        }
+        const checked = checkImageRevisionBody(doc, body);
+        if (!checked.ok) return sendJson(res, 400, { ok: false, code: checked.code, error: checked.error });
+        const head = store.vault?.getHead(doc.id)?.versionId ?? null;
+        if (body.baseVersionId !== head) {
+          return sendJson(res, 409, { ok: false, code: "DIFF_STALE", error: "图片已在你打开后被修改，请重新打开后再保存。", headVersionId: head });
+        }
+        const ext = checked.mime === "image/webp" ? ".webp" : ".png";
+        const baseName = (doc.fileName || doc.title || "image").replace(/\.(png|jpe?g|webp|gif|bmp|avif|tiff?|heic)$/i, "");
+        const saved = saveUploadedAttachment(store, { name: `${baseName}${ext}`, mimeType: checked.mime, dataBase64: checked.base64 });
+        const storedName = path.basename(saved.attachment.localPath ?? "");
+        let updated: DocItem | null = null;
+        try {
+          recordAttachmentSource(store.dataDir, storedName, { docId: doc.id });
+          updated = store.mutate("image_revision", (snap, helpers) => {
+            const d = snap.docs.find((x) => x.id === doc.id);
+            if (!d) return null;
+            helpers.checkpointDoc(d.id, "pre_image_revision");
+            // the revision is always its own restorable version (never coalesced into a previous edit)
+            helpers.allocateVersionId(d.id, {
+              actorKind: trusted.actor.botId ? "bot" : "person",
+              actorId: trusted.actor.botId ?? trusted.actor.id ?? null,
+              reason: "image_revision",
+              label: "图片编辑",
+            });
+            d.fileAttachmentId = saved.attachment.id;
+            d.fileUrl = saved.attachment.url;
+            d.fileMime = checked.mime;
+            d.fileName = `${baseName}${ext}`;
+            d.fileSizeBytes = saved.attachment.sizeBytes;
+            // the edit layers are burned into the new bitmap; a layer scene over the old attachment is obsolete
+            if (isDesignContent(d.content)) d.content = "";
+            d.updatedAt = Date.now();
+            return structuredClone(d);
+          });
+        } catch (err) {
+          if (saved.attachment.localPath) fs.rmSync(saved.attachment.localPath, { force: true });
+          throw err;
+        }
+        if (!updated) {
+          if (saved.attachment.localPath) fs.rmSync(saved.attachment.localPath, { force: true });
+          return sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: `Doc not found: ${params.docId}` });
+        }
+        void p2pMiniApp.sync.pushDocUpdate(updated).catch(() => {});
+        return sendJson(res, 200, { ok: true, doc: updated, attachmentId: saved.attachment.id, url: saved.attachment.url, width: checked.w, height: checked.h });
       }
 
       if (method === "PATCH" && pathname === "/api/files/rename") {
@@ -2656,7 +3314,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           sendJson(res, 403, { ok: false, error: "你已被移出该会话，无法继续发送消息" });
           return;
         }
-        const result = postThreadMessage(store, threadId, normalizeMessagePostBody(body));
+        const authed = authenticatedMessagePost(store, req, url, remoteAccessCfg, body);
+        const result = postThreadMessage(store, threadId, authed.body, { capsuleReaders: authed.readers });
         const thread = store.getSnapshot().threads.find((t) => t.id === threadId);
         if (
           result.ok &&
@@ -2675,7 +3334,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           sendJson(res, 403, { ok: false, error: "你已被移出该会话，无法继续发送消息" });
           return;
         }
-        const result = postThreadMessage(store, threadId, normalizeMessagePostBody(body));
+        const authed = authenticatedMessagePost(store, req, url, remoteAccessCfg, body);
+        const result = postThreadMessage(store, threadId, authed.body, { capsuleReaders: authed.readers });
         const thread = store.getSnapshot().threads.find((t) => t.id === threadId);
         if (
           result.ok &&
@@ -2725,7 +3385,13 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/messages/:messageId/retry"))) {
         const text = typeof body.text === "string" ? body.text : undefined;
-        sendJson(res, 200, retryOrEditThreadMessage(store, params.threadId!, params.messageId!, text));
+        const retryActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        if (retryActor.untrusted) {
+          sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要手机配对令牌才能重试消息" });
+          return;
+        }
+        const retrier = messageSenderForRequest(store.getSnapshotReadOnly(), retryActor).senderUserId;
+        sendJson(res, 200, retryOrEditThreadMessage(store, params.threadId!, params.messageId!, text, { retrierUserId: retrier }));
         return;
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/read"))) {
@@ -3212,6 +3878,19 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       }
 
       if (method === "POST" && pathname === "/api/docs") {
+        if (body.kind === "board") {
+          // Track 4 · board creation: trusted caller only; ownership / provenance / delete records come from the
+          // server; the scene goes through the same strict sanitizer + server-owned-ghost rule as a PATCH save.
+          const snapRO = store.getSnapshotReadOnly();
+          const actor = resolveRequestActor(snapRO, req, url, remoteAccessCfg);
+          if (actor.untrusted) return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能创建白板" });
+          for (const key of BOARD_CREATE_SERVER_FIELDS) delete body[key];
+          if (actor.botId) body.createdByBotId = actor.botId;
+          const blank = { id: "doc_new_board", kind: "board", title: "", boardNodes: [], boardTombstones: {} } as unknown as DocItem;
+          const scene = mergeClientBoardWrite(snapRO, blank, body.boardNodes ?? [], null);
+          if (!scene.ok) return sendJson(res, 400, { ...scene, error: scene.reason });
+          body.boardNodes = scene.boardNodes;
+        }
         let createPayload: Record<string, unknown> = { ...body };
         if (body.kind === "pdf") {
           const dataBase64 = typeof body.dataBase64 === "string" ? body.dataBase64.trim() : "";
@@ -3372,13 +4051,16 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         if (ids.length === 0) {
           return sendJson(res, 400, { ok: false, error: "ids (non-empty array) is required" });
         }
+        const batchGate = action === "delete" ? authorizeBatchDelete(fcGuard, ids, body.deleteChildren === true) : requireTrustedActor(fcGuard);
+        if (!batchGate.ok) return sendJson(res, batchGate.status, batchGate.payload);
         const result = crud.batchDocs({
           ids,
           action,
           category: typeof body.category === "string" ? body.category : body.category === null ? null : undefined,
           parentId: typeof body.parentId === "string" ? body.parentId : body.parentId === null ? null : undefined,
           deleteChildren: body.deleteChildren === true,
-          actorUserId: typeof body.actorUserId === "string" ? body.actorUserId : undefined,
+          // identity from the trusted request context only; body.actorUserId is ignored
+          actorUserId: batchGate.actor.id,
         });
         if (action === "move_category" && "updatedDocs" in result) {
           for (const doc of result.updatedDocs) {
@@ -3418,12 +4100,59 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         return sendJson(res, 200, result);
       }
       if (method === "POST" && pathname === "/api/docs/import-xlsx") {
+        // Import creates a sheet: authorise the REQUEST identity (route-derived; body ids are ignored) for sheet
+        // creation in the target project / group before anything is decoded or written. ActionCard, never silent.
+        const importActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        if (importActor.untrusted) return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能导入表格" });
+        const importProjectId = typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+        const importGroupId = typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null;
+        const importDenied = authorizeSheetImport(store, importActor, importProjectId, importGroupId);
+        if (importDenied) return sendJson(res, importDenied.status, importDenied.body);
         const base64 = typeof body.base64 === "string" ? body.base64 : "";
         if (!base64.trim()) {
           return sendJson(res, 400, { ok: false, error: "base64 payload is required" });
         }
         try {
           const filename = typeof body.filename === "string" ? body.filename.trim() : undefined;
+          // Track 2: .xlsx goes through ExcelJS (every sheet, formulas, styles) after the container prescan;
+          // CSV keeps the zero-dependency parser below.
+          const rawPayload = base64.trim();
+          const xlsxBytes = Buffer.from(
+            /^data:[^;]+;base64,/i.test(rawPayload) ? rawPayload.slice(rawPayload.indexOf(",") + 1) : rawPayload,
+            "base64",
+          );
+          const looksXlsx =
+            !/\.csv$/i.test(filename ?? "") &&
+            xlsxBytes.length >= 4 &&
+            ((xlsxBytes[0] === 0x50 && xlsxBytes[1] === 0x4b) || (xlsxBytes[0] === 0xd0 && xlsxBytes[1] === 0xcf));
+          if (looksXlsx) {
+            const imported = await importWorkbookXlsx(xlsxBytes);
+            // the import component missing / not starting is a server-side outage (503), not a bad file
+            if (!imported.ok) return sendJson(res, imported.code === "WORKER_UNAVAILABLE" ? 503 : 400, { ok: false, code: imported.code, error: imported.message, message: imported.message });
+            const first = imported.sheets[0]!;
+            const created = crud.createDoc({
+              title:
+                (typeof body.title === "string" && body.title.trim()) ||
+                (filename ? filename.replace(/\.(xlsx|xlsm|xls)$/i, "").trim() : "") ||
+                first.title ||
+                "导入表格",
+              kind: "sheet",
+              projectId: importProjectId,
+              groupId: importGroupId,
+              visibility: "private",
+              sheets: imported.sheets,
+            });
+            return sendJson(res, 200, {
+              ok: true,
+              doc: created.doc,
+              format: "xlsx",
+              sheetName: first.title,
+              sheetCount: imported.sheets.length,
+              columnCount: first.rows[0]?.length ?? 0,
+              rowCount: Math.max(0, first.rows.length - 1),
+              warnings: imported.warnings,
+            });
+          }
           const parsed = parseXlsxOrCsvPayload({ base64, filename });
           const sheetTab = buildSheetTabFromParsed(parsed.sheetName, parsed.columns, parsed.rows);
           const inferredTitle =
@@ -3434,8 +4163,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           const created = crud.createDoc({
             title: inferredTitle,
             kind: "sheet",
-            projectId: typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null,
-            groupId: typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null,
+            projectId: importProjectId,
+            groupId: importGroupId,
             visibility: "private",
             sheets: [sheetTab],
           });
@@ -3459,11 +4188,49 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         if (!doc) {
           return sendJson(res, 404, { ok: false, error: `Doc not found: ${params.docId}` });
         }
-        const exported = await exportDocToPdf(store.dataDir, doc, {
-          html: typeof body.html === "string" ? body.html : undefined,
-          landscape: typeof body.landscape === "boolean" ? body.landscape : undefined,
-          filename: typeof body.filename === "string" ? body.filename : undefined,
-        });
+        // Authorize BEFORE reading the template body, resolving attachments or writing any output.
+        const exportActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        const exportAuth = authorizeDocExport(store, doc, exportActor);
+        if (!exportAuth.ok) return sendJson(res, exportAuth.status, exportAuth.body);
+        // Track 6 · deck: server-rendered per-slide SVG (client HTML ignored); bitmaps only from attachments this caller
+        // may read (realpath inside attachments/, regular file, no symlink) — a missing one refuses the export (409)
+        let deckImages: Map<string, Buffer> | null = null;
+        if (doc.kind === "slide" && isSlideContent(doc.content)) {
+          const images = slideImagesForExport(store, exportActor, doc, slideDeckOf(doc));
+          if (!images.ok) return sendJson(res, 409, { ok: false, code: "DEPENDENCY_MISSING", message: images.message, error: images.message, ids: images.ids });
+          deckImages = images.bytes;
+        }
+        // pdf_template: the server hardens untrusted request HTML itself (attachments inlined from the real dir,
+        // scripts / remote / file:// stripped, CSP, offline Chrome) — never relies on client-side cleaning.
+        let exported: Awaited<ReturnType<typeof exportDocToPdf>>;
+        try {
+          exported =
+          doc.kind === "pdf_template"
+            ? await exportPdfTemplateToPdf(store.dataDir, doc, {
+                html: typeof body.html === "string" ? body.html : undefined,
+                filename: typeof body.filename === "string" ? body.filename : undefined,
+                // images are inlined only from attachments this caller may read (checked before opening)
+                canReadAttachment: attachmentReadPolicy(store.getSnapshotReadOnly(), { actor: exportActor, doc, dataDir: store.dataDir }),
+              })
+            : deckImages
+              ? await exportDocToPdf(store.dataDir, doc, {
+                  filename: typeof body.filename === "string" ? body.filename : undefined,
+                  slideImageHref: (a) => {
+                    const hit = deckImages.get(a.id);
+                    return hit ? `data:${a.mime};base64,${hit.toString("base64")}` : null;
+                  },
+                })
+            : await exportDocToPdf(store.dataDir, doc, {
+                html: typeof body.html === "string" ? body.html : undefined,
+                landscape: typeof body.landscape === "boolean" ? body.landscape : undefined,
+                filename: typeof body.filename === "string" ? body.filename : undefined,
+                isolated: body.isolated === true,
+              });
+        } catch (err) {
+          // refused before rendering (e.g. an inline image the caller may not read): no partial artifact
+          if (err instanceof PdfExportRefusedError) return sendJson(res, 200, { ok: false, code: err.code, error: err.message, message: err.message });
+          throw err;
+        }
         if (url.searchParams.get("download") === "1") {
           const asciiFallback = exported.filename.replace(/[^\x20-\x7e]/g, "_") || "export.pdf";
           if (exported.pdfBuffer) {
@@ -3478,6 +4245,11 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             res.writeHead(200, {
               "Content-Type": "text/html; charset=utf-8",
               "Content-Length": String(htmlBuf.length),
+              "X-Content-Type-Options": "nosniff",
+              // the isolated HTML is served as an opaque-origin sandbox: never same-origin with the 3pace server
+              "Content-Security-Policy": `${TEMPLATE_EXPORT_CSP}; sandbox`,
+              "X-3pace-Pdf-Engine": "html_only",
+              "X-3pace-Pdf-Fallback-Reason": formatChromePdfDiagnostic(exported.diagnostic),
             });
             res.end(htmlBuf);
           }
@@ -3489,17 +4261,86 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           url: exported.url,
           ...(exported.htmlFallback ? { htmlFallback: exported.htmlFallback } : {}),
           engine: exported.engine,
+          ...(exported.engine === "html_only" ? { fallbackReason: formatChromePdfDiagnostic(exported.diagnostic) } : {}),
+          ...(exported.diagnostic ? { diagnostic: exported.diagnostic } : {}),
         });
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/export-pptx"))) {
+        // Track 6 · editable PowerPoint of a slide deck. Identity from the request context, read ACL + project export
+        // policy BEFORE anything is read; bitmaps only from attachments this caller may read (realpath inside
+        // attachments/, regular file, no symlink) — a missing / unreadable one refuses the whole export (409, no file).
+        // Pure in-process OOXML + zip: no network, no external process.
+        const doc = store.getSnapshot().docs.find((d) => d.id === params!.docId);
+        if (!doc) return sendJson(res, 404, { ok: false, code: "DOC_NOT_FOUND", error: `Doc not found: ${params.docId}` });
+        if (doc.kind !== "slide") return sendJson(res, 400, { ok: false, code: "BAD_REQUEST", error: "只有幻灯片可以导出 PPTX" });
+        const pptxActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        const pptxAuth = authorizeDocExport(store, doc, pptxActor);
+        if (!pptxAuth.ok) return sendJson(res, pptxAuth.status, pptxAuth.body);
+        const deck = slideDeckOf(doc);
+        const images = slideImagesForExport(store, pptxActor, doc, deck);
+        if (!images.ok) return sendJson(res, 409, { ok: false, code: "DEPENDENCY_MISSING", message: images.message, error: images.message, ids: images.ids });
+        const parts = slidePptxParts(deck, doc.title || "演示文稿", (a) => images.bytes.get(a.id) ?? null);
+        const pptxBuffer = writeZip(parts.map((p) => ({ name: p.name, data: typeof p.data === "string" ? Buffer.from(p.data, "utf8") : Buffer.from(p.data) })));
+        const stem =
+          path
+            .basename(String(typeof body.filename === "string" && body.filename.trim() ? body.filename : doc.title || doc.id).replace(/\.pptx$/i, ""))
+            .replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_")
+            .replace(/^[_.]+|_+$/g, "")
+            .slice(0, 72) || "slides";
+        const filename = `${stem}.pptx`;
+        if (url.searchParams.get("download") === "1") {
+          const asciiFallback = filename.replace(/[^\x20-\x7e]/g, "_") || "slides.pptx";
+          res.writeHead(200, {
+            "Content-Type": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "Content-Length": String(pptxBuffer.length),
+            "Content-Disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          });
+          res.end(pptxBuffer);
+          return;
+        }
+        const attId = `att_${crypto.randomBytes(8).toString("hex")}`;
+        const storedName = `${attId}-${filename}`;
+        const attDir = path.join(store.dataDir, "attachments");
+        try {
+          if (!fs.existsSync(attDir)) fs.mkdirSync(attDir, { recursive: true });
+        } catch {
+          // publishBufferExclusive reports an unusable directory
+        }
+        try {
+          recordExportArtifact(store.dataDir, storedName, { docId: doc.id });
+        } catch (err) {
+          return sendJson(res, 500, { ok: false, code: "EXPORT_RECORD_FAILED", error: err instanceof Error ? err.message : String(err) });
+        }
+        let pptxRefused: string | null;
+        try {
+          pptxRefused = publishBufferExclusive(pptxBuffer, path.join(attDir, storedName), store.dataDir);
+        } catch (err) {
+          pptxRefused = err instanceof Error ? err.message : String(err);
+        }
+        if (pptxRefused) {
+          removeExportArtifact(store.dataDir, storedName);
+          return sendJson(res, 500, { ok: false, code: "EXPORT_PUBLISH_REFUSED", error: `导出文件未发布：${pptxRefused}` });
+        }
+        return sendJson(res, 200, { ok: true, filename, url: `/api/attachments/${encodeURIComponent(attId)}/${encodeURIComponent(filename)}` });
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/export-xlsx"))) {
         const doc = store.getSnapshot().docs.find((d) => d.id === params!.docId);
         if (!doc) {
           return sendJson(res, 404, { ok: false, error: `Doc not found: ${params.docId}` });
         }
+        // read access + project export policy before anything is read or written (ActionCard, never a silent 403)
+        const xlsxActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        const xlsxAuth = authorizeDocExport(store, doc, xlsxActor);
+        if (!xlsxAuth.ok) return sendJson(res, xlsxAuth.status, xlsxAuth.body);
         const sheetIdx =
           typeof body.sheetIndex === "number" && Number.isFinite(body.sheetIndex) ? Math.floor(body.sheetIndex) : 0;
-        const extracted = extractSheetDataFromDoc(doc, sheetIdx);
-        const xlsxBuffer = encodeXlsx(extracted.sheetName, extracted.columns, extracted.rows);
+        // Track 2: every sheet via ExcelJS (formulas + cached results, styles, layout); `sheetIndex` = active tab
+        const xlsxBuffer = doc.sheets?.length
+          ? await exportWorkbookXlsx(doc.sheets, { activeIndex: sheetIdx })
+          : (() => {
+              const extracted = extractSheetDataFromDoc(doc, sheetIdx);
+              return encodeXlsx(extracted.sheetName, extracted.columns, extracted.rows);
+            })();
 
         const rawName =
           typeof body.filename === "string" && body.filename.trim()
@@ -3509,15 +4350,12 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           path
             .basename(rawName.replace(/\.xlsx$/i, ""))
             .replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_")
-            .replace(/^_+|_+$/g, "")
+            .replace(/^[_.]+|_+$/g, "")
             .slice(0, 72) || "sheet";
         const filename = `${cleanedStem}.xlsx`;
 
-        const attDir = path.join(store.dataDir, "attachments");
-        fs.mkdirSync(attDir, { recursive: true });
-        fs.writeFileSync(path.join(attDir, filename), xlsxBuffer);
-
         if (url.searchParams.get("download") === "1") {
+          // direct download: straight from memory, nothing is written to disk
           const asciiFallback = filename.replace(/[^\x20-\x7e]/g, "_") || "sheet.xlsx";
           res.writeHead(200, {
             "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -3527,13 +4365,44 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           res.end(xlsxBuffer);
           return;
         }
+        // published artifact: unique stored name (`<attId>-<filename>`, never replacing an older export), source
+        // recorded BEFORE the file exists, exclusive root-bound publish (no symlinked / swapped directory), and every
+        // download re-authorised against the source sheet (authorizeArtifactDownload)
+        const attId = `att_${crypto.randomBytes(8).toString("hex")}`;
+        const storedName = `${attId}-${filename}`;
+        const attDir = path.join(store.dataDir, "attachments");
+        try {
+          if (!fs.existsSync(attDir)) fs.mkdirSync(attDir, { recursive: true });
+        } catch {
+          // publishBufferExclusive reports an unusable directory
+        }
+        try {
+          recordExportArtifact(store.dataDir, storedName, { docId: doc.id });
+        } catch (err) {
+          return sendJson(res, 500, { ok: false, code: "EXPORT_RECORD_FAILED", error: err instanceof Error ? err.message : String(err) });
+        }
+        let refused: string | null;
+        try {
+          refused = publishBufferExclusive(Buffer.from(xlsxBuffer), path.join(attDir, storedName), store.dataDir);
+        } catch (err) {
+          refused = err instanceof Error ? err.message : String(err);
+        }
+        if (refused) {
+          removeExportArtifact(store.dataDir, storedName);
+          return sendJson(res, 500, { ok: false, code: "EXPORT_PUBLISH_REFUSED", error: `导出文件未发布：${refused}` });
+        }
         return sendJson(res, 200, {
           ok: true,
           filename,
-          url: `/api/attachments/${encodeURIComponent(filename)}`,
+          url: `/api/attachments/${encodeURIComponent(attId)}/${encodeURIComponent(filename)}`,
         });
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/transfer-owner"))) {
+        // Track 8 media projects: their own manage gate first (the more specific rule), then the generic owner gate
+        const mediaGate = mediaManageGate(store, req, url, remoteAccessCfg, params.docId!, "转让");
+        if (mediaGate) return sendJson(res, mediaGate.status, mediaGate.payload);
+        const refused = ownerActionGate(params.docId!, "转让所有权");
+        if (refused) return sendJson(res, refused.status, refused.payload);
         const transferred = crud.transferDocOwner(params.docId!, {
           newOwnerFriendId: typeof body.newOwnerFriendId === "string" ? body.newOwnerFriendId : undefined,
         });
@@ -3543,6 +4412,13 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         return sendJson(res, 200, transferred);
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/share"))) {
+        // Track 8 media projects: their own manage gate first (the more specific rule), then the generic owner gate
+        const mediaGate = mediaManageGate(store, req, url, remoteAccessCfg, params.docId!, "分享或调整协作者");
+        if (mediaGate) return sendJson(res, mediaGate.status, mediaGate.payload);
+        const refused = ownerActionGate(params.docId!, "修改共享权限");
+        if (refused) return sendJson(res, refused.status, refused.payload);
+        // the acting user is the authenticated request's, never `body.actorUserId`
+        body.actorUserId = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg).id;
         const preSnap = store.getSnapshot();
         const prevDoc = preSnap.docs.find((d) => d.id === params!.docId);
         const prevAuthorizedFriendIds = prevDoc ? resolveAuthorizedDocFriendIds(preSnap, prevDoc) : [];
@@ -3561,6 +4437,27 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         return sendJson(res, 200, shared);
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/append"))) {
+        // Track 4 · board: Markdown append would bypass the canvas model and echo the doc (board body included).
+        // Refused for boards — after resolving the caller, and without returning anything of the board.
+        if (store.getSnapshotReadOnly().docs.find((d) => d.id === params!.docId)?.kind === "board") {
+          const actor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+          if (actor.untrusted) return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能修改白板" });
+          return sendJson(res, 400, { ok: false, code: "BOARD_APPEND_UNSUPPORTED", error: "白板不支持 Markdown 追加，请使用 board_apply_ops 或在白板中编辑" });
+        }
+        if (store.getSnapshotReadOnly().docs.find((d) => d.id === params!.docId)?.kind === "media") {
+          // a media project is structured JSON: a text section can never be appended (any identity)
+          if (resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg).untrusted) {
+            const m = mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+            return sendJson(res, m.status, m.payload);
+          }
+          const m = mediaFail(400, "MEDIA_APPEND_UNSUPPORTED", "媒体工程不支持追加文本段落，请在剪辑台编辑或通过 media_apply_ops 提交提案");
+          return sendJson(res, m.status, m.payload);
+        }
+        if (store.getSnapshotReadOnly().docs.find((d) => d.id === params!.docId)?.kind === "slide") {
+          // Track 6 · a deck is a structured scene: Markdown append would corrupt it and bypass the review (any identity)
+          if (resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg).untrusted) return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能修改幻灯片" });
+          return sendJson(res, 400, { ok: false, code: "SLIDE_APPEND_UNSUPPORTED", error: "幻灯片不支持追加文本，请在幻灯片编辑器中编辑或通过 slide_apply_ops 提交提案" });
+        }
         const appended = crud.appendDocSection(params.docId!, {
           heading: String(body.heading ?? ""),
           content: String(body.content ?? ""),
@@ -3571,10 +4468,164 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         }
         return sendJson(res, 200, appended);
       }
+      // Track 4 · board: land / discard AI ghost hunks. Identity from the request context only; doc-level write ACL
+      // (bot limits included) before anything changes; a denial is an approval card, never a silent 403.
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/board/reviews/:reviewId"))) {
+        const decision = body.decision === "accept" || body.decision === "reject" ? body.decision : null;
+        if (!decision) return sendJson(res, 400, { ok: false, code: "BAD_REQUEST", error: "decision must be 'accept' or 'reject'" });
+        // explicit scope only: `scope: "all"` or a non-empty list of string hunk ids (never filtered down / defaulted)
+        let scope: "all" | string[];
+        if (body.scope === "all" && body.hunkIds === undefined) scope = "all";
+        else if (
+          body.scope === undefined &&
+          Array.isArray(body.hunkIds) &&
+          body.hunkIds.length > 0 &&
+          body.hunkIds.length <= 500 &&
+          body.hunkIds.every((x: unknown) => typeof x === "string")
+        ) scope = body.hunkIds as string[];
+        else return sendJson(res, 400, { ok: false, code: "BAD_REQUEST", error: '需要 scope: "all" 或非空的 hunkIds 列表' });
+        const actor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        const decided = decideBoardReviewChecked(store, actor, { reviewId: params.reviewId!, docId: params.docId!, decision, scope });
+        if (decided.doc) void p2pMiniApp.sync.pushDocUpdate(decided.doc).catch(() => {});
+        return sendJson(res, decided.status, decided.payload);
+      }
+      // Track 4 · board: mobile light annotation — append-only, author stamped server-side.
+      if (method === "POST" && (params = matchPath(pathname, "/api/docs/:docId/board/annotate"))) {
+        const snapRO = store.getSnapshotReadOnly();
+        const actor = resolveRequestActor(snapRO, req, url, remoteAccessCfg);
+        if (actor.untrusted) return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能标注白板" });
+        const boardDoc = snapRO.docs.find((d) => d.id === params!.docId);
+        if (!boardDoc || boardDoc.kind !== "board") return sendJson(res, 404, { ok: false, code: "DOC_NOT_FOUND", error: `Board not found: ${params.docId}` });
+        const access = evaluateDocAccess(snapRO, boardDoc, actor, "write");
+        if (!access.allowed) return sendJson(res, 200, requestDocApproval(store, boardDoc, actor, "write", access.reason));
+        const annotated = store.mutate("board_annotate", (snap) => {
+          const d = snap.docs.find((x) => x.id === params!.docId)!;
+          const out = appendBoardAnnotation(d, body.elements, actor.botId ? `${actor.id}:${actor.botId}` : actor.id);
+          return out.ok ? { ...out, doc: structuredClone(d) } : out;
+        });
+        if (!annotated.ok) return sendJson(res, 400, { ...annotated, error: annotated.reason });
+        void p2pMiniApp.sync.pushDocUpdate(annotated.doc).catch(() => {});
+        return sendJson(res, 200, { ok: true, added: annotated.added, updatedAt: annotated.doc.updatedAt });
+      }
       if (method === "PATCH" && (params = matchPath(pathname, "/api/docs/:docId"))) {
-        const patched = crud.patchDoc(params.docId!, body);
+        // Track 8 · a media project is gated on the RAW request body (identity, write ACL + project policy, field
+        // whitelist, valid v2 body) BEFORE any other track's transport-field stripping below: `docRev` /
+        // `boardTombstones` / `boardBase` are forbidden fields there, so such a PATCH is refused as a whole.
+        const patchTarget = store.getSnapshotReadOnly().docs.find((d) => d.id === params!.docId);
+        if (patchTarget?.kind === "media") {
+          const gate = mediaPatchGate(store, req, url, remoteAccessCfg, patchTarget, body);
+          if (gate) return sendJson(res, gate.status, gate.payload);
+        }
+        // Track 6 · slide decks: the same raw-body gate (identity, write ACL + project policy, field whitelist incl.
+        // other tracks' transport fields, strict canonical deck) before any stripping; nothing becomes / stops being a
+        // slide deck through generic assignment
+        if (patchTarget?.kind === "slide") {
+          const gate = slidePatchGate(store, req, url, remoteAccessCfg, patchTarget, body);
+          if (gate) return sendJson(res, gate.status, gate.payload);
+        } else if (patchTarget && Object.prototype.hasOwnProperty.call(body, "kind") && body.kind === "slide") {
+          const message = "文档不能通过通用接口转换为幻灯片";
+          return sendJson(res, 400, { ok: false, code: "SLIDE_KIND_IMMUTABLE", message, error: message });
+        }
+        delete body.docRev; // server-stamped transport field, never persisted
+        // Track 4 · board: the caller is resolved from the request context (never from body.actorUserId / botId) and
+        // checked against the doc ACL incl. bot limits before anything changes (denial = approval card). Canvas
+        // carriers are sanitized strictly and merged per element against the client's base versions; AI ghosts stay
+        // server-owned (client copies ignored).
+        {
+          const snapRO = store.getSnapshotReadOnly();
+          const target = snapRO.docs.find((d) => d.id === params!.docId);
+          const writesBoard = Object.prototype.hasOwnProperty.call(body, "boardNodes");
+          delete body.boardTombstones; // delete records are server-owned (set by the board commit below)
+          if (target && target.kind !== "board" && writesBoard) {
+            return sendJson(res, 400, { ok: false, code: "BAD_BOARD", error: "只有白板可以写入 boardNodes" });
+          }
+          // a doc never becomes a board (or stops being one) through generic assignment: checked before any ACL /
+          // merge work, so nothing is written
+          if (target && Object.prototype.hasOwnProperty.call(body, "kind") && body.kind !== target.kind && (body.kind === "board" || target.kind === "board")) {
+            const error = target.kind === "board" ? "白板不能通过通用接口改为其他类型" : "文档不能通过通用接口转换为白板";
+            return sendJson(res, 400, { ok: false, code: "BOARD_KIND_IMMUTABLE", error, message: error });
+          }
+          if (target && target.kind === "board") {
+            const gate = boardAccessGate(target, "write");
+            if (gate) return sendJson(res, gate.status, gate.payload);
+            // generic assignment on a board: only content-level fields; access (grants / visibility), ownership,
+            // provenance and kind are never assignable here (share / transfer-owner have their own checked routes)
+            for (const key of Object.keys(body)) if (!BOARD_PATCH_FIELDS.has(key)) delete body[key];
+            const actor = resolveRequestActor(snapRO, req, url, remoteAccessCfg);
+            body.actorUserId = actor.id;
+            if (actor.botId) body.botId = actor.botId;
+            else delete body.botId;
+            if (writesBoard) {
+              const merged = mergeClientBoardWrite(snapRO, target, body.boardNodes, body.boardBase);
+              if (!merged.ok) return sendJson(res, 400, { ...merged, error: merged.reason });
+              body.boardNodes = merged.boardNodes;
+              body.boardTombstones = merged.boardTombstones;
+            }
+          }
+          delete body.boardBase; // transport-only (never persisted)
+        }
+        {
+          // Track 5 · design / image-layer PATCH: the caller comes from the request context only (never from
+          // body.actorUserId / botId); doc write ACL incl. bot limits before anything changes (denial = approval card)
+          const snapRO = store.getSnapshotReadOnly();
+          const target = snapRO.docs.find((d) => d.id === params!.docId);
+          if (target && isDesignTarget(target)) {
+            const actor = resolveRequestActor(snapRO, req, url, remoteAccessCfg);
+            if (actor.untrusted) return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌才能修改设计稿" });
+            const access = evaluateDocAccess(snapRO, target, actor, "write");
+            if (!access.allowed) return sendJson(res, 200, { ...requestDocApproval(store, target, actor, "write", access.reason) });
+            body.actorUserId = actor.id;
+            if (actor.botId) body.botId = actor.botId;
+            else delete body.botId;
+          }
+        }
+        if (patchTarget?.kind === "slide") {
+          // Track 6 · (gated on the raw body above) the writer is the request identity, stamped by the server
+          const actor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+          delete body.threadId;
+          body.actorUserId = actor.id;
+          if (actor.botId) body.botId = actor.botId;
+          else delete body.botId;
+        }
+        if (patchTarget?.kind === "media") {
+          // Track 8 · (gated on the raw body at the top of this route) the actor recorded with the change is the
+          // request identity, stamped by the server
+          const actor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+          delete body.threadId;
+          body.actorUserId = actor.id;
+          if (actor.botId) body.botId = actor.botId;
+          else delete body.botId;
+        }
+        // Track 2 · the writer is the authenticated caller: a body actorUserId is replaced, never trusted (it could
+        // borrow a friend's write grant); a bot session writes as the local user within its own call policy
+        const patchSnap = store.getSnapshotReadOnly();
+        const patchActor = resolveRequestActor(patchSnap, req, url, remoteAccessCfg);
+        if (patchActor.untrusted) {
+          const message = "需要手机配对令牌才能修改文档";
+          return sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", message, error: message }, req);
+        }
+        const patchBody: Record<string, unknown> = { ...body, actorUserId: patchActor.id };
+        if (patchActor.botId) {
+          patchBody.botId = patchActor.botId;
+          const target = patchSnap.docs.find((d) => d.id === params!.docId);
+          const access = target ? evaluateDocAccess(patchSnap, target, patchActor, "write") : null;
+          if (target && access && !access.allowed) return sendJson(res, 200, requestDocApproval(store, target, patchActor, "write", access.reason), req);
+        }
+        const patched = crud.patchDoc(params.docId!, patchBody as Parameters<typeof crud.patchDoc>[1]);
+        // revision AFTER the write: covers this PATCH's own doc event (or the state the stale reply carries)
+        const patchRev = store.vault?.getDocSeq();
+        if ("doc" in patched && patched.doc) (patched as { doc: DocItem }).doc = withDocRev(patched.doc as DocItem, patchRev);
         if (patched.ok && "doc" in patched && patched.doc) {
           void p2pMiniApp.sync.pushDocUpdate(patched.doc).catch(() => {});
+        }
+        if (!patched.ok && "code" in patched && patched.code === "SHEET_CONFLICT") {
+          return sendJson(res, 409, { ...patched, message: patched.reason, error: patched.reason }, req);
+        }
+        if (!patched.ok && "code" in patched && patched.code === "DIFF_STALE") {
+          return sendJson(res, 409, { ...patched, message: patched.reason, error: patched.reason });
+        }
+        if (!patched.ok && "code" in patched && patched.code === "BOARD_FIELD_FORBIDDEN") {
+          return sendJson(res, 400, { ...patched, message: patched.reason, error: patched.reason });
         }
         return sendJson(res, 200, patched);
       }
@@ -3584,6 +4635,21 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           body.deleteChildren === true ||
           url.searchParams.get("deleteChildren") === "true" ||
           url.searchParams.get("deleteChildren") === "1";
+        // Track 4 · board: a delete that removes or re-parents a board (directly or as a folder descendant) needs a
+        // trusted caller with write access on every affected doc — same plan / guard as batch delete. Unpaired →
+        // 401, denial → approval card; nothing is deleted.
+        {
+          const snapRO = store.getSnapshotReadOnly();
+          const plan = planBatchDelete(snapRO.docs, [docId], deleteChildren);
+          // Track 6 · slide decks: same trusted-caller + write ACL on every affected doc as boards
+          const touchesBoard = snapRO.docs.some((d) => (d.kind === "board" || d.kind === "slide") && (plan.deleteIds.has(d.id) || plan.reparentIds.has(d.id)));
+          if (touchesBoard) {
+            const gate = authorizeBatchDelete(fcGuard, [docId], deleteChildren);
+            if (!gate.ok) return sendJson(res, gate.status, gate.payload);
+          }
+        }
+        const mediaGate = mediaDeleteGate(store, req, url, remoteAccessCfg, docId, deleteChildren);
+        if (mediaGate) return sendJson(res, mediaGate.status, mediaGate.payload);
         const deleted = crud.deleteDoc(docId, { deleteChildren });
         if (deleted.ok) {
           const deletedAt = Date.now();
@@ -3595,7 +4661,14 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             void p2pMiniApp.sync.pushDocUpdate(d).catch(() => {});
           }
         }
-        return sendJson(res, 200, deleted);
+        // replies never carry a board body (ids / metadata are enough for the client)
+        const noBoardBody = <T extends DocItem | null | undefined>(d: T): T => (d && d.kind === "board" ? redactBoardDoc(d) : d);
+        return sendJson(res, 200, {
+          ...deleted,
+          deletedDoc: noBoardBody(deleted.deletedDoc),
+          deletedDocs: (deleted.deletedDocs ?? []).map(noBoardBody),
+          reparentedDocs: (deleted.reparentedDocs ?? []).map(noBoardBody),
+        });
       }
 
       if (method === "POST" && pathname === "/api/fs/open-path") {
@@ -3698,9 +4771,57 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         return sendJson(res, 200, crud.deleteFolder(params.folderId!));
       }
 
+      if (method === "POST" && (params = matchPath(pathname, "/api/reviews/:reviewId/resolve-local"))) {
+        const rejectHunkIds = Array.isArray(body.rejectHunkIds) ? body.rejectHunkIds.filter((x: unknown): x is string => typeof x === "string").slice(0, 5000) : [];
+        const expectedSha256 = typeof body.expectedSha256 === "string" && /^[a-f0-9]{64}$/.test(body.expectedSha256) ? body.expectedSha256 : undefined;
+        const out = resolveLocalCodeReview(store, params.reviewId!, { rejectHunkIds, expectedSha256 });
+        const status = out.ok ? 200 : out.code === "NOT_FOUND" ? 404 : out.code === "DIFF_STALE" || out.code === "NOT_PENDING" ? 409 : out.code === "FORBIDDEN_PATH" ? 403 : 400;
+        return sendJson(res, status, out);
+      }
       if (method === "POST" && (params = matchPath(pathname, "/api/reviews/:reviewId/resolve"))) {
         const isRevert = body.action === "revert" || body.decision === "reverted" || body.status === "reverted";
-        sendJson(res, 200, resolveReviewDiff(store, params.reviewId!, isRevert ? "revert" : "accept"));
+        // a whole-review decision on a sheet goes through the same gate as the single-cell and batch decisions
+        const wholeSnap = store.getSnapshotReadOnly();
+        const wholeReview = wholeSnap.reviewDiffs.find((r) => r.id === params!.reviewId);
+        const wholeDoc = wholeReview?.docId ? wholeSnap.docs.find((d) => d.id === wholeReview.docId) : undefined;
+        if (wholeReview?.kind === "sheet" && wholeDoc) {
+          const refused = authorizeSheetReviewDecision(store, resolveRequestActor(wholeSnap, req, url, remoteAccessCfg), wholeDoc);
+          if (refused) return sendJson(res, refused.status, refused.body, req);
+        }
+        // board proposals: the same checked decision path as the board route; the body must carry an explicit,
+        // consistent decision (and optional hunk scope) — `{}` / unknown / contradictory → 400, nothing changes
+        if (isBoardReview(store, params.reviewId!)) {
+          const parsed = parseGenericBoardDecision(body);
+          if (!parsed.ok) return sendJson(res, 400, { ok: false, code: "INVALID_DECISION", error: parsed.error });
+          const actor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+          const decided = decideBoardReviewChecked(store, actor, { reviewId: params.reviewId!, decision: parsed.decision, scope: parsed.scope });
+          if (decided.doc) void p2pMiniApp.sync.pushDocUpdate(decided.doc).catch(() => {});
+          return sendJson(res, decided.status, decided.payload);
+        }
+        const pendingDesign = store.getSnapshotReadOnly().reviewDiffs.find((r) => r.id === params!.reviewId);
+        const pendingSlideDoc = pendingDesign?.pendingApply && pendingDesign.docId ? store.getSnapshotReadOnly().docs.find((d) => d.id === pendingDesign.docId) : undefined;
+        if (pendingDesign?.pendingApply && pendingSlideDoc?.kind === "slide") {
+          const out = decidePendingSlideRoute(store, fcGuard, pendingDesign.id, "all", isRevert ? "reject" : "accept");
+          if (out.doc && out.changed) void p2pMiniApp.sync.pushDocUpdate(out.doc).catch(() => {});
+          return sendJson(res, out.status, out.payload, req);
+        }
+        if (pendingDesign?.pendingApply) {
+          const out = decidePendingDesignRoute(store, fcGuard, pendingDesign.id, "all", isRevert ? "reject" : "accept");
+          if (out.doc && !isRevert) void p2pMiniApp.sync.pushDocUpdate(out.doc).catch(() => {});
+          return sendJson(res, out.status, out.payload, req);
+        }
+        const gated = designReviewGate(store, fcGuard, params.reviewId!);
+        if (gated) return sendJson(res, gated.status, gated.payload, req);
+        try {
+          sendJson(res, 200, resolveReviewDiff(store, params.reviewId!, isRevert ? "revert" : "accept"));
+        } catch (err) {
+          // a local file that moved on after the AI edit is never overwritten: review stays pending
+          if (err instanceof LocalReviewConflictError) return sendJson(res, 409, { ok: false, code: "DIFF_STALE", error: err.message });
+          if (err instanceof ReviewDecisionError) {
+            return sendJson(res, err.status, { ok: false, code: err.code, error: err.message, message: err.message, headVersionId: err.headVersionId });
+          }
+          throw err;
+        }
         return;
       }
 
@@ -3838,6 +4959,30 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         return;
       }
 
+      // Track 3 · Tab ghost completion: single-shot, read-only, cancelled when the client goes away
+      if (method === "POST" && pathname === "/api/code/inline-complete") {
+        const prefix = typeof body.prefix === "string" ? body.prefix : null;
+        const suffix = typeof body.suffix === "string" ? body.suffix : "";
+        if (prefix === null) return sendJson(res, 400, { ok: false, error: "prefix is required" });
+        const bot = pickCompletionBot(store.getSnapshot(), typeof body.botId === "string" ? body.botId : null);
+        if (!bot) return sendJson(res, 404, { ok: false, error: "no local bot available for completion" });
+        const clientGone = new AbortController();
+        res.on("close", () => {
+          if (!res.writableEnded) clientGone.abort();
+        });
+        const out = await runInlineCompletion({
+          bot,
+          prefix,
+          suffix,
+          path: typeof body.path === "string" ? body.path : undefined,
+          language: typeof body.language === "string" ? body.language : undefined,
+          signal: clientGone.signal,
+          runPrompt: (opts) => runSinglePrompt(store, opts),
+        });
+        if (clientGone.signal.aborted) return; // nobody is listening any more
+        return sendJson(res, out.ok ? 200 : 502, out);
+      }
+
       if (method === "POST" && pathname === "/api/miniapp-sdk/bots/ask") {
         const botId = typeof body.botId === "string" ? body.botId.trim() : "";
         const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
@@ -3969,58 +5114,92 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           sendJson(res, 422, legacyBlockedPayload(resolvedPath));
           return;
         }
-        if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+        const uploadGate = authorizeUploadLocal(
+          fcGuard,
+          resolvedPath,
+          getAllowedFileRoots(store, { includeUserCommonDirs: true }),
+          typeof body.approvedCardId === "string" && body.approvedCardId.trim() ? body.approvedCardId.trim() : null,
+        );
+        if (!uploadGate.ok) return sendJson(res, uploadGate.status, uploadGate.payload);
+        if (!fs.existsSync(uploadGate.realPath) || !fs.statSync(uploadGate.realPath).isFile()) {
           sendJson(res, 404, { ok: false, error: `Local file not found: ${resolvedPath}` });
           return;
         }
+        // The approval (if any) is spent inside the doc transaction below: a failed copy or commit leaves the card
+        // usable for a retry, and the attachment written by THIS request is removed again.
+        const spend = uploadGate.spend;
+        let copiedTo: string | null = null;
+        const discardCopy = () => {
+          if (copiedTo) fs.rmSync(copiedTo, { force: true });
+          copiedTo = null;
+        };
+        const importFailed = (err: unknown) => {
+          discardCopy();
+          if (err instanceof ApprovalNoLongerValidError) {
+            return sendJson(res, 409, { ok: false, code: err.code, message: err.message, error: err.message, actionCardId: spend?.cardId ?? null });
+          }
+          const message = `导入失败，未写入任何附件或文档：${err instanceof Error ? err.message : String(err)}`;
+          return sendJson(res, 500, { ok: false, code: "UPLOAD_LOCAL_FAILED", message, error: message, ...(spend ? { actionCardId: spend.cardId } : {}) });
+        };
         const baseName = path.basename(resolvedPath);
         const ext = path.extname(baseName).toLowerCase();
-        const uploaded = saveUploadedAttachment(store, {
-          name: baseName,
-          sourcePath: resolvedPath,
-        });
-        const att = uploaded.attachment;
+        let att: ReturnType<typeof saveUploadedAttachment>["attachment"];
+        try {
+          att = saveUploadedAttachment(
+            store,
+            { name: baseName, sourcePath: uploadGate.realPath },
+            { onTargetPath: (p) => (copiedTo = p) },
+          ).attachment;
+        } catch (err) {
+          return importFailed(err);
+        }
         const customTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : baseName;
         const category = typeof body.category === "string" && body.category.trim() ? body.category.trim() : undefined;
         const parentId = typeof body.parentId === "string" && body.parentId.trim() ? body.parentId.trim() : null;
         const isPdf = ext === ".pdf" || att.mimeType === "application/pdf";
         const now = Date.now();
-        const doc = store.mutate("doc_uploaded_local", (snap) => {
-          const nextDoc: DocItem = {
-            id: makeId("doc"),
-            title: customTitle,
-            kind: isPdf ? "pdf" : "file",
-            ownerId: snap.me.id,
-            ownerName: snap.me.name,
-            ownerNodeId: snap.me.irohNodeId || null,
-            projectId: null,
-            groupId: null,
-            ...(category ? { category } : {}),
-            parentId,
-            visibility: "private",
-            grants: [],
-            content: att.textPreview ?? "",
-            ...(isPdf
-              ? {
-                  pdfUrl: att.url,
-                  pdfAttachmentId: att.id,
-                  pdfFileName: att.name,
-                  pdfSizeBytes: att.sizeBytes,
-                }
-              : {
-                  fileUrl: att.url,
-                  fileAttachmentId: att.id,
-                  fileName: att.name,
-                  fileSizeBytes: att.sizeBytes,
-                  fileMime: att.mimeType,
-                }),
-            createdBy: "bot",
-            createdAt: now,
-            updatedAt: now,
-          };
-          snap.docs.unshift(nextDoc);
-          return structuredClone(nextDoc);
-        });
+        let doc: DocItem;
+        try {
+          doc = store.mutate("doc_uploaded_local", (snap) => {
+            if (spend) spendBotOperationApproval(snap, spend.botId, spend.cardId, spend.operation);
+            const nextDoc: DocItem = {
+              id: makeId("doc"),
+              title: customTitle,
+              kind: isPdf ? "pdf" : "file",
+              ownerId: snap.me.id,
+              ownerName: snap.me.name,
+              ownerNodeId: snap.me.irohNodeId || null,
+              projectId: null,
+              groupId: null,
+              ...(category ? { category } : {}),
+              parentId,
+              visibility: "private",
+              grants: [],
+              content: att.textPreview ?? "",
+              ...(isPdf
+                ? {
+                    pdfUrl: att.url,
+                    pdfAttachmentId: att.id,
+                    pdfFileName: att.name,
+                    pdfSizeBytes: att.sizeBytes,
+                  }
+                : {
+                    fileUrl: att.url,
+                    fileAttachmentId: att.id,
+                    fileName: att.name,
+                    fileSizeBytes: att.sizeBytes,
+                    fileMime: att.mimeType,
+                  }),
+              createdBy: "bot",
+              createdAt: now,
+              updatedAt: now,
+            };
+            snap.docs.unshift(nextDoc);
+            return structuredClone(nextDoc);
+            });
+        } catch (err) {
+          return importFailed(err);
+        }
         sendJson(res, 200, { ok: true, doc, attachment: att });
         return;
       }
@@ -4113,7 +5292,11 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         const resShare = invokeRegisteredTool(store, {
           tool: "skill_share",
           threadId: typeof body.threadId === "string" ? body.threadId : undefined,
-          callerUserId: typeof body.senderUserId === "string" ? body.senderUserId : undefined,
+          // attribution from the authenticated request, never a body claim
+          callerUserId: messageSenderForRequest(
+            store.getSnapshotReadOnly(),
+            resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg),
+          ).senderUserId,
           args: { skillId: params.skillId! },
         });
         sendJson(res, 200, { ok: resShare.ok, ...(resShare.data ?? {}) });
@@ -4121,12 +5304,34 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       }
 
       if (method === "POST" && pathname === "/api/tools/invoke") {
+        // The trusted request identity is resolved BEFORE any tool is dispatched: the outer gate may let an unpaired
+        // LAN device through (requireLanAuth off), but tools act with the local owner's authority, so only loopback
+        // (the desktop app / local MCP bridge) and paired devices may invoke them.
+        const invokeActor = resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg);
+        if (invokeActor.untrusted) {
+          sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要先完成设备配对才能调用工具" });
+          return;
+        }
         const callerRes = resolveToolInvokeCaller(req.headers, (body ?? {}) as unknown as ToolInvokeInput);
         if (!callerRes.ok) {
           sendJson(res, callerRes.status, { ok: false, code: callerRes.code, error: callerRes.error });
           return;
         }
-        const toolInput = callerRes.input;
+        // The tool caller is ALWAYS derived by the server, never taken from the body (Track 2 · Astra round 3 #2):
+        //  - signed bot session: the verified initiator of the bot's active turn in the bound thread, else the owner;
+        //  - loopback / paired device: the authenticated request identity (the local owner).
+        // A body `callerUserId` can neither borrow a friend's grant nor change any authorization outcome.
+        const toolInput = { ...callerRes.input };
+        delete (toolInput as { callerUserId?: unknown }).callerUserId;
+        // server-owned: whether this request comes from an unpaired peer (a body can never set or clear it)
+        delete (toolInput as { requestUntrusted?: unknown }).requestUntrusted;
+        if (resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg).untrusted) toolInput.requestUntrusted = true;
+        if (req.headers[MCP_SESSION_HEADER]) {
+          const requester = activeRunRequester(toolInput.threadId, toolInput.botId);
+          if (requester) toolInput.callerUserId = requester;
+        } else {
+          toolInput.callerUserId = messageSenderForRequest(store.getSnapshotReadOnly(), invokeActor).senderUserId;
+        }
         if (typeof toolInput?.tool === "string" && toolInput.tool.startsWith("browser_")) {
           const out = await invokeBrowserToolAsync(store, toolInput);
           sendJson(res, 200, out);
@@ -4156,7 +5361,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           toolInput?.tool === "list_docs" ||
           toolInput?.tool === "read_doc" ||
           toolInput?.tool === "create_doc" ||
-          toolInput?.tool === "update_doc"
+          toolInput?.tool === "update_doc" ||
+          toolInput?.tool === "propose_file_ops"
         ) {
           const out = invokeRegisteredTool(store, toolInput);
           if (
@@ -4174,7 +5380,13 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           sendJson(res, 200, { ...out, ...(out.data ?? {}) });
           return;
         }
-        sendJson(res, 200, invokeRegisteredTool(store, toolInput));
+        const invoked = invokeRegisteredTool(store, toolInput);
+        if (!invoked.ok && invoked.code === "DIFF_STALE") {
+          // optimistic base-version lock lost: a real conflict status, with the head the caller must rebase on
+          sendJson(res, 409, { ...invoked, ...(invoked.data ?? {}) });
+          return;
+        }
+        sendJson(res, 200, invoked);
         return;
       }
 
@@ -4189,9 +5401,51 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       const explicitStatus =
         typeof (err as { status?: unknown })?.status === "number" ? (err as { status: number }).status : null;
       const status = explicitStatus ?? (message.includes("not found") ? 404 : 400);
-      sendJson(res, status, { ok: false, error: message });
+      const code = err instanceof MediaCheckpointUnavailableError ? { code: err.code, message } : {};
+      sendJson(res, status, { ok: false, error: message, ...code });
     }
   };
+}
+
+/**
+ * Principals a posted message's context capsule is read on behalf of: the AUTHENTICATED request identity (from the
+ * transport, never the body) plus the claimed sender when it differs. All must be allowed to read, so a forged
+ * `senderUserId` can only narrow access; an untrusted caller is never treated as the local owner.
+ */
+/**
+ * Sender of an HTTP-posted message, derived ONLY from the authenticated request: the local / paired owner is
+ * `me`; an untrusted caller is attributed to its untrusted id. Body `senderUserId` / `senderName` are ignored
+ * (P2P messages are attributed by the transport-verified peer in the P2P path, not here).
+ */
+export function messageSenderForRequest(
+  snap: { me: { id: string; name?: string } },
+  actor: Pick<VaultActor, "id" | "isLocal" | "untrusted">,
+): { senderUserId: string; senderName: string } {
+  if (!actor.untrusted && actor.isLocal) return { senderUserId: snap.me.id, senderName: snap.me.name ?? "" };
+  return { senderUserId: actor.id, senderName: actor.untrusted ? "未配对设备" : actor.id };
+}
+
+/** Capsule read authority of an HTTP-posted message: the authenticated sender only (never a body claim). */
+export function capsuleReadersForRequest(
+  snap: { me: { id: string; name?: string } },
+  actor: Pick<VaultActor, "id" | "isLocal" | "untrusted">,
+  _body?: Record<string, unknown>,
+): string[] {
+  return [messageSenderForRequest(snap, actor).senderUserId];
+}
+
+/** Message body + exec options for the HTTP route: sender and capsule readers come from the request identity. */
+function authenticatedMessagePost(
+  store: ThreePaceStore,
+  req: IncomingMessage,
+  url: URL,
+  remoteAccess: RemoteAccessConfig,
+  body: Record<string, unknown>,
+): { body: Parameters<typeof postThreadMessage>[2]; readers: string[] } {
+  const snap = store.getSnapshotReadOnly();
+  const actor = resolveRequestActor(snap, req, url, remoteAccess);
+  const sender = messageSenderForRequest(snap, actor);
+  return { body: { ...normalizeMessagePostBody(body), ...sender }, readers: [sender.senderUserId] };
 }
 
 export function normalizeMessagePostBody(body: Record<string, unknown>): Parameters<typeof postThreadMessage>[2] {
@@ -4461,12 +5715,15 @@ function resolveSafeFileTarget(
 
   if (attachmentId) {
     const found = lookupAttachmentInStore(store, attachmentId);
-    if (!found) {
+    // not referenced by a stored message (e.g. a legacy `<attId>/<filename>` upload): same on-disk layouts as the
+    // path-based lookup, so id / absolute / relative forms resolve to the same file and the same authorization
+    const onDisk = found ? null : resolveAttachmentFileOnDisk(store.dataDir, attachmentId);
+    if (!found && !onDisk) {
       return { ok: false, status: 404, error: "Attachment not found" };
     }
-    candidatePath = found.localPath;
-    displayName = found.name;
-    mimeHint = found.mimeType;
+    candidatePath = found ? found.localPath : onDisk!.realPath;
+    displayName = found ? found.name : onDisk!.name;
+    mimeHint = found?.mimeType;
   } else if (path.isAbsolute(reqPath)) {
     candidatePath = path.resolve(reqPath);
     displayName = path.basename(candidatePath);
@@ -4551,6 +5808,7 @@ async function handleGetPreviewHtml(
   store: ThreePaceStore,
   url: URL,
   res: ServerResponse,
+  authorize?: ResolvedFileGate,
 ): Promise<void> {
   const attachmentId = url.searchParams.get("attachmentId")?.trim() || undefined;
   const docId = url.searchParams.get("docId")?.trim() || undefined;
@@ -4605,6 +5863,13 @@ async function handleGetPreviewHtml(
       sendJson(res, safe.status, { ok: false, error: safe.error });
       return;
     }
+    if (authorize) {
+      const gate = authorize(safe);
+      if (!gate.ok) {
+        sendJson(res, gate.status, gate.payload);
+        return;
+      }
+    }
     resolvedPath = safe.realPath;
     displayName = safe.displayName;
   }
@@ -4623,12 +5888,53 @@ async function handleGetPreviewHtml(
   });
 }
 
+/** ACL for a file target AFTER it was resolved to its real path (the same path that will be streamed). */
+type ResolvedFileGate = (target: { realPath: string; attachmentId?: string; peerProxy?: boolean }) => { ok: true } | { ok: false; status: number; payload: unknown };
+
+/**
+ * Byte-serving routes (attachments, /api/files/raw): an approval-card denial (status 200, card + needsYou in the body —
+ * never a silent refusal) is sent as 403 so a browser / <img> / pdf.js never treats the JSON as the file.
+ */
+function byteReadDenialStatus(status: number): number {
+  return status === 200 ? 403 : status;
+}
+
+/**
+ * Attachment / doc ACL on a resolved real path: an attachment named by id, or any path whose REAL location is inside
+ * the attachments directory (absolute, relative, `..`, symlinked), is checked against the docs it backs.
+ */
+function authorizeResolvedFile(
+  ctx: Parameters<typeof requireTrustedActor>[0],
+  dataDir: string,
+  target: { realPath: string; attachmentId?: string; peerProxy?: boolean },
+): { ok: true } | { ok: false; status: number; payload: unknown } {
+  if (target.peerProxy) {
+    // a peer's file (cache hit or remote fetch) is read on behalf of the caller: same trusted reader + bot policy
+    const gate = requireTrustedReader(ctx, path.basename(target.realPath) || "文件");
+    return gate.ok ? { ok: true } : { ok: false, status: gate.status, payload: gate.payload };
+  }
+  const byPath = attachmentRefFor(dataDir, { path: target.realPath });
+  const ref = byPath ?? (target.attachmentId ? { attId: target.attachmentId } : null);
+  // doc-bound attachments: doc ACL (which includes the bot policy); everything else: trusted reader + bot policy
+  const gate = ref ? authorizeAttachmentRead(ctx, ref) : requireTrustedReader(ctx, path.basename(target.realPath));
+  if (!gate.ok) return { ok: false, status: gate.status, payload: gate.payload };
+  if (byPath && target.attachmentId) {
+    const second = authorizeAttachmentRead(ctx, { attId: target.attachmentId });
+    if (!second.ok) return { ok: false, status: second.status, payload: second.payload };
+  }
+  return { ok: true };
+}
+
 async function handleGetRawFile(
   store: ThreePaceStore,
   url: URL,
   req: IncomingMessage,
   res: ServerResponse,
   p2pSync?: P2pSyncCoordinator,
+  /** Track 9: attachment / doc ACL on the resolved target (also the P2P proxy branch) */
+  authorize?: ResolvedFileGate,
+  /** Track 1 / 7: export-artifact source re-check on the final real path BEFORE the file is opened (GET / HEAD / Range) */
+  authorizeTarget?: (realPath: string) => { ok: true } | { ok: false; status: number; body: Record<string, unknown> },
 ): Promise<void> {
   const reqPath = url.searchParams.get("path") ?? undefined;
   const attachmentId = url.searchParams.get("attachmentId") ?? undefined;
@@ -4638,6 +5944,14 @@ async function handleGetRawFile(
 
   // Cross-peer P2P file proxy (with local peer-cache support for offline viewing)
   if (peerNodeId && reqPath && messageId && p2pSync) {
+    // authorize BEFORE the peer cache is opened or a remote request is made
+    if (authorize) {
+      const gate = authorize({ realPath: reqPath, peerProxy: true });
+      if (!gate.ok) {
+        sendJson(res, byteReadDenialStatus(gate.status), gate.payload);
+        return;
+      }
+    }
     const fetched = await p2pSync.fetchPeerMessageFile(peerNodeId, {
       filePath: reqPath,
       messageId,
@@ -4658,9 +5972,9 @@ async function handleGetRawFile(
     const contentDisposition = `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`;
     res.writeHead(200, {
       "Content-Type": contentType,
-      "Content-Disposition": contentDisposition,
       "Content-Length": String(fetched.buffer.byteLength),
       "Cache-Control": "private, max-age=300",
+      ...inertFileHeaders(contentType, displayName, contentDisposition),
     });
     if ((req.method || "GET").toUpperCase() === "HEAD") {
       res.end();
@@ -4675,8 +5989,22 @@ async function handleGetRawFile(
     sendJson(res, resolved.status, { ok: false, error: resolved.error });
     return;
   }
+  if (authorize) {
+    const gate = authorize(resolved);
+    if (!gate.ok) {
+      sendJson(res, byteReadDenialStatus(gate.status), gate.payload);
+      return;
+    }
+  }
 
   const { realPath, displayName, mimeHint } = resolved;
+  if (authorizeTarget) {
+    const gate = authorizeTarget(realPath);
+    if (!gate.ok) {
+      sendJson(res, gate.status, gate.body);
+      return;
+    }
+  }
   const stat = fs.statSync(realPath);
   const contentType = inferContentTypeFromName(displayName, mimeHint);
   const disposition = download ? "attachment" : "inline";
@@ -4695,11 +6023,11 @@ async function handleGetRawFile(
     if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && end < stat.size) {
       res.writeHead(206, {
         "Content-Type": contentType,
-        "Content-Disposition": contentDisposition,
         "Content-Range": `bytes ${start}-${end}/${stat.size}`,
         "Content-Length": String(end - start + 1),
         "Accept-Ranges": "bytes",
         "Cache-Control": "no-cache",
+        ...inertFileHeaders(contentType, displayName, contentDisposition),
       });
       if ((req.method || "GET").toUpperCase() === "HEAD") {
         res.end();
@@ -4712,10 +6040,10 @@ async function handleGetRawFile(
 
   res.writeHead(200, {
     "Content-Type": contentType,
-    "Content-Disposition": contentDisposition,
     "Content-Length": String(stat.size),
     "Accept-Ranges": "bytes",
     "Cache-Control": "no-cache",
+    ...inertFileHeaders(contentType, displayName, contentDisposition),
   });
   if ((req.method || "GET").toUpperCase() === "HEAD") {
     res.end();
@@ -4873,3 +6201,1639 @@ function docToMarkdownForExport(doc: DocItem): string {
   }
   return doc.content ?? "";
 }
+
+/**
+ * Project `sheet_write` content policy for a route-derived actor (applies to every member, the owner's own bot
+ * included). Returns null when allowed, else an approval card response (project_policy_override + needsYou) —
+ * never a silent 403. Shared by XLSX import and ghost-diff batch decisions.
+ */
+
+/**
+ * XLSX import = creating a sheet doc: the route-derived actor must be allowed to write sheets (a bot by its call
+ * policy) and, inside a project, by that project's content policy (applies to everyone, like doc edits). The target
+ * project / group must exist. Returns null when allowed, else the response (approval card, never a silent 403).
+ */
+function authorizeSheetImport(
+  store: ThreePaceStore,
+  actor: VaultActor,
+  projectId: string | null,
+  groupId: string | null,
+): { status: number; body: Record<string, unknown> } | null {
+  const snap = store.getSnapshotReadOnly();
+  const project = projectId ? snap.projects.find((p) => p.id === projectId) : undefined;
+  if (projectId && !project) return { status: 404, body: { ok: false, code: "PROJECT_NOT_FOUND", error: `项目不存在：${projectId}` } };
+  if (groupId && !snap.groups.some((g) => g.id === groupId && !g.removedByPeer)) {
+    return { status: 404, body: { ok: false, code: "GROUP_NOT_FOUND", error: `群聊不存在：${groupId}` } };
+  }
+  const bot = actor.botId ? snap.bots.find((b) => b.id === actor.botId) : undefined;
+  if (actor.botId && (!bot || bot.callPolicy?.allowDocAndSheetWrite === false)) {
+    const reason = `${bot?.name ?? actor.botId} 未被授权写入表格，导入 XLSX 新建表格需要你确认。`;
+    const approval = requestBotWriteApproval(store, actor as VaultActor & { botId: string }, "导入表格", reason, "sheet_import_xlsx");
+    return { status: 200, body: { ...approval } };
+  }
+  if (project) {
+    const refused = projectSheetWriteGate(store, actor, project);
+    if (refused) return refused;
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Track 5 · system font families + image revision helpers            */
+/* ------------------------------------------------------------------ */
+
+const FONT_FILE_RE = /\.(ttf|otf|ttc)$/i;
+const FONT_SCAN_DEFAULTS = { maxFiles: 5000, maxFileBytes: 64 * 1024 * 1024, maxDepth: 6 } as const;
+
+/** A font root: a trusted anchor directory plus a relative path below it (no `..`, no absolute parts). */
+export interface FontRoot {
+  anchor: string;
+  rel: string;
+}
+
+/** The only directories the font list ever reads (macOS system, local and per-user fonts), anchored at / and ~. */
+export function systemFontRoots(): FontRoot[] {
+  return [
+    { anchor: "/", rel: "System/Library/Fonts" },
+    { anchor: "/", rel: "Library/Fonts" },
+    { anchor: os.homedir(), rel: "Library/Fonts" },
+  ];
+}
+
+/** Identity of a checked filesystem object: what we open / list later must still be this object. */
+interface FsIdentity {
+  dev: number;
+  ino: number;
+}
+const sameObject = (st: fs.Stats, id: FsIdentity) => st.dev === id.dev && st.ino === id.ino;
+
+/**
+ * Runs `fn` with the process cwd bound to the directory reached by `abs` — only when that directory is (still) the
+ * object `id` (dev / ino; null = trust what `abs` resolves to, used for a realpath'd anchor). Everything `fn` does
+ * with RELATIVE names (readdir ".", lstat / open / chdir of a child) is resolved against that directory object, not
+ * against a path, so an ancestor swapped for a symlink cannot redirect it (Node has no openat; the cwd is the only
+ * directory-handle-relative lookup available). Fully synchronous: no other JS observes the changed cwd, and the
+ * previous cwd is restored before returning.
+ */
+function inFontDir<T>(abs: string, id: FsIdentity | null, fn: (here: FsIdentity) => T): T | null {
+  let prev: string;
+  try {
+    prev = process.cwd();
+  } catch {
+    return null;
+  }
+  try {
+    process.chdir(abs);
+  } catch {
+    return null;
+  }
+  try {
+    const here = fs.statSync(".");
+    if (!here.isDirectory() || (id && !sameObject(here, id))) return null;
+    return fn({ dev: here.dev, ino: here.ino });
+  } catch {
+    return null;
+  } finally {
+    try {
+      process.chdir(prev);
+    } catch {
+      process.chdir(os.tmpdir());
+    }
+  }
+}
+
+/** Steps into the child directory `name` of the current (verified) directory: a real directory, never a symlink. */
+function enterChildDir(name: string): FsIdentity | null {
+  const st = fs.lstatSync(name);
+  if (st.isSymbolicLink() || !st.isDirectory()) return null;
+  process.chdir(name);
+  const here = fs.statSync(".");
+  // swapped between the lstat and the chdir: the directory we are in is not the one that was checked
+  return sameObject(here, st) ? { dev: here.dev, ino: here.ino } : null;
+}
+
+/**
+ * Resolves a font root component by component from its anchor: the anchor's real path is trusted, then every
+ * component is entered relative to the previous, verified directory (a symlink at ANY level is refused).
+ * Returns the directory path and its identity, or null.
+ */
+function anchoredFontDir(root: FontRoot): { dir: string; id: FsIdentity } | null {
+  if (!path.isAbsolute(root.anchor) || root.anchor.includes("\0") || root.rel.includes("\0") || path.isAbsolute(root.rel)) return null;
+  const parts = root.rel.split(/[\\/]+/).filter(Boolean);
+  if (parts.some((p) => p === "." || p === "..")) return null;
+  let anchor: string;
+  try {
+    anchor = fs.realpathSync(root.anchor);
+  } catch {
+    return null;
+  }
+  const id = inFontDir(anchor, null, (here) => {
+    let cur: FsIdentity | null = here;
+    for (const part of parts) {
+      cur = enterChildDir(part);
+      if (!cur) return null;
+    }
+    return cur;
+  });
+  return id ? { dir: path.join(anchor, ...parts), id } : null;
+}
+
+/**
+ * Family names from font files under `roots`. Every root is validated component by component from its trusted
+ * anchor; symlinks (files or dirs, at any level) are never followed. Traversal is bound to verified directory
+ * objects ({@link inFontDir}): a directory is listed, its children are lstat'ed / opened by NAME relative to it, and a
+ * child directory is only entered later when the path still leads to the very object registered while its parent was
+ * bound — an ancestor swapped for a symlink at any moment (before / after a listing, before an open) never redirects
+ * the scan. Opened files (O_NOFOLLOW) must be the checked file (fstat dev / ino). Only the header, table directory and
+ * the `name` table are read. Hidden system UI families (".SF …") are skipped. No child processes.
+ */
+export async function listSystemFontFamilies(
+  roots: FontRoot[],
+  opts: { maxFiles?: number; maxFileBytes?: number; maxDepth?: number; hooks?: FontScanHooks } = {},
+): Promise<{ families: string[]; truncated: boolean }> {
+  const maxFiles = opts.maxFiles ?? FONT_SCAN_DEFAULTS.maxFiles;
+  const maxFileBytes = opts.maxFileBytes ?? FONT_SCAN_DEFAULTS.maxFileBytes;
+  const maxDepth = opts.maxDepth ?? FONT_SCAN_DEFAULTS.maxDepth;
+  const hooks = opts.hooks;
+  const families = new Set<string>();
+  let scanned = 0;
+  let truncated = false;
+  type Entry = { name: string; id: FsIdentity };
+  for (const root of roots) {
+    const start = anchoredFontDir(root);
+    if (!start) continue;
+    const queue: Array<{ dir: string; id: FsIdentity; depth: number }> = [{ ...start, depth: 0 }];
+    while (queue.length && !truncated) {
+      const { dir, id, depth } = queue.shift()!;
+      hooks?.beforeReadDir?.(dir);
+      const listing = inFontDir(dir, id, () => {
+        const entries = fs.readdirSync(".", { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
+        hooks?.afterReadDir?.(dir);
+        const dirs: Entry[] = [];
+        const files: Entry[] = [];
+        for (const e of entries) {
+          if (e.isSymbolicLink()) continue;
+          let st: fs.Stats;
+          try {
+            st = fs.lstatSync(e.name); // relative to the bound directory, never through a re-resolved path
+          } catch {
+            continue;
+          }
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) dirs.push({ name: e.name, id: { dev: st.dev, ino: st.ino } });
+          else if (st.isFile() && FONT_FILE_RE.test(e.name) && st.size <= maxFileBytes && st.size >= 12) files.push({ name: e.name, id: { dev: st.dev, ino: st.ino } });
+        }
+        return { dirs, files };
+      });
+      if (!listing) continue;
+      if (depth < maxDepth) for (const d of listing.dirs) queue.push({ dir: path.join(dir, d.name), id: d.id, depth: depth + 1 });
+      for (let i = 0; i < listing.files.length && !truncated; i += 64) {
+        const chunk = listing.files.slice(i, i + 64);
+        // re-entered by identity: if the directory moved since it was listed, its files are skipped
+        inFontDir(dir, id, () => {
+          for (const f of chunk) {
+            if (scanned >= maxFiles) {
+              truncated = true;
+              return;
+            }
+            scanned++;
+            hooks?.beforeOpenFile?.(path.join(dir, f.name));
+            for (const fam of readFontFileHere(f.name, f.id, maxFileBytes)) if (!fam.startsWith(".")) families.add(fam);
+          }
+        });
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+    if (truncated) break;
+  }
+  return { families: [...families].sort((a, b) => a.localeCompare(b, "en")), truncated };
+}
+
+/** Test seams: run right before a directory is listed / right after its names were read / before a font file is opened. */
+export interface FontScanHooks {
+  beforeReadDir?: (dir: string) => void;
+  afterReadDir?: (dir: string) => void;
+  beforeOpenFile?: (file: string) => void;
+}
+
+/** Reads `name` relative to the current (verified) directory: O_NOFOLLOW, and it must be the checked file. */
+function readFontFileHere(name: string, checked: FsIdentity, maxBytes: number): string[] {
+  let fd: number | null = null;
+  try {
+    // non-blocking + fstat: a font swapped for a FIFO after the check must not block the scan
+    const hit = openRegularFileSync(name);
+    if (!hit) return [];
+    fd = hit.fd;
+    const opened = hit.stat;
+    if (!sameObject(opened, checked)) return [];
+    const size = opened.size;
+    if (size > maxBytes || size < 12) return [];
+    const handle = fd;
+    let budget = 2 * 1024 * 1024;
+    return parseFontFamiliesFrom({
+      size,
+      read: (offset, length) => {
+        if ((budget -= length) < 0) return null;
+        const out = Buffer.alloc(length);
+        return fs.readSync(handle, out, 0, length, offset) === length ? out : null;
+      },
+    });
+  } catch {
+    return [];
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+let fontCache: { at: number; families: string[]; truncated: boolean } | null = null;
+let fontScan: Promise<{ at: number; families: string[]; truncated: boolean }> | null = null;
+const FONT_CACHE_MS = 10 * 60 * 1000;
+
+async function cachedSystemFontFamilies(): Promise<{ at: number; families: string[]; truncated: boolean }> {
+  if (fontCache && Date.now() - fontCache.at < FONT_CACHE_MS) return fontCache;
+  fontScan ??= listSystemFontFamilies(systemFontRoots())
+    .then((r) => (fontCache = { at: Date.now(), ...r }))
+    .finally(() => {
+      fontScan = null;
+    });
+  return fontScan;
+}
+
+/** maxPixels: decoded pixels across every image of a lossless WebP stream (CPU / memory bound of the full decode). */
+export const IMAGE_REVISION_LIMITS = { maxBytes: 32 * 1024 * 1024, maxSide: 16384, maxPixels: 48_000_000 } as const;
+
+/** PNG / WebP (VP8, VP8L, VP8X) size from the magic bytes; null for anything else. */
+export function imageDimensions(buf: Buffer): { mime: "image/png" | "image/webp"; w: number; h: number } | null {
+  if (buf.length >= 24 && buf.readUInt32BE(0) === 0x89504e47 && buf.readUInt32BE(4) === 0x0d0a1a0a && buf.toString("latin1", 12, 16) === "IHDR") {
+    const w = buf.readUInt32BE(16);
+    const h = buf.readUInt32BE(20);
+    return w > 0 && h > 0 ? { mime: "image/png", w, h } : null;
+  }
+  if (buf.length >= 30 && buf.toString("latin1", 0, 4) === "RIFF" && buf.toString("latin1", 8, 12) === "WEBP") {
+    const chunk = buf.toString("latin1", 12, 16);
+    let w = 0;
+    let h = 0;
+    if (chunk === "VP8X") {
+      w = buf.readUIntLE(24, 3) + 1;
+      h = buf.readUIntLE(27, 3) + 1;
+    } else if (chunk === "VP8L") {
+      if (buf[20] !== 0x2f) return null;
+      const bits = buf.readUInt32LE(21);
+      w = (bits & 0x3fff) + 1;
+      h = ((bits >>> 14) & 0x3fff) + 1;
+    } else if (chunk === "VP8 ") {
+      if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) return null;
+      w = buf.readUInt16LE(26) & 0x3fff;
+      h = buf.readUInt16LE(28) & 0x3fff;
+    } else return null;
+    return w > 0 && h > 0 ? { mime: "image/webp", w, h } : null;
+  }
+  return null;
+}
+
+function checkImageRevisionBody(
+  doc: DocItem,
+  body: Record<string, unknown>,
+): { ok: true; mime: "image/png" | "image/webp"; base64: string; w: number; h: number } | { ok: false; code: string; error: string } {
+  // the same hosted-format decision as the image editor (@3pace/shared): case-insensitive MIME, extension fallback, never SVG
+  if (!editableImageMime(doc)) return { ok: false, code: "NOT_IMAGE_DOC", error: "只能为图片编辑器支持的图片文件（PNG / JPEG / WebP / GIF / BMP / AVIF）保存修订" };
+  if (body.mime !== "image/png" && body.mime !== "image/webp") return { ok: false, code: "BAD_MIME", error: "图片修订仅接受无损 PNG 或无损 WebP" };
+  const mime = body.mime;
+  const raw = typeof body.dataBase64 === "string" ? body.dataBase64 : "";
+  const base64 = raw.includes(",") ? raw.slice(raw.indexOf(",") + 1) : raw;
+  if (!base64 || base64.length > Math.ceil((IMAGE_REVISION_LIMITS.maxBytes * 4) / 3) + 8 || !/^[A-Za-z0-9+/]+=*$/.test(base64)) {
+    return { ok: false, code: "BAD_IMAGE", error: `图片数据无效或超过 ${IMAGE_REVISION_LIMITS.maxBytes / 1024 / 1024}MB` };
+  }
+  const buf = Buffer.from(base64, "base64");
+  if (buf.length > IMAGE_REVISION_LIMITS.maxBytes) return { ok: false, code: "TOO_LARGE", error: "图片超过 32MB" };
+  const decoded = mime === "image/png" ? verifyPngComplete(buf) : verifyLosslessWebp(buf);
+  if (!decoded.ok) return { ok: false, code: decoded.code, error: decoded.error };
+  if (decoded.w > IMAGE_REVISION_LIMITS.maxSide || decoded.h > IMAGE_REVISION_LIMITS.maxSide) {
+    return { ok: false, code: "TOO_LARGE", error: `图片尺寸超过 ${IMAGE_REVISION_LIMITS.maxSide}×${IMAGE_REVISION_LIMITS.maxSide}` };
+  }
+  return { ok: true, mime, base64, w: decoded.w, h: decoded.h };
+}
+
+/**
+ * Lossless WebP revision check (RIFF container walked completely before anything is written): the RIFF size covers
+ * exactly the bytes sent (no truncation, no trailing data), every chunk is in bounds (even-padded), the image is a
+ * single VP8L bitstream — simple (`VP8L`) or extended (`VP8X` + optional ICCP / EXIF / XMP + `VP8L`) — with a valid
+ * VP8L header (signature 0x2f, version 0) whose size matches the VP8X canvas. A lossy `VP8 ` bitstream is refused
+ * (LOSSY_WEBP); animation / alpha-plane (`ANIM`, `ANMF`, `ALPH`) and unknown chunks are refused. Then the VP8L
+ * bitstream is fully entropy-decoded (`runtime/vp8l.ts`, bounded by IMAGE_REVISION_LIMITS.maxPixels → TOO_LARGE).
+ */
+export function verifyLosslessWebp(buf: Buffer): { ok: true; w: number; h: number } | { ok: false; code: "BAD_IMAGE" | "LOSSY_WEBP" | "TOO_LARGE"; error: string } {
+  const bad = (why: string) => ({ ok: false as const, code: "BAD_IMAGE" as const, error: `WebP 不完整或无效：${why}` });
+  if (buf.length < 20 || buf.toString("latin1", 0, 4) !== "RIFF" || buf.toString("latin1", 8, 12) !== "WEBP") return bad("不是 WebP 文件");
+  if (buf.readUInt32LE(4) !== buf.length - 8) return bad("RIFF 长度与数据不符（被截断或带有多余数据）");
+  const chunks: Array<{ type: string; data: Buffer }> = [];
+  let off = 12;
+  while (off < buf.length) {
+    if (off + 8 > buf.length) return bad("块头被截断");
+    const type = buf.toString("latin1", off, off + 4);
+    const len = buf.readUInt32LE(off + 4);
+    const padded = len + (len & 1);
+    if (off + 8 + padded > buf.length) return bad(`${type} 块长度越界`);
+    chunks.push({ type, data: buf.subarray(off + 8, off + 8 + len) });
+    off += 8 + padded;
+  }
+  if (chunks.some((c) => c.type === "VP8 ")) return { ok: false, code: "LOSSY_WEBP", error: "图片修订只接受无损 WebP（VP8L），不接受有损 WebP" };
+  let canvas: { w: number; h: number } | null = null;
+  let rest = chunks;
+  if (chunks[0]?.type === "VP8X") {
+    const x = chunks[0].data;
+    if (x.length !== 10) return bad("VP8X 无效");
+    if (x[0]! & 0x02) return bad("不支持动图 WebP");
+    canvas = { w: x.readUIntLE(4, 3) + 1, h: x.readUIntLE(7, 3) + 1 };
+    rest = chunks.slice(1).filter((c) => c.type !== "ICCP" && c.type !== "EXIF" && c.type !== "XMP ");
+  }
+  if (rest.length !== 1 || rest[0]!.type !== "VP8L") return bad("必须恰好包含一个无损图像块（VP8L）");
+  const l = rest[0]!.data;
+  if (l.length < 6 || l[0] !== 0x2f) return bad("VP8L 签名错误");
+  const bits = l.readUInt32LE(1);
+  const w = (bits & 0x3fff) + 1;
+  const h = ((bits >>> 14) & 0x3fff) + 1;
+  if (bits >>> 29 !== 0) return bad("VP8L 版本无效");
+  if (canvas && (canvas.w !== w || canvas.h !== h)) return bad("VP8X 画布尺寸与图像不符");
+  // the whole bitstream is decoded (bounded) — a stream a strict decoder refuses never becomes a revision
+  const decoded = decodeVp8l(l, { maxSide: IMAGE_REVISION_LIMITS.maxSide, maxPixels: IMAGE_REVISION_LIMITS.maxPixels });
+  if (!decoded.ok) return decoded;
+  return { ok: true, w, h };
+}
+
+/** Decoded pixel-stream budget for a revision (bytes after inflate). */
+const PNG_MAX_INFLATED = 512 * 1024 * 1024;
+let PNG_CRC: Uint32Array | null = null;
+function pngCrc(buf: Buffer, from: number, to: number): number {
+  if (!PNG_CRC) {
+    PNG_CRC = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      PNG_CRC[n] = c >>> 0;
+    }
+  }
+  let c = 0xffffffff;
+  for (let i = from; i < to; i++) c = PNG_CRC[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Full structural decode of a PNG without a native codec: every chunk CRC, a legal IHDR, PLTE for palette images,
+ * consecutive IDATs that inflate to EXACTLY the scanline bytes the header implies (Adam7 aware), valid row filter
+ * types, IEND last and nothing after it. A truncated or inconsistent file can never become the new revision.
+ */
+export function verifyPngComplete(buf: Buffer): { ok: true; w: number; h: number } | { ok: false; code: "BAD_IMAGE" | "TOO_LARGE"; error: string } {
+  const bad = (why: string) => ({ ok: false as const, code: "BAD_IMAGE" as const, error: `PNG 不完整或已损坏：${why}` });
+  if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47 || buf.readUInt32BE(4) !== 0x0d0a1a0a) return bad("签名错误");
+  let off = 8;
+  let ihdr: Buffer | null = null;
+  let sawPlte = false;
+  let sawIend = false;
+  let idatState: "none" | "open" | "closed" = "none";
+  const idat: Buffer[] = [];
+  while (off < buf.length) {
+    if (off + 12 > buf.length) return bad("块被截断");
+    const len = buf.readUInt32BE(off);
+    if (len > buf.length - off - 12) return bad("块长度越界");
+    const type = buf.toString("latin1", off + 4, off + 8);
+    if (!/^[A-Za-z]{4}$/.test(type)) return bad("块类型无效");
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (pngCrc(buf, off + 4, off + 8 + len) !== buf.readUInt32BE(off + 8 + len)) return bad(`${type} 校验和错误`);
+    if (!ihdr && type !== "IHDR") return bad("IHDR 必须是第一个块");
+    if (type === "IHDR") {
+      if (ihdr || len !== 13) return bad("IHDR 无效");
+      ihdr = Buffer.from(data);
+    } else if (type === "PLTE") sawPlte = true;
+    else if (type === "IDAT") {
+      if (idatState === "closed") return bad("IDAT 不连续");
+      idatState = "open";
+      idat.push(data);
+    } else if (type === "IEND") {
+      if (len !== 0) return bad("IEND 无效");
+      sawIend = true;
+      off += 12;
+      break;
+    } else if (idatState === "open") idatState = "closed";
+    off += 12 + len;
+  }
+  if (!ihdr || !sawIend) return bad("缺少 IEND");
+  if (off !== buf.length) return bad("IEND 之后有多余数据");
+  if (!idat.length) return bad("没有像素数据");
+  const w = ihdr.readUInt32BE(0);
+  const h = ihdr.readUInt32BE(4);
+  const bd = ihdr[8]!;
+  const ct = ihdr[9]!;
+  if (!w || !h || ihdr[10] !== 0 || ihdr[11] !== 0 || ihdr[12]! > 1) return bad("IHDR 参数无效");
+  const legal: Record<number, number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
+  if (!legal[ct]?.includes(bd)) return bad("颜色类型与位深不匹配");
+  if (ct === 3 && !sawPlte) return bad("调色板图像缺少 PLTE");
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[ct as 0 | 2 | 3 | 4 | 6];
+  const bitsPerPixel = channels * bd;
+  const rows: number[] = []; // scanline byte length (without filter byte), one per row of every pass
+  const passes = ihdr[12] === 1 ? [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] : [[0, 0, 1, 1]];
+  let expected = 0;
+  for (const [xs, ys, dx, dy] of passes) {
+    const pw = w > xs! ? Math.ceil((w - xs!) / dx!) : 0;
+    const ph = h > ys! ? Math.ceil((h - ys!) / dy!) : 0;
+    if (!pw || !ph) continue;
+    const rb = Math.ceil((pw * bitsPerPixel) / 8);
+    expected += ph * (1 + rb);
+    if (expected > PNG_MAX_INFLATED) return { ok: false, code: "TOO_LARGE", error: "图片像素数据过大" };
+    for (let y = 0; y < ph; y++) rows.push(rb);
+  }
+  let pixels: Buffer;
+  try {
+    pixels = inflateSync(Buffer.concat(idat), { maxOutputLength: expected + 1 });
+  } catch {
+    return bad("像素数据无法解压或长度不符");
+  }
+  if (pixels.length !== expected) return bad("像素数据长度与尺寸不符");
+  let p = 0;
+  for (const rb of rows) {
+    if (pixels[p]! > 4) return bad("行过滤类型无效");
+    p += 1 + rb;
+  }
+  return { ok: true, w, h };
+}
+
+/** Project content policy for an image revision: applies to every actor (owner included), as for any doc edit. */
+function imageRevisionPolicyCard(store: ThreePaceStore, doc: DocItem, actor: VaultActor): Record<string, unknown> | null {
+  if (!doc.projectId) return null;
+  const project = store.getSnapshotReadOnly().projects.find((p) => p.id === doc.projectId);
+  if (!project) return null;
+  const snap0 = store.getSnapshotReadOnly();
+  const actorUserId = actor.id || snap0.me.id;
+  const pp = checkProjectContentPolicy({ project, actorUserId, bot: actor.botId ? snap0.bots.find((b) => b.id === actor.botId) ?? null : null, action: "doc_edit" });
+  if (pp.allowed) return null;
+  const created = store.mutate("image_revision_policy_card", (snap, helpers) => {
+    const bot = resolveSafeBot(snap, actor.botId ?? null);
+    const threadId = snap.threads.find((t) => t.id === bot.dmThreadId)?.id ?? snap.threads[0]?.id ?? bot.dmThreadId;
+    return createActionCardAndNeedsYou(snap, helpers, {
+      threadId,
+      bot,
+      kind: "permission_confirm",
+      surface: "file_share",
+      targetName: doc.title,
+      actionSummary: pp.reason,
+      pendingOp: {
+        kind: "project_policy_override",
+        docId: doc.id,
+        projectId: project.id,
+        botId: bot.id,
+        callerUserId: actorUserId,
+        blockedCode: "PROJECT_CONTENT_POLICY",
+        blockedProjectAction: "doc_edit",
+        summary: pp.reason,
+      },
+    });
+  });
+  return { ok: false, status: "confirmation_required", code: "PROJECT_CONTENT_POLICY", reason: pp.reason, error: pp.reason, actionCard: created.card, needsYou: created.needsYou };
+}
+
+/** Project-policy denial (doc_edit) of `actor` on `doc` against a snapshot, or null. Same rule for every actor. */
+function designPolicyDenied(snap: AppBootstrapSnapshot, doc: DocItem, actor: VaultActor): string | null {
+  const project = doc.projectId ? snap.projects.find((p) => p.id === doc.projectId) : undefined;
+  if (!project) return null;
+  const bot = actor.botId ? snap.bots.find((b) => b.id === actor.botId) ?? null : null;
+  const pp = checkProjectContentPolicy({ project, actorUserId: actor.id || snap.me.id, bot, action: "doc_edit" });
+  return pp.allowed ? null : pp.reason;
+}
+
+class PendingDesignRouteRefusal extends Error {
+  constructor(
+    readonly kind: "ACCESS" | "POLICY" | "DIFF_STALE" | "DEPENDENCY_MISSING",
+    message: string,
+    readonly ids: string[] = [],
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * ONE server path for every decision on a pending design proposal — per hunk, an explicit batch scope (artboard +
+ * the hunks it depends on) or the whole review:
+ *   1. identity from the request context only (unpaired → 401);
+ *   2. resource write ACL of the target doc (reject included: it changes the review) → ActionCard on denial;
+ *   3. the project content policy (doc_edit, every actor; accept AND reject) → ActionCard on denial;
+ *   4. inside ONE store transaction: ACL + policy re-checked on the draft, the scope applied onto the current body
+ *      (stale / completeness refusal → 409 DIFF_STALE), every attachment the batch depends on (new assets and existing
+ *      asset records the accepted entities reference) must exist and be readable by the actor (else 409
+ *      DEPENDENCY_MISSING). Any refusal writes nothing: body, version, review state.
+ */
+function decidePendingDesignRoute(
+  store: ThreePaceStore,
+  guard: GuardContext,
+  reviewId: string,
+  scope: readonly string[] | "all",
+  decision: "accept" | "reject",
+): { status: number; payload: Record<string, unknown>; doc?: DocItem } {
+  const trusted = requireTrustedActor(guard);
+  if (!trusted.ok) return { status: trusted.status, payload: trusted.payload as Record<string, unknown> };
+  const actor = trusted.actor;
+  const snap0 = store.getSnapshotReadOnly();
+  const review0 = snap0.reviewDiffs.find((r) => r.id === reviewId);
+  if (!review0?.pendingApply) {
+    const message = `Review not found: ${reviewId}`;
+    return { status: 404, payload: { ok: false, code: "REVIEW_NOT_FOUND", message, error: message } };
+  }
+  const doc0 = review0.docId ? (snap0.docs.find((d) => d.id === review0.docId) as DocItem | undefined) : undefined;
+  if (!doc0) return { status: 409, payload: { ok: false, code: "DIFF_STALE", message: "目标设计稿已不存在", error: "目标设计稿已不存在" } };
+  if (scope !== "all") {
+    const known = new Set((review0.hunks ?? []).map((h) => h.id));
+    const unknown = scope.find((id) => !known.has(id));
+    if (!scope.length || unknown) {
+      const message = unknown ? `hunk 不属于该审阅：${unknown}` : "hunkIds 必须是非空数组";
+      return { status: 400, payload: { ok: false, code: "BAD_REQUEST", message, error: message } };
+    }
+  }
+  const access = evaluateDocAccess(snap0, doc0, actor, "write");
+  if (!access.allowed) return { status: 200, payload: { ...requestDocApproval(store, doc0, actor, "write", access.reason) } };
+  // the project content policy governs every decision on the proposal (a reject also settles the review)
+  const card = imageRevisionPolicyCard(store, doc0, actor);
+  if (card) return { status: 200, payload: card };
+  try {
+    const out = store.mutate(decision === "accept" ? "review_hunks_accept" : "review_hunks_reject", (draft, helpers) => {
+      const r = draft.reviewDiffs.find((x) => x.id === reviewId);
+      const d = r?.docId ? draft.docs.find((x) => x.id === r.docId) : undefined;
+      if (!r?.pendingApply || !d) throw new PendingDesignRouteRefusal("DIFF_STALE", "审阅或目标设计稿已变化，请刷新后重试");
+      const recheck = evaluateDocAccess(draft, d, actor, "write");
+      if (!recheck.allowed) throw new PendingDesignRouteRefusal("ACCESS", recheck.reason);
+      const policy = designPolicyDenied(draft, d, actor);
+      if (policy) throw new PendingDesignRouteRefusal("POLICY", policy);
+      if (scope !== "all") {
+        // an explicit batch is settled exactly as requested or not at all: a hunk decided meanwhile (by another
+        // request, another device) makes the whole batch stale instead of silently shrinking it
+        const settled = scope.filter((id) => (r.hunks ?? []).find((h) => h.id === id)?.status !== "pending");
+        if (settled.length) throw new PendingDesignRouteRefusal("DIFF_STALE", "批次中有修改已被处理，整批未写入，请刷新后重新选择", settled);
+      }
+      const ids = scope === "all" ? (r.hunks ?? []).filter((h) => h.status === "pending").map((h) => h.id) : [...scope];
+      const beforeAssets = designAttachmentIds(d.content ?? "");
+      const decided = decidePendingDesignHunks(draft, helpers, r, ids, decision);
+      if (!decided.ok) throw new PendingDesignRouteRefusal("DIFF_STALE", decided.reason, decided.ids);
+      if (decision === "accept") {
+        // every attachment this batch depends on: newly referenced ones AND existing asset records the accepted
+        // entities point at (a new image layer reusing an asset whose file is gone must not land)
+        const reads = attachmentReadPolicy(draft, { actor, doc: d, dataDir: store.dataDir });
+        const needed = batchAttachmentIds(decided.doc.content ?? "", (r.hunks ?? []).filter((h) => ids.includes(h.id)));
+        for (const att of designAttachmentIds(decided.doc.content ?? "")) if (!beforeAssets.has(att)) needed.add(att);
+        for (const att of needed) {
+          const hit = resolveAttachmentById(store.dataDir, att);
+          if (!hit || !readableRegularFile(hit.fullPath) || !reads(att, hit.storedName.slice(att.length + 1))) {
+            throw new PendingDesignRouteRefusal("DEPENDENCY_MISSING", `依赖的图片附件 ${att} 已不存在或不可读，整批未写入。请移除引用它的改动后再接受。`, [att]);
+          }
+        }
+      }
+      return { review: structuredClone(decided.review) as ReviewDiffItem, doc: structuredClone(decided.doc) as DocItem };
+    });
+    return { status: 200, payload: { ok: true, review: out.review, doc: out.doc }, doc: out.doc };
+  } catch (err) {
+    if (!(err instanceof PendingDesignRouteRefusal)) throw err;
+    if (err.kind === "ACCESS") return { status: 200, payload: { ...requestDocApproval(store, doc0, actor, "write", err.message) } };
+    if (err.kind === "POLICY") {
+      return { status: 200, payload: imageRevisionPolicyCard(store, doc0, actor) ?? { ok: false, code: "PROJECT_CONTENT_POLICY", message: err.message, error: err.message } };
+    }
+    const headVersionId = store.vault?.getHead(doc0.id)?.versionId ?? null;
+    return { status: 409, payload: { ok: false, code: err.kind, message: err.message, error: err.message, ids: err.ids, headVersionId } };
+  }
+}
+
+/**
+ * A batch dependency is usable only if it opens (without following a link) as a REGULAR file and its first byte can
+ * actually be read: a same-named directory, a symlink or an unreadable file is as good as missing.
+ */
+function readableRegularFile(file: string): boolean {
+  // non-blocking open (a FIFO must not hang the transaction), O_NOFOLLOW, fstat-verified regular file
+  const opened = openRegularFileSync(file);
+  if (!opened) return false;
+  try {
+    if (opened.stat.size === 0) return false;
+    return fs.readSync(opened.fd, Buffer.alloc(1), 0, 1, 0) === 1;
+  } catch {
+    return false;
+  } finally {
+    fs.closeSync(opened.fd);
+  }
+}
+
+/** Most hunk ids one batch decision may carry; a larger batch is refused (400), never truncated. */
+export const DESIGN_BATCH_LIMIT = 5000;
+
+/** Node fields that point at another node whose pixels the referencing node needs (mosaic target, clip mask). */
+const NODE_DEPENDENCY_KEYS = ["targetId", "maskId"] as const;
+
+/**
+ * Attachment ids the given hunks depend on in the resulting scene: assets the hunks write, assets referenced by the
+ * nodes they write (`assetId`), and — transitively — the assets of every node those nodes depend on through
+ * `NODE_DEPENDENCY_KEYS` (a mosaic over an existing image needs that image's attachment), all resolved through the
+ * RESULT scene.
+ */
+function batchAttachmentIds(resultText: string, hunks: readonly { after: string }[]): Set<string> {
+  const out = new Set<string>();
+  if (!isDesignContent(resultText)) return out;
+  const { assets, nodes } = parseScene(resultText).scene;
+  const addAsset = (assetId: unknown) => {
+    const att = typeof assetId === "string" ? assets.get(assetId)?.attachmentId : undefined;
+    if (att) out.add(att);
+  };
+  const queue: string[] = [];
+  for (const h of hunks) {
+    for (const line of h.after.split("\n")) {
+      let e: Record<string, unknown>;
+      try {
+        e = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (!e || typeof e !== "object") continue;
+      if (e.t === "asset") addAsset(e.id);
+      else if (e.t === "node" && typeof e.id === "string") queue.push(e.id);
+    }
+  }
+  const seen = new Set<string>();
+  while (queue.length) {
+    const id = queue.shift()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const n = nodes.get(id) as unknown as Record<string, unknown> | undefined;
+    if (!n) continue;
+    addAsset(n.assetId);
+    for (const key of NODE_DEPENDENCY_KEYS) if (typeof n[key] === "string") queue.push(n[key] as string);
+  }
+  return out;
+}
+
+/** Attachment ids referenced by the bitmap assets of a design scene body (empty for non-scene bodies). */
+function designAttachmentIds(text: string): Set<string> {
+  if (!isDesignContent(text)) return new Set();
+  return new Set([...parseScene(text).scene.assets.values()].map((a) => a.attachmentId));
+}
+
+/**
+ * Write-first (already applied) review of a design / image edit-layer doc: before any accept / revert / per-hunk
+ * decision, the same gate as a pending proposal — trusted identity (401), write ACL and the project content policy
+ * (approval cards). Null when the review is not a design review or the caller may decide it.
+ */
+function designReviewGate(store: ThreePaceStore, guard: GuardContext, reviewId: string): { status: number; payload: Record<string, unknown> } | null {
+  const snap = store.getSnapshotReadOnly();
+  const r = snap.reviewDiffs.find((x) => x.id === reviewId);
+  const doc = r?.docId ? snap.docs.find((d) => d.id === r.docId) : undefined;
+  if (!r || r.pendingApply || !doc || !isDesignTarget(doc)) return null;
+  const trusted = requireTrustedActor(guard);
+  if (!trusted.ok) return { status: trusted.status, payload: trusted.payload as Record<string, unknown> };
+  const access = evaluateDocAccess(snap, doc, trusted.actor, "write");
+  if (!access.allowed) return { status: 200, payload: { ...requestDocApproval(store, doc, trusted.actor, "write", access.reason) } };
+  const card = imageRevisionPolicyCard(store, doc, trusted.actor);
+  return card ? { status: 200, payload: card } : null;
+}
+
+/**
+ * Per-hunk REJECT on a design (or image edit-layer) review: the body the revert would save must still be a complete
+ * scene (no orphaned parent / mask / mosaic target / bitmap asset). Otherwise the decision is refused atomically
+ * (409, nothing written, the hunk stays pending). Runs only for a trusted caller who may write the doc; everything
+ * else falls through to the vault route's own checks (approval cards).
+ */
+function designRejectGuard(store: ThreePaceStore, guard: GuardContext, reviewId: string, hunkId: string): Record<string, unknown> | null {
+  const snap = store.getSnapshotReadOnly();
+  const r = snap.reviewDiffs.find((x) => x.id === reviewId);
+  // pending proposals: rejecting never writes the official body, so there is nothing to orphan
+  if (!r?.docId || !r.hunks?.length || r.pendingApply || !isDesignContent(r.afterText)) return null;
+  const doc = snap.docs.find((d) => d.id === r.docId);
+  if (!doc || !isDesignTarget(doc)) return null;
+  const h = r.hunks.find((x) => x.id === hunkId);
+  if (!h || h.status !== "pending" || !r.hunks.every((x) => x.anchor.kind === "text")) return null;
+  const trusted = requireTrustedActor(guard);
+  if (!trusted.ok || !evaluateDocAccess(snap, doc, trusted.actor, "write").allowed) return null;
+  const rejected = r.hunks.filter((x) => x.status === "rejected").map((x) => x.id);
+  const verdict = checkDesignIntegrity(applyHunkDecisions(r.afterText, r.hunks, [...rejected, hunkId]));
+  if (verdict.ok) return null;
+  const message = `单独撤回这一处会留下失效引用（${verdict.reason}）。请先撤回依赖它的改动，或整体撤回。`;
+  return { ok: false, code: "DIFF_STALE", reason: verdict.code, message, error: message, ids: verdict.ids, headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null };
+}
+
+/* ------------------------------------------------------------------ */
+/* Track 6 · slide editor routes                                        */
+/* ------------------------------------------------------------------ */
+
+function slideFail(status: number, code: string, message: string, extra: Record<string, unknown> = {}) {
+  return { status, payload: { ok: false, code, message, error: message, ...extra } };
+}
+
+/**
+ * Generic PATCH of a slide deck, on the RAW request body: trusted identity (401), write ACL + project content policy
+ * (approval cards, never a silent 403), only whitelisted fields (never kind / owner / grants / visibility / derived
+ * slides / other tracks' transport fields), never the official deck from a bot (AI edits are slide_apply_ops
+ * proposals), and content only as a strictly valid canonical deck (lexical scan before JSON.parse; anything the
+ * loader would drop or rewrite → 400 SLIDE_CONTENT_INVALID). Any refusal writes nothing.
+ */
+function slidePatchGate(
+  store: ThreePaceStore,
+  req: IncomingMessage,
+  url: URL,
+  remote: Parameters<typeof resolveRequestActor>[3],
+  doc: DocItem,
+  body: Record<string, unknown>,
+): { status: number; payload: unknown } | null {
+  const snap = store.getSnapshotReadOnly();
+  const actor = resolveRequestActor(snap, req, url, remote);
+  if (actor.untrusted) return slideFail(401, "PAIRING_REQUIRED", "需要手机配对令牌才能修改幻灯片");
+  const access = evaluateDocAccess(snap, doc, actor, "write");
+  if (!access.allowed) return { status: 200, payload: { ...requestDocApproval(store, doc, actor, "write", access.reason) } };
+  const card = imageRevisionPolicyCard(store, doc, actor);
+  if (card) return { status: 200, payload: card };
+  const forbidden = Object.keys(body).filter((k) => !SLIDE_PATCH_FIELDS.has(k) && !SLIDE_PATCH_IDENTITY_FIELDS.has(k));
+  if (forbidden.length) {
+    return slideFail(400, forbidden.includes("kind") ? "SLIDE_KIND_IMMUTABLE" : "SLIDE_PATCH_FIELD_FORBIDDEN", `幻灯片不允许通过通用接口修改这些字段：${forbidden.join(", ")}`, { fields: forbidden });
+  }
+  if ("title" in body && (typeof body.title !== "string" || !body.title.trim())) return slideFail(400, "BAD_REQUEST", "title 必须是非空字符串");
+  if ("pinned" in body && typeof body.pinned !== "boolean") return slideFail(400, "BAD_REQUEST", "pinned 必须是布尔值");
+  if ("content" in body) {
+    if (actor.botId) return slideFail(400, "SLIDE_PROPOSAL_REQUIRED", "Bot 不能直接改写幻灯片正文，请用 slide_apply_ops 提交待审提案");
+    const check = checkSlideContentSubmission(body.content);
+    if (!check.ok) return slideFail(400, "SLIDE_CONTENT_INVALID", `幻灯片内容无效：${check.reason}`, { integrity: check.code });
+  }
+  return null;
+}
+
+/**
+ * Bitmaps a deck export needs, read for `actor`: every image asset's attachment must resolve inside attachments/,
+ * open as a regular file without following a link, and pass the caller's attachment read policy. All or nothing.
+ */
+function slideImagesForExport(
+  store: ThreePaceStore,
+  actor: VaultActor,
+  doc: DocItem,
+  deck: SlideDeck,
+): { ok: true; bytes: Map<string, Buffer> } | { ok: false; message: string; ids: string[] } {
+  const reads = attachmentReadPolicy(store.getSnapshotReadOnly(), { actor, doc, dataDir: store.dataDir });
+  const bytes = new Map<string, Buffer>();
+  const missing: string[] = [];
+  const attRoot = (() => {
+    try {
+      return fs.realpathSync(path.join(store.dataDir, "attachments"));
+    } catch {
+      return null;
+    }
+  })();
+  for (const a of slideExportAssets(deck) as DesignAsset[]) {
+    const hit = resolveAttachmentById(store.dataDir, a.attachmentId);
+    let ok = false;
+    if (hit && attRoot && reads(a.attachmentId, hit.storedName.slice(a.attachmentId.length + 1))) {
+      let real: string | null = null;
+      try {
+        real = fs.realpathSync(hit.fullPath);
+      } catch {
+        real = null;
+      }
+      if (real && real === path.resolve(hit.fullPath) && real.startsWith(attRoot + path.sep)) {
+        const opened = openRegularFileSync(hit.fullPath);
+        if (opened) {
+          try {
+            if (opened.stat.size > 0 && opened.stat.size <= 32 * 1024 * 1024) {
+              const buf = Buffer.alloc(opened.stat.size);
+              let off = 0;
+              while (off < buf.length) {
+                const n = fs.readSync(opened.fd, buf, off, buf.length - off, off);
+                if (n <= 0) break;
+                off += n;
+              }
+              if (off === buf.length) {
+                bytes.set(a.id, buf);
+                ok = true;
+              }
+            }
+          } finally {
+            fs.closeSync(opened.fd);
+          }
+        }
+      }
+    }
+    if (!ok) missing.push(a.attachmentId);
+  }
+  if (missing.length) return { ok: false, message: `幻灯片引用的图片附件不存在或不可读：${missing.slice(0, 8).join(", ")}，未导出`, ids: missing };
+  return { ok: true, bytes };
+}
+
+class PendingSlideRouteRefusal extends Error {
+  constructor(
+    readonly kind: "ACCESS" | "POLICY" | "DIFF_STALE" | "DEPENDENCY_MISSING" | "VERSION_NOT_FOUND",
+    message: string,
+    readonly ids: string[] = [],
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * ONE server path for every decision on a pending slide proposal — per hunk, per slide (its hunk ids), an explicit
+ * batch or the whole review:
+ *   1. identity from the request context only (unpaired → 401); review must exist (404); scope ids must belong to it;
+ *   2. write ACL + project content policy → approval cards on denial (re-checked inside the transaction);
+ *   3. idempotent retries: hunks already settled the SAME way are skipped (all of them → 200, nothing written);
+ *      a hunk settled the OTHER way makes the request stale (409 DIFF_STALE with the real headVersionId);
+ *   4. the proposal's base version must still exist in the vault (409 VERSION_NOT_FOUND);
+ *   5. accept: the scope applies onto the current deck entity by entity (stale / incomplete → 409 DIFF_STALE) and every
+ *      bitmap attachment the batch depends on must exist and be readable by the actor (409 DEPENDENCY_MISSING).
+ * Any refusal writes nothing: deck, version, review state.
+ */
+function decidePendingSlideRoute(
+  store: ThreePaceStore,
+  guard: GuardContext,
+  reviewId: string,
+  scope: readonly string[] | "all",
+  decision: "accept" | "reject",
+): { status: number; payload: Record<string, unknown>; doc?: DocItem; changed?: boolean } {
+  const trusted = requireTrustedActor(guard);
+  if (!trusted.ok) return { status: trusted.status, payload: trusted.payload as Record<string, unknown> };
+  const actor = trusted.actor;
+  const snap0 = store.getSnapshotReadOnly();
+  const review0 = snap0.reviewDiffs.find((r) => r.id === reviewId);
+  if (!review0?.pendingApply) {
+    const message = `Review not found: ${reviewId}`;
+    return { status: 404, payload: { ok: false, code: "REVIEW_NOT_FOUND", message, error: message } };
+  }
+  const doc0 = review0.docId ? (snap0.docs.find((d) => d.id === review0.docId) as DocItem | undefined) : undefined;
+  const head = () => (doc0 ? store.vault?.getHead(doc0.id)?.versionId ?? null : null);
+  if (!doc0 || doc0.kind !== "slide") return { status: 409, payload: { ok: false, code: "DIFF_STALE", message: "目标幻灯片已不存在", error: "目标幻灯片已不存在", headVersionId: head() } };
+  if (scope !== "all") {
+    if (scope.length > SLIDE_BATCH_LIMIT) {
+      const message = `一次最多裁决 ${SLIDE_BATCH_LIMIT} 处修改（收到 ${scope.length} 处），整批未写入`;
+      return { status: 400, payload: { ok: false, code: "BATCH_TOO_LARGE", message, error: message, limit: SLIDE_BATCH_LIMIT } };
+    }
+    const known = new Set((review0.hunks ?? []).map((h) => h.id));
+    const unknown = scope.find((id) => !known.has(id));
+    if (!scope.length || unknown) {
+      const message = unknown ? `hunk 不属于该审阅：${unknown}` : "hunkIds 必须是非空数组";
+      return { status: 400, payload: { ok: false, code: "BAD_REQUEST", message, error: message } };
+    }
+  }
+  const access = evaluateDocAccess(snap0, doc0, actor, "write");
+  if (!access.allowed) return { status: 200, payload: { ...requestDocApproval(store, doc0, actor, "write", access.reason) } };
+  const card = imageRevisionPolicyCard(store, doc0, actor);
+  if (card) return { status: 200, payload: card };
+  const settledAs = decision === "accept" ? "accepted" : "rejected";
+  const opposite = decision === "accept" ? "rejected" : "accepted";
+  try {
+    const out = store.mutate(decision === "accept" ? "review_hunks_accept" : "review_hunks_reject", (draft, helpers) => {
+      const r = draft.reviewDiffs.find((x) => x.id === reviewId);
+      const d = r?.docId ? draft.docs.find((x) => x.id === r.docId) : undefined;
+      if (!r?.pendingApply || !d || d.kind !== "slide") throw new PendingSlideRouteRefusal("DIFF_STALE", "审阅或目标幻灯片已变化，请刷新后重试");
+      const recheck = evaluateDocAccess(draft, d, actor, "write");
+      if (!recheck.allowed) throw new PendingSlideRouteRefusal("ACCESS", recheck.reason);
+      const policy = designPolicyDenied(draft, d, actor);
+      if (policy) throw new PendingSlideRouteRefusal("POLICY", policy);
+      const all = r.hunks ?? [];
+      const requested = scope === "all" ? all : all.filter((h) => scope.includes(h.id));
+      const crossed = requested.filter((h) => h.status === opposite).map((h) => h.id);
+      if (crossed.length) throw new PendingSlideRouteRefusal("DIFF_STALE", `其中 ${crossed.length} 处修改已被${decision === "accept" ? "拒绝" : "接受"}，整批未写入，请刷新后重新选择`, crossed);
+      const ids = requested.filter((h) => h.status === "pending").map((h) => h.id);
+      if (!ids.length) return { review: structuredClone(r) as ReviewDiffItem, doc: structuredClone(d) as DocItem, changed: false, idempotent: true };
+      if (decision === "accept" && r.baseVersionId && store.vault && !store.vault.getVersionMeta(d.id, r.baseVersionId)) {
+        throw new PendingSlideRouteRefusal("VERSION_NOT_FOUND", `提案基线版本 ${r.baseVersionId} 不存在，无法安全应用，未写入`);
+      }
+      const decided = decidePendingSlideHunks(draft, helpers, r, ids, decision, actor.isLocal ? draft.me.id : actor.id || draft.me.id);
+      if (!decided.ok) throw new PendingSlideRouteRefusal("DIFF_STALE", decided.reason, decided.ids);
+      if (decision === "accept") {
+        const reads = attachmentReadPolicy(draft, { actor, doc: d, dataDir: store.dataDir });
+        const needed = slideBatchAttachmentIds(decided.doc.content ?? "", all.filter((h) => ids.includes(h.id)));
+        for (const att of needed) {
+          const hit = resolveAttachmentById(store.dataDir, att);
+          if (!hit || !readableRegularFile(hit.fullPath) || !reads(att, hit.storedName.slice(att.length + 1))) {
+            throw new PendingSlideRouteRefusal("DEPENDENCY_MISSING", `依赖的图片附件 ${att} 已不存在或不可读，整批未写入。请移除引用它的改动后再接受。`, [att]);
+          }
+        }
+      }
+      return { review: structuredClone(decided.review) as ReviewDiffItem, doc: structuredClone(decided.doc) as DocItem, changed: decided.changed, idempotent: false };
+    });
+    return { status: 200, payload: { ok: true, review: out.review, doc: out.doc, ...(out.idempotent ? { idempotent: true } : {}) }, doc: out.doc, changed: out.changed };
+  } catch (err) {
+    if (!(err instanceof PendingSlideRouteRefusal)) throw err;
+    if (err.kind === "ACCESS") return { status: 200, payload: { ...requestDocApproval(store, doc0, actor, "write", err.message) } };
+    if (err.kind === "POLICY") {
+      return { status: 200, payload: imageRevisionPolicyCard(store, doc0, actor) ?? { ok: false, code: "PROJECT_CONTENT_POLICY", message: err.message, error: err.message } };
+    }
+    return { status: 409, payload: { ok: false, code: err.kind, message: err.message, error: err.message, ids: err.ids, headVersionId: head() } };
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Track 8 · media editor routes                                       */
+/* ------------------------------------------------------------------ */
+
+interface MediaRouteContext {
+  method: string;
+  pathname: string;
+  url: URL;
+  req: IncomingMessage;
+  res: ServerResponse;
+  store: ThreePaceStore;
+  remoteAccess: RemoteAccessConfig;
+  readBody: () => Promise<Record<string, unknown>>;
+  /** Pushes a changed (shared) media doc to P2P peers */
+  onDocUpdated?: (doc: DocItem) => void;
+}
+
+/**
+ * Track 8 · who may read media project bodies through the generic doc routes. null = the desktop app itself
+ * (loopback, no bot session): unchanged full view. Otherwise a predicate from the doc ACL of the request identity
+ * (unpaired → nothing; bot → its own read policy; paired device / member → the doc's grants).
+ */
+function mediaReadScope(store: ThreePaceStore, req: IncomingMessage, url: URL, remote: Parameters<typeof resolveRequestActor>[3]): ((doc: DocItem) => boolean) | null {
+  const snap = store.getSnapshotReadOnly();
+  const actor = resolveRequestActor(snap, req, url, remote);
+  if (actor.origin === "loopback" && !actor.botId && !actor.untrusted) return null;
+  return (doc) => doc.kind !== "media" || evaluateDocAccess(snap, doc, actor, "read").allowed;
+}
+
+/** Empties unreadable media bodies and drops their AI reviews (texts quote the project). */
+function redactMediaForCaller<T extends { docs?: DocItem[]; reviewDiffs?: ReviewDiffItem[] }>(payload: T, readable: ((doc: DocItem) => boolean) | null, aclDocs?: readonly DocItem[]): T {
+  if (!readable) return payload;
+  const hidden = new Set((aclDocs ?? payload.docs ?? []).filter((d) => d.kind === "media" && !readable(d)).map((d) => d.id));
+  if (!hidden.size) return payload;
+  return {
+    ...payload,
+    ...(payload.docs ? { docs: payload.docs.map((d) => (hidden.has(d.id) ? ({ ...d, content: "" } as DocItem) : d)) } : {}),
+    ...(payload.reviewDiffs ? { reviewDiffs: payload.reviewDiffs.filter((r) => !r.docId || !hidden.has(r.docId)) } : {}),
+  };
+}
+
+/** Generic GET / PATCH of one media doc: 401 for unpaired callers, an ActionCard (never a silent 403) when denied. */
+function mediaDocGate(
+  store: ThreePaceStore,
+  req: IncomingMessage,
+  url: URL,
+  remote: Parameters<typeof resolveRequestActor>[3],
+  doc: DocItem,
+  level: "read" | "write",
+): { status: number; payload: unknown } | null {
+  const snap = store.getSnapshotReadOnly();
+  const actor = resolveRequestActor(snap, req, url, remote);
+  if (actor.untrusted) return mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+  const decision = evaluateDocAccess(snap, doc, actor, level);
+  if (!decision.allowed) return { status: 200, payload: requestDocApproval(store, doc, actor, level, decision.reason) };
+  return null;
+}
+
+/** share / transfer-owner of a media project: owner acting directly only (401 unpaired, ActionCard otherwise). */
+function mediaManageGate(
+  store: ThreePaceStore,
+  req: IncomingMessage,
+  url: URL,
+  remote: Parameters<typeof resolveRequestActor>[3],
+  docId: string,
+  what: string,
+): { status: number; payload: unknown } | null {
+  const snap = store.getSnapshotReadOnly();
+  const doc = snap.docs.find((d) => d.id === docId);
+  if (!doc || doc.kind !== "media") return null;
+  const actor = resolveRequestActor(snap, req, url, remote);
+  if (actor.untrusted) return mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+  const denial = mediaManageDenial(snap, doc, actor, what);
+  return denial ? { status: 200, payload: requestMediaApproval(store, doc, actor, denial) } : null;
+}
+
+/** DELETE: every media project it would remove (the doc itself, or a folder's descendants) needs the owner. */
+function mediaDeleteGate(
+  store: ThreePaceStore,
+  req: IncomingMessage,
+  url: URL,
+  remote: Parameters<typeof resolveRequestActor>[3],
+  docId: string,
+  deleteChildren: boolean,
+): { status: number; payload: unknown } | null {
+  const snap = store.getSnapshotReadOnly();
+  const root = snap.docs.find((d) => d.id === docId);
+  if (!root) return null;
+  const affected = new Set([docId]);
+  if (root.kind === "folder" && deleteChildren) {
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const d of snap.docs) {
+        if (d.parentId && affected.has(d.parentId) && !affected.has(d.id)) {
+          affected.add(d.id);
+          grew = true;
+        }
+      }
+    }
+  }
+  const media = snap.docs.filter((d) => d.kind === "media" && affected.has(d.id));
+  if (!media.length) return null;
+  const actor = resolveRequestActor(snap, req, url, remote);
+  if (actor.untrusted) return mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+  for (const doc of media) {
+    const denial = mediaManageDenial(snap, doc, actor, "删除");
+    if (denial) return { status: 200, payload: requestMediaApproval(store, doc, actor, denial) };
+  }
+  return null;
+}
+
+/** Fields the generic PATCH may change on a media project; identity fields are dropped and re-stamped. */
+const MEDIA_PATCH_FIELDS = new Set(["content", "title", "baseFingerprint", "category", "parentId", "pinned"]);
+const MEDIA_PATCH_IDENTITY_FIELDS = new Set(["actorUserId", "botId", "threadId"]);
+
+/**
+ * Generic PATCH of a media project: trusted identity, write access + project policy, only whitelisted fields
+ * (never grants / owner / visibility / kind / project), content only as a strictly valid v2 project, and never
+ * the formal timeline from a bot (AI edits go through `media_apply_ops` proposals).
+ */
+function mediaPatchGate(
+  store: ThreePaceStore,
+  req: IncomingMessage,
+  url: URL,
+  remote: Parameters<typeof resolveRequestActor>[3],
+  doc: DocItem,
+  body: Record<string, unknown>,
+): { status: number; payload: unknown } | null {
+  const snap = store.getSnapshotReadOnly();
+  const actor = resolveRequestActor(snap, req, url, remote);
+  if (actor.untrusted) return mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+  const denial = mediaWriteDenial(snap, doc, actor);
+  if (denial) return { status: 200, payload: requestMediaApproval(store, doc, actor, denial) };
+  const forbidden = Object.keys(body).filter((k) => !MEDIA_PATCH_FIELDS.has(k) && !MEDIA_PATCH_IDENTITY_FIELDS.has(k));
+  if (forbidden.length) {
+    return mediaFail(400, "MEDIA_PATCH_FIELD_FORBIDDEN", `媒体工程不允许通过通用接口修改这些字段：${forbidden.join(", ")}`, { fields: forbidden });
+  }
+  if ("title" in body && (typeof body.title !== "string" || !body.title.trim())) return mediaFail(400, "BAD_REQUEST", "title 必须是非空字符串");
+  if ("pinned" in body && typeof body.pinned !== "boolean") return mediaFail(400, "BAD_REQUEST", "pinned 必须是布尔值");
+  if ("content" in body) {
+    if (actor.botId) {
+      return mediaFail(400, "MEDIA_PROPOSAL_REQUIRED", "Bot 不能直接改写媒体工程的正式时间轴，请用 media_apply_ops 提交待审提案");
+    }
+    const content = body.content;
+    if (typeof content !== "string") {
+      return mediaFail(400, "MEDIA_CONTENT_INVALID", "媒体工程内容必须是 v2 工程 JSON（version: 2 + timeline）");
+    }
+    // lexical scan (depth, numbers, duplicate keys) BEFORE the one JSON.parse, then v2 shape + structure + contract
+    const check = checkMediaV2Submission(content);
+    if (!check.ok) return mediaFail(400, "MEDIA_CONTENT_INVALID", `媒体工程内容无效：${check.reason}`, { integrity: check.code });
+  }
+  return null;
+}
+
+const MEDIA_DOC_ROUTE_RE = /^\/api\/docs\/([^/]+)\/media\/(assets|transcribe|render|ai-ops|tts|assets\/([^/]+)\/peaks)$/;
+const MEDIA_PAIRING_MESSAGE = "需要手机配对令牌才能访问媒体工程";
+
+function mediaFail(status: number, code: string, message: string, extra: Record<string, unknown> = {}) {
+  return { status, payload: { ok: false, code, message, error: message, ...extra } };
+}
+
+function mediaErrorResult(err: unknown) {
+  if (err instanceof MediaDirectorError) return mediaFail(err.statusCode, err.code ?? "MEDIA_ERROR", err.message);
+  if (err instanceof MediaCheckpointUnavailableError) return mediaFail(err.statusCode, err.code, err.message);
+  const msg = err instanceof Error ? err.message : String(err);
+  return mediaFail(500, "MEDIA_ERROR", msg);
+}
+
+function mediaActorRef(store: ThreePaceStore, actor: VaultActor): { kind: "bot" | "person"; id: string | null; name: string | null } {
+  const snap = store.getSnapshotReadOnly();
+  if (actor.botId) return { kind: "bot", id: actor.botId, name: snap.bots.find((b) => b.id === actor.botId)?.name ?? null };
+  return { kind: "person", id: actor.isLocal ? snap.me?.id ?? "u_me" : actor.id, name: actor.isLocal ? snap.me?.name ?? null : null };
+}
+
+/** Attachment read right of this actor for a resolved stored file (`<attId>-<name>` inside attachments/). */
+function mediaAssetReadable(store: ThreePaceStore, actor: VaultActor, doc: DocItem | null, realFile: string): boolean {
+  const stored = path.basename(realFile);
+  const dash = stored.indexOf("-");
+  if (dash <= 0) return actor.origin === "loopback" && !actor.botId; // unprovenanced legacy file: desktop app only
+  return attachmentReadPolicy(store.getSnapshotReadOnly(), { actor, doc, dataDir: store.dataDir })(stored.slice(0, dash), stored.slice(dash + 1));
+}
+
+/**
+ * Applies trusted (editor / server) ops to the media project in one store transaction. Write access + project policy
+ * are re-checked on the draft (same synchronous turn as the write). The original body of a v1 storyboard is
+ * checkpointed (`media_migrate_v2`) by the store's common write boundary.
+ */
+function commitMediaOps(
+  store: ThreePaceStore,
+  docId: string,
+  actor: VaultActor,
+  ops: MediaOp[],
+  reason: string,
+): { ok: true; project: MediaProjectV2; doc: DocItem } | { ok: false; status: number; payload: Record<string, unknown> } {
+  const before = store.getSnapshotReadOnly().docs.find((d) => d.id === docId);
+  if (!before) return { ok: false, ...mediaFail(404, "DOC_NOT_FOUND", `Doc not found: ${docId}`) };
+  const ref = mediaActorRef(store, actor);
+  const out = store.mutate(reason, (snap, helpers) => {
+    const target = snap.docs.find((d) => d.id === docId);
+    if (!target) return { ok: false as const, ...mediaFail(404, "DOC_NOT_FOUND", `Doc not found: ${docId}`) };
+    const denied = mediaWriteDenial(snap, target, actor);
+    if (denied) return { ok: false as const, denied };
+    const current = parseMediaContent(target.content, target.title).project;
+    const applied = applyMediaOps(current, ops, { trusted: true });
+    if (!applied.ok) return { ok: false as const, ...mediaFail(400, applied.code, applied.reason) };
+    target.content = serializeMediaProject(applied.project);
+    target.updatedAt = Date.now();
+    helpers.allocateVersionId(docId, { actorKind: ref.kind, actorId: ref.id, label: null });
+    return { ok: true as const, project: applied.project, doc: structuredClone(target) as DocItem };
+  });
+  if (!out.ok && "denied" in out && out.denied) {
+    return { ok: false, status: 200, payload: requestMediaApproval(store, before, actor, out.denied) as unknown as Record<string, unknown> };
+  }
+  return out;
+}
+
+/** Track placement for an imported asset: first unlocked track of the kind, appended after its last clip. */
+function placeAssetOps(p: MediaProjectV2, asset: MediaAsset, opts: { startMs?: number; trackName?: string } = {}): MediaOp[] {
+  const kind = asset.hasVideo || asset.kind === "image" || asset.kind === "render" ? "video" : "audio";
+  const ops: MediaOp[] = [];
+  const durationMs = asset.kind === "image" ? 4000 : asset.durationMs;
+  const fits = (trackId: string, start: number) =>
+    p.timeline.clips.filter((c) => c.trackId === trackId).every((c) => c.startMs + (c.outMs - c.inMs) <= start || start + durationMs <= c.startMs);
+  const candidates = p.timeline.tracks.filter((t) => t.kind === kind && !t.locked && (!opts.trackName || t.name === opts.trackName));
+  let trackId: string | null = null;
+  let startMs = 0;
+  if (opts.startMs !== undefined) {
+    startMs = Math.max(0, Math.round(opts.startMs));
+    trackId = candidates.find((t) => fits(t.id, startMs))?.id ?? null;
+  } else if (candidates[0]) {
+    trackId = candidates[0].id;
+    startMs = p.timeline.clips.filter((c) => c.trackId === trackId).reduce((end, c) => Math.max(end, c.startMs + (c.outMs - c.inMs)), 0);
+  }
+  if (!trackId) {
+    trackId = newMediaId("trk");
+    ops.push({ op: "add_track", track: { id: trackId, kind, name: opts.trackName ?? (kind === "video" ? "视频" : "音频") } });
+  }
+  ops.push({ op: "insert_clip", clip: { id: newMediaId("clp"), trackId, assetId: asset.id, startMs } });
+  return ops;
+}
+
+/**
+ * Where a dub lands, most explicit first: the selected clip (`clipId`, its own span — a scene can have several
+ * clips), else an explicit time range (`startMs` / `endMs`), else the selected scene's first clip on the timeline
+ * (else the scene's storyboard position), else the playhead start; the range end bounds the dub's length.
+ */
+function dubRange(p: MediaProjectV2, sel: { clipId?: string; sceneId?: string; startMs?: number; endMs?: number }): { startMs: number; endMs?: number } {
+  const picked = sel.clipId ? p.timeline.clips.find((c) => c.id === sel.clipId) : undefined;
+  if (picked) return { startMs: picked.startMs, endMs: picked.startMs + (picked.outMs - picked.inMs) };
+  if (sel.startMs !== undefined && sel.endMs !== undefined && sel.endMs > sel.startMs) return { startMs: sel.startMs, endMs: sel.endMs };
+  if (sel.sceneId) {
+    const clip = p.timeline.clips.filter((c) => c.sceneId === sel.sceneId).sort((a, b) => a.startMs - b.startMs)[0];
+    if (clip) return { startMs: clip.startMs, endMs: clip.startMs + (clip.outMs - clip.inMs) };
+    let cursor = 0;
+    for (const scene of p.scenes) {
+      const dur = Math.max(500, Math.round((typeof scene.durationSec === "number" && Number.isFinite(scene.durationSec) ? scene.durationSec : 4) * 1000));
+      if (scene.id === sel.sceneId) return { startMs: cursor, endMs: cursor + dur };
+      cursor += dur;
+    }
+  }
+  const startMs = sel.startMs ?? 0;
+  return sel.endMs !== undefined && sel.endMs > startMs ? { startMs, endMs: sel.endMs } : { startMs };
+}
+
+function assetKindFor(file: string, probe: { hasVideo: boolean }): MediaAsset["kind"] {
+  if (/\.(png|jpe?g|webp|gif)$/i.test(file)) return "image";
+  return probe.hasVideo ? "video" : "audio";
+}
+
+/**
+ * Legacy director requests are bound to their source media doc: the media write gate (`mediaWriteDenial`: doc ACL +
+ * project content policy) for frame generation, the doc's export
+ * policy for renders. Without a doc only the local owner (root of trust) may sketch / render scratch output; bots
+ * and paired devices must name the doc.
+ */
+function bindDirectorDoc(
+  store: ThreePaceStore,
+  actor: VaultActor,
+  rawDocId: unknown,
+  level: "write" | "export",
+): { ok: true; doc: DocItem | null } | { ok: false; result: { status: number; payload: unknown } } {
+  const docId = typeof rawDocId === "string" ? rawDocId.trim() : "";
+  if (!docId) {
+    // only the desktop app itself (loopback, no bot session) may sketch without a project; paired devices share
+    // `isLocal` but must name a media doc so the doc-level ACL / export policy applies
+    if (actor.origin === "loopback" && !actor.botId) return { ok: true, doc: null };
+    return { ok: false, result: mediaFail(400, "DOC_REQUIRED", "导演请求需要指明所属的媒体工程（docId）") };
+  }
+  const snap = store.getSnapshotReadOnly();
+  const doc = snap.docs.find((d) => d.id === docId) as DocItem | undefined;
+  if (!doc) return { ok: false, result: mediaFail(404, "DOC_NOT_FOUND", `Doc not found: ${docId}`) };
+  if (doc.kind !== "media") return { ok: false, result: mediaFail(400, "NOT_MEDIA_DOC", `不是媒体工程（当前为 ${doc.kind}）`) };
+  if (level === "export") {
+    const auth = authorizeDocExport(store, doc, actor);
+    if (!auth.ok) return { ok: false, result: { status: auth.status, payload: auth.body } };
+    return { ok: true, doc };
+  }
+  // the same write gate as every other media write (doc ACL + project content policy → ActionCard)
+  const denial = mediaWriteDenial(snap, doc, actor);
+  if (denial) return { ok: false, result: { status: 200, payload: requestMediaApproval(store, doc, actor, denial) } };
+  return { ok: true, doc };
+}
+
+/**
+ * Rejecting ONE hunk of an AI media review reverse-applies just that entity line. Before it is saved the whole
+ * resulting project is validated strictly (no dangling track / asset references hidden by the lenient loader);
+ * an invalid result is refused with DIFF_STALE and nothing — project or review — changes. The check and the write
+ * run in the same synchronous turn. Everything else (other doc kinds, accept, untrusted / unauthorized callers)
+ * falls through to the vault route unchanged.
+ */
+async function guardMediaHunkRevert(ctx: MediaRouteContext, reviewId: string, hunkId: string): Promise<{ status: number; payload: unknown } | null> {
+  const { store } = ctx;
+  const pre = store.getSnapshotReadOnly();
+  const preReview = pre.reviewDiffs.find((r) => r.id === reviewId);
+  const preDoc = preReview?.docId ? pre.docs.find((d) => d.id === preReview.docId) : undefined;
+  if (!preReview || !preDoc || preDoc.kind !== "media" || preReview.fileOps?.length) return null;
+  const actor = resolveRequestActor(pre, ctx.req, ctx.url, ctx.remoteAccess);
+  if (actor.untrusted || !evaluateDocAccess(pre, preDoc, actor, "write").allowed) return null;
+  const body = await ctx.readBody();
+  if (body.decision !== "reject") return null;
+  // ---- synchronous from here on ----
+  const snap = store.getSnapshotReadOnly();
+  const review = snap.reviewDiffs.find((r) => r.id === reviewId);
+  const hunk = review?.hunks?.find((h) => h.id === hunkId);
+  if (!review?.hunks || !hunk || hunk.status !== "pending" || hunk.anchor.kind !== "text" || review.status === "accepted" || review.status === "reverted") return null;
+  const rejected = review.hunks.filter((h) => h.status === "rejected").map((h) => h.id);
+  const next = applyHunkDecisions(review.afterText, review.hunks, [...rejected, hunkId]);
+  const check = checkMediaContentIntegrity(next);
+  if (!check.ok) {
+    const message = `单独撤回这一处会让工程出现失效引用（${check.reason}）。请先撤回依赖它的改动（如该轨道上的字幕或片段），再撤回这一处。`;
+    return mediaFail(409, "DIFF_STALE", message, { integrity: check.code, hunkId, headVersionId: store.vault?.getHead(preDoc.id)?.versionId ?? null });
+  }
+  const out = decideReviewHunk(store, reviewId, hunkId, "reject");
+  if (!out.ok) return { status: out.status, payload: { ...out, error: out.message } };
+  const doc = store.getSnapshotReadOnly().docs.find((d) => d.id === preDoc.id);
+  if (doc) ctx.onDocUpdated?.(structuredClone(doc) as DocItem);
+  return { status: 200, payload: out };
+}
+
+/**
+ * Track 8 · decide an AI media PROPOSAL (per hunk, or the whole review via /resolve). Identity from the request
+ * context only; write access to the media doc (denial → ActionCard, never a silent 403); the landing itself is one
+ * synchronous store transaction (stale-checked + validated), rejecting writes nothing.
+ */
+async function decideMediaProposalRoute(ctx: MediaRouteContext, reviewId: string, hunkId: string | null): Promise<{ status: number; payload: unknown }> {
+  const { store } = ctx;
+  const pre = store.getSnapshotReadOnly();
+  const actor = resolveRequestActor(pre, ctx.req, ctx.url, ctx.remoteAccess);
+  if (actor.untrusted) return mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+  const review = pre.reviewDiffs.find((r) => r.id === reviewId)!;
+  const doc = review.docId ? pre.docs.find((d) => d.id === review.docId) : undefined;
+  if (!doc || doc.kind !== "media") return mediaFail(404, "DOC_NOT_FOUND", "媒体工程不存在");
+  const denial = mediaWriteDenial(pre, doc, actor);
+  if (denial) return { status: 200, payload: requestMediaApproval(store, doc, actor, denial) };
+  const body = await ctx.readBody();
+  const decision: "accept" | "reject" | null = hunkId
+    ? body.decision === "accept" || body.decision === "reject"
+      ? body.decision
+      : null
+    : body.action === "revert" || body.decision === "reverted" || body.status === "reverted"
+      ? "reject"
+      : "accept";
+  if (!decision) return mediaFail(400, "BAD_REQUEST", "decision must be 'accept' or 'reject'");
+  const out = store.mutate(decision === "accept" ? "media_proposal_accept" : "media_proposal_reject", (s, helpers) => {
+    // re-checked on the draft, in the same synchronous turn that lands the hunks: a policy / ACL change after the
+    // route's pre-check (e.g. across the body read) means zero writes
+    const target = s.docs.find((d) => d.id === doc.id);
+    const denied = target && decision === "accept" ? mediaWriteDenial(s, target, actor) : null;
+    if (denied) return { ok: false as const, denied };
+    return decideMediaReview(s, helpers, { reviewId, hunkIds: hunkId ? [hunkId] : null, decision, actorId: actor.botId ?? actor.id, actorKind: actor.botId ? "bot" : "person" });
+  });
+  if (!out.ok && "denied" in out) return { status: 200, payload: requestMediaApproval(store, doc, actor, out.denied) };
+  if (!out.ok) {
+    return mediaFail(out.status, out.code, out.message, { ...(out.hunkId ? { hunkId: out.hunkId } : {}), headVersionId: store.vault?.getHead(doc.id)?.versionId ?? null });
+  }
+  if (out.changed) ctx.onDocUpdated?.(structuredClone(out.doc) as DocItem);
+  return { status: 200, payload: { ok: true, review: out.review } };
+}
+
+/**
+ * `/api/docs/:docId/media/*` plus the gates of the legacy `/api/media/{generate-frame,render-video}` routes.
+ * Identity only from the request context; doc ACL on every route (denials → ActionCard, never a silent 403);
+ * attachment bytes only through canonical resolution + the actor's attachment read policy.
+ */
+async function handleMediaEditorRoute(ctx: MediaRouteContext): Promise<{ status: number; payload: unknown } | null> {
+  const { method, pathname, store, req, url } = ctx;
+  const actorOf = () => resolveRequestActor(store.getSnapshotReadOnly(), req, url, ctx.remoteAccess);
+
+  const hunkRoute = method === "POST" ? /^\/api\/reviews\/([^/]+)\/hunks\/([^/]+)$/.exec(pathname) : null;
+  const resolveRoute = method === "POST" ? /^\/api\/reviews\/([^/]+)\/resolve$/.exec(pathname) : null;
+  const proposalId = decodeURIComponent((hunkRoute ?? resolveRoute)?.[1] ?? "");
+  if (proposalId && store.getSnapshotReadOnly().reviewDiffs.find((r) => r.id === proposalId)?.mediaProposal) {
+    return decideMediaProposalRoute(ctx, proposalId, hunkRoute ? decodeURIComponent(hunkRoute[2]!) : null);
+  }
+  if (hunkRoute) return guardMediaHunkRevert(ctx, decodeURIComponent(hunkRoute[1]!), decodeURIComponent(hunkRoute[2]!));
+
+  if (method === "POST" && pathname === "/api/media/generate-frame") {
+    const actor = actorOf();
+    if (actor.untrusted) return mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+    const body = await ctx.readBody();
+    // a frame is generated FOR a storyboard: the caller must be able to write that media doc
+    const bound = bindDirectorDoc(store, actor, body.docId, "write");
+    if (!bound.ok) return bound.result;
+    try {
+      const frame = await generateStoryboardFrame({
+        prompt: typeof body.prompt === "string" ? body.prompt : "",
+        style: typeof body.style === "string" ? body.style : undefined,
+        aspect: typeof body.aspect === "string" ? body.aspect : undefined,
+        characterName: typeof body.characterName === "string" ? body.characterName : undefined,
+        useLiveProvider: body.useLiveProvider === true,
+      });
+      return { status: 200, payload: frame };
+    } catch (err) {
+      return mediaErrorResult(err);
+    }
+  }
+  if (method === "POST" && pathname === "/api/media/render-video") {
+    const actor = actorOf();
+    if (actor.untrusted) return mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+    const body = await ctx.readBody();
+    // the product is an export of the source doc: its export policy, and its provenance on the artifact
+    const bound = bindDirectorDoc(store, actor, body.docId, "export");
+    if (!bound.ok) return bound.result;
+    const doc = bound.doc;
+    const rawScenes = Array.isArray(body.scenes) ? (body.scenes as StoryboardSceneInput[]) : [];
+    const docProject = doc ? parseMediaContent(doc.content, doc.title).project : null;
+    const docRefs = doc ? attachmentRefsIn(doc.content) : null;
+    const allowed = new Map<string, string>();
+    const scenes: StoryboardSceneInput[] = [];
+    for (const raw of rawScenes) {
+      if (!raw || typeof raw !== "object") continue;
+      // animation only ever comes from the bound doc (reviewed data), never from the request
+      const { animation: _ignored, ...scene } = raw as StoryboardSceneInput & { animation?: unknown };
+      const fromDoc = docProject && typeof scene.id === "string" ? docProject.scenes.find((x) => x.id === scene.id) : undefined;
+      scenes.push(fromDoc?.animation ? { ...scene, animation: fromDoc.animation } : scene);
+      const u = typeof scene.imageUrl === "string" ? scene.imageUrl.trim() : "";
+      if (!u.startsWith("/api/attachments/")) continue;
+      const file = resolveMediaAssetPath(store.dataDir, u);
+      if (!file) continue; // unresolvable: the scene falls back to a colour card
+      if (docRefs && !docRefs.has(path.basename(file))) {
+        return mediaFail(403, "ATTACHMENT_NOT_IN_DOC", `分镜图片不属于《${doc!.title}》：${path.basename(file)}`);
+      }
+      if (!mediaAssetReadable(store, actor, doc, file)) {
+        return mediaFail(403, "ATTACHMENT_FORBIDDEN", `无权读取分镜图片附件：${path.basename(file)}`);
+      }
+      allowed.set(u, file);
+    }
+    try {
+      const rendered = await renderStoryboardToMp4(store.dataDir, {
+        title: typeof body.title === "string" ? body.title : doc?.title,
+        width: typeof body.width === "number" ? body.width : undefined,
+        height: typeof body.height === "number" ? body.height : undefined,
+        fps: typeof body.fps === "number" ? body.fps : undefined,
+        scenes,
+        resolveAttachment: (u) => allowed.get(u) ?? null,
+        docId: doc?.id ?? null,
+      });
+      return { status: 200, payload: rendered };
+    } catch (err) {
+      return mediaErrorResult(err);
+    }
+  }
+
+  const m = MEDIA_DOC_ROUTE_RE.exec(pathname);
+  if (!m) return null;
+  const docId = decodeURIComponent(m[1]!);
+  const sub = m[3] ? "peaks" : m[2]!;
+  const expected = sub === "peaks" ? "GET" : "POST";
+  if (method !== expected) return null;
+  const actor = actorOf();
+  if (actor.untrusted) return mediaFail(401, "PAIRING_REQUIRED", MEDIA_PAIRING_MESSAGE);
+  const snap = store.getSnapshotReadOnly();
+  const doc = snap.docs.find((d) => d.id === docId) as DocItem | undefined;
+  if (!doc) return mediaFail(404, "DOC_NOT_FOUND", `Doc not found: ${docId}`);
+  if (doc.kind !== "media") return mediaFail(400, "NOT_MEDIA_DOC", `不是媒体工程（当前为 ${doc.kind}）`);
+  if (sub === "peaks") {
+    const decision = evaluateDocAccess(snap, doc, actor, "read");
+    if (!decision.allowed) return { status: 200, payload: requestDocApproval(store, doc, actor, "read", decision.reason) };
+  } else if (sub !== "render") {
+    // every write route (import / transcribe / AI proposal / dubbing): doc ACL + project content policy, BEFORE any
+    // probe, decode, synthesis or attachment write
+    const denial = mediaWriteDenial(snap, doc, actor);
+    if (denial) return { status: 200, payload: requestMediaApproval(store, doc, actor, denial) };
+  }
+  const attDir = trustedAttachmentsDir(store.dataDir);
+  if (!attDir) return mediaFail(500, "ATTACHMENTS_DIR_UNTRUSTED", "附件目录不可信（不是数据目录下的真实目录）");
+  const project = () => parseMediaContent(store.getSnapshotReadOnly().docs.find((d) => d.id === docId)!.content, doc.title).project;
+  const pushed = () => {
+    const cur = store.getSnapshotReadOnly().docs.find((d) => d.id === docId);
+    if (cur) ctx.onDocUpdated?.(structuredClone(cur) as DocItem);
+  };
+  /** asset → readable real file, or a structured failure */
+  const assetFile = (assetId: unknown) => {
+    const asset = typeof assetId === "string" ? project().timeline.assets.find((a) => a.id === assetId) : undefined;
+    if (!asset) return { ok: false as const, ...mediaFail(404, "ASSET_NOT_FOUND", `素材不存在：${String(assetId)}`) };
+    const file = resolveMediaAssetPath(store.dataDir, asset.src);
+    if (!file) return { ok: false as const, ...mediaFail(404, "ASSET_NOT_FOUND", `素材文件不存在或越界：${asset.name}`) };
+    if (!mediaAssetReadable(store, actor, doc, file)) return { ok: false as const, ...mediaFail(403, "ATTACHMENT_FORBIDDEN", `无权读取素材：${asset.name}`) };
+    return { ok: true as const, asset, file };
+  };
+
+  try {
+    if (sub === "assets") {
+      const body = await ctx.readBody();
+      const src = typeof body.src === "string" ? body.src.trim() : "";
+      if (!parseAttachmentSrcShared(src)) return mediaFail(400, "BAD_SRC", "素材只能引用本机附件（/api/attachments/...）");
+      const file = resolveMediaAssetPath(store.dataDir, src);
+      if (!file) return mediaFail(404, "ASSET_NOT_FOUND", "附件不存在或越界");
+      if (!mediaAssetReadable(store, actor, doc, file)) return mediaFail(403, "ATTACHMENT_FORBIDDEN", `无权读取附件：${path.basename(file)}`);
+      // extension AND container magic: a playlist / concat list / anything else renamed to .mp4 never reaches ffprobe
+      if (!sniffMediaContainer(file) || sniffMediaContainer(file)!.family === "text") {
+        return mediaFail(400, "UNSUPPORTED_MEDIA", `不支持的素材：${path.basename(file).replace(/^att_[A-Za-z0-9]+-/, "")}（扩展名与文件内容不符或不是音视频/图片文件）`);
+      }
+      const ffprobe = resolveFfprobeBinary();
+      let probe: { durationMs: number; hasAudio: boolean; hasVideo: boolean; width?: number; height?: number };
+      if (/\.(png|jpe?g|webp|gif)$/i.test(file)) {
+        probe = { durationMs: 4000, hasAudio: false, hasVideo: true };
+      } else if (ffprobe) {
+        probe = await probeMediaFile(ffprobe, file, { inputRoots: [attDir] });
+      } else {
+        // graceful fallback: the editor measured the file with <video>/<audio> metadata
+        const hint = Number(body.durationMs);
+        if (!Number.isFinite(hint) || hint <= 0) return mediaFail(503, "FFMPEG_MISSING", "本机未检测到 ffprobe，且未提供素材时长；请安装 FFmpeg（brew install ffmpeg）");
+        probe = { durationMs: Math.round(Math.min(hint, 24 * 3_600_000)), hasAudio: body.hasAudio !== false, hasVideo: body.hasVideo === true };
+      }
+      if (probe.durationMs <= 0) return mediaFail(400, "UNSUPPORTED_MEDIA", "无法识别素材时长（不是有效的音视频文件）");
+      const asset: MediaAsset = {
+        id: newMediaId("ast"),
+        kind: assetKindFor(file, probe),
+        src,
+        name: (typeof body.name === "string" && body.name.trim() ? body.name.trim() : path.basename(file).replace(/^att_[A-Za-z0-9]+-/, "")).slice(0, 200),
+        durationMs: probe.durationMs,
+        hasAudio: probe.hasAudio,
+        hasVideo: probe.hasVideo,
+        ...(probe.width ? { width: probe.width } : {}),
+        ...(probe.height ? { height: probe.height } : {}),
+      };
+      const ops: MediaOp[] = [{ op: "add_asset", asset }];
+      if (body.place !== false) ops.push(...placeAssetOps(project(), asset));
+      const out = commitMediaOps(store, docId, actor, ops, "media_add_asset");
+      if (!out.ok) return out;
+      pushed();
+      return { status: 200, payload: { ok: true, assetId: asset.id, asset, project: out.project, headVersionId: store.vault?.getHead(docId)?.versionId ?? null } };
+    }
+
+    if (sub === "peaks") {
+      const r = assetFile(m[3] ? decodeURIComponent(m[3]) : "");
+      if (!r.ok) return r;
+      const ffmpeg = resolveFfmpegBinary();
+      if (!ffmpeg) return mediaFail(503, "FFMPEG_MISSING", "本机未检测到 FFmpeg，无法生成波形（brew install ffmpeg）");
+      const pps = Math.max(10, Math.min(200, Math.round(Number(url.searchParams.get("pps")) || 100)));
+      const peaks = await computePeaks(ffmpeg, r.file, { peaksPerSecond: pps, inputRoots: [attDir], cacheDataDir: store.dataDir, durationHintMs: r.asset.durationMs });
+      return { status: 200, payload: { ok: true, assetId: r.asset.id, ...peaks } };
+    }
+
+    if (sub === "transcribe") {
+      const body = await ctx.readBody();
+      const r = assetFile(body.assetId);
+      if (!r.ok) return r;
+      if (!r.asset.hasAudio) return mediaFail(400, "NO_AUDIO", "该素材没有音轨");
+      const language = typeof body.language === "string" && /^[A-Za-z-]{2,12}$/.test(body.language) ? body.language : undefined;
+      const tr = await transcribeMediaFile(r.file, {
+        ffmpegPath: resolveFfmpegBinary(),
+        inputRoots: [attDir],
+        durationMs: r.asset.durationMs,
+        ...(language ? { language } : {}),
+        engine: mediaTranscribeEngine(),
+      });
+      const out = commitMediaOps(
+        store,
+        docId,
+        actor,
+        [{ op: "set_transcript", transcript: { assetId: r.asset.id, lang: language ?? "auto", engine: tr.engine.slice(0, 60), precision: tr.precision, words: tr.words } }],
+        "media_transcribe",
+      );
+      if (!out.ok) return out;
+      pushed();
+      return { status: 200, payload: { ok: true, engine: tr.engine, precision: tr.precision, wordCount: tr.words.length, project: out.project } };
+    }
+
+    if (sub === "render") {
+      const auth = authorizeDocExport(store, doc, actor);
+      if (!auth.ok) return { status: auth.status, payload: auth.body };
+      const body = await ctx.readBody();
+      const format = body.format === "mov" ? "mov" : "mp4";
+      const p = project();
+      const used = new Set(p.timeline.clips.map((c) => c.assetId));
+      const files = new Map<string, string>();
+      for (const id of used) {
+        const r = assetFile(id);
+        if (!r.ok) return r;
+        files.set(id, r.file);
+      }
+      const rendered = await renderMediaTimeline(store.dataDir, p, {
+        ffmpegPath: resolveFfmpegBinary(),
+        resolveAsset: (a) => {
+          const file = files.get(a.id);
+          return file ? { path: file, kind: a.kind, hasAudio: a.hasAudio, hasVideo: a.hasVideo } : null;
+        },
+        title: doc.title,
+        format,
+        ...(typeof body.subtitlesTrackId === "string" ? { subtitlesTrackId: body.subtitlesTrackId } : {}),
+        docId,
+      });
+      return { status: 200, payload: rendered };
+    }
+
+    if (sub === "ai-ops") {
+      const body = await ctx.readBody();
+      const parsed = parseMediaApplyOpsArgs({ ...body, docId });
+      if (!parsed.ok) return mediaFail(400, parsed.code, parsed.reason);
+      // which assistant the review is attributed to: the signed bot itself, or (local user) an existing bot
+      const botId = actor.botId ?? (typeof body.botId === "string" ? body.botId : null);
+      const bot = resolveSafeBot(store.getSnapshotReadOnly(), botId);
+      const peaks = new Map<string, { peaksPerSecond: number; values: number[] }>();
+      const silenceMacros = (parsed.value.macros ?? []).filter((x) => x.macro === "auto_cut_silences");
+      if (silenceMacros.length) {
+        const ffmpeg = resolveFfmpegBinary();
+        const p = project();
+        const ids = new Set<string>();
+        for (const mac of silenceMacros) {
+          const id = (mac as { assetId?: string }).assetId;
+          if (id) ids.add(id);
+          else for (const a of p.timeline.assets) if (a.hasAudio) ids.add(a.id);
+        }
+        for (const id of ids) {
+          const r = assetFile(id);
+          if (!r.ok) return r;
+          if (!ffmpeg) return mediaFail(503, "FFMPEG_MISSING", "本机未检测到 FFmpeg，无法分析停顿（brew install ffmpeg）");
+          peaks.set(id, await computePeaks(ffmpeg, r.file, { peaksPerSecond: 100, inputRoots: [attDir], cacheDataDir: store.dataDir, durationHintMs: r.asset.durationMs }));
+        }
+      }
+      const applied = store.mutate("media_ai_ops", (s, helpers) => {
+        const target = s.docs.find((d) => d.id === docId);
+        if (!target) return { ok: false as const, code: "DOC_NOT_FOUND", reason: `Doc not found: ${docId}` };
+        const denied = mediaWriteDenial(s, target, actor);
+        if (denied) return { ok: false as const, code: "FORBIDDEN_NEEDS_APPROVAL", reason: denied.reason, denied };
+        const head = store.vault?.getHead(docId)?.versionId ?? null;
+        return applyMediaDocOps(s, target, bot, bot.dmThreadId, parsed.value, helpers, { currentHeadVersionId: head }, { peaksFor: (a) => peaks.get(a.id) ?? null });
+      });
+      if (!applied.ok && "denied" in applied && applied.denied) return { status: 200, payload: requestMediaApproval(store, doc, actor, applied.denied) };
+      if (!applied.ok) {
+        const status = applied.code === "DIFF_STALE" ? 409 : applied.code === "DOC_NOT_FOUND" ? 404 : 400;
+        return mediaFail(status, applied.code, applied.reason, "project" in applied && applied.project ? { headVersionId: applied.headVersionId ?? null, project: applied.project } : {});
+      }
+      pushed();
+      return { status: 200, payload: { ok: true, reviewDiff: applied.review, project: applied.project, headVersionId: store.vault?.getHead(docId)?.versionId ?? null } };
+    }
+
+    if (sub === "tts") {
+      // AI dubbing is a PROPOSAL (media_apply_ops core): the synthesized asset + its clip, aligned to the selected
+      // scene / time range, wait as a pending review; the formal timeline (preview / export) changes only on accept
+      const body = await ctx.readBody();
+      const text = typeof body.text === "string" ? body.text.trim() : "";
+      if (!text || text.length > 2000) return mediaFail(400, "BAD_TEXT", "配音文本需为 1–2000 字");
+      const sceneId = typeof body.sceneId === "string" && body.sceneId.trim() ? body.sceneId.trim().slice(0, 200) : undefined;
+      const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.round(v)) : undefined);
+      const reqStart = num(body.startMs);
+      const reqEnd = num(body.endMs);
+      if (sceneId && !project().scenes.some((x) => x.id === sceneId) && !project().timeline.clips.some((c) => c.sceneId === sceneId)) {
+        return mediaFail(400, "SCENE_NOT_FOUND", `分镜不存在：${sceneId}`);
+      }
+      const clipId = typeof body.clipId === "string" && body.clipId.trim() ? body.clipId.trim().slice(0, 80) : undefined;
+      if (clipId) {
+        const picked = project().timeline.clips.find((c) => c.id === clipId);
+        if (!picked) return mediaFail(400, "CLIP_NOT_FOUND", `片段不存在：${clipId}`);
+        if (sceneId && picked.sceneId !== sceneId) return mediaFail(400, "CLIP_SCENE_MISMATCH", `片段 ${clipId} 不属于分镜 ${sceneId}`);
+      }
+      const botId = actor.botId ?? (typeof body.botId === "string" ? body.botId : null);
+      const synth = await mediaSynthesizeEngine()(text, typeof body.voice === "string" ? { voice: body.voice.slice(0, 80) } : {});
+      if (!synth.audioBuffer?.length) return mediaFail(502, "TTS_EMPTY", "TTS 没有返回音频");
+      const ext = audioExtForMime(synth.mimeType, synth.ext);
+      const saved = saveUploadedAttachment(store, { name: `tts${ext}`, mimeType: synth.mimeType, dataBase64: synth.audioBuffer.toString("base64") });
+      const stored = path.basename(saved.attachment.localPath ?? "");
+      const discard = () => {
+        if (saved.attachment.localPath) fs.rmSync(saved.attachment.localPath, { force: true });
+      };
+      try {
+        recordAttachmentSource(store.dataDir, stored, { docId });
+        const ffprobe = resolveFfprobeBinary();
+        const probed = ffprobe && saved.attachment.localPath ? await probeMediaFile(ffprobe, saved.attachment.localPath, { inputRoots: [attDir] }).catch(() => null) : null;
+        const durationMs = probed?.durationMs && probed.durationMs > 0 ? probed.durationMs : Math.max(800, text.length * 220);
+        const asset: MediaAsset = { id: newMediaId("ast"), kind: "tts", src: saved.attachment.url, name: `配音 · ${text.slice(0, 24)}`, durationMs, hasAudio: true, hasVideo: false };
+        const applied = store.mutate("media_tts_proposal", (s, helpers) => {
+          const target = s.docs.find((d) => d.id === docId);
+          if (!target) return { ok: false as const, code: "DOC_NOT_FOUND", reason: `Doc not found: ${docId}` };
+          const denied = mediaWriteDenial(s, target, actor);
+          if (denied) return { ok: false as const, code: "FORBIDDEN_NEEDS_APPROVAL", reason: denied.reason, denied };
+          const current = parseMediaContent(target.content, target.title).project;
+          // re-resolved on the draft: the picked clip must still exist in the same transaction
+          if (clipId && !current.timeline.clips.some((c) => c.id === clipId)) return { ok: false as const, code: "CLIP_NOT_FOUND", reason: `片段不存在：${clipId}` };
+          const range = dubRange(current, { clipId, sceneId, startMs: reqStart, endMs: reqEnd });
+          const ops = placeAssetOps(current, asset, { startMs: range.startMs, trackName: "配音" });
+          const clipOp = ops.find((o): o is Extract<MediaOp, { op: "insert_clip" }> => o.op === "insert_clip");
+          if (clipOp) {
+            if (sceneId) clipOp.clip.sceneId = sceneId;
+            if (range.endMs !== undefined && range.endMs > range.startMs) clipOp.clip.outMs = Math.min(durationMs, range.endMs - range.startMs);
+          }
+          const bot = resolveSafeBot(s, botId);
+          const head = store.vault?.getHead(docId)?.versionId ?? null;
+          const summary = `AI 配音提案：${text.slice(0, 40)}${sceneId ? `（分镜 ${sceneId}）` : ""}`;
+          return applyMediaDocOps(s, target, bot, bot.dmThreadId, { docId, baseVersionId: head, ops, summary }, helpers, { currentHeadVersionId: head }, { trustedOps: [{ op: "add_asset", asset }] });
+        });
+        if (!applied.ok) {
+          discard();
+          if ("denied" in applied && applied.denied) return { status: 200, payload: requestMediaApproval(store, doc, actor, applied.denied) };
+          return mediaFail(applied.code === "DOC_NOT_FOUND" ? 404 : 400, applied.code, applied.reason);
+        }
+        pushed();
+        return { status: 200, payload: { ok: true, assetId: asset.id, asset, reviewDiff: applied.review, project: applied.project, headVersionId: store.vault?.getHead(docId)?.versionId ?? null } };
+      } catch (err) {
+        discard();
+        throw err;
+      }
+    }
+  } catch (err) {
+    return mediaErrorResult(err);
+  }
+  return null;
+}
+

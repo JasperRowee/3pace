@@ -78,6 +78,7 @@ export const DEFAULT_ASSISTANT_HEARTBEAT_CONFIG: ExtendedAssistantHeartbeatConfi
   dailyBriefingTimes: [],
   lastBriefingSlot: null,
   emailWorkflowTriggers: [],
+  emailWatermarkAt: null,
   lastRunAt: null,
   lastSummary: null,
 };
@@ -315,6 +316,10 @@ function normalizeHeartbeatConfig(
       src.emailWorkflowTriggers,
       DEFAULT_ASSISTANT_HEARTBEAT_CONFIG.emailWorkflowTriggers ?? [],
     ),
+    emailWatermarkAt:
+      typeof src.emailWatermarkAt === "number" && Number.isFinite(src.emailWatermarkAt) && src.emailWatermarkAt > 0
+        ? src.emailWatermarkAt
+        : null,
     lastRunAt:
       typeof src.lastRunAt === "number" && Number.isFinite(src.lastRunAt) ? src.lastRunAt : null,
     lastSummary:
@@ -375,6 +380,8 @@ export function saveAssistantHeartbeatConfig(
       patch.emailWorkflowTriggers !== undefined
         ? patch.emailWorkflowTriggers
         : current.emailWorkflowTriggers,
+    emailWatermarkAt:
+      patch.emailWatermarkAt !== undefined ? patch.emailWatermarkAt : current.emailWatermarkAt,
   });
   writeHeartbeatConfigAtomic(dataDir, merged);
   return merged;
@@ -1385,6 +1392,25 @@ export async function pollComposioGmailUnreadEmails(
     const seenIds = new Set<string>();
     const sentRecords: SentMailSyncRecord[] = [];
 
+    // Future-only email watermark: initialize to nowMs on first poll so historical emails are never dredged up.
+    const persistedConfig = loadAssistantHeartbeatConfig(store.dataDir);
+    const existingWatermark =
+      typeof config.emailWatermarkAt === "number" && Number.isFinite(config.emailWatermarkAt) && config.emailWatermarkAt > 0
+        ? config.emailWatermarkAt
+        : typeof persistedConfig.emailWatermarkAt === "number" &&
+            Number.isFinite(persistedConfig.emailWatermarkAt) &&
+            persistedConfig.emailWatermarkAt > 0
+          ? persistedConfig.emailWatermarkAt
+          : null;
+    let emailWatermarkAt: number;
+    if (existingWatermark === null) {
+      emailWatermarkAt = nowMs;
+      saveAssistantHeartbeatConfig(store.dataDir, { emailWatermarkAt });
+    } else {
+      emailWatermarkAt = existingWatermark;
+    }
+    let maxProcessedEmailCreatedAt = emailWatermarkAt;
+
     for (const acc of accountsToPoll) {
       const userId = acc?.userId || cfg.userId;
       const connectedAccountId = acc?.connectedAccountId || undefined;
@@ -1394,11 +1420,78 @@ export async function pollComposioGmailUnreadEmails(
         connectedAccountId ||
         userId;
 
-      // 1. Poll Inbox (is:unread)
-      const inboxMessages = await fetchGmailQuery("is:unread", 10, userId, connectedAccountId);
+      // 1. Poll Sent mail FIRST (14d, up to 25) so we know every thread/subject Jasper already replied to
+      const accountSentRecords: SentMailSyncRecord[] = [];
+      try {
+        const sentMessages = await fetchGmailQuery("in:sent newer_than:14d", 25, userId, connectedAccountId);
+        for (let idx = 0; idx < sentMessages.length; idx += 1) {
+          const msg = sentMessages[idx];
+          if (!msg) continue;
+          const labelIds = Array.isArray(msg.labelIds)
+            ? msg.labelIds.map((l) => String(l).toUpperCase())
+            : [];
+          if (labelIds.includes("TRASH") || labelIds.includes("SPAM")) continue;
+          const payloadObj = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : null;
+          const headers = payloadObj?.headers ?? msg.headers;
+          const rawId = String(msg.messageId ?? msg.id ?? `sent_${idx}_${nowMs}`);
+          const to = String(msg.to ?? extractHeaderValue(headers, "to") ?? "").trim();
+          const subject = String(msg.subject ?? extractHeaderValue(headers, "subject") ?? "").trim();
+          const snippet = String(msg.snippet ?? msg.messageText ?? msg.body ?? "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 200);
+          const rec: SentMailSyncRecord = {
+            id: rawId,
+            threadId: typeof msg.threadId === "string" ? msg.threadId : undefined,
+            accountId: accountLabel,
+            to,
+            subject,
+            snippet,
+            sentAt: parseEmailTimestampMs(msg.messageTimestamp ?? msg.internalDate ?? msg.date, nowMs),
+          };
+          accountSentRecords.push(rec);
+          sentRecords.push(rec);
+        }
+      } catch {
+        // non-fatal sent mail sync failure
+      }
+
+      const normalizeReplySubject = (s: string): string =>
+        s
+          .replace(/^(?:\s*(?:re|fwd|fw|回复|转发)\s*[:：]\s*)+/i, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
+
+      const repliedThreadLatestAt = new Map<string, number>();
+      const repliedSubjectLatestAt = new Map<string, number>();
+      for (const s of [...accountSentRecords, ...loadSentMailSync(store.dataDir)]) {
+        const ts = typeof s.sentAt === "number" && Number.isFinite(s.sentAt) ? s.sentAt : 0;
+        if (s.threadId) {
+          repliedThreadLatestAt.set(s.threadId, Math.max(repliedThreadLatestAt.get(s.threadId) ?? 0, ts));
+        }
+        const normSubj = normalizeReplySubject(s.subject || "");
+        if (normSubj.length >= 3) {
+          repliedSubjectLatestAt.set(normSubj, Math.max(repliedSubjectLatestAt.get(normSubj) ?? 0, ts));
+        }
+      }
+
+      // 2. Poll active Inbox only (in:inbox is:unread -in:trash -in:spam newer_than:7d)
+      const inboxMessages = await fetchGmailQuery(
+        "in:inbox is:unread -in:trash -in:spam newer_than:7d",
+        15,
+        userId,
+        connectedAccountId,
+      );
       for (let idx = 0; idx < inboxMessages.length && out.length < 20; idx += 1) {
         const msg = inboxMessages[idx];
         if (!msg) continue;
+        const labelIds = Array.isArray(msg.labelIds)
+          ? msg.labelIds.map((l) => String(l).toUpperCase())
+          : [];
+        if (labelIds.includes("TRASH") || labelIds.includes("SPAM") || labelIds.includes("SENT")) {
+          continue;
+        }
         const payloadObj = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : null;
         const headers = payloadObj?.headers ?? msg.headers;
         const previewObj = msg.preview && typeof msg.preview === "object" ? (msg.preview as Record<string, unknown>) : null;
@@ -1433,11 +1526,26 @@ export async function pollComposioGmailUnreadEmails(
           msg.messageTimestamp ?? msg.internalDate ?? msg.date ?? msg.createdAt ?? extractHeaderValue(headers, "date"),
           nowMs,
         );
+        // Future-only watermark: skip any email at or before the persisted watermark.
+        if (createdAt <= emailWatermarkAt) {
+          continue;
+        }
+        if (createdAt > maxProcessedEmailCreatedAt) {
+          maxProcessedEmailCreatedAt = createdAt;
+        }
+        const emailThreadId = typeof msg.threadId === "string" && msg.threadId.trim() ? msg.threadId.trim() : undefined;
+        // Skip emails in threads/subjects that Jasper has already replied to after this message arrived
+        const latestThreadReply = emailThreadId ? (repliedThreadLatestAt.get(emailThreadId) ?? 0) : 0;
+        const normSubj = normalizeReplySubject(subject);
+        const latestSubjReply = normSubj.length >= 3 ? (repliedSubjectLatestAt.get(normSubj) ?? 0) : 0;
+        if (Math.max(latestThreadReply, latestSubjReply) >= createdAt - 60_000) {
+          continue;
+        }
+
         const attachmentPaths = persistInlineEmailImageAttachments(store.dataDir, rawId, msg);
         const summary = (bodyRaw || subject).slice(0, 140);
         const senderEmailMatch = sender.match(ANGLE_EMAIL_RE) ?? sender.match(BARE_EMAIL_RE);
         const senderEmail = senderEmailMatch?.[1]?.trim().toLowerCase() || undefined;
-        const emailThreadId = typeof msg.threadId === "string" && msg.threadId.trim() ? msg.threadId.trim() : undefined;
         out.push({
           id: dedupeId,
           sourceChannel: "gmail",
@@ -1454,35 +1562,10 @@ export async function pollComposioGmailUnreadEmails(
           ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
         });
       }
+    }
 
-      // 2. Poll Sent mail silently so Celine sees manual replies sent by Jasper
-      try {
-        const sentMessages = await fetchGmailQuery("in:sent newer_than:2d", 5, userId, connectedAccountId);
-        for (let idx = 0; idx < sentMessages.length; idx += 1) {
-          const msg = sentMessages[idx];
-          if (!msg) continue;
-          const payloadObj = msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : null;
-          const headers = payloadObj?.headers ?? msg.headers;
-          const rawId = String(msg.messageId ?? msg.id ?? `sent_${idx}_${nowMs}`);
-          const to = String(msg.to ?? extractHeaderValue(headers, "to") ?? "").trim();
-          const subject = String(msg.subject ?? extractHeaderValue(headers, "subject") ?? "").trim();
-          const snippet = String(msg.snippet ?? msg.messageText ?? msg.body ?? "")
-            .replace(/\s+/g, " ")
-            .trim()
-            .slice(0, 200);
-          sentRecords.push({
-            id: rawId,
-            threadId: typeof msg.threadId === "string" ? msg.threadId : undefined,
-            accountId: accountLabel,
-            to,
-            subject,
-            snippet,
-            sentAt: parseEmailTimestampMs(msg.messageTimestamp ?? msg.internalDate ?? msg.date, nowMs),
-          });
-        }
-      } catch {
-        // non-fatal sent mail sync failure
-      }
+    if (maxProcessedEmailCreatedAt > emailWatermarkAt) {
+      saveAssistantHeartbeatConfig(store.dataDir, { emailWatermarkAt: maxProcessedEmailCreatedAt });
     }
 
     if (sentRecords.length > 0) {

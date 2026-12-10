@@ -10,6 +10,7 @@ import {
   type ChatAttachment,
   type DocItem,
   type EventTriggerRule,
+  type InboxEmailThreadMessage,
   type InboxItem,
   type InterviewQuestion,
   type LiveTaskCardPayload,
@@ -87,6 +88,7 @@ import {
   listImPlugins,
   queryImPluginMessages,
 } from "./runtime/im-plugins.ts";
+import { loadSentMailSync } from "./runtime/celine-watchlist.ts";
 import {
   addHeartbeatFeedbackRule,
   loadAssistantHeartbeatConfig,
@@ -109,6 +111,7 @@ import {
   createTerminalSession,
   listTerminalSessions,
   readTerminalOutput,
+  resizeTerminalSession,
   signalTerminalSession,
   writeTerminalSession,
 } from "./runtime/pty-sessions.ts";
@@ -1063,6 +1066,300 @@ export async function handleExtendedGetRoute(
         mailbox,
         unreadReminders: reminders.filter((item) => !item.read).length,
         unreadMailbox: mailbox.filter((item) => !item.read).length,
+      },
+    };
+  }
+
+  const inboxThreadMatch = (cleanPath ?? "").match(/^\/api\/inbox\/([^/]+)\/thread$/);
+  if (inboxThreadMatch?.[1]) {
+    const itemId = decodeURIComponent(inboxThreadMatch[1]);
+    const snap = store.getSnapshot();
+    const existing = (snap.inbox ?? []).find((item) => item.id === itemId);
+    if (!existing) {
+      return {
+        handled: true,
+        status: 404,
+        payload: { ok: false, error: `未找到对应的收件箱条目：${itemId}` },
+      };
+    }
+
+    const normalized = normalizeInboxItemBucket(existing);
+    const meta = (existing.metadata && typeof existing.metadata === "object" ? existing.metadata : {}) as Record<
+      string,
+      unknown
+    >;
+    const emailThreadId = normalized.emailThreadId || (typeof meta.emailThreadId === "string" && meta.emailThreadId.trim() ? meta.emailThreadId.trim() : undefined);
+    const emailMessageId =
+      normalized.emailMessageId ||
+      (typeof meta.emailMessageId === "string" && meta.emailMessageId.trim() ? meta.emailMessageId.trim() : undefined);
+    const rawSubject = (normalized.emailSubject || existing.title || "").trim();
+    const stripSubjectPrefix = (s: string): string =>
+      s
+        .replace(/^(?:\s*(?:re|fwd|fw|回复|转发)\s*[:：]\s*)+/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    const baseSubject = stripSubjectPrefix(rawSubject);
+    const normBaseSubject = baseSubject.toLowerCase();
+
+    const fallbackCreatedAt =
+      typeof existing.createdAt === "number" && Number.isFinite(existing.createdAt) ? existing.createdAt : Date.now();
+    const fallbackMessage: InboxEmailThreadMessage = {
+      id: emailMessageId || existing.id,
+      ...(emailThreadId ? { threadId: emailThreadId } : {}),
+      from: existing.fromName || (typeof meta.senderEmail === "string" && meta.senderEmail.trim() ? meta.senderEmail.trim() : "Email"),
+      ...(normalized.emailTo ? { to: normalized.emailTo } : {}),
+      subject: rawSubject || undefined,
+      date: new Date(fallbackCreatedAt).toISOString(),
+      timestampMs: fallbackCreatedAt,
+      body:
+        (typeof meta.fullBody === "string" && meta.fullBody.trim()) ||
+        existing.body ||
+        existing.summary ||
+        existing.title ||
+        "",
+      isSent: false,
+    };
+
+    const isEmailItem =
+      normalized.bucket === "mailbox" ||
+      normalized.category === "email" ||
+      Boolean(emailThreadId) ||
+      String(existing.sourceChannel ?? "").toLowerCase() === "gmail" ||
+      String(existing.sourceChannel ?? "").toLowerCase() === "outlook";
+
+    const byId = new Map<string, InboxEmailThreadMessage>();
+    let fetchedRemoteCount = 0;
+
+    if (isEmailItem) {
+      const parseTs = (raw: unknown): number | undefined => {
+        if (typeof raw === "number" && Number.isFinite(raw)) {
+          return raw > 1e12 ? raw : raw * 1000;
+        }
+        if (typeof raw === "string" && raw.trim()) {
+          const s = raw.trim();
+          if (/^\d{10,13}$/.test(s)) {
+            const n = Number(s);
+            return n > 1e12 ? n : n * 1000;
+          }
+          const parsed = Date.parse(s);
+          if (!Number.isNaN(parsed)) return parsed;
+        }
+        return undefined;
+      };
+
+      const extractHeaderVal = (headers: unknown, name: string): string => {
+        if (!Array.isArray(headers)) return "";
+        const lower = name.toLowerCase();
+        for (const h of headers) {
+          if (!h || typeof h !== "object") continue;
+          const rec = h as Record<string, unknown>;
+          if (typeof rec.name === "string" && rec.name.toLowerCase() === lower && typeof rec.value === "string") {
+            return rec.value.trim();
+          }
+        }
+        return "";
+      };
+
+      const unwrapThreadMsgs = (payload: unknown): Array<Record<string, unknown>> => {
+        if (!payload) return [];
+        if (Array.isArray(payload)) {
+          return payload.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"));
+        }
+        if (typeof payload === "string") {
+          const trimmed = payload.trim();
+          if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            try {
+              return unwrapThreadMsgs(JSON.parse(trimmed));
+            } catch {
+              return [];
+            }
+          }
+          return [];
+        }
+        if (typeof payload !== "object") return [];
+        const obj = payload as Record<string, unknown>;
+        if (Array.isArray(obj.messages)) return unwrapThreadMsgs(obj.messages);
+        if (Array.isArray(obj.emails)) return unwrapThreadMsgs(obj.emails);
+        if (Array.isArray(obj.items)) return unwrapThreadMsgs(obj.items);
+        if (Array.isArray(obj.value)) return unwrapThreadMsgs(obj.value);
+        if (obj.data !== undefined) {
+          const nested = unwrapThreadMsgs(obj.data);
+          if (nested.length > 0) return nested;
+        }
+        if (obj.result !== undefined) {
+          const nested = unwrapThreadMsgs(obj.result);
+          if (nested.length > 0) return nested;
+        }
+        if (Array.isArray(obj.content)) {
+          for (const part of obj.content) {
+            if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+              const nested = unwrapThreadMsgs((part as Record<string, unknown>).text);
+              if (nested.length > 0) return nested;
+            }
+          }
+        }
+        return [];
+      };
+
+      try {
+        const status = await Promise.race([
+          getComposioStatus(store),
+          new Promise<null>((resolve) => {
+            const t = setTimeout(() => resolve(null), CARD_GMAIL_TIMEOUT_MS);
+            t.unref?.();
+          }),
+        ]);
+        const gmailApp = status?.configured ? status.apps.find((a) => a.slug === "gmail" && a.connected) : undefined;
+        if (gmailApp) {
+          const connectedAccounts = gmailApp.accounts.filter((a) => a.status === "connected");
+          const accountsToQuery =
+            connectedAccounts.length > 0
+              ? connectedAccounts
+              : gmailApp.accounts[0]
+                ? [gmailApp.accounts[0]]
+                : [undefined];
+
+          const rfc822Id =
+            (typeof meta.rfc822MessageId === "string" && meta.rfc822MessageId.trim()) ||
+            (emailMessageId && emailMessageId.includes("@") ? emailMessageId : "");
+          const safeSubject = baseSubject.replace(/"/g, '\\"');
+          const queryParts: string[] = [];
+          if (rfc822Id) queryParts.push(`rfc822msgid:${rfc822Id}`);
+          if (safeSubject) queryParts.push(`subject:"${safeSubject}"`);
+          const baseQuery =
+            queryParts.length > 0
+              ? `(${queryParts.join(" OR ")}) -in:trash -in:spam`
+              : "-in:trash -in:spam newer_than:30d";
+
+          const queryVariants = [baseQuery, `in:sent ${baseQuery}`];
+          const fetches: Array<Promise<{ ok: boolean; data?: unknown }>> = [];
+          for (const acc of accountsToQuery) {
+            const targetAccountId = acc?.connectedAccountId || acc?.id || undefined;
+            for (const q of queryVariants) {
+              fetches.push(
+                executeComposioAppTool(
+                  store,
+                  "gmail",
+                  "GMAIL_FETCH_EMAILS",
+                  { query: q, max_results: 25, include_payload: true },
+                  targetAccountId,
+                ).catch(() => ({ ok: false })),
+              );
+            }
+          }
+
+          const results = await Promise.all(fetches);
+          for (const res of results) {
+            if (!res.ok) continue;
+            const rawList = unwrapThreadMsgs(res.data);
+            for (const m of rawList) {
+              const labelIds = Array.isArray(m.labelIds)
+                ? m.labelIds.map((l) => String(l).toUpperCase())
+                : [];
+              if (labelIds.includes("TRASH") || labelIds.includes("SPAM")) continue;
+
+              const payloadObj =
+                m.payload && typeof m.payload === "object" ? (m.payload as Record<string, unknown>) : null;
+              const headers = payloadObj?.headers ?? m.headers;
+              const previewObj =
+                m.preview && typeof m.preview === "object" ? (m.preview as Record<string, unknown>) : null;
+
+              const msgThreadId = String(m.threadId ?? m.conversationId ?? "").trim() || undefined;
+              const msgSubject = String(m.subject ?? m.title ?? extractHeaderVal(headers, "subject") ?? "").trim();
+              const msgNormSubject = stripSubjectPrefix(msgSubject).toLowerCase();
+
+              const threadMatched = emailThreadId
+                ? Boolean(msgThreadId && msgThreadId === emailThreadId) ||
+                  (!msgThreadId && normBaseSubject.length >= 3 && msgNormSubject === normBaseSubject)
+                : normBaseSubject.length >= 3 && msgNormSubject === normBaseSubject;
+              if (!threadMatched) continue;
+
+              const msgId =
+                String(m.messageId ?? m.id ?? "").trim() ||
+                `${msgThreadId ?? ""}_${msgSubject}_${String(m.messageTimestamp ?? m.internalDate ?? m.date ?? "")}`;
+              if (!msgId) continue;
+
+              const fromVal = String(
+                m.sender ?? (typeof m.from === "string" ? m.from : "") ?? extractHeaderVal(headers, "from") ?? "",
+              ).trim() || "Email";
+              const toVal = String(m.to ?? extractHeaderVal(headers, "to") ?? "").trim() || undefined;
+              const rawDate =
+                m.messageTimestamp ?? m.internalDate ?? m.date ?? m.receivedDateTime ?? extractHeaderVal(headers, "date") ?? "";
+              const ts = parseTs(rawDate);
+              const dateStr = ts ? new Date(ts).toISOString() : String(rawDate || new Date().toISOString());
+              const snippetVal = String(previewObj?.body ?? m.snippet ?? m.bodyPreview ?? "").trim();
+              const bodyRaw = m.messageText ?? m.body ?? m.text ?? snippetVal ?? "";
+              const bodyStr =
+                typeof bodyRaw === "object" && bodyRaw !== null
+                  ? String((bodyRaw as Record<string, unknown>).content ?? JSON.stringify(bodyRaw))
+                  : String(bodyRaw);
+
+              const entry: InboxEmailThreadMessage = {
+                id: msgId,
+                ...(msgThreadId ? { threadId: msgThreadId } : {}),
+                from: fromVal,
+                ...(toVal ? { to: toVal } : {}),
+                ...(msgSubject ? { subject: msgSubject } : {}),
+                date: dateStr,
+                ...(ts !== undefined ? { timestampMs: ts } : {}),
+                body: bodyStr.slice(0, 4000),
+                isSent: labelIds.includes("SENT"),
+              };
+
+              const prev = byId.get(msgId);
+              if (!prev || entry.body.length > prev.body.length) {
+                byId.set(msgId, entry);
+              }
+              fetchedRemoteCount += 1;
+            }
+          }
+        }
+      } catch {
+        // Offline or Composio error: gracefully fall back to local sent records + inbox item
+      }
+
+      // Merge locally recorded sent replies so the user's own replies always appear
+      const sentRecords = loadSentMailSync(store.dataDir);
+      for (const rec of sentRecords) {
+        const recNormSubject = stripSubjectPrefix(rec.subject || "").toLowerCase();
+        const matches =
+          (Boolean(emailThreadId) && Boolean(rec.threadId) && rec.threadId === emailThreadId) ||
+          (normBaseSubject.length >= 3 && recNormSubject === normBaseSubject);
+        if (!matches) continue;
+        if (byId.has(rec.id)) continue;
+        const sentAt = typeof rec.sentAt === "number" && Number.isFinite(rec.sentAt) ? rec.sentAt : Date.now();
+        byId.set(rec.id, {
+          id: rec.id,
+          ...(rec.threadId ? { threadId: rec.threadId } : emailThreadId ? { threadId: emailThreadId } : {}),
+          from: rec.accountId || snap.me.name || "我",
+          ...(rec.to ? { to: rec.to } : {}),
+          ...(rec.subject ? { subject: rec.subject } : {}),
+          date: new Date(sentAt).toISOString(),
+          timestampMs: sentAt,
+          body: rec.snippet || "",
+          isSent: true,
+        });
+      }
+    }
+
+    // Ensure the inbox item itself is present when remote fetch returned nothing (e.g. offline)
+    if (fetchedRemoteCount === 0 && !byId.has(fallbackMessage.id)) {
+      byId.set(fallbackMessage.id, fallbackMessage);
+    }
+
+    const messages = Array.from(byId.values()).sort((a, b) => {
+      const ta = a.timestampMs ?? (Date.parse(a.date) || 0);
+      const tb = b.timestampMs ?? (Date.parse(b.date) || 0);
+      return ta - tb;
+    });
+
+    return {
+      handled: true,
+      status: 200,
+      payload: {
+        ok: true,
+        threadId: emailThreadId ?? null,
+        messages,
       },
     };
   }
@@ -3262,6 +3559,9 @@ export async function handleExtendedMutationRoute(
         typeof bodyRaw === "object" && bodyRaw !== null
           ? String((bodyRaw as Record<string, unknown>).content ?? JSON.stringify(bodyRaw))
           : String(bodyRaw);
+      const labelIds = Array.isArray(m.labelIds)
+        ? m.labelIds.map((l) => String(l).toUpperCase())
+        : [];
       return {
         id: String(m.messageId ?? m.id ?? ""),
         threadId: String(m.threadId ?? m.conversationId ?? ""),
@@ -3272,6 +3572,7 @@ export async function handleExtendedMutationRoute(
         snippet: snippetVal,
         body: bodyStr.slice(0, 2000),
         accountLabel,
+        ...(labelIds.length > 0 ? { labelIds, isSent: labelIds.includes("SENT") } : {}),
       };
     };
 
@@ -3296,8 +3597,15 @@ export async function handleExtendedMutationRoute(
             ? [gmailApp.accounts[0]]
             : [undefined];
 
+      const explicitlyWantsTrashOrSpam = /\b(?:in|label):(?:trash|spam|anywhere)\b/i.test(query);
+      const effectiveQuery = query
+        ? explicitlyWantsTrashOrSpam
+          ? query
+          : `${query} -in:trash -in:spam`
+        : "in:inbox -in:trash -in:spam newer_than:14d";
+
       const toolArgs = {
-        ...(query ? { query } : {}),
+        query: effectiveQuery,
         max_results: maxResults,
         include_payload: true,
       };
@@ -3333,6 +3641,10 @@ export async function handleExtendedMutationRoute(
         const rawList = unwrapMessages(res.data);
         for (const rawMsg of rawList) {
           const normalized = normalizeMessage(rawMsg, accountLabel);
+          const labels = Array.isArray(normalized.labelIds) ? (normalized.labelIds as string[]) : [];
+          if (!explicitlyWantsTrashOrSpam && (labels.includes("TRASH") || labels.includes("SPAM"))) {
+            continue;
+          }
           const dedupeKey =
             String(normalized.id || "").trim() ||
             `${normalized.threadId ?? ""}:${normalized.subject ?? ""}:${normalized.date ?? ""}`;
@@ -4002,6 +4314,12 @@ export async function handleExtendedMutationRoute(
   if (ptySignalParams?.id) {
     const signal = String(body.signal ?? "SIGINT").toUpperCase() as "SIGINT" | "SIGTERM";
     const res = signalTerminalSession(decodeURIComponent(ptySignalParams.id), signal);
+    return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
+  }
+
+  const ptyResizeParams = method === "POST" ? matchPath(pathname, "/api/ide/terminal/sessions/:id/resize") : null;
+  if (ptyResizeParams?.id) {
+    const res = resizeTerminalSession(decodeURIComponent(ptyResizeParams.id), body.cols, body.rows);
     return { handled: true, status: res.status ?? (res.ok ? 200 : 400), payload: res };
   }
 

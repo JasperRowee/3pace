@@ -1,4 +1,5 @@
 import {
+  LIVING_ACCESSORY_LABELS,
   LIVING_PALETTE_IDS,
   LIVING_PATTERNS,
   THREE_PACE_SHAPES,
@@ -11,8 +12,8 @@ import {
   type Bot,
   type EngineAccountStatus,
 } from "@3pace/shared";
-import { BotAvatar, Button, Modal, cn } from "@3pace/ui";
-import { AlertCircle, Check, Dices, Loader2 } from "lucide-react";
+import { BotAvatar, Button, LivingAvatarEditor, Modal, cn } from "@3pace/ui";
+import { AlertCircle, Check, ChevronDown, Dices, Loader2, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
@@ -77,8 +78,14 @@ export function QuickCreateBotModal({
   const [roleTitle, setRoleTitle] = useState("");
   const [shape, setShape] = useState<string>(() => randomLivingLook().shape);
   const [color, setColor] = useState<string>(() => pickRandom(LIVING_PALETTE_IDS));
+  const [showAvatarEditor, setShowAvatarEditor] = useState(false);
   const [pokeKey, setPokeKey] = useState(0);
   const [effortLevel, setEffortLevel] = useState<EffortLevel>("medium");
+
+  const lookSpec = useMemo(
+    () => parseLivingAvatarSpec(shape, color, "quick-create-bot"),
+    [shape, color],
+  );
 
   const [engines, setEngines] = useState<EngineAccountStatus[]>([]);
   const [enginesLoading, setEnginesLoading] = useState(false);
@@ -107,6 +114,7 @@ export function QuickCreateBotModal({
     setRoleTitle("");
     setShape(initialLook.shape);
     setColor(initialLook.color);
+    setShowAvatarEditor(false);
     setEffortLevel("medium");
     setErrorMsg(null);
     setSubmitting(false);
@@ -337,6 +345,62 @@ export function QuickCreateBotModal({
               className={cn(INPUT_CLS, "h-8.5 text-[12.5px]")}
             />
           </div>
+        </div>
+
+        {/* Compact Appearance & Accessories Drawer */}
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            onClick={() => setShowAvatarEditor((v) => !v)}
+            className="tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-[var(--ink-primary)]">
+              <Sparkles size={12.5} className="shrink-0 text-[var(--ink-tertiary)]" />
+              <span>外观与配饰</span>
+              {lookSpec.accessories.length > 0 ? (
+                <span className="flex items-center gap-1 overflow-hidden">
+                  {lookSpec.accessories.map((acc) => (
+                    <span
+                      key={acc}
+                      className="rounded-full px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]"
+                      style={{ background: "var(--bg-subtle)" }}
+                    >
+                      {LIVING_ACCESSORY_LABELS[acc]}
+                    </span>
+                  ))}
+                </span>
+              ) : (
+                <span className="text-[11px] font-normal text-[var(--ink-tertiary)]">
+                  可搭配头饰、眼镜与领饰
+                </span>
+              )}
+            </span>
+            <ChevronDown
+              size={13}
+              className={cn(
+                "shrink-0 text-[var(--ink-tertiary)] transition-transform duration-150",
+                showAvatarEditor && "rotate-180",
+              )}
+            />
+          </button>
+
+          {showAvatarEditor ? (
+            <LivingAvatarEditor
+              compact
+              tabbed
+              initialTab="accessory"
+              seed="quick-create-bot"
+              name={name.trim() || "Bot"}
+              shape={shape}
+              color={color}
+              onChangeShape={setShape}
+              onChangeColor={setColor}
+            />
+          ) : null}
         </div>
 
         {/* Connected Engine + Model Picker */}

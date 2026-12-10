@@ -11,6 +11,7 @@ import {
   THREE_PACE_SHAPE_LABELS,
   THREE_PACE_SHAPE_VIBES,
   encodeLivingAvatarSpec,
+  getAccessoryCategory,
   parseLivingAvatarSpec,
   type LivingAccessory,
   type LivingPaletteId,
@@ -46,6 +47,8 @@ export interface LivingAvatarEditorProps {
   compact?: boolean;
   /** Use compact 4-tab layout (`形状 | 纹路 | 颜色 | 配饰`) to avoid vertical overflow (default `true`) */
   tabbed?: boolean;
+  /** Initial active tab when `tabbed` is true (default `"shape"`) */
+  initialTab?: "shape" | "pattern" | "color" | "accessory";
   className?: string;
 }
 
@@ -76,10 +79,11 @@ export function LivingAvatarEditor({
   onChangeColor,
   compact = false,
   tabbed = true,
+  initialTab = "shape",
   className,
 }: LivingAvatarEditorProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  const [activeTab, setActiveTab] = useState<EditorTabKey>("shape");
+  const [activeTab, setActiveTab] = useState<EditorTabKey>(initialTab);
   const [previewState, setPreviewState] = useState<MausState>("idle");
   const [pokeMotion, setPokeMotion] = useState<MausMotion>("none");
   const [pokeKey, setPokeKey] = useState(0);
@@ -135,9 +139,13 @@ export function LivingAvatarEditor({
 
   const handleToggleAccessory = (target: WearableLivingAccessory) => {
     const exists = activeAccessorySet.has(target);
+    const targetCat = getAccessoryCategory(target);
     const nextAccessories = exists
       ? spec.accessories.filter((a) => a !== target)
-      : [...spec.accessories, target];
+      : [
+          ...spec.accessories.filter((a) => !targetCat || getAccessoryCategory(a) !== targetCat),
+          target,
+        ];
     onChangeShape(
       encodeLivingAvatarSpec({
         shape: spec.shape,
@@ -462,8 +470,8 @@ export function LivingAvatarEditor({
           }}
         >
           {spec.accessories.length > 0
-            ? `已搭配 ${spec.accessories.length} 件配饰（支持自由叠戴）`
-            : "点击配饰即可叠戴，支持同类别与跨类别多选"}
+            ? `已搭配 ${spec.accessories.length} 件 · 每类单选 · 跨类可叠加`
+            : "每类单选 · 跨类可叠加"}
         </span>
         {spec.accessories.length > 0 ? (
           <button
@@ -491,9 +499,9 @@ export function LivingAvatarEditor({
         ) : null}
       </div>
 
-      {/* 4 Grouped Categories */}
+      {/* 3 Grouped Categories (single-select per category, stackable across categories) */}
       {ACCESSORY_CATEGORIES.map((category) => {
-        const catActiveCount = category.items.filter((item) => activeAccessorySet.has(item)).length;
+        const selectedInCat = category.items.find((item) => activeAccessorySet.has(item)) ?? null;
         return (
           <div key={category.id} style={{ display: "flex", flexDirection: "column", gap: compact ? 4 : 5 }}>
             <div
@@ -514,19 +522,19 @@ export function LivingAvatarEditor({
               >
                 {category.label}
               </span>
-              {catActiveCount > 0 ? (
+              {selectedInCat ? (
                 <span
                   style={{
                     fontSize: 9.5,
-                    fontWeight: 650,
-                    padding: "0 5px",
+                    fontWeight: 600,
+                    padding: "0 5.5px",
                     borderRadius: 999,
                     background: spec.palette.c1,
                     color: "#FFFFFF",
-                    lineHeight: 1.45,
+                    lineHeight: 1.5,
                   }}
                 >
-                  {catActiveCount}
+                  {LIVING_ACCESSORY_LABELS[selectedInCat]}
                 </span>
               ) : null}
             </div>
@@ -990,7 +998,7 @@ export function LivingAvatarEditor({
                   color: "var(--ink-secondary, var(--m-ink-2, #3d3d3d))",
                 }}
               >
-                配饰（{ACCESSORY_CATEGORIES.reduce((sum, c) => sum + c.items.length, 0)} 项 · 支持多选）
+                配饰（{ACCESSORY_CATEGORIES.reduce((sum, c) => sum + c.items.length, 0)} 项 · 每类单选 · 跨类可叠加）
               </span>
               <span style={{ fontSize: 10.5, color: "var(--ink-muted, var(--m-ink-3, #9a9a9a))" }}>
                 {spec.accessories.length > 0

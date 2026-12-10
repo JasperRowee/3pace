@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { applySheetWorkbookPatch, docContentFingerprint, sheetWorkbookFingerprint, validateSheetWorkbookPatch, workbookNewConditionalFormatsProblem } from "@3pace/shared";
 import {
   type AppBootstrapSnapshot,
   type Bot,
@@ -13,6 +14,7 @@ import {
   type MiniAppItem,
   type MountedFolder,
   type RoutineItem,
+  type SheetTab,
   type SkillItem,
   type SkillModelRule,
   type SkillOverrideAction,
@@ -26,6 +28,7 @@ import {
   normalizeFileAccessLevel,
 } from "@3pace/shared";
 import type { StoreHelpers, ThreePaceStore } from "./db.ts";
+import { serializeSheetSummary } from "./seed-sheets.ts";
 import { isLegacyWorkbenchPath } from "./legacy-paths.ts";
 import { redactSecrets, redactSecretsInText } from "./fs-ops.ts";
 import {
@@ -95,6 +98,12 @@ function sanitizeWorkflowSteps(raw: unknown): WorkflowStepDef[] {
   }
   return out;
 }
+
+/**
+ * Board fields generic assignment may never change: the doc kind, ownership, and EVERY input of the effective access
+ * decision (`evaluateDocAccess` / `checkFileAccess`): grants, visibility and the project / group membership.
+ */
+const BOARD_LOCKED_FIELDS = ["kind", "ownerId", "ownerName", "ownerNodeId", "isRemoteShared", "grants", "visibility", "projectId", "groupId"] as const;
 
 export function resolveSafeBot(snap: AppBootstrapSnapshot, botId?: string | null): Bot {
   const found = (botId ? snap.bots.find((b) => b.id === botId) : undefined) ?? snap.bots[0];
@@ -631,7 +640,46 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           }
         }
 
-        const { actorUserId: _a, botId: _b, threadId: _t, category: rawPatchCategory, parentId: rawPatchParentId, ...patch } = body;
+        // Track 1: optimistic base guard — the client names the server text it edited from; a moved base is refused
+        // (nothing written) so an unmerged remote update is never overwritten.
+        const baseFingerprint = (body as { baseFingerprint?: unknown }).baseFingerprint;
+        if (typeof baseFingerprint === "string" && typeof body.content === "string" && docContentFingerprint(doc.content ?? "") !== baseFingerprint) {
+          return { ok: false as const, code: "DIFF_STALE" as const, reason: "文档已被其他端更新，请合并后再保存", doc: structuredClone(doc) };
+        }
+
+        // 6.2 收口 #3: workbook saves carry their base. A per-cell patch applies only where cells still hold the
+        // values it was made from (another device's edits to other cells survive); a full workbook save with a base
+        // fingerprint is refused once anything moved. Conflicts write nothing.
+        const sheetPatch = (body as { sheetPatch?: unknown }).sheetPatch;
+        const baseSheetsFingerprint = (body as { baseSheetsFingerprint?: unknown }).baseSheetsFingerprint;
+        let patchedSheets: SheetTab[] | null = null;
+        if (sheetPatch !== undefined) {
+          if (doc.kind !== "sheet" || !validateSheetWorkbookPatch(sheetPatch)) {
+            const err = new Error("Invalid sheetPatch") as Error & { status?: number };
+            err.status = 400;
+            throw err;
+          }
+          const applied = applySheetWorkbookPatch(doc.sheets ?? [], sheetPatch);
+          if (!applied.ok) {
+            return { ok: false as const, code: "SHEET_CONFLICT" as const, reason: "这些单元格已被其他端修改，未保存", conflicts: applied.conflicts, doc: structuredClone(doc) };
+          }
+          patchedSheets = applied.sheets;
+        } else if (doc.kind === "sheet" && Array.isArray(body.sheets) && workbookNewConditionalFormatsProblem(doc.sheets ?? [], body.sheets)) {
+          // R11: a full-workbook save obeys the same conditional-format write cap as PATCH / panel / ops
+          const err = new Error(`Invalid sheets: ${workbookNewConditionalFormatsProblem(doc.sheets ?? [], body.sheets)}`) as Error & { status?: number };
+          err.status = 400;
+          throw err;
+        } else if (typeof baseSheetsFingerprint === "string" && Array.isArray(body.sheets)) {
+          if (sheetWorkbookFingerprint(doc.sheets ?? []) !== baseSheetsFingerprint) {
+            return { ok: false as const, code: "SHEET_CONFLICT" as const, reason: "表格已被其他端更新，整本保存未写入", conflicts: [] as string[], doc: structuredClone(doc) };
+          }
+        }
+
+        const { actorUserId: _a, botId: _b, threadId: _t, category: rawPatchCategory, parentId: rawPatchParentId, baseFingerprint: _bf, sheetPatch: _sp, baseSheetsFingerprint: _bsf, ...patch } = body as typeof body & { baseFingerprint?: unknown; sheetPatch?: unknown; baseSheetsFingerprint?: unknown };
+        if (patchedSheets) {
+          patch.sheets = patchedSheets;
+          patch.content = serializeSheetSummary(patchedSheets);
+        }
         const hasCategoryField = Object.prototype.hasOwnProperty.call(body, "category");
         const hasParentIdField = Object.prototype.hasOwnProperty.call(body, "parentId");
         let resolvedParentId: string | null = doc.parentId ?? null;
@@ -648,6 +696,20 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
             throw err;
           }
           resolvedParentId = parentCheck.parentId;
+        }
+        // Track 4 · board: generic assignment never converts a doc to / from a board, nor rewrites a board's
+        // ownership or access (share / transfer-owner have their own checked routes). Refused before anything is
+        // assigned, so the doc, its versions, ownership and grants stay exactly as they were.
+        if (doc.kind === "board" || (patch as { kind?: unknown }).kind === "board") {
+          const changed = BOARD_LOCKED_FIELDS.filter(
+            (k) => Object.prototype.hasOwnProperty.call(patch, k) && JSON.stringify((patch as Record<string, unknown>)[k] ?? null) !== JSON.stringify((doc as unknown as Record<string, unknown>)[k] ?? null),
+          );
+          if (changed.length) {
+            return { ok: false as const, code: "BOARD_FIELD_FORBIDDEN" as const, reason: `白板不允许通过通用接口修改：${changed.join(", ")}`, fields: changed };
+          }
+          // same-value locked fields are dropped too: they never reach assignment nor the grants → visibility
+          // derivation below (an unchanged `grants: []` would otherwise flip a shared board to private)
+          for (const k of BOARD_LOCKED_FIELDS) delete (patch as Record<string, unknown>)[k];
         }
         Object.assign(doc, patch, { id: doc.id, updatedAt: Date.now() });
         if (hasParentIdField) {
@@ -1176,6 +1238,21 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
 
     createRoutine(body: Partial<RoutineItem>) {
       return store.mutate("routine_created", (snap) => {
+        const notifyTarget =
+          body.notifyTarget === "owner_only" ||
+          body.notifyTarget === "room_all" ||
+          body.notifyTarget === "specific_members"
+            ? body.notifyTarget
+            : undefined;
+        const notifyMemberIds = Array.isArray(body.notifyMemberIds)
+          ? Array.from(
+              new Set(
+                body.notifyMemberIds
+                  .map((id) => (typeof id === "string" ? id.trim() : ""))
+                  .filter((id) => id.length > 0),
+              ),
+            )
+          : undefined;
         const routine: RoutineItem = {
           id: body.id ?? makeId("rtn"),
           name: body.name ?? "新巡检任务",
@@ -1188,6 +1265,8 @@ export function handleAssetAndStudioMutations(store: ThreePaceStore) {
           channel: body.channel ?? "in_app",
           prompt: body.prompt ?? "",
           enabled: body.enabled ?? true,
+          ...(notifyTarget ? { notifyTarget } : {}),
+          ...(notifyMemberIds ? { notifyMemberIds } : {}),
           lastRunAt: null,
           lastStatus: null,
           lastSummary: null,

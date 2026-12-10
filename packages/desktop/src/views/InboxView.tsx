@@ -8,7 +8,9 @@ import {
   ChevronDown,
   ChevronUp,
   Inbox,
+  Loader2,
   Mail,
+  MessageSquare,
   Monitor,
   RefreshCw,
   Send,
@@ -20,8 +22,12 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { desktopApi, type InboxItemClient } from "../lib/api.ts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  desktopApi,
+  type InboxEmailThreadMessage,
+  type InboxItemClient,
+} from "../lib/api.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { useI18n } from "../state/I18nContext.tsx";
@@ -386,6 +392,117 @@ function MonochromeTag({ children }: { children: React.ReactNode }) {
   );
 }
 
+const MONOGRAM_TONES: ReadonlyArray<{ bg: string; fg: string; border: string }> = [
+  { bg: "rgba(37, 99, 235, 0.09)", fg: "#1D4ED8", border: "rgba(37, 99, 235, 0.16)" },
+  { bg: "rgba(15, 23, 42, 0.07)", fg: "#1E293B", border: "rgba(15, 23, 42, 0.13)" },
+  { bg: "rgba(13, 148, 136, 0.09)", fg: "#0F766E", border: "rgba(13, 148, 136, 0.16)" },
+  { bg: "rgba(124, 58, 237, 0.09)", fg: "#6D28D9", border: "rgba(124, 58, 237, 0.16)" },
+  { bg: "rgba(217, 119, 6, 0.09)", fg: "#B45309", border: "rgba(217, 119, 6, 0.16)" },
+  { bg: "rgba(225, 29, 72, 0.08)", fg: "#BE123C", border: "rgba(225, 29, 72, 0.15)" },
+];
+
+function parseSenderDisplay(raw: string): { name: string; email: string } {
+  const trimmed = (raw || "").trim();
+  const angle = trimmed.match(/^(.+?)\s*<([^>]+)>$/);
+  if (angle) {
+    const name = angle[1]!.replace(/^["']|["']$/g, "").trim();
+    const email = angle[2]!.trim();
+    return { name: name || email, email };
+  }
+  if (trimmed.includes("@")) {
+    const local = trimmed.split("@")[0] ?? trimmed;
+    return { name: local, email: trimmed };
+  }
+  return { name: trimmed || "未知发件人", email: "" };
+}
+
+function getMonogramInitials(rawName: string): string {
+  const cleaned = rawName
+    .replace(/<[^>]*>/g, "")
+    .replace(/["'()]/g, "")
+    .trim();
+  if (!cleaned) return "M";
+  const firstChar = Array.from(cleaned)[0] ?? "M";
+  if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(firstChar)) {
+    return firstChar;
+  }
+  const parts = cleaned.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}
+
+function hashSeed(input: string): number {
+  let h = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h = (h * 31 + input.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h);
+}
+
+function SenderMonogram({
+  name,
+  size = 30,
+  isSent = false,
+}: {
+  name: string;
+  size?: number;
+  isSent?: boolean;
+}) {
+  if (isSent) {
+    return (
+      <span
+        aria-hidden="true"
+        className="inline-flex shrink-0 items-center justify-center rounded-full font-semibold select-none"
+        style={{
+          width: size,
+          height: size,
+          fontSize: Math.max(10, Math.round(size * 0.4)),
+          background: "var(--ink-primary)",
+          color: "var(--bg-canvas)",
+        }}
+      >
+        我
+      </span>
+    );
+  }
+  const initials = getMonogramInitials(name);
+  const tone = MONOGRAM_TONES[hashSeed(name || "mail") % MONOGRAM_TONES.length]!;
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-flex shrink-0 items-center justify-center rounded-full font-semibold tracking-[-0.02em] select-none"
+      style={{
+        width: size,
+        height: size,
+        fontSize: initials.length > 1 ? Math.max(10, Math.round(size * 0.36)) : Math.max(11, Math.round(size * 0.42)),
+        background: tone.bg,
+        color: tone.fg,
+        border: `0.5px solid ${tone.border}`,
+      }}
+    >
+      {initials}
+    </span>
+  );
+}
+
+function formatThreadMessageTime(msg: InboxEmailThreadMessage): string {
+  const ts = msg.timestampMs ?? (msg.date ? Date.parse(msg.date) : NaN);
+  if (Number.isFinite(ts) && ts > 0) {
+    return formatExactTimestamp(ts);
+  }
+  return msg.date || "";
+}
+
+function formatThreadMessageCompactTime(msg: InboxEmailThreadMessage): string {
+  const ts = msg.timestampMs ?? (msg.date ? Date.parse(msg.date) : NaN);
+  if (Number.isFinite(ts) && ts > 0) {
+    return formatCompactTime(ts);
+  }
+  return msg.date || "";
+}
+
 export function InboxView() {
   const { snapshot, refreshSnapshot, openThread, setActiveSection } = useAppState();
   const { locale, t } = useI18n();
@@ -416,6 +533,49 @@ export function InboxView() {
   const [replyFeedback, setReplyFeedback] = useState<
     Record<string, { ok: boolean; message: string }>
   >({});
+
+  // Email context thread state per inbox item
+  const [emailThreads, setEmailThreads] = useState<
+    Record<
+      string,
+      {
+        loading: boolean;
+        loaded: boolean;
+        messages: InboxEmailThreadMessage[];
+        error?: string;
+      }
+    >
+  >({});
+  const [expandedThreadMsgs, setExpandedThreadMsgs] = useState<Record<string, boolean>>({});
+  const fetchedThreadIdsRef = useRef<Set<string>>(new Set());
+
+  const loadEmailThread = useCallback(async (itemId: string, force = false) => {
+    if (!force && fetchedThreadIdsRef.current.has(itemId)) return;
+    fetchedThreadIdsRef.current.add(itemId);
+    setEmailThreads((prev) => ({
+      ...prev,
+      [itemId]: {
+        loading: true,
+        loaded: prev[itemId]?.loaded ?? false,
+        messages: prev[itemId]?.messages ?? [],
+      },
+    }));
+    const res = await desktopApi.fetchInboxEmailThread(itemId);
+    const sorted = [...res.messages].sort((a, b) => {
+      const ta = a.timestampMs ?? (a.date ? Date.parse(a.date) : 0);
+      const tb = b.timestampMs ?? (b.date ? Date.parse(b.date) : 0);
+      return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
+    });
+    setEmailThreads((prev) => ({
+      ...prev,
+      [itemId]: {
+        loading: false,
+        loaded: true,
+        messages: sorted,
+        error: res.ok ? undefined : res.error,
+      },
+    }));
+  }, []);
 
   const didInitialSyncRef = useRef(false);
 
@@ -592,7 +752,7 @@ export function InboxView() {
     }
   };
 
-  // Prefill email composer fields when an email entry is selected
+  // Prefill email composer fields & fetch email context thread when an email entry is selected
   useEffect(() => {
     if (!selectedEntry || selectedEntry.entryType !== "inbox" || selectedEntry.category !== "email") {
       return;
@@ -615,7 +775,8 @@ export function InboxView() {
     setReplyRecipients((prev) =>
       prev[item.id] !== undefined ? prev : { ...prev, [item.id]: meta.senderEmail || meta.sender },
     );
-  }, [selectedEntry]);
+    void loadEmailThread(item.id);
+  }, [selectedEntry, loadEmailThread]);
 
   const handleDeleteInboxItem = async (itemId: string) => {
     if (deletingIds[itemId]) return;
@@ -767,6 +928,7 @@ export function InboxView() {
       });
       if (res.ok) {
         setSentEmailIds((prev) => ({ ...prev, [item.id]: true }));
+        setReplyBodies((prev) => ({ ...prev, [item.id]: "" }));
         setReplyFeedback((prev) => ({
           ...prev,
           [item.id]: {
@@ -774,7 +936,7 @@ export function InboxView() {
             message: res.messageId ? `邮件已发送（ID: ${res.messageId.slice(0, 12)}）` : "邮件已发送",
           },
         }));
-        await refreshSnapshot();
+        await Promise.all([refreshSnapshot(), loadEmailThread(item.id, true)]);
       } else {
         setReplyFeedback((prev) => ({
           ...prev,
@@ -1011,8 +1173,8 @@ export function InboxView() {
 
           {/* Reading canvas */}
           <div className="flex-1 overflow-y-auto px-8 py-7">
-            <div className="max-w-[680px]">
-              <h1 className="text-[19px] font-semibold leading-[1.35] tracking-[-0.01em] text-[var(--ink-primary)]">
+            <div className="mx-auto max-w-[740px]">
+              <h1 className="text-[20px] font-semibold leading-[1.35] tracking-[-0.015em] text-[var(--ink-primary)]">
                 {title}
               </h1>
 
@@ -1174,40 +1336,287 @@ export function InboxView() {
 
         {/* Reading & Action Body */}
         <div className="flex-1 overflow-y-auto px-8 py-7">
-          <div className="max-w-[680px]">
+          <div className="mx-auto max-w-[740px]">
+            {/* Crisp Subject Header */}
             <div className="flex items-start gap-3">
               {isInvite && item.fromName ? (
-                <PersonAvatar name={item.fromName} avatarUrl={item.fromAvatarUrl} size={36} />
+                item.fromAvatarUrl ? (
+                  <PersonAvatar name={item.fromName} avatarUrl={item.fromAvatarUrl} size={36} />
+                ) : (
+                  <SenderMonogram name={item.fromName} size={36} />
+                )
               ) : null}
               <div className="min-w-0 flex-1">
-                <h1 className="text-[19px] font-semibold leading-[1.35] tracking-[-0.01em] text-[var(--ink-primary)]">
+                <h1 className="text-[20px] font-semibold leading-[1.35] tracking-[-0.015em] text-[var(--ink-primary)]">
                   {title}
                 </h1>
-                {isEmail && emailMeta ? (
-                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-[var(--ink-tertiary)]">
-                    <span>
-                      发件人：
-                      <span className="font-medium text-[var(--ink-secondary)]">
-                        {emailMeta.sender}
-                      </span>
-                      {emailMeta.senderEmail && emailMeta.senderEmail !== emailMeta.sender
-                        ? ` <${emailMeta.senderEmail}>`
-                        : ""}
-                    </span>
-                    {item.emailTo ? <span>收件人：{item.emailTo}</span> : null}
-                  </div>
-                ) : null}
               </div>
             </div>
 
-            {/* Full body content */}
-            <div className="mt-6 text-[14px] leading-[1.7] text-[var(--ink-primary)]">
-              {fullBody ? (
-                <Markdown text={fullBody} />
-              ) : (
-                <p className="text-[var(--ink-muted)]">暂无更多正文内容。</p>
-              )}
-            </div>
+            {/* Sender Metadata Card for Emails */}
+            {isEmail && emailMeta ? (
+              <div
+                className="mt-4 flex items-center justify-between gap-3 rounded-[12px] bg-white px-4 py-3 [.dark_&]:bg-[var(--bg-elevated)]"
+                style={{
+                  border: "0.5px solid var(--edge-hairline)",
+                  boxShadow: "var(--shadow-xs)",
+                }}
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <SenderMonogram name={emailMeta.sender} size={36} />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <span className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                        {emailMeta.sender}
+                      </span>
+                      {emailMeta.senderEmail && emailMeta.senderEmail !== emailMeta.sender ? (
+                        <span className="font-mono-code truncate text-[11.5px] text-[var(--ink-tertiary)]">
+                          &lt;{emailMeta.senderEmail}&gt;
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-[var(--ink-muted)]">
+                      {item.emailTo ? <span className="truncate">收件人：{item.emailTo}</span> : null}
+                      <span>经由 {emailMeta.channel}</span>
+                    </div>
+                  </div>
+                </div>
+                {timestampText ? (
+                  <span className="tp-tabular shrink-0 text-[11.5px] text-[var(--ink-muted)]">
+                    {timestampText}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Email Thread Context Timeline OR Standard Body */}
+            {isEmail ? (
+              (() => {
+                const threadState = emailThreads[item.id];
+                const threadMessages = threadState?.messages ?? [];
+                const isLoadingThread = Boolean(threadState?.loading);
+                const hasThread = threadMessages.length > 0;
+                const earlierCount = Math.max(0, threadMessages.length - 1);
+                const allEarlierExpanded =
+                  earlierCount > 0 &&
+                  threadMessages
+                    .slice(0, -1)
+                    .every((m, idx) => Boolean(expandedThreadMsgs[`${item.id}:${m.id || idx}`]));
+
+                const toggleAllEarlier = () => {
+                  const nextVal = !allEarlierExpanded;
+                  setExpandedThreadMsgs((prev) => {
+                    const next = { ...prev };
+                    threadMessages.slice(0, -1).forEach((m, idx) => {
+                      next[`${item.id}:${m.id || idx}`] = nextVal;
+                    });
+                    return next;
+                  });
+                };
+
+                return (
+                  <div className="mt-5">
+                    {isLoadingThread && !hasThread ? (
+                      <div className="mb-3 flex items-center gap-2 text-[12px] text-[var(--ink-muted)]">
+                        <Loader2 size={13} className="animate-spin" />
+                        <span>正在加载邮件往来上下文…</span>
+                      </div>
+                    ) : null}
+
+                    {hasThread ? (
+                      <div className="flex flex-col gap-2.5">
+                        {/* Timeline Header */}
+                        <div className="flex items-center justify-between gap-2 px-0.5">
+                          <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-tertiary)]">
+                            <MessageSquare size={12.5} strokeWidth={1.8} />
+                            <span className="tp-tabular">邮件往来 · {threadMessages.length} 封</span>
+                            {isLoadingThread ? (
+                              <Loader2 size={11.5} className="animate-spin text-[var(--ink-muted)]" />
+                            ) : null}
+                          </span>
+                          {earlierCount > 0 ? (
+                            <button
+                              type="button"
+                              onClick={toggleAllEarlier}
+                              className="tp-press cursor-pointer border-0 bg-transparent px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)]"
+                            >
+                              {allEarlierExpanded ? "折叠历史邮件" : `展开全部历史 (${earlierCount})`}
+                            </button>
+                          ) : null}
+                        </div>
+
+                        {/* Chronological Messages */}
+                        <div className="relative flex flex-col gap-2">
+                          {threadMessages.map((msg, idx) => {
+                            const msgKey = `${item.id}:${msg.id || idx}`;
+                            const isLatest = idx === threadMessages.length - 1;
+                            const isExpanded = isLatest
+                              ? expandedThreadMsgs[msgKey] !== false
+                              : Boolean(expandedThreadMsgs[msgKey]);
+                            const parsedFrom = parseSenderDisplay(msg.from);
+                            const displayName = msg.isSent ? "我" : parsedFrom.name;
+                            const snippet = stripPreviewMarkdown(msg.body || "");
+
+                            if (!isExpanded) {
+                              return (
+                                <button
+                                  key={msgKey}
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedThreadMsgs((prev) => ({
+                                      ...prev,
+                                      [msgKey]: true,
+                                    }))
+                                  }
+                                  className="tp-press group flex w-full cursor-pointer items-center gap-2.5 rounded-[11px] bg-white px-3.5 py-2.5 text-left outline-none transition-colors hover:bg-[var(--bg-hover)] [.dark_&]:bg-[var(--bg-elevated)]"
+                                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                                >
+                                  <SenderMonogram
+                                    name={parsedFrom.name}
+                                    size={26}
+                                    isSent={Boolean(msg.isSent)}
+                                  />
+                                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                                    <span className="shrink-0 text-[12.5px] font-medium text-[var(--ink-primary)]">
+                                      {displayName}
+                                    </span>
+                                    {msg.isSent ? (
+                                      <span
+                                        className="inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+                                        style={{
+                                          background: "var(--ink-primary)",
+                                          color: "var(--bg-canvas)",
+                                        }}
+                                      >
+                                        我
+                                      </span>
+                                    ) : null}
+                                    <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--ink-tertiary)]">
+                                      {snippet || "（无正文内容）"}
+                                    </span>
+                                  </div>
+                                  <span className="tp-tabular shrink-0 text-[11px] text-[var(--ink-muted)]">
+                                    {formatThreadMessageCompactTime(msg)}
+                                  </span>
+                                  <ChevronDown
+                                    size={13}
+                                    className="shrink-0 text-[var(--ink-muted)] transition-colors group-hover:text-[var(--ink-primary)]"
+                                  />
+                                </button>
+                              );
+                            }
+
+                            return (
+                              <div
+                                key={msgKey}
+                                className="overflow-hidden rounded-[12px] bg-white [.dark_&]:bg-[var(--bg-elevated)]"
+                                style={{
+                                  border: isLatest
+                                    ? "0.5px solid var(--edge-strong)"
+                                    : "0.5px solid var(--edge-hairline)",
+                                  boxShadow: isLatest ? "var(--shadow-xs)" : undefined,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!isLatest) {
+                                      setExpandedThreadMsgs((prev) => ({
+                                        ...prev,
+                                        [msgKey]: false,
+                                      }));
+                                    }
+                                  }}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-3 border-0 bg-transparent px-4 py-3 text-left outline-none",
+                                    !isLatest
+                                      ? "cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                                      : "cursor-default",
+                                  )}
+                                  style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                                >
+                                  <div className="flex min-w-0 items-center gap-2.5">
+                                    <SenderMonogram
+                                      name={parsedFrom.name}
+                                      size={28}
+                                      isSent={Boolean(msg.isSent)}
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                                          {displayName}
+                                        </span>
+                                        {msg.isSent ? (
+                                          <span
+                                            className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+                                            style={{
+                                              background: "var(--ink-primary)",
+                                              color: "var(--bg-canvas)",
+                                            }}
+                                          >
+                                            我
+                                          </span>
+                                        ) : null}
+                                        {!msg.isSent &&
+                                        parsedFrom.email &&
+                                        parsedFrom.email !== parsedFrom.name ? (
+                                          <span className="font-mono-code truncate text-[11px] text-[var(--ink-muted)]">
+                                            &lt;{parsedFrom.email}&gt;
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                      {msg.to ? (
+                                        <div className="truncate text-[11px] text-[var(--ink-muted)]">
+                                          致 {msg.to}
+                                        </div>
+                                      ) : null}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
+                                      {formatThreadMessageTime(msg)}
+                                    </span>
+                                    {!isLatest ? (
+                                      <ChevronUp size={13} className="text-[var(--ink-muted)]" />
+                                    ) : null}
+                                  </div>
+                                </button>
+
+                                <div className="px-4 py-3.5 text-[14px] leading-[1.72] text-[var(--ink-primary)]">
+                                  {msg.body?.trim() ? (
+                                    <Markdown text={msg.body} />
+                                  ) : (
+                                    <p className="text-[var(--ink-muted)]">暂无正文内容。</p>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-[14px] leading-[1.72] text-[var(--ink-primary)]">
+                        {fullBody ? (
+                          <Markdown text={fullBody} />
+                        ) : (
+                          <p className="text-[var(--ink-muted)]">暂无更多正文内容。</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
+            ) : (
+              /* Full body content for non-email items */
+              <div className="mt-6 text-[14px] leading-[1.7] text-[var(--ink-primary)]">
+                {fullBody ? (
+                  <Markdown text={fullBody} />
+                ) : (
+                  <p className="text-[var(--ink-muted)]">暂无更多正文内容。</p>
+                )}
+              </div>
+            )}
 
             {/* Inline Invite Action Bar */}
             {isInvite ? (
@@ -1311,15 +1720,20 @@ export function InboxView() {
                 ) : null}
 
                 <div
-                  className="overflow-hidden rounded-[12px] bg-white [.dark_&]:bg-[var(--bg-elevated)]"
-                  style={{ border: "0.5px solid var(--edge-strong)" }}
+                  className="overflow-hidden rounded-[14px] bg-white [.dark_&]:bg-[var(--bg-elevated)]"
+                  style={{
+                    border: "0.5px solid var(--edge-strong)",
+                    boxShadow: "var(--shadow-float)",
+                  }}
                 >
                   <div
                     className="grid grid-cols-1 sm:grid-cols-2"
                     style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
                   >
-                    <label className="flex items-center gap-2 px-3 py-2">
-                      <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">收件人</span>
+                    <label className="flex items-center gap-2 px-3.5 py-2.5">
+                      <span className="shrink-0 text-[11.5px] font-medium text-[var(--ink-muted)]">
+                        收件人
+                      </span>
                       <input
                         type="text"
                         value={draftTo}
@@ -1327,14 +1741,16 @@ export function InboxView() {
                           setReplyRecipients((prev) => ({ ...prev, [item.id]: e.target.value }))
                         }
                         placeholder="recipient@example.com"
-                        className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none"
+                        className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                       />
                     </label>
                     <label
-                      className="flex items-center gap-2 px-3 py-2"
+                      className="flex items-center gap-2 px-3.5 py-2.5"
                       style={{ borderLeft: "0.5px solid var(--edge-hairline)" }}
                     >
-                      <span className="shrink-0 text-[11.5px] text-[var(--ink-muted)]">主题</span>
+                      <span className="shrink-0 text-[11.5px] font-medium text-[var(--ink-muted)]">
+                        主题
+                      </span>
                       <input
                         type="text"
                         value={draftSubject}
@@ -1342,7 +1758,7 @@ export function InboxView() {
                           setReplySubjects((prev) => ({ ...prev, [item.id]: e.target.value }))
                         }
                         placeholder="邮件主题"
-                        className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none"
+                        className="min-w-0 flex-1 border-0 bg-transparent text-[12.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                       />
                     </label>
                   </div>
@@ -1354,11 +1770,11 @@ export function InboxView() {
                       setReplyBodies((prev) => ({ ...prev, [item.id]: e.target.value }))
                     }
                     placeholder="输入回复正文…"
-                    className="block w-full resize-y border-0 bg-transparent px-3.5 py-3 text-[13.5px] leading-[1.65] text-[var(--ink-primary)] outline-none"
+                    className="block w-full resize-y border-0 bg-transparent px-4 py-3.5 text-[13.5px] leading-[1.68] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
                   />
 
                   <div
-                    className="flex items-center justify-between gap-2 px-3.5 py-2.5"
+                    className="flex items-center justify-between gap-2 px-4 py-3"
                     style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                   >
                     <span className="text-[11.5px] text-[var(--ink-muted)]">
@@ -1559,7 +1975,7 @@ export function InboxView() {
                 </div>
 
                 {/* Section Rows */}
-                <div>
+                <div className="flex flex-col gap-0.5 px-2 py-1.5">
                   {section.items.map((entry) => {
                     const selected = entry.id === selectedEntryId;
                     const title = getEntryTitle(entry);
@@ -1570,6 +1986,19 @@ export function InboxView() {
                       entry.entryType === "inbox" &&
                       entry.category === "invite" &&
                       entry.item.kind !== "friend_request";
+                    const isEmailRow = entry.entryType === "inbox" && entry.category === "email";
+                    const rowEmailMeta = isEmailRow ? getEmailMetadata(entry.item) : null;
+                    const rowEmailBodyPreview = isEmailRow
+                      ? stripPreviewMarkdown(getFullItemBody(entry.item))
+                      : "";
+                    const isInviteRow = entry.entryType === "inbox" && entry.category === "invite";
+                    const avatarUrl =
+                      entry.entryType === "inbox" ? entry.item.fromAvatarUrl : undefined;
+                    const senderNameForMonogram = isEmailRow
+                      ? rowEmailMeta!.sender
+                      : isInviteRow && entry.item.fromName
+                        ? entry.item.fromName
+                        : null;
 
                     return (
                       <button
@@ -1577,41 +2006,50 @@ export function InboxView() {
                         type="button"
                         onClick={() => handleSelectEntry(entry)}
                         className={cn(
-                          "relative flex w-full cursor-pointer items-start gap-2.5 border-0 px-4 py-3 text-left outline-none transition-colors",
+                          "relative flex w-full cursor-pointer items-start gap-2.5 rounded-[10px] px-2.5 py-2.5 text-left outline-none transition-all duration-150",
                           selected
-                            ? "bg-[#F5F6F8] [.dark_&]:bg-[var(--bg-raised)]"
-                            : "bg-transparent hover:bg-[#FAFAFB] [.dark_&]:hover:bg-[var(--bg-hover)]",
+                            ? "bg-white [.dark_&]:bg-[var(--bg-raised)]"
+                            : "bg-transparent hover:bg-[var(--bg-hover)]",
                         )}
                         style={{
-                          borderBottom: "0.5px solid var(--edge-hairline)",
+                          border: selected
+                            ? "0.5px solid var(--edge-strong)"
+                            : "0.5px solid transparent",
+                          boxShadow: selected ? "var(--shadow-xs)" : undefined,
                         }}
                       >
-                        {/* Active left 2px indicator */}
-                        {selected ? (
-                          <span
-                            aria-hidden="true"
-                            className="absolute top-0 bottom-0 left-0 w-[2px] bg-[#111111] [.dark_&]:bg-[var(--ink-primary)]"
-                          />
-                        ) : null}
-
-                        {/* Monochrome hairline category icon */}
-                        <span
-                          className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
-                          style={{
-                            background: selected ? "var(--bg-canvas)" : "var(--bg-subtle)",
-                            border: "0.5px solid var(--edge-hairline)",
-                            color: "var(--ink-secondary)",
-                          }}
-                        >
-                          <CategoryGlyph
-                            category={entry.category}
-                            size={13.5}
-                            isRemote={isRemote}
-                            isGroupInvite={isGroupInvite}
-                          />
+                        {/* Clean 30px circular sender monogram avatar or system icon */}
+                        <span className="mt-0.5 shrink-0">
+                          {senderNameForMonogram ? (
+                            avatarUrl ? (
+                              <PersonAvatar
+                                name={senderNameForMonogram}
+                                avatarUrl={avatarUrl}
+                                size={30}
+                              />
+                            ) : (
+                              <SenderMonogram name={senderNameForMonogram} size={30} />
+                            )
+                          ) : (
+                            <span
+                              className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-full"
+                              style={{
+                                background: selected ? "var(--bg-subtle)" : "var(--bg-panel)",
+                                border: "0.5px solid var(--edge-hairline)",
+                                color: "var(--ink-secondary)",
+                              }}
+                            >
+                              <CategoryGlyph
+                                category={entry.category}
+                                size={13.5}
+                                isRemote={isRemote}
+                                isGroupInvite={isGroupInvite}
+                              />
+                            </span>
+                          )}
                         </span>
 
-                        {/* 2-line scannable content */}
+                        {/* Crisp Apple Mail / Superhuman scannable hierarchy */}
                         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <span className="flex items-center justify-between gap-2">
                             <span
@@ -1622,7 +2060,7 @@ export function InboxView() {
                                   : "font-medium text-[var(--ink-primary)]",
                               )}
                             >
-                              {title}
+                              {isEmailRow ? rowEmailMeta!.sender : title}
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
                               <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
@@ -1631,15 +2069,35 @@ export function InboxView() {
                               {entry.unread ? (
                                 <span
                                   aria-label="未读"
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#111111] [.dark_&]:bg-[var(--ink-primary)]"
+                                  className="h-[6.5px] w-[6.5px] shrink-0 rounded-full bg-[var(--ink-primary)]"
                                 />
                               ) : null}
                             </span>
                           </span>
 
-                          <span className="truncate text-[12px] leading-[1.45] text-[var(--ink-tertiary)]">
-                            {preview}
-                          </span>
+                          {isEmailRow ? (
+                            <>
+                              <span
+                                className={cn(
+                                  "truncate text-[12px] leading-[1.35]",
+                                  entry.unread
+                                    ? "font-medium text-[var(--ink-primary)]"
+                                    : "font-normal text-[var(--ink-secondary)]",
+                                )}
+                              >
+                                {rowEmailMeta!.subject}
+                              </span>
+                              {rowEmailBodyPreview ? (
+                                <span className="truncate text-[11.5px] leading-[1.4] text-[var(--ink-tertiary)]">
+                                  {rowEmailBodyPreview}
+                                </span>
+                              ) : null}
+                            </>
+                          ) : (
+                            <span className="truncate text-[12px] leading-[1.45] text-[var(--ink-tertiary)]">
+                              {preview}
+                            </span>
+                          )}
                         </span>
                       </button>
                     );

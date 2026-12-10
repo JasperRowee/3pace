@@ -194,13 +194,21 @@ export function GrokAvatar({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const ctrlRef = useRef<ThreePaceBotController | null>(null);
   const [motionState, setMotionState] = useState<MausState | null>(null);
+  const [hovered, setHovered] = useState(false);
 
   const spec = useMemo(
     () => parseLivingAvatarSpec(shape, color, agentId),
     [shape, color, agentId],
   );
   const effectiveCoreState = normalizeBotState(motionState ?? state ?? "idle");
-  const isStatic = staticOnly || !playing;
+  // Avoid spinning up live rAF controllers on small idle/sleeping list avatars unless hovered, busy, or tracking pointer
+  const isQuietSmall =
+    size <= 40 &&
+    (effectiveCoreState === "idle" || effectiveCoreState === "sleeping") &&
+    !hovered &&
+    !followPointer &&
+    !motionState;
+  const isStatic = staticOnly || !playing || isQuietSmall;
   const idleDelaySec = useMemo(
     () => -(((hashSeed(agentId) % 380) / 100)).toFixed(2),
     [agentId],
@@ -293,11 +301,14 @@ export function GrokAvatar({
   }, [motion, motionKey, isStatic]);
 
   if (isStatic) {
+    const canHoverWake = !staticOnly && playing;
     return (
       <div
         title={title}
         aria-hidden={title ? undefined : true}
         className={cn("tp-grok-avatar", !playing && "tp-grok-avatar--paused", className)}
+        onMouseEnter={canHoverWake ? () => setHovered(true) : undefined}
+        onMouseLeave={canHoverWake ? () => setHovered(false) : undefined}
         style={
           {
             width: size,
@@ -321,8 +332,14 @@ export function GrokAvatar({
       title={title}
       aria-hidden={title ? undefined : true}
       className={cn("tp-grok-avatar", className)}
-      onMouseEnter={() => ctrlRef.current?.setHovered(true)}
-      onMouseLeave={() => ctrlRef.current?.setHovered(false)}
+      onMouseEnter={() => {
+        setHovered(true);
+        ctrlRef.current?.setHovered(true);
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        ctrlRef.current?.setHovered(false);
+      }}
       style={
         {
           width: size,

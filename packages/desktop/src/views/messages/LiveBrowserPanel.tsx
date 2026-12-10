@@ -112,9 +112,10 @@ export function LiveBrowserPanel({
   const [tabs, setTabs] = useState<LiveBrowserTabInfo[]>([]);
   const [profiles, setProfiles] = useState<BrowserProfileInfo[]>(DEFAULT_PROFILE_LIST);
   const [activeProfileId, setActiveProfileId] = useState<string>("default");
-  const [profileMenuAnchor, setProfileMenuAnchor] = useState<{ left: number; top: number } | null>(
-    null,
-  );
+  const [profileMenuAnchor, setProfileMenuAnchor] = useState<{
+    left: number;
+    bottom: number;
+  } | null>(null);
   const [creatingProfileOpen, setCreatingProfileOpen] = useState(false);
   const [newProfileName, setNewProfileName] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
@@ -593,265 +594,7 @@ export function LiveBrowserPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Row 1: Compact Nav Bar (← → ↻ URL) */}
-      <div
-        className="flex shrink-0 items-center gap-1 px-2 py-1.5"
-        style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-      >
-        <button
-          type="button"
-          disabled={!running}
-          onClick={() => void sendSimpleAction("back")}
-          title="后退"
-          aria-label="后退"
-          className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-35"
-        >
-          <ArrowLeft size={12.5} strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          disabled={!running}
-          onClick={() => void sendSimpleAction("forward")}
-          title="前进"
-          aria-label="前进"
-          className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-35"
-        >
-          <ArrowRight size={12.5} strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          disabled={!running}
-          onClick={() => void sendSimpleAction("reload")}
-          title="刷新"
-          aria-label="刷新"
-          className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:cursor-not-allowed disabled:opacity-35"
-        >
-          <RotateCw size={12} strokeWidth={1.8} />
-        </button>
-
-        <input
-          type="text"
-          value={urlInput}
-          onFocus={() => {
-            urlFocusedRef.current = true;
-          }}
-          onBlur={() => {
-            urlFocusedRef.current = false;
-          }}
-          onChange={(e) => setUrlInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              void handleNavigate();
-            }
-          }}
-          placeholder="输入网址或搜索词…"
-          className="font-mono-code h-[24px] min-w-0 flex-1 rounded-[6px] bg-transparent px-2 text-[11px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-subtle)]"
-          style={{ border: "0.5px solid var(--edge-hairline)" }}
-        />
-
-        {running ? (
-          <button
-            type="button"
-            disabled={stopping}
-            onClick={() => void handleStop()}
-            title="停止本房浏览器"
-            aria-label="停止本房浏览器"
-            className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
-          >
-            {stopping ? (
-              <Loader2 size={11.5} className="animate-spin" />
-            ) : (
-              <Square size={10} fill="currentColor" />
-            )}
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled={launching}
-            onClick={() => void handleLaunch()}
-            title="启动本房浏览器"
-            className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-[var(--ink-primary)] px-2 text-[10.5px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
-          >
-            {launching ? (
-              <Loader2 size={10.5} className="animate-spin" />
-            ) : (
-              <Play size={9.5} fill="currentColor" />
-            )}
-            <span>启动</span>
-          </button>
-        )}
-      </div>
-
-      {/* Row 2: Compact Action Row (Profile Selector | 侧面展开/收进后台 | 系统 Chrome 打开) */}
-      <div
-        className="flex shrink-0 items-center justify-between gap-1.5 px-2 py-1.5"
-        style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-      >
-        {/* 账号身份 Profile Selector */}
-        <button
-          ref={profileBtnRef}
-          type="button"
-          title={`当前账号身份：${activeProfile.name}（跨房共享登录态）`}
-          onClick={(e) => {
-            if (profileMenuAnchor) {
-              setProfileMenuAnchor(null);
-              return;
-            }
-            const r = e.currentTarget.getBoundingClientRect();
-            const width = 228;
-            const pad = 10;
-            const left =
-              typeof window !== "undefined"
-                ? Math.min(Math.max(pad, r.left), Math.max(pad, window.innerWidth - width - pad))
-                : r.left;
-            setProfileMenuAnchor({ left, top: r.bottom + 6 });
-          }}
-          className="tp-press inline-flex h-[24px] max-w-[128px] min-w-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-          style={{ border: "0.5px solid var(--edge-hairline)" }}
-        >
-          <UserRound size={11} strokeWidth={1.85} className="shrink-0 text-[var(--ink-tertiary)]" />
-          <span className="truncate">{activeProfile.name}</span>
-          <ChevronDown size={10.5} className="shrink-0 opacity-60" />
-        </button>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {/* Prominent 展开 / 收进后台 button */}
-          <button
-            type="button"
-            disabled={togglingDetach || launching}
-            onClick={() => void handleToggleDetach()}
-            title={
-              detached
-                ? "收进后台小屏预览（保持页面与登录态）"
-                : splitBrowserOpen
-                  ? "浏览器已在右侧分屏展开"
-                  : "在主窗口右侧展开分屏浏览器"
-            }
-            className={cn(
-              "tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium outline-none transition-colors disabled:opacity-45",
-              detached || splitBrowserOpen
-                ? "bg-[var(--bg-active)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                : "border-0 bg-[var(--ink-primary)] text-[var(--bg-canvas)] hover:opacity-90",
-            )}
-            style={
-              detached || splitBrowserOpen
-                ? { border: "0.5px solid var(--edge-strong)" }
-                : undefined
-            }
-          >
-            {togglingDetach ? (
-              <Loader2 size={11} className="animate-spin" />
-            ) : detached || splitBrowserOpen ? (
-              <PanelRightClose size={11.5} strokeWidth={1.85} />
-            ) : (
-              <PanelRightOpen size={11.5} strokeWidth={1.85} />
-            )}
-            <span>{detached ? "收进后台" : splitBrowserOpen ? "已展开" : "展开"}</span>
-          </button>
-
-          {/* Subtle icon button: 系统 Chrome 打开 (Google OAuth fallback) */}
-          <button
-            type="button"
-            disabled={openingSystemChrome}
-            onClick={() => void handleOpenSystemChrome()}
-            title="用系统 Chrome 打开（适合 Google OAuth 登录等场景）"
-            aria-label="系统 Chrome 打开"
-            className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] bg-transparent text-[var(--ink-tertiary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
-          >
-            {openingSystemChrome ? (
-              <Loader2 size={11} className="animate-spin" />
-            ) : (
-              <ExternalLink size={11.5} strokeWidth={1.8} />
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* Multi-Tab & Active Bot Bar (when 2+ tabs or activeBotName present) */}
-      {showTabOrBotBar ? (
-        <div
-          className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-        >
-          {activeBotName ? (
-            <span
-              className="inline-flex h-[21px] shrink-0 items-center gap-1 rounded-full px-2 text-[10.5px] font-medium text-[var(--ink-primary)]"
-              style={{
-                background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
-                border: "0.5px solid color-mix(in srgb, var(--status-online) 30%, transparent)",
-              }}
-            >
-              <span
-                className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
-                style={{ background: "var(--status-online)" }}
-              />
-              <span className="max-w-[110px] truncate">{activeBotName} 正在操作</span>
-            </span>
-          ) : null}
-
-          {tabs.map((tab) => (
-            <div
-              key={tab.id}
-              onClick={() => void sendSimpleAction("select_tab", { tabId: tab.id })}
-              className={cn(
-                "group inline-flex h-[21px] max-w-[116px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 text-[10.5px] transition-colors",
-                tab.active
-                  ? "bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]"
-                  : "text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-              )}
-            >
-              <span className="truncate">{tab.title || tab.url || "新标签页"}</span>
-              {tabs.length > 1 ? (
-                <button
-                  type="button"
-                  aria-label="关闭标签页"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void sendSimpleAction("close_tab", { tabId: tab.id });
-                  }}
-                  className="inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] opacity-0 hover:text-[var(--ink-primary)] group-hover:opacity-100"
-                >
-                  <X size={9.5} />
-                </button>
-              ) : null}
-            </div>
-          ))}
-
-          <button
-            type="button"
-            aria-label="新建标签页"
-            title="新建标签页"
-            onClick={() => void sendSimpleAction("new_tab", { url: "https://www.google.com" })}
-            className="inline-flex h-[21px] w-[21px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-          >
-            <Plus size={11} />
-          </button>
-        </div>
-      ) : null}
-
-      {/* Error Banner */}
-      {error ? (
-        <div
-          className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
-          style={{
-            borderBottom: "0.5px solid var(--edge-hairline)",
-            color: "var(--status-danger)",
-          }}
-        >
-          <span className="truncate">{error}</span>
-          <button
-            type="button"
-            onClick={() => setError(null)}
-            className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-          >
-            <X size={11} />
-          </button>
-        </div>
-      ) : null}
-
-      {/* Live Interactive Small-Screen Preview or Crisp Idle CTA */}
+      {/* Top (flex-1): Clean, Unobstructed Screen Canvas */}
       {running ? (
         <div
           ref={viewportRef}
@@ -908,35 +651,36 @@ export function LiveBrowserPanel({
           ) : null}
         </div>
       ) : (
-        <div className="flex min-h-[210px] flex-1 flex-col items-center justify-center gap-3 px-4 py-6 text-center">
-          <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--ink-secondary)]">
+        <div className="flex min-h-[210px] flex-1 flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] px-4 py-6 text-center">
+          <div
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink-secondary)]"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
             {loadingStatus ? (
-              <Loader2 size={18} className="animate-spin" />
+              <Loader2 size={17} className="animate-spin" />
             ) : (
-              <Globe size={18} strokeWidth={1.6} />
+              <Globe size={17} strokeWidth={1.65} />
             )}
           </div>
-          <div className="flex flex-col gap-1">
-            <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
-              房间专属浏览器
-            </span>
-            <span className="max-w-[230px] text-[11px] leading-[1.5] text-[var(--ink-tertiary)]">
-              小屏后台静默预览，支持点击、滚轮、键入与一键侧面展开；账号身份跨房共享登录态。
-            </span>
-          </div>
+          <span className="text-[13px] font-medium tracking-[-0.01em] text-[var(--ink-primary)]">
+            {compact ? "房间浏览器" : "房间专属浏览器"}
+          </span>
 
           <button
             type="button"
             disabled={launching}
             onClick={() => void handleLaunch()}
-            className="tp-press inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-[8px] border-0 bg-[var(--ink-primary)] px-3.5 text-[12px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+            className="tp-press inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[var(--ink-primary)] px-4 text-[12px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             {launching ? (
               <Loader2 size={12.5} className="animate-spin" />
             ) : (
-              <Play size={11} fill="currentColor" />
+              <Play size={10.5} fill="currentColor" />
             )}
-            <span>{launching ? "正在启动…" : compact ? "启动浏览器" : "启动房间浏览器"}</span>
+            <span>{launching ? "正在启动…" : "启动"}</span>
           </button>
 
           <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
@@ -946,7 +690,7 @@ export function LiveBrowserPanel({
                 type="button"
                 disabled={launching}
                 onClick={() => void handleLaunch(preset.url)}
-                className="tp-press inline-flex h-[23px] cursor-pointer items-center gap-1 rounded-full bg-transparent px-2.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full bg-transparent px-2.5 text-[10.5px] text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
                 style={{ border: "0.5px solid var(--edge-hairline)" }}
               >
                 <span>{preset.label}</span>
@@ -956,13 +700,260 @@ export function LiveBrowserPanel({
 
           {!chromeAvailable ? (
             <span className="text-[10.5px] text-[var(--ink-muted)]">
-              未检测到系统 Google Chrome（仍可使用内置后台浏览器）
+              未检测到系统 Chrome（将使用内置后台浏览器）
             </span>
           ) : null}
         </div>
       )}
 
-      {/* Portal Profile Selector Dropdown */}
+      {/* Error Banner */}
+      {error ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+          style={{
+            borderTop: "0.5px solid var(--edge-hairline)",
+            color: "var(--status-danger)",
+          }}
+        >
+          <span className="truncate">{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+          >
+            <X size={11} />
+          </button>
+        </div>
+      ) : null}
+
+      {/* Bottom: Pinned Compact Controls (Multi-Tab strip + URL Bar + Identity/Expand Row) */}
+      <div
+        className="flex shrink-0 flex-col bg-[var(--bg-elevated)]"
+        style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+      >
+        {/* Multi-Tab & Active Bot Bar (when 2+ tabs or activeBotName present) */}
+        {showTabOrBotBar ? (
+          <div
+            className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          >
+            {activeBotName ? (
+              <span
+                className="inline-flex h-[21px] shrink-0 items-center gap-1 rounded-full px-2 text-[10.5px] font-medium text-[var(--ink-primary)]"
+                style={{
+                  background: "color-mix(in srgb, var(--status-online) 12%, transparent)",
+                  border: "0.5px solid color-mix(in srgb, var(--status-online) 30%, transparent)",
+                }}
+              >
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                  style={{ background: "var(--status-online)" }}
+                />
+                <span className="max-w-[110px] truncate">{activeBotName} 正在操作</span>
+              </span>
+            ) : null}
+
+            {tabs.map((tab) => (
+              <div
+                key={tab.id}
+                onClick={() => void sendSimpleAction("select_tab", { tabId: tab.id })}
+                className={cn(
+                  "group inline-flex h-[21px] max-w-[116px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 text-[10.5px] transition-colors",
+                  tab.active
+                    ? "bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]"
+                    : "text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                <span className="truncate">{tab.title || tab.url || "新标签页"}</span>
+                {tabs.length > 1 ? (
+                  <button
+                    type="button"
+                    aria-label="关闭标签页"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void sendSimpleAction("close_tab", { tabId: tab.id });
+                    }}
+                    className="inline-flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-[var(--ink-muted)] opacity-0 hover:text-[var(--ink-primary)] group-hover:opacity-100"
+                  >
+                    <X size={9.5} />
+                  </button>
+                ) : null}
+              </div>
+            ))}
+
+            <button
+              type="button"
+              aria-label="新建标签页"
+              title="新建标签页"
+              onClick={() => void sendSimpleAction("new_tab", { url: "https://www.google.com" })}
+              className="inline-flex h-[21px] w-[21px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+            >
+              <Plus size={11} />
+            </button>
+          </div>
+        ) : null}
+
+        {/* Compact URL Bar */}
+        <div className="flex shrink-0 items-center gap-1 px-2 pt-1.5 pb-1">
+          {running ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void sendSimpleAction("back")}
+                title="后退"
+                aria-label="后退"
+                className="tp-press inline-flex h-[24px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <ArrowLeft size={12} strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void sendSimpleAction("forward")}
+                title="前进"
+                aria-label="前进"
+                className="tp-press inline-flex h-[24px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <ArrowRight size={12} strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void sendSimpleAction("reload")}
+                title="刷新"
+                aria-label="刷新"
+                className="tp-press inline-flex h-[24px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <RotateCw size={11.5} strokeWidth={1.8} />
+              </button>
+            </>
+          ) : null}
+
+          <input
+            type="text"
+            value={urlInput}
+            onFocus={() => {
+              urlFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              urlFocusedRef.current = false;
+            }}
+            onChange={(e) => setUrlInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void handleNavigate();
+              }
+            }}
+            placeholder="输入网址或搜索词…"
+            className="font-mono-code h-[24px] min-w-0 flex-1 rounded-[6px] bg-transparent px-2 text-[11px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-subtle)]"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          />
+
+          {running ? (
+            <button
+              type="button"
+              disabled={stopping}
+              onClick={() => void handleStop()}
+              title="停止本房浏览器"
+              aria-label="停止本房浏览器"
+              className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
+            >
+              {stopping ? (
+                <Loader2 size={11.5} className="animate-spin" />
+              ) : (
+                <Square size={10} fill="currentColor" />
+              )}
+            </button>
+          ) : null}
+        </div>
+
+        {/* Compact Action Row (Profile Selector | 展开/收进后台 | 系统 Chrome 打开) */}
+        <div className="flex shrink-0 items-center justify-between gap-1.5 px-2 pt-0.5 pb-1.5">
+          {/* 账号身份 Profile Selector */}
+          <button
+            ref={profileBtnRef}
+            type="button"
+            title={`当前账号身份：${activeProfile.name}（跨房共享登录态）`}
+            onClick={(e) => {
+              if (profileMenuAnchor) {
+                setProfileMenuAnchor(null);
+                return;
+              }
+              const r = e.currentTarget.getBoundingClientRect();
+              const width = 228;
+              const pad = 10;
+              const left =
+                typeof window !== "undefined"
+                  ? Math.min(Math.max(pad, r.left), Math.max(pad, window.innerWidth - width - pad))
+                  : r.left;
+              const bottom =
+                typeof window !== "undefined" ? Math.max(pad, window.innerHeight - r.top + 6) : 64;
+              setProfileMenuAnchor({ left, bottom });
+            }}
+            className="tp-press inline-flex h-[24px] max-w-[128px] min-w-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <UserRound size={11} strokeWidth={1.85} className="shrink-0 text-[var(--ink-tertiary)]" />
+            <span className="truncate">{activeProfile.name}</span>
+            <ChevronDown size={10.5} className="shrink-0 opacity-60" />
+          </button>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {/* 展开 / 收进后台 button */}
+            <button
+              type="button"
+              disabled={togglingDetach || launching}
+              onClick={() => void handleToggleDetach()}
+              title={
+                detached
+                  ? "收进后台小屏预览（保持页面与登录态）"
+                  : splitBrowserOpen
+                    ? "浏览器已在右侧分屏展开"
+                    : "在主窗口右侧展开分屏浏览器"
+              }
+              className={cn(
+                "tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium outline-none transition-colors disabled:opacity-45",
+                detached || splitBrowserOpen
+                  ? "bg-[var(--bg-active)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                  : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
+              )}
+              style={{
+                border:
+                  detached || splitBrowserOpen
+                    ? "0.5px solid var(--edge-strong)"
+                    : "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {togglingDetach ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : detached || splitBrowserOpen ? (
+                <PanelRightClose size={11.5} strokeWidth={1.85} />
+              ) : (
+                <PanelRightOpen size={11.5} strokeWidth={1.85} />
+              )}
+              <span>{detached ? "收进后台" : splitBrowserOpen ? "已展开" : "展开"}</span>
+            </button>
+
+            {/* Subtle icon button: 系统 Chrome 打开 (Google OAuth fallback) */}
+            <button
+              type="button"
+              disabled={openingSystemChrome}
+              onClick={() => void handleOpenSystemChrome()}
+              title="用系统 Chrome 打开（适合 Google OAuth 登录等场景）"
+              aria-label="系统 Chrome 打开"
+              className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] bg-transparent text-[var(--ink-tertiary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+            >
+              {openingSystemChrome ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : (
+                <ExternalLink size={11.5} strokeWidth={1.8} />
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Portal Profile Selector Dropdown (opens upward above bottom control bar) */}
       {profileMenuAnchor && typeof document !== "undefined"
         ? createPortal(
             <div
@@ -973,7 +964,7 @@ export function LiveBrowserPanel({
               style={{
                 position: "fixed",
                 left: profileMenuAnchor.left,
-                top: profileMenuAnchor.top,
+                bottom: profileMenuAnchor.bottom,
                 zIndex: 9620,
                 background: "var(--bg-elevated)",
                 border: "0.5px solid var(--edge-strong)",

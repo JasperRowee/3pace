@@ -1,4 +1,4 @@
-import type { Message, RoutineItem } from "@3pace/shared";
+import type { InboxItem, Message, NotifyTarget, RoutineItem } from "@3pace/shared";
 import { loadStoredEngines } from "../ai/engines.ts";
 import { buildSystemContext, runSinglePrompt } from "../ai/runner.ts";
 import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
@@ -161,7 +161,15 @@ export async function executeRoutineNow(
   const bot = snap.bots.find((b) => b.id === routine.botId) ?? snap.bots[0];
   if (!bot) throw new Error(`No available bot to execute routine: ${routineId}`);
   const group = routine.targetGroupId ? snap.groups.find((g) => g.id === routine.targetGroupId) : null;
-  const threadId = group?.threadId ?? bot.dmThreadId;
+  const effectiveNotifyTarget: NotifyTarget =
+    routine.notifyTarget === "owner_only" ||
+    routine.notifyTarget === "room_all" ||
+    routine.notifyTarget === "specific_members"
+      ? routine.notifyTarget
+      : group
+        ? "room_all"
+        : "owner_only";
+  const threadId = effectiveNotifyTarget === "room_all" ? (group?.threadId ?? bot.dmThreadId) : bot.dmThreadId;
 
   let summary = `[${routine.timezone}] ${routine.name} 执行完毕：各项指标正常。`;
   let status: "ok" | "failed" = "ok";
@@ -198,34 +206,139 @@ export async function executeRoutineNow(
 
   const saved = store.mutate("routine_ran", (draft, helpers) => {
     const r = draft.routines.find((x) => x.id === routineId);
-    const msg: Message = {
-      id: makeId("msg"), threadId, role: "bot", senderBotId: bot.id, senderName: bot.name,
-      kind: "text", text: messageText, createdAt: now,
-    };
+    const makeRoutineMsg = (targetTid: string): Message => ({
+      id: makeId("msg"),
+      threadId: targetTid,
+      role: "bot",
+      senderBotId: bot.id,
+      senderName: bot.name,
+      kind: "text",
+      text: messageText,
+      createdAt: now,
+    });
     if (!r) {
       return {
         routine: { ...routine, lastRunAt: now, lastStatus: status, lastSummary: summary.slice(0, 280) },
-        message: msg,
+        message: makeRoutineMsg(threadId),
+        p2pMessages: [] as Message[],
+        notifyOwnerMobiles: false,
         deleted: true,
       };
     }
     r.lastRunAt = now;
     r.lastStatus = status;
     r.lastSummary = summary.slice(0, 280);
-    (draft.messagesByThread[threadId] ??= []).push(msg);
-    const thread = draft.threads.find((t) => t.id === threadId);
-    if (thread) { thread.hidden = false; thread.lastMessagePreview = msg.text.slice(0, 120); thread.lastMessageAt = now; }
-    helpers.emitMessage(msg);
-    return { routine: r, message: msg, deleted: false };
+
+    const pushToThread = (targetTid: string): Message => {
+      const msg = makeRoutineMsg(targetTid);
+      (draft.messagesByThread[targetTid] ??= []).push(msg);
+      const thread = draft.threads.find((t) => t.id === targetTid);
+      if (thread) {
+        thread.hidden = false;
+        thread.lastMessagePreview = msg.text.slice(0, 120);
+        thread.lastMessageAt = now;
+      }
+      helpers.emitMessage(msg);
+      return msg;
+    };
+
+    const pushOwnerInboxFallback = () => {
+      const inbox = (draft.inbox ??= []);
+      const item: InboxItem = {
+        id: makeId("inb"),
+        kind: "script_routine_alert",
+        title: `定时巡检报告：${routine.name}`,
+        body: messageText,
+        summary: summary.slice(0, 200),
+        fromNodeId: "local_scheduler",
+        fromName: bot.name,
+        status: "info",
+        read: false,
+        bucket: "reminders",
+        sourceChannel: "internal",
+        createdAt: now,
+        metadata: { routineId: routine.id, routineName: routine.name, notifyTarget: effectiveNotifyTarget },
+      };
+      inbox.unshift(item);
+      if (inbox.length > 200) inbox.length = 200;
+    };
+
+    if (effectiveNotifyTarget === "owner_only") {
+      // Owner-private delivery: personal DM + owner inbox; NEVER P2P-broadcast to group peers.
+      const msg = pushToThread(bot.dmThreadId);
+      pushOwnerInboxFallback();
+      return {
+        routine: r,
+        message: msg,
+        p2pMessages: [] as Message[],
+        notifyOwnerMobiles: true,
+        deleted: false,
+      };
+    }
+
+    if (effectiveNotifyTarget === "specific_members") {
+      const wanted = new Set(
+        (routine.notifyMemberIds ?? []).map((id) => id.trim().toLowerCase()).filter(Boolean),
+      );
+      const memberDmThreadIds: string[] = [];
+      const seenTids = new Set<string>();
+      for (const friend of draft.friends ?? []) {
+        const matched =
+          wanted.has(friend.id.toLowerCase()) ||
+          wanted.has(friend.irohNodeId.toLowerCase()) ||
+          wanted.has(friend.dmThreadId.toLowerCase()) ||
+          wanted.has(friend.name.trim().toLowerCase());
+        if (matched && friend.dmThreadId && !seenTids.has(friend.dmThreadId)) {
+          if (draft.threads.some((t) => t.id === friend.dmThreadId)) {
+            seenTids.add(friend.dmThreadId);
+            memberDmThreadIds.push(friend.dmThreadId);
+          }
+        }
+      }
+      if (memberDmThreadIds.length > 0) {
+        const delivered = memberDmThreadIds.map((tid) => pushToThread(tid));
+        return {
+          routine: r,
+          message: delivered[0]!,
+          p2pMessages: delivered,
+          notifyOwnerMobiles: false,
+          deleted: false,
+        };
+      }
+      // Fallback to owner inbox + personal DM if no member DM matched
+      const msg = pushToThread(bot.dmThreadId);
+      pushOwnerInboxFallback();
+      return {
+        routine: r,
+        message: msg,
+        p2pMessages: [] as Message[],
+        notifyOwnerMobiles: true,
+        deleted: false,
+      };
+    }
+
+    // "room_all": deliver to room/group and P2P-sync as before
+    const msg = pushToThread(threadId);
+    return {
+      routine: r,
+      message: msg,
+      p2pMessages: [msg],
+      notifyOwnerMobiles: true,
+      deleted: false,
+    };
   });
 
   if (!saved.deleted) {
-    pushMessageToP2pIfRegistered(store, saved.message.threadId, saved.message);
-    const myName = store.getSnapshot().me.name;
-    void notifyPairedMobiles(
-      { kind: classifyMessagePushKind(saved.message.text, myName), threadId: saved.message.threadId },
-      { baseDir: store.dataDir },
-    ).catch(() => {});
+    for (const p2pMsg of saved.p2pMessages) {
+      pushMessageToP2pIfRegistered(store, p2pMsg.threadId, p2pMsg);
+    }
+    if (saved.notifyOwnerMobiles) {
+      const myName = store.getSnapshot().me.name;
+      void notifyPairedMobiles(
+        { kind: classifyMessagePushKind(saved.message.text, myName), threadId: saved.message.threadId },
+        { baseDir: store.dataDir },
+      ).catch(() => {});
+    }
   }
 
   return { ok: true, routine: saved.routine, message: saved.message, telegramSent };

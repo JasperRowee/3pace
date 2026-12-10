@@ -73,12 +73,14 @@ export const LIVING_PATTERN_LABELS: Record<LivingPattern, string> = {
 
 export const LIVING_ACCESSORIES = [
   "none",
-  // headwear
+  // headwear (merged headwear + aura)
   "beanie",
-  "cap",
   "beret",
   "tophat",
   "crown",
+  "headphones",
+  "antenna",
+  "halo",
   // face
   "glasses",
   "shades",
@@ -87,20 +89,16 @@ export const LIVING_ACCESSORIES = [
   "star",
   "bandaid",
   // neckwear
+  "scarf",
   "tie",
   "bowtie",
-  "scarf",
   "badge",
-  // aura
-  "headphones",
-  "antenna",
-  "halo",
 ] as const;
 
 export type LivingAccessory = (typeof LIVING_ACCESSORIES)[number];
 export type WearableLivingAccessory = Exclude<LivingAccessory, "none">;
 
-export type AccessoryCategory = "headwear" | "face" | "neckwear" | "aura";
+export type AccessoryCategory = "headwear" | "face" | "neckwear";
 
 export interface AccessoryCategoryMeta {
   id: AccessoryCategory;
@@ -112,7 +110,7 @@ export const ACCESSORY_CATEGORIES: readonly AccessoryCategoryMeta[] = [
   {
     id: "headwear",
     label: "头饰",
-    items: ["beanie", "cap", "beret", "tophat", "crown"],
+    items: ["beanie", "beret", "tophat", "crown", "headphones", "antenna", "halo"],
   },
   {
     id: "face",
@@ -122,35 +120,29 @@ export const ACCESSORY_CATEGORIES: readonly AccessoryCategoryMeta[] = [
   {
     id: "neckwear",
     label: "领部",
-    items: ["tie", "bowtie", "scarf", "badge"],
-  },
-  {
-    id: "aura",
-    label: "耳饰与外围",
-    items: ["headphones", "antenna", "halo"],
+    items: ["scarf", "tie", "bowtie", "badge"],
   },
 ] as const;
 
 export const LIVING_ACCESSORY_LABELS: Record<LivingAccessory, string> = {
   none: "无",
   beanie: "针织帽",
-  cap: "棒球帽",
   beret: "贝雷帽",
   tophat: "礼帽",
   crown: "皇冠",
+  headphones: "头戴耳机",
+  antenna: "信号天线",
+  halo: "光环",
   glasses: "圆框眼镜",
   shades: "墨镜",
   monocle: "单片镜",
   blush: "腮红",
   star: "星形贴纸",
   bandaid: "创可贴",
+  scarf: "围巾",
   tie: "领带",
   bowtie: "领结",
-  scarf: "围巾",
   badge: "胸针徽章",
-  headphones: "头戴耳机",
-  antenna: "信号天线",
-  halo: "光环",
 };
 
 const ACCESSORY_CATEGORY_MAP = new Map<LivingAccessory, AccessoryCategory>(
@@ -522,15 +514,16 @@ export function normalizeLivingAccessories(
   input?: readonly (LivingAccessory | string)[] | LivingAccessory | null,
   glasses?: boolean,
 ): LivingAccessory[] {
-  const result: LivingAccessory[] = [];
-  const seen = new Set<string>();
+  const byCategory = new Map<AccessoryCategory, WearableLivingAccessory>();
   const add = (rawToken: string) => {
     const token = rawToken.trim().toLowerCase();
     if (!token || token === "none") return;
     const normalized = token === "glass" || token === "g" ? "glasses" : token;
-    if (LIVING_ACCESSORY_SET.has(normalized) && !seen.has(normalized)) {
-      seen.add(normalized);
-      result.push(normalized as LivingAccessory);
+    if (!LIVING_ACCESSORY_SET.has(normalized) || normalized === "none") return;
+    const acc = normalized as WearableLivingAccessory;
+    const cat = getAccessoryCategory(acc);
+    if (cat) {
+      byCategory.set(cat, acc);
     }
   };
 
@@ -544,11 +537,15 @@ export function normalizeLivingAccessories(
     }
   }
 
-  if (glasses && !seen.has("glasses")) {
-    seen.add("glasses");
-    result.push("glasses");
+  if (glasses && !byCategory.has("face")) {
+    byCategory.set("face", "glasses");
   }
 
+  const result: LivingAccessory[] = [];
+  for (const cat of ACCESSORY_CATEGORIES) {
+    const chosen = byCategory.get(cat.id);
+    if (chosen) result.push(chosen);
+  }
   return result;
 }
 

@@ -1112,6 +1112,17 @@ const TOOLS = [
           type: "boolean",
           description: "Whether the scheduled routine is enabled.",
         },
+        notifyTarget: {
+          type: "string",
+          enum: ["owner_only", "room_all", "specific_members"],
+          description:
+            "Recipient scope for alerts: use 'owner_only' for private/financial/personal alerts (delivered only to owner's inbox/DM, never broadcast to group peers), 'room_all' for shared group updates, or 'specific_members' with notifyMemberIds.",
+        },
+        notifyMemberIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Member friend IDs (or node IDs) to notify when notifyTarget is 'specific_members'.",
+        },
       },
       required: ["name", "command"],
     },
@@ -1150,6 +1161,17 @@ const TOOLS = [
         enabled: {
           type: "boolean",
           description: "Whether the scheduled routine is enabled (default true).",
+        },
+        notifyTarget: {
+          type: "string",
+          enum: ["owner_only", "room_all", "specific_members"],
+          description:
+            "Recipient scope for alerts: use 'owner_only' for private/financial/personal alerts (never broadcast to group peers), 'room_all' for shared group alerts, or 'specific_members' with notifyMemberIds.",
+        },
+        notifyMemberIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Member friend IDs (or node IDs) to notify when notifyTarget is 'specific_members'.",
         },
       },
       required: ["name", "command"],
@@ -1514,6 +1536,21 @@ const TOOLS = [
             required: ["title", "rows"],
           },
         },
+        slides: {
+          type: "array",
+          maxItems: 200,
+          description: "For kind 'slide': the generated pages (e.g. converting a PDF / Office file / markdown into an editable deck).",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              subtitle: { type: "string" },
+              bullets: { type: "array", items: { type: "string" }, maxItems: 30 },
+              notes: { type: "string", description: "Speaker notes." },
+            },
+            required: ["title"],
+          },
+        },
         visibility: {
           type: "string",
           enum: ["private", "shared"],
@@ -1521,6 +1558,32 @@ const TOOLS = [
         },
       },
       required: ["title"],
+    },
+  },
+  {
+    name: "propose_file_ops",
+    description:
+      "Propose a batch rename and/or move of 3pace docs and folders. Writes NOTHING: it creates a pending review the user accepts or rejects item by item (applied server-side with a stale check). Use this instead of update_doc for batch renames / reorganisation.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ops: {
+          type: "array",
+          maxItems: 200,
+          items: {
+            type: "object",
+            properties: {
+              docId: { type: "string", description: "Doc or folder id (from the attached file capsules or list_docs)." },
+              newTitle: { type: "string", description: "New name (no path separators)." },
+              newParentId: { type: ["string", "null"], description: "Target folder id, or null for the root level." },
+            },
+            required: ["docId"],
+          },
+        },
+        summary: { type: "string", description: "One-line rationale shown to the user." },
+      },
+      required: ["ops"],
     },
   },
   {
@@ -1590,6 +1653,267 @@ const TOOLS = [
     },
   },
   {
+    name: "doc_apply_ops",
+    description:
+      "Precisely edit a 3pace markdown document (kind 'doc') by block id: replace / insert_after / delete whole blocks. Use the docId, baseVersionId and blockIds given in the user's selection capsule (\"__start__\" inserts before the first block). The write goes through the doc's permission checks, is snapshotted automatically, and shows up in the editor as a pending per-block inline review the user accepts or rejects. On DIFF_STALE the doc changed: re-plan against the returned blocks and headVersionId instead of retrying blindly.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact document ID (from the selection capsule)." },
+        baseVersionId: {
+          type: ["string", "null"],
+          description:
+            "REQUIRED. The version the edit is based on: read_doc's doc.headVersionId (or the selection capsule's baseVersionId); null only when read_doc returned null. Any other value than the current head is rejected with DIFF_STALE.",
+        },
+        summary: { type: "string", description: "One-line description of the change shown in the review." },
+        ops: {
+          type: "array",
+          minItems: 1,
+          maxItems: 50,
+          description: "Block operations, applied atomically (all or nothing).",
+          items: {
+            type: "object",
+            properties: {
+              op: { type: "string", enum: ["replace", "insert_after", "delete"] },
+              blockId: { type: "string", description: "Target block id (blk_… from read_doc doc.blocks). \"__start__\" is only valid for insert_after (insert at the top)." },
+              markdown: { type: "string", description: "New markdown for replace / insert_after (one or more blocks)." },
+            },
+            required: ["op", "blockId"],
+          },
+        },
+      },
+      required: ["docId", "baseVersionId", "ops"],
+    },
+  },
+  {
+    name: "sheet_apply_ops",
+    description:
+      "Atomically edit a 3pace spreadsheet (kind 'sheet') with cell-level operations: set_cells (values or '=' formulas, cross-sheet refs like Rates!A1), set_format, create_table, add_conditional_format, add_sheet, rename_sheet, merge_cells / unmerge_cells, insert/delete rows or cols, sort_range, set_freeze, set_filter, add_chart, set_col_width. Use the docId, baseVersionId and sheet id given in the user's sheet selection (or read_doc's doc.headVersionId). All ops apply together or not at all; the write goes through the sheet's permission checks, is snapshotted, and shows up as a pending per-cell review. On DIFF_STALE re-read and re-plan instead of retrying blindly.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact sheet document ID." },
+        baseVersionId: {
+          type: ["string", "null"],
+          description: "REQUIRED. The version the edit is based on (selection capsule baseVersionId or read_doc doc.headVersionId; null only when that was null). Anything else than the current head → DIFF_STALE.",
+        },
+        summary: { type: "string", description: "One-line description of the change shown in the review." },
+        ops: {
+          type: "array",
+          minItems: 1,
+          maxItems: 50,
+          description: "Sheet operations, applied atomically. Each op names its sheet as {\"id\":\"sh_…\"} or {\"title\":\"…\"}; ranges are A1 (e.g. \"B2:F40\").",
+          items: {
+            type: "object",
+            properties: {
+              op: {
+                type: "string",
+                enum: ["set_cells", "set_format", "create_table", "add_conditional_format", "add_sheet", "rename_sheet", "delete_sheet", "merge_cells", "unmerge_cells", "insert_rows", "delete_rows", "insert_cols", "delete_cols", "sort_range", "set_freeze", "set_filter", "add_chart", "set_col_width"],
+              },
+              sheet: { type: "object", description: "{ id } or { title } of the target sheet." },
+              range: { type: "string" },
+              values: { type: "array", items: { type: "array", items: { type: "string" } }, description: "set_cells: rows of raw values / formulas." },
+            },
+            required: ["op"],
+            additionalProperties: true,
+          },
+        },
+      },
+      required: ["docId", "baseVersionId", "ops"],
+    },
+  },
+  {
+    name: "board_apply_ops",
+    description:
+      "Propose structured edits to a 3pace whiteboard (kind 'board'): add / update / move / delete nodes, connect / disconnect, group / ungroup, auto_layout, or generate a whole architecture diagram / flowchart / mind map from nodes + edges (the server lays it out deterministically). First call read_doc to get doc.headVersionId and doc.topology (node ids N… / real ids). Nothing is written directly: the proposal lands as a semi-transparent ghost layer the user lands (accepts) or rejects per node, with an automatic pre-AI snapshot. On DIFF_STALE the board changed: re-plan against the returned topology and headVersionId.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact board document ID (from read_doc / list_docs or the selection capsule)." },
+        baseVersionId: {
+          type: ["string", "null"],
+          description: "REQUIRED. read_doc's doc.headVersionId (or the selection capsule's baseVersionId); null only when read_doc returned null.",
+        },
+        summary: { type: "string", description: "One-line description shown in the review." },
+        ops: {
+          type: "array",
+          minItems: 1,
+          maxItems: 200,
+          description: "Board operations, applied atomically (all or nothing). New nodes are referenced by their tempId within the same call.",
+          items: {
+            type: "object",
+            properties: {
+              op: { type: "string", enum: ["add_node", "update_node", "move", "delete", "connect", "disconnect", "group", "ungroup", "auto_layout", "generate"] },
+              tempId: { type: "string", description: "add_node: temporary id other ops in this call can reference." },
+              id: { type: "string", description: "update_node: existing node id." },
+              ids: { type: "array", items: { type: "string" }, description: "move / delete / group / ungroup / auto_layout: node ids." },
+              shape: { type: "string", enum: ["rect", "pill", "note", "ellipse", "diamond", "text"] },
+              label: { type: "string" },
+              sublabel: { type: "string" },
+              x: { type: "number" },
+              y: { type: "number" },
+              w: { type: "number" },
+              h: { type: "number" },
+              dx: { type: "number" },
+              dy: { type: "number" },
+              from: { type: "string", description: "connect / disconnect: source node id (or tempId)." },
+              to: { type: "string", description: "connect / disconnect: target node id (or tempId)." },
+              edgeId: { type: "string", description: "disconnect: arrow id." },
+              line: { type: "string", enum: ["arrow", "line"] },
+              dashed: { type: "boolean" },
+              dir: { type: "string", enum: ["LR", "TB", "tree"], description: "auto_layout direction (tree = mind map)." },
+              kind: { type: "string", enum: ["architecture", "flowchart", "mindmap"], description: "generate: diagram template." },
+              nodes: {
+                type: "array",
+                description: "generate: [{ key, label, sublabel?, parent?, shape? }] (parent builds the mind-map tree).",
+                items: { type: "object", properties: { key: { type: "string" }, label: { type: "string" }, sublabel: { type: "string" }, parent: { type: "string" }, shape: { type: "string" } }, required: ["key", "label"] },
+              },
+              edges: {
+                type: "array",
+                description: "generate: [{ from, to, label? }] by node key.",
+                items: { type: "object", properties: { from: { type: "string" }, to: { type: "string" }, label: { type: "string" } }, required: ["from", "to"] },
+              },
+            },
+            required: ["op"],
+          },
+        },
+      },
+      required: ["docId", "baseVersionId", "ops"],
+    },
+  },
+  {
+    name: "slide_apply_ops",
+    description:
+      "Edit a 3pace slide deck (kind 'slide', built on the canvas-core vector scene) with structured ops — generate a whole deck from an outline, restructure a slide's layout (title / title_content / two_col / image_text / data / summary / blank), unify the deck look (set_deck aspect 16:9 / 4:3, mono theme), write or polish speaker notes, set transitions, and insert vector elements inside a slide (op 'scene' with canvas-core ops: create_node / set_props / move / delete_node …; elements must stay inside the slide artboard). First call read_doc: use data.slide.headVersionId as baseVersionId and data.slide.slides[] ids (pg_…) / frameId / node ids. The change is NOT applied yet: it becomes a pending Before / After proposal the user accepts or rejects per slide / element. On DIFF_STALE the deck changed: re-plan against the returned summary and head.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact slide document ID (from read_doc, list_docs or the selection capsule)." },
+        baseVersionId: { type: ["string", "null"], description: "REQUIRED. read_doc's data.slide.headVersionId (or the selection capsule's baseVersionId); null only when read_doc returned null." },
+        summary: { type: "string", description: "One-line description shown in the review." },
+        ops: {
+          type: "array",
+          minItems: 1,
+          maxItems: 100,
+          description:
+            "Ordered ops, applied atomically: add_slide {id?, afterId?, layout?, title?, subtitle?, bullets?, notes?, bg?} · duplicate_slide {id, newId?, afterId?} · delete_slide {id} · move_slide {id, afterId|null} · set_slide_meta {id, notes?, transition?{kind: none|fade|push|dissolve, ms 0-2000}, bg?: paper|ink|subtle} · apply_layout {id, layout, title?, subtitle?, bullets?, bullets2?, metric?} · set_deck {aspect?, theme?: mono-light|mono-dark} · generate_outline {outline:[{title, subtitle?, bullets?, notes?, layout?}], replace?} · scene {ops:[canvas-core design ops]}.",
+          items: { type: "object", properties: { op: { type: "string", enum: ["add_slide", "duplicate_slide", "delete_slide", "move_slide", "set_slide_meta", "apply_layout", "set_deck", "generate_outline", "scene"] } }, required: ["op"] },
+        },
+      },
+      required: ["docId", "baseVersionId", "ops"],
+    },
+  },
+  {
+    name: "design_apply_ops",
+    description:
+      "Edit a 3pace vector design (kind 'design') or the edit layers of an editable image with structured scene ops — every result stays a real, hand-editable vector node. First call read_doc: use data.design.headVersionId as baseVersionId and data.design.pages[].frames[] ids. The change is NOT applied to the user's design yet: it becomes a pending Before / After proposal (side-by-side frames) the user accepts or rejects per node, with an automatic pre-AI snapshot. On DIFF_STALE the design changed: re-plan against the returned summary and head.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact design / image document ID (from read_doc, list_docs or the selection capsule)." },
+        baseVersionId: {
+          type: ["string", "null"],
+          description: "REQUIRED. read_doc's data.design.headVersionId (or the selection capsule's baseVersionId); null only when read_doc returned null.",
+        },
+        summary: { type: "string", description: "One-line description shown in the review." },
+        ops: {
+          type: "array",
+          minItems: 1,
+          maxItems: 100,
+          description: "Scene operations, applied atomically (all or nothing). Ids: pages pg_…, nodes nd_…, assets as_…",
+          items: {
+            type: "object",
+            properties: {
+              op: {
+                type: "string",
+                enum: ["create_page", "update_page", "delete_page", "create_node", "set_props", "set_image_adjust", "move", "delete_node", "create_frame_from_selection", "duplicate", "add_asset", "remove_asset", "set_scene"],
+              },
+              id: { type: "string", description: "Target page / node / asset id (or the new frame id for create_frame_from_selection)." },
+              newId: { type: "string", description: "duplicate: id of the copy." },
+              ids: { type: "array", items: { type: "string" }, description: "create_frame_from_selection: node ids to wrap." },
+              page: { type: "object", description: "create_page: { id, name?, z? }." },
+              node: { type: "object", description: "create_node: full node { id, type, parentId, x, y, w, h, … } (frame / rect / ellipse / line / arrow / path / text / image / mosaic / brush / group)." },
+              props: { type: "object", description: "set_props: changed fields (never id / type / parentId / z)." },
+              adjust: { type: ["object", "null"], description: "set_image_adjust: { brightness, contrast, saturation, blur } or null." },
+              asset: { type: "object", description: "add_asset: { id, attachmentId, name, mime, w, h } — an attachment you may read; never a URL." },
+              parentId: { type: "string" },
+              beforeId: { type: ["string", "null"] },
+              z: { type: "string" },
+              name: { type: "string" },
+              kind: { type: "string", enum: ["frame", "group"] },
+              dx: { type: "number" },
+              dy: { type: "number" },
+              mode: { type: "string", enum: ["design", "image"] },
+            },
+            required: ["op"],
+          },
+        },
+      },
+      required: ["docId", "baseVersionId", "ops"],
+    },
+  },
+  {
+    name: "media_read_project",
+    description:
+      "Read a 3pace media project (kind 'media'): tracks, clips, cuts, subtitle cues, word-level transcripts (bounded) and headVersionId. Call it before media_apply_ops; use the returned headVersionId as baseVersionId and the returned clip / word / track ids in ops.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact media project document ID." },
+        maxWords: { type: "number", description: "Max transcript words returned per transcript (default 2000, max 20000)." },
+      },
+      required: ["docId"],
+    },
+  },
+  {
+    name: "media_apply_ops",
+    description:
+      "Propose timeline edits to a 3pace media project: trim / split / move / delete clips, cut_ranges (Descript-style: cut by transcript wordIds), restore_cut, add_track (one subtitle track per language for bilingual subtitles), set_subtitle_cues, upsert_scene / link_scene_clip; macros auto_cut_silences (rough cut of pauses) and subtitles_from_transcript. Nothing touches the formal timeline directly: the batch becomes a pending review the user accepts or rejects item by item on the timeline (automatic pre-AI snapshot). On DIFF_STALE re-plan against the returned project and headVersionId.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        docId: { type: "string", description: "Exact media project document ID." },
+        baseVersionId: { type: ["string", "null"], description: "REQUIRED. media_read_project's headVersionId (or the selection capsule's baseVersionId)." },
+        summary: { type: "string", description: "One-line description shown in the review." },
+        ops: {
+          type: "array",
+          maxItems: 200,
+          description: "Timeline ops, applied atomically.",
+          items: {
+            type: "object",
+            properties: {
+              op: {
+                type: "string",
+                enum: ["add_track", "remove_track", "set_track", "insert_clip", "trim_clip", "split_clip", "move_clip", "delete_clip", "set_clip_props", "cut_ranges", "restore_cut", "set_subtitle_cues", "upsert_scene", "link_scene_clip"],
+              },
+            },
+            required: ["op"],
+            additionalProperties: true,
+          },
+        },
+        macros: {
+          type: "array",
+          maxItems: 10,
+          description: "Server-expanded macros: { macro: 'auto_cut_silences', assetId, thresholdDb?, minMs?, padMs? } | { macro: 'subtitles_from_transcript', assetId, trackId?, lang?, maxChars? }.",
+          items: {
+            type: "object",
+            properties: { macro: { type: "string", enum: ["auto_cut_silences", "subtitles_from_transcript"] }, assetId: { type: "string" } },
+            required: ["macro"],
+            additionalProperties: true,
+          },
+        },
+      },
+      required: ["docId", "baseVersionId"],
+    },
+  },
+  {
     name: "send_notifier_message",
     description:
       "Send a silent custom-sender notification message to a 3pace room/thread without waking any AI bots (0 token cost). Ideal for automation scripts, cron alerts, or custom status feeds.",
@@ -1602,6 +1926,17 @@ const TOOLS = [
         text: { type: "string", description: "Notification message content (Markdown supported)." },
         badge: { type: "string", description: "Optional short badge label (default: '通知器')." },
         color: { type: "string", description: "Optional accent hex color for the notifier badge/avatar." },
+        notifyTarget: {
+          type: "string",
+          enum: ["owner_only", "room_all", "specific_members"],
+          description:
+            "Recipient scope: use 'owner_only' for financial/private/personal alerts (delivered only to owner's inbox/DM, never P2P-broadcast to group peers), 'room_all' for shared group broadcasts, or 'specific_members' with notifyMemberIds.",
+        },
+        notifyMemberIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Member friend IDs (or node IDs) to notify when notifyTarget is 'specific_members'.",
+        },
       },
       required: ["target", "senderName", "text"],
     },
@@ -2331,6 +2666,18 @@ async function handleToolCall(name, args = {}) {
         ? { description: safeArgs.description.trim() }
         : {}),
       ...(typeof safeArgs.enabled === "boolean" ? { enabled: safeArgs.enabled } : {}),
+      ...(safeArgs.notifyTarget === "owner_only" ||
+      safeArgs.notifyTarget === "room_all" ||
+      safeArgs.notifyTarget === "specific_members"
+        ? { notifyTarget: safeArgs.notifyTarget }
+        : {}),
+      ...(Array.isArray(safeArgs.notifyMemberIds)
+        ? {
+            notifyMemberIds: safeArgs.notifyMemberIds
+              .map((id) => (typeof id === "string" ? id.trim() : ""))
+              .filter(Boolean),
+          }
+        : {}),
     };
     if (routineId) {
       return await callServer("PATCH", `/api/script-routines/${encodeURIComponent(routineId)}`, payload);
@@ -2381,7 +2728,7 @@ async function handleToolCall(name, args = {}) {
     });
   }
 
-  if (name === "list_docs" || name === "read_doc" || name === "create_doc" || name === "update_doc") {
+  if (name === "list_docs" || name === "read_doc" || name === "create_doc" || name === "update_doc" || name === "doc_apply_ops" || name === "sheet_apply_ops" || name === "board_apply_ops" || name === "design_apply_ops" || name === "slide_apply_ops" || name === "media_read_project" || name === "media_apply_ops" || name === "propose_file_ops") {
     const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
     return await callServer("POST", "/api/tools/invoke", {
       tool: name,
@@ -2399,6 +2746,18 @@ async function handleToolCall(name, args = {}) {
       text: safeArgs.text,
       ...(typeof safeArgs.badge === "string" ? { badge: safeArgs.badge } : {}),
       ...(typeof safeArgs.color === "string" ? { color: safeArgs.color } : {}),
+      ...(safeArgs.notifyTarget === "owner_only" ||
+      safeArgs.notifyTarget === "room_all" ||
+      safeArgs.notifyTarget === "specific_members"
+        ? { notifyTarget: safeArgs.notifyTarget }
+        : {}),
+      ...(Array.isArray(safeArgs.notifyMemberIds)
+        ? {
+            notifyMemberIds: safeArgs.notifyMemberIds
+              .map((id) => (typeof id === "string" ? id.trim() : ""))
+              .filter(Boolean),
+          }
+        : {}),
     });
   }
 

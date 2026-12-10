@@ -60,7 +60,7 @@ export function MessagesView() {
 
   const menuCounts = useRightMenuCounts();
 
-  const [activeDockSection, setActiveDockSection] = useState<DockSection>("tasks");
+  const [activeDockSection, setActiveDockSection] = useState<DockSection | null>("tasks");
   const [activeScreenSubTab, setActiveScreenSubTab] = useState<ScreenSubTab>("browser");
   const [floatingDockVisible, setFloatingDockVisible] = useState(true);
   const [screenDisplayMode, setScreenDisplayMode] = useState<ScreenDisplayMode>("dock");
@@ -137,11 +137,13 @@ export function MessagesView() {
 
   const activeScreenKind = effectiveSharedScreen?.activeKind ?? null;
 
-  // Reset standalone expanded overlays & detach native split browser when switching threads
+  // Reset standalone expanded overlays & detach native split browser when switching threads;
+  // also avoid keeping "screen" forced open when switching to a thread with no active screen session.
   useEffect(() => {
     setExpandedFile(null);
     setScreenDisplayMode("dock");
     setBrowserSplitOpen(false);
+    setActiveDockSection((prev) => (prev === "screen" ? "tasks" : prev));
     return () => {
       if (activeThreadKey) {
         void window.threePace?.browserDetachSplit?.({ roomId: activeThreadKey });
@@ -179,7 +181,10 @@ export function MessagesView() {
     if (!shared || key === lastSeenScreenEventRef.current) return;
     lastSeenScreenEventRef.current = key;
 
-    if (shared.activeKind === "browser" || shared.activeKind === "miniapp") {
+    // Only auto-open the Screen tab for a genuinely fresh live update (never stale persisted state)
+    const isFreshUpdate =
+      typeof shared.updatedAt === "number" && Date.now() - shared.updatedAt < 15_000;
+    if (isFreshUpdate && (shared.activeKind === "browser" || shared.activeKind === "miniapp")) {
       setExpandedFile(null);
       setFloatingDockVisible(true);
       setActiveDockSection("screen");

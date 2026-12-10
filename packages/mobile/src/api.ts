@@ -38,6 +38,7 @@ import type {
   RemoteDebugPolicy,
   RhythmDesignFirst,
   SheetTab,
+  SheetSave,
   SkillItem,
   SkillSharePayload,
   TeamCustomPermission,
@@ -240,6 +241,17 @@ export interface MobileStoreCatalogItem {
   defaultPinToNav?: boolean;
   installed?: boolean;
   installedAppId?: string | null;
+}
+
+export interface MobileInboxEmailThreadMessage {
+  id: string;
+  from: string;
+  to?: string;
+  subject?: string;
+  date: string;
+  timestampMs?: number;
+  body: string;
+  isSent?: boolean;
 }
 
 export interface MobileApiClient {
@@ -619,6 +631,9 @@ export interface MobileApiClient {
     itemId: string,
     payload: { body: string; subject?: string; to?: string },
   ) => Promise<{ ok: boolean; messageId?: string; error?: string }>;
+  fetchInboxEmailThread: (
+    itemId: string,
+  ) => Promise<{ ok: boolean; messages: MobileInboxEmailThreadMessage[]; error?: string }>;
   fetchAssistantHeartbeat: () => Promise<AssistantHeartbeatConfig | null>;
   updateAssistantHeartbeat: (
     patch: Partial<AssistantHeartbeatConfig>,
@@ -673,10 +688,21 @@ export interface MobileApiClient {
     groupId?: string | null;
     content?: string;
   }) => Promise<{ ok: boolean; doc?: DocItem; error?: string }>;
+  /**
+   * Explicit content save with the fingerprint of the server text it was edited from. `ok` only on an explicit
+   * server success (`updatedAt` = new server version); `code: "DIFF_STALE"` when the server moved on.
+   */
+  saveDocContent: (
+    docId: string,
+    content: string,
+    baseFingerprint: string,
+  ) => Promise<{ ok: true; updatedAt?: number } | { ok: false; code?: string; error?: string }>;
   updateDoc: (
     docId: string,
     patch: { content?: string; sheets?: SheetTab[]; title?: string; parentId?: string | null; category?: string },
   ) => Promise<boolean>;
+  /** base-carrying sheet save (per-cell patch / full workbook + base fingerprint); the merged workbook on success */
+  saveSheet: (docId: string, save: SheetSave) => Promise<SheetSaveResult>;
   addDocCategory: (
     name: string,
   ) => Promise<{ ok: boolean; categories?: string[]; error?: string }>;
@@ -1021,9 +1047,18 @@ export function resolveAuthedMediaUrl(
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
+      // the pair token only goes to the paired server itself (same scheme + host + port), never to a third party
+      const pairedOrigin = (() => {
+        try {
+          return new URL(cleanBase || window.location.origin).origin;
+        } catch {
+          return null;
+        }
+      })();
       if (
-        parsed.pathname.startsWith("/api/attachments/") ||
-        parsed.pathname.startsWith("/api/files/")
+        pairedOrigin !== null &&
+        parsed.origin === pairedOrigin &&
+        (parsed.pathname.startsWith("/api/attachments/") || parsed.pathname.startsWith("/api/files/"))
       ) {
         return appendAuthTokenToUrl(trimmed);
       }
@@ -1310,6 +1345,10 @@ function buildDemoRequestResponse<T>(url: string): { ok: boolean; data: T | null
   }
   return { ok: false, data: null };
 }
+
+export type SheetSaveResult =
+  | { ok: true; sheets: SheetTab[] | null }
+  | { ok: false; conflict: boolean; reason: string; conflicts?: string[]; sheets?: SheetTab[] };
 
 async function requestJson<T = unknown>(
   url: string,
@@ -2721,6 +2760,23 @@ export function createMobileApi(
       };
     },
 
+    async fetchInboxEmailThread(itemId) {
+      const res = await requestJson<{
+        ok?: boolean;
+        messages?: MobileInboxEmailThreadMessage[];
+        error?: string;
+      }>(`${base}/api/inbox/${encodeURIComponent(itemId)}/thread`);
+      return {
+        ok: Boolean(res.ok && res.data?.ok !== false),
+        messages: Array.isArray(res.data?.messages) ? res.data.messages : [],
+        ...(res.data?.error
+          ? { error: res.data.error }
+          : !res.ok
+            ? { error: "加载邮件上下文失败" }
+            : {}),
+      };
+    },
+
     async fetchAssistantHeartbeat() {
       const res = await requestJson<{ ok?: boolean; config?: AssistantHeartbeatConfig }>(
         `${base}/api/assistant/heartbeat`,
@@ -2941,13 +2997,65 @@ export function createMobileApi(
       };
     },
 
+    async saveDocContent(docId, content, baseFingerprint) {
+      if (isDemoModeActive()) return { ok: true };
+      try {
+        const res = await fetch(`${base}/api/docs/${encodeURIComponent(docId)}`, {
+          method: "PATCH",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({ content, baseFingerprint }),
+        });
+        const text = await res.text();
+        const data = (text ? JSON.parse(text) : {}) as { ok?: boolean; code?: string; error?: string; reason?: string; doc?: { updatedAt?: number } };
+        if (!res.ok || data.ok !== true) {
+          return { ok: false, code: data.code ?? (res.status === 409 ? "DIFF_STALE" : undefined), error: data.error ?? data.reason ?? `HTTP ${res.status}` };
+        }
+        void refresh();
+        return { ok: true, ...(typeof data.doc?.updatedAt === "number" ? { updatedAt: data.doc.updatedAt } : {}) };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : "network" };
+      }
+    },
+
     async updateDoc(docId, patch) {
-      const res = await requestJson(`${base}/api/docs/${encodeURIComponent(docId)}`, {
+      const res = await requestJson<{ ok?: boolean }>(`${base}/api/docs/${encodeURIComponent(docId)}`, {
         method: "PATCH",
         body: JSON.stringify(patch),
       });
       await refresh();
-      return res.ok;
+      // confirmed only by the server: a 200 carrying `ok:false` (approval card / policy refusal) is not a save
+      return res.ok && !(res.data && typeof res.data === "object" && (res.data as { ok?: unknown }).ok === false);
+    },
+
+    async saveSheet(docId, save) {
+      if (isDemoModeActive()) return { ok: true, sheets: null };
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+      try {
+        // not requestJson: a 409 conflict carries the server's current workbook, which the editor shows
+        const res = await fetch(`${base}/api/docs/${encodeURIComponent(docId)}`, {
+          method: "PATCH",
+          cache: "no-store",
+          ...(controller ? { signal: controller.signal } : {}),
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify(save),
+        });
+        const text = await res.text();
+        const data = (text ? JSON.parse(text) : null) as { ok?: boolean; reason?: string; error?: string; message?: string; conflicts?: string[]; doc?: { sheets?: SheetTab[] } } | null;
+        const sheets = Array.isArray(data?.doc?.sheets) ? data!.doc!.sheets! : undefined;
+        if (res.ok && data?.ok !== false) {
+          await refresh();
+          return { ok: true, sheets: sheets ?? null };
+        }
+        const reason = data?.reason ?? data?.message ?? data?.error ?? `HTTP ${res.status}`;
+        if (res.status === 409) return { ok: false, conflict: true, reason, ...(data?.conflicts ? { conflicts: data.conflicts } : {}), ...(sheets ? { sheets } : {}) };
+        return { ok: false, conflict: false, reason };
+      } catch (err) {
+        return { ok: false, conflict: false, reason: err instanceof Error ? err.message : String(err) };
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
     },
 
     async addDocCategory(name) {

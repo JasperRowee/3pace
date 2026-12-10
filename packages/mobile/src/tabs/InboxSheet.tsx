@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ActionCardPayload,
   AppBootstrapSnapshot,
@@ -9,10 +9,13 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Inbox,
   Loader2,
   Mail,
+  MessageSquare,
   RefreshCw,
   Send,
   ShieldCheck,
@@ -22,7 +25,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import type { MobileApiClient, MobileInboxEmailThreadMessage } from "../api.ts";
 import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 
@@ -183,6 +186,123 @@ const CATEGORY_PILLS: Array<{
   { id: "proactive", label: "主动推送", Icon: Sparkles },
 ];
 
+const MOBILE_MONOGRAM_TONES: ReadonlyArray<{ bg: string; fg: string; border: string }> = [
+  { bg: "rgba(37, 99, 235, 0.09)", fg: "#1D4ED8", border: "rgba(37, 99, 235, 0.16)" },
+  { bg: "rgba(15, 23, 42, 0.07)", fg: "#1E293B", border: "rgba(15, 23, 42, 0.13)" },
+  { bg: "rgba(13, 148, 136, 0.09)", fg: "#0F766E", border: "rgba(13, 148, 136, 0.16)" },
+  { bg: "rgba(124, 58, 237, 0.09)", fg: "#6D28D9", border: "rgba(124, 58, 237, 0.16)" },
+  { bg: "rgba(217, 119, 6, 0.09)", fg: "#B45309", border: "rgba(217, 119, 6, 0.16)" },
+  { bg: "rgba(225, 29, 72, 0.08)", fg: "#BE123C", border: "rgba(225, 29, 72, 0.15)" },
+];
+
+function parseMobileSenderDisplay(raw: string): { name: string; email: string } {
+  const trimmed = (raw || "").trim();
+  const angle = trimmed.match(/^(.+?)\s*<([^>]+)>$/);
+  if (angle) {
+    const name = angle[1]!.replace(/^["']|["']$/g, "").trim();
+    const email = angle[2]!.trim();
+    return { name: name || email, email };
+  }
+  if (trimmed.includes("@")) {
+    const local = trimmed.split("@")[0] ?? trimmed;
+    return { name: local, email: trimmed };
+  }
+  return { name: trimmed || "未知发件人", email: "" };
+}
+
+function getMobileMonogramInitials(rawName: string): string {
+  const cleaned = rawName
+    .replace(/<[^>]*>/g, "")
+    .replace(/["'()]/g, "")
+    .trim();
+  if (!cleaned) return "M";
+  const firstChar = Array.from(cleaned)[0] ?? "M";
+  if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(firstChar)) {
+    return firstChar;
+  }
+  const parts = cleaned.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}
+
+function hashMobileSeed(input: string): number {
+  let h = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h = (h * 31 + input.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h);
+}
+
+function MobileSenderMonogram({
+  name,
+  size = 36,
+  isSent = false,
+}: {
+  name: string;
+  size?: number;
+  isSent?: boolean;
+}) {
+  if (isSent) {
+    return (
+      <span
+        aria-hidden="true"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: 999,
+          background: "#0F172A",
+          color: "#FFFFFF",
+          fontSize: Math.max(10, Math.round(size * 0.39)),
+          fontWeight: 650,
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        我
+      </span>
+    );
+  }
+  const initials = getMobileMonogramInitials(name);
+  const tone = MOBILE_MONOGRAM_TONES[hashMobileSeed(name || "mail") % MOBILE_MONOGRAM_TONES.length]!;
+  return (
+    <span
+      aria-hidden="true"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: 999,
+        background: tone.bg,
+        color: tone.fg,
+        border: `0.5px solid ${tone.border}`,
+        fontSize:
+          initials.length > 1
+            ? Math.max(10, Math.round(size * 0.34))
+            : Math.max(12, Math.round(size * 0.4)),
+        fontWeight: 650,
+        letterSpacing: "-0.02em",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      {initials}
+    </span>
+  );
+}
+
+function formatMobileThreadTime(msg: MobileInboxEmailThreadMessage): string {
+  const ts = msg.timestampMs ?? (msg.date ? Date.parse(msg.date) : NaN);
+  if (Number.isFinite(ts) && ts > 0) {
+    return formatShortTime(ts);
+  }
+  return msg.date || "";
+}
+
 export function InboxSheet({
   snapshot,
   api,
@@ -211,7 +331,60 @@ export function InboxSheet({
   const [replySubmittingId, setReplySubmittingId] = useState<string | null>(null);
   const [replySentIds, setReplySentIds] = useState<Record<string, boolean>>({});
   const [replyErrors, setReplyErrors] = useState<Record<string, string>>({});
+  const [emailThreads, setEmailThreads] = useState<
+    Record<
+      string,
+      {
+        loading: boolean;
+        loaded: boolean;
+        messages: MobileInboxEmailThreadMessage[];
+      }
+    >
+  >({});
+  const [expandedThreadMsgs, setExpandedThreadMsgs] = useState<Record<string, boolean>>({});
+  const fetchedThreadIdsRef = useRef<Set<string>>(new Set());
   const autoReadFiredRef = useRef(false);
+
+  const loadEmailThread = useCallback(
+    async (itemId: string, force = false) => {
+      if (!force && fetchedThreadIdsRef.current.has(itemId)) return;
+      fetchedThreadIdsRef.current.add(itemId);
+      setEmailThreads((prev) => ({
+        ...prev,
+        [itemId]: {
+          loading: true,
+          loaded: prev[itemId]?.loaded ?? false,
+          messages: prev[itemId]?.messages ?? [],
+        },
+      }));
+      try {
+        const res = await api.fetchInboxEmailThread(itemId);
+        const sorted = [...res.messages].sort((a, b) => {
+          const ta = a.timestampMs ?? (a.date ? Date.parse(a.date) : 0);
+          const tb = b.timestampMs ?? (b.date ? Date.parse(b.date) : 0);
+          return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
+        });
+        setEmailThreads((prev) => ({
+          ...prev,
+          [itemId]: {
+            loading: false,
+            loaded: true,
+            messages: sorted,
+          },
+        }));
+      } catch {
+        setEmailThreads((prev) => ({
+          ...prev,
+          [itemId]: {
+            loading: false,
+            loaded: true,
+            messages: prev[itemId]?.messages ?? [],
+          },
+        }));
+      }
+    },
+    [api],
+  );
 
   const triggerRefresh = async () => {
     try {
@@ -413,6 +586,7 @@ export function InboxSheet({
     if (entry.kind === "inbox_item") {
       if (entry.category === "email") {
         initEmailDraftIfNeeded(entry.item);
+        void loadEmailThread(entry.item.id);
       }
       if (!isRead(entry.item) && getStatus(entry.item) !== "pending") {
         void markSingleRead(entry.item);
@@ -538,8 +712,9 @@ export function InboxSheet({
       });
       if (res.ok) {
         setReplySentIds((prev) => ({ ...prev, [item.id]: true }));
+        setReplyBodies((prev) => ({ ...prev, [item.id]: "" }));
         if (!isRead(item)) void markSingleRead(item);
-        await triggerRefresh();
+        await Promise.all([triggerRefresh(), loadEmailThread(item.id, true)]);
       } else {
         setReplyErrors((prev) => ({ ...prev, [item.id]: res.error || "发送邮件失败" }));
       }
@@ -884,6 +1059,14 @@ export function InboxSheet({
                 {section.entries.map((entry, rowIdx) => {
                   const row = getEntryRowDisplay(entry);
                   const Icon = CATEGORY_META[row.category].Icon;
+                  const monogramName =
+                    entry.kind === "inbox_item" && entry.category === "email"
+                      ? extractEmailMeta(entry.item).fromDisplay
+                      : entry.kind === "inbox_item" &&
+                          entry.category === "invite" &&
+                          entry.item.fromName
+                        ? entry.item.fromName
+                        : null;
                   return (
                     <button
                       key={entry.id}
@@ -903,31 +1086,35 @@ export function InboxSheet({
                         cursor: "pointer",
                       }}
                     >
-                      {/* Monochrome Icon */}
-                      <div
-                        style={{
-                          width: 34,
-                          height: 34,
-                          borderRadius: 10,
-                          background: "#F8FAFC",
-                          border: "0.5px solid rgba(15, 23, 42, 0.08)",
-                          color: "#0F172A",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                          position: "relative",
-                        }}
-                      >
-                        <Icon size={15.5} strokeWidth={1.8} />
+                      {/* Circular Sender Monogram Badge or System Icon */}
+                      <div style={{ position: "relative", flexShrink: 0, display: "inline-flex" }}>
+                        {monogramName ? (
+                          <MobileSenderMonogram name={monogramName} size={36} />
+                        ) : (
+                          <div
+                            style={{
+                              width: 36,
+                              height: 36,
+                              borderRadius: 999,
+                              background: "#F8FAFC",
+                              border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                              color: "#0F172A",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                          >
+                            <Icon size={15.5} strokeWidth={1.8} />
+                          </div>
+                        )}
                         {row.unread && (
                           <span
                             style={{
                               position: "absolute",
-                              top: -2,
-                              right: -2,
-                              width: 7,
-                              height: 7,
+                              top: -1,
+                              right: -1,
+                              width: 8,
+                              height: 8,
                               borderRadius: 999,
                               background: "#0F172A",
                               border: "1.5px solid #FFFFFF",
@@ -1135,71 +1322,371 @@ export function InboxSheet({
                 >
                   {detailTitle}
                 </h2>
-                <div
-                  style={{
-                    marginTop: 8,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    flexWrap: "wrap",
-                    fontSize: 12.5,
-                    color: "#64748B",
-                  }}
-                >
-                  {emailMeta ? (
-                    <>
-                      <span style={{ fontWeight: 600, color: "#0F172A" }}>{emailMeta.fromDisplay}</span>
-                      {emailMeta.fromAddress && emailMeta.fromAddress !== emailMeta.fromDisplay && (
-                        <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>
-                          &lt;{emailMeta.fromAddress}&gt;
+                {emailMeta ? (
+                  <div
+                    style={{
+                      marginTop: 12,
+                      padding: "10px 12px",
+                      borderRadius: 12,
+                      border: "0.5px solid rgba(15, 23, 42, 0.09)",
+                      background: "#FFFFFF",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
+                    }}
+                  >
+                    <MobileSenderMonogram name={emailMeta.fromDisplay} size={34} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 650, color: "#0F172A" }}>
+                          {emailMeta.fromDisplay}
                         </span>
-                      )}
-                      <span>· {emailMeta.channelLabel}</span>
-                    </>
-                  ) : approvalItem?.threadTitle ? (
-                    <span>会话：{approvalItem.threadTitle}</span>
-                  ) : inboxItem?.fromName ? (
-                    <span>来自：{inboxItem.fromName}</span>
-                  ) : null}
-                  <span className="tp-tabular" style={{ color: "#94A3B8" }}>
-                    {formatShortTime(selectedEntry.createdAt)}
-                  </span>
-                </div>
+                        {emailMeta.fromAddress && emailMeta.fromAddress !== emailMeta.fromDisplay && (
+                          <span
+                            style={{
+                              fontFamily: "var(--font-mono)",
+                              fontSize: 11,
+                              color: "#64748B",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            &lt;{emailMeta.fromAddress}&gt;
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ marginTop: 2, fontSize: 11.5, color: "#94A3B8" }}>
+                        {emailMeta.channelLabel} · {formatShortTime(selectedEntry.createdAt)}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      fontSize: 12.5,
+                      color: "#64748B",
+                    }}
+                  >
+                    {approvalItem?.threadTitle ? (
+                      <span>会话：{approvalItem.threadTitle}</span>
+                    ) : inboxItem?.fromName ? (
+                      <span>来自：{inboxItem.fromName}</span>
+                    ) : null}
+                    <span className="tp-tabular" style={{ color: "#94A3B8" }}>
+                      {formatShortTime(selectedEntry.createdAt)}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div style={{ height: 0.5, background: "rgba(15, 23, 42, 0.08)" }} />
 
-              {/* Full Readable Content */}
-              {summaryText && bodyText && bodyText !== summaryText && !bodyText.includes(summaryText) && (
-                <div
-                  style={{
-                    padding: "11px 13px",
-                    borderRadius: 12,
-                    background: "#F8FAFC",
-                    border: "0.5px solid rgba(15, 23, 42, 0.08)",
-                    fontSize: 13.5,
-                    color: "#334155",
-                    lineHeight: 1.6,
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                  }}
-                >
-                  {summaryText}
-                </div>
-              )}
+              {/* Chronological Email Context Timeline OR Full Readable Content */}
+              {inboxItem && detailCategory === "email" ? (
+                (() => {
+                  const threadState = emailThreads[inboxItem.id];
+                  const threadMessages = threadState?.messages ?? [];
+                  const isLoadingThread = Boolean(threadState?.loading);
+                  const hasThread = threadMessages.length > 0;
 
-              {(bodyText || summaryText) && (
-                <div
-                  style={{
-                    fontSize: 14.5,
-                    color: "#1E293B",
-                    lineHeight: 1.7,
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                  }}
-                >
-                  {bodyText || summaryText}
-                </div>
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      {isLoadingThread && !hasThread && (
+                        <div
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            fontSize: 12,
+                            color: "#94A3B8",
+                          }}
+                        >
+                          <Loader2 size={12.5} className="animate-spin" />
+                          <span>正在加载邮件往来上下文…</span>
+                        </div>
+                      )}
+
+                      {hasThread ? (
+                        <>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              fontSize: 12,
+                              color: "#64748B",
+                            }}
+                          >
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 550 }}>
+                              <MessageSquare size={12.5} strokeWidth={1.85} />
+                              <span className="tp-tabular">邮件往来 · {threadMessages.length} 封</span>
+                            </span>
+                            {isLoadingThread && <Loader2 size={12} className="animate-spin" />}
+                          </div>
+
+                          {threadMessages.map((msg, idx) => {
+                            const msgKey = `${inboxItem.id}:${msg.id || idx}`;
+                            const isLatest = idx === threadMessages.length - 1;
+                            const isExpanded = isLatest
+                              ? expandedThreadMsgs[msgKey] !== false
+                              : Boolean(expandedThreadMsgs[msgKey]);
+                            const parsedFrom = parseMobileSenderDisplay(msg.from);
+                            const displayName = msg.isSent ? "我" : parsedFrom.name;
+                            const snippet = (msg.body || "").replace(/\s+/g, " ").trim();
+
+                            if (!isExpanded) {
+                              return (
+                                <button
+                                  key={msgKey}
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedThreadMsgs((prev) => ({
+                                      ...prev,
+                                      [msgKey]: true,
+                                    }))
+                                  }
+                                  className="tp-tap"
+                                  style={{
+                                    width: "100%",
+                                    padding: "10px 12px",
+                                    borderRadius: 12,
+                                    border: "0.5px solid rgba(15, 23, 42, 0.09)",
+                                    background: "#FFFFFF",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 10,
+                                    textAlign: "left",
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  <MobileSenderMonogram
+                                    name={parsedFrom.name}
+                                    size={28}
+                                    isSent={Boolean(msg.isSent)}
+                                  />
+                                  <div style={{ flex: 1, minWidth: 0 }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                      <span style={{ fontSize: 13, fontWeight: 600, color: "#0F172A" }}>
+                                        {displayName}
+                                      </span>
+                                      {msg.isSent && (
+                                        <span
+                                          style={{
+                                            fontSize: 10,
+                                            fontWeight: 650,
+                                            padding: "1px 6px",
+                                            borderRadius: 999,
+                                            background: "#0F172A",
+                                            color: "#FFFFFF",
+                                          }}
+                                        >
+                                          我
+                                        </span>
+                                      )}
+                                      <span
+                                        className="tp-tabular"
+                                        style={{ marginLeft: "auto", fontSize: 11, color: "#94A3B8" }}
+                                      >
+                                        {formatMobileThreadTime(msg)}
+                                      </span>
+                                    </div>
+                                    <div
+                                      style={{
+                                        marginTop: 2,
+                                        fontSize: 12,
+                                        color: "#64748B",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {snippet || "（无正文内容）"}
+                                    </div>
+                                  </div>
+                                  <ChevronDown size={14} style={{ color: "#94A3B8", flexShrink: 0 }} />
+                                </button>
+                              );
+                            }
+
+                            return (
+                              <div
+                                key={msgKey}
+                                style={{
+                                  borderRadius: 12,
+                                  border: isLatest
+                                    ? "0.5px solid rgba(15, 23, 42, 0.14)"
+                                    : "0.5px solid rgba(15, 23, 42, 0.09)",
+                                  background: "#FFFFFF",
+                                  overflow: "hidden",
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!isLatest) {
+                                      setExpandedThreadMsgs((prev) => ({
+                                        ...prev,
+                                        [msgKey]: false,
+                                      }));
+                                    }
+                                  }}
+                                  style={{
+                                    width: "100%",
+                                    padding: "10px 12px",
+                                    border: "none",
+                                    borderBottom: "0.5px solid rgba(15, 23, 42, 0.08)",
+                                    background: "transparent",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    textAlign: "left",
+                                    cursor: isLatest ? "default" : "pointer",
+                                  }}
+                                >
+                                  <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                                    <MobileSenderMonogram
+                                      name={parsedFrom.name}
+                                      size={28}
+                                      isSent={Boolean(msg.isSent)}
+                                    />
+                                    <div style={{ minWidth: 0 }}>
+                                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                        <span style={{ fontSize: 13, fontWeight: 650, color: "#0F172A" }}>
+                                          {displayName}
+                                        </span>
+                                        {msg.isSent && (
+                                          <span
+                                            style={{
+                                              fontSize: 10,
+                                              fontWeight: 650,
+                                              padding: "1px 6px",
+                                              borderRadius: 999,
+                                              background: "#0F172A",
+                                              color: "#FFFFFF",
+                                            }}
+                                          >
+                                            我
+                                          </span>
+                                        )}
+                                      </div>
+                                      {msg.to && (
+                                        <div
+                                          style={{
+                                            fontSize: 11,
+                                            color: "#94A3B8",
+                                            overflow: "hidden",
+                                            textOverflow: "ellipsis",
+                                            whiteSpace: "nowrap",
+                                          }}
+                                        >
+                                          致 {msg.to}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                                    <span className="tp-tabular" style={{ fontSize: 11, color: "#94A3B8" }}>
+                                      {formatMobileThreadTime(msg)}
+                                    </span>
+                                    {!isLatest && <ChevronUp size={14} style={{ color: "#94A3B8" }} />}
+                                  </div>
+                                </button>
+                                <div
+                                  style={{
+                                    padding: "12px 13px",
+                                    fontSize: 14,
+                                    color: "#1E293B",
+                                    lineHeight: 1.68,
+                                    whiteSpace: "pre-wrap",
+                                    wordBreak: "break-word",
+                                  }}
+                                >
+                                  {msg.body?.trim() || "暂无正文内容。"}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </>
+                      ) : (
+                        <>
+                          {summaryText &&
+                            bodyText &&
+                            bodyText !== summaryText &&
+                            !bodyText.includes(summaryText) && (
+                              <div
+                                style={{
+                                  padding: "11px 13px",
+                                  borderRadius: 12,
+                                  background: "#F8FAFC",
+                                  border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                                  fontSize: 13.5,
+                                  color: "#334155",
+                                  lineHeight: 1.6,
+                                  whiteSpace: "pre-wrap",
+                                  wordBreak: "break-word",
+                                }}
+                              >
+                                {summaryText}
+                              </div>
+                            )}
+                          {(bodyText || summaryText) && (
+                            <div
+                              style={{
+                                fontSize: 14.5,
+                                color: "#1E293B",
+                                lineHeight: 1.7,
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-word",
+                              }}
+                            >
+                              {bodyText || summaryText}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : (
+                <>
+                  {summaryText && bodyText && bodyText !== summaryText && !bodyText.includes(summaryText) && (
+                    <div
+                      style={{
+                        padding: "11px 13px",
+                        borderRadius: 12,
+                        background: "#F8FAFC",
+                        border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                        fontSize: 13.5,
+                        color: "#334155",
+                        lineHeight: 1.6,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {summaryText}
+                    </div>
+                  )}
+
+                  {(bodyText || summaryText) && (
+                    <div
+                      style={{
+                        fontSize: 14.5,
+                        color: "#1E293B",
+                        lineHeight: 1.7,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {bodyText || summaryText}
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Approval Actions */}

@@ -338,9 +338,7 @@ h1, h2, h3, .tp-title { letter-spacing: -0.015em; text-wrap: balance; }
 }
 
 .tp-grok-avatar {
-  will-change: transform;
   transform-origin: center 72%;
-  animation: tp-bot-idle-breathe 3.8s ease-in-out var(--tp-avatar-delay, 0s) infinite;
 }
 
 .tp-bot-avatar:hover .tp-grok-avatar,

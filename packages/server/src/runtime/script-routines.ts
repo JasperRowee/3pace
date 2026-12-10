@@ -5,9 +5,10 @@ import type {
   EventTriggerRule,
   InboxItem,
   Message,
+  NotifyTarget,
   ScriptRoutineConfig,
 } from "@3pace/shared";
-import { dispatchBotToThread } from "../chat-engine.ts";
+import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
 import { notifyPairedMobiles } from "./push-notify.ts";
@@ -25,6 +26,43 @@ export type ExtendedScriptRoutineConfig = ScriptRoutineConfig & {
   description?: string | null;
   timeoutMs?: number | null;
 };
+
+function normalizeNotifyTarget(raw: unknown): NotifyTarget | undefined {
+  if (raw === "owner_only" || raw === "room_all" || raw === "specific_members") {
+    return raw;
+  }
+  return undefined;
+}
+
+function normalizeNotifyMemberIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const ids = raw
+    .map((x) => (typeof x === "string" ? x.trim() : ""))
+    .filter((x) => x.length > 0);
+  return Array.from(new Set(ids));
+}
+
+function resolveMemberDmThreadIds(
+  snap: ReturnType<ThreePaceStore["getSnapshot"]>,
+  memberIds: string[] | undefined,
+): string[] {
+  if (!memberIds || memberIds.length === 0) return [];
+  const wanted = new Set(memberIds.map((m) => m.trim().toLowerCase()).filter(Boolean));
+  const threadIds = new Set<string>();
+  for (const friend of snap.friends ?? []) {
+    const matches =
+      wanted.has(friend.id.toLowerCase()) ||
+      wanted.has(friend.irohNodeId.toLowerCase()) ||
+      wanted.has(friend.dmThreadId.toLowerCase()) ||
+      wanted.has(friend.name.trim().toLowerCase());
+    if (matches && friend.dmThreadId) {
+      if (snap.threads.some((t) => t.id === friend.dmThreadId)) {
+        threadIds.add(friend.dmThreadId);
+      }
+    }
+  }
+  return Array.from(threadIds);
+}
 
 export function listScriptRoutines(
   store: ThreePaceStore,
@@ -81,6 +119,10 @@ export function createScriptRoutine(
         ? body.onFailureThreadId.trim()
         : null,
     notifyMode: body.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only",
+    ...(normalizeNotifyTarget(body.notifyTarget) ? { notifyTarget: normalizeNotifyTarget(body.notifyTarget) } : {}),
+    ...(normalizeNotifyMemberIds(body.notifyMemberIds)
+      ? { notifyMemberIds: normalizeNotifyMemberIds(body.notifyMemberIds) }
+      : {}),
     ...(typeof body.muted === "boolean" ? { muted: body.muted } : {}),
     lastRunAt: null,
     lastExitCode: null,
@@ -144,6 +186,12 @@ export function patchScriptRoutine(
       ? {
           notifyMode: body.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only",
         }
+      : {}),
+    ...("notifyTarget" in body
+      ? { notifyTarget: normalizeNotifyTarget(body.notifyTarget) }
+      : {}),
+    ...("notifyMemberIds" in body
+      ? { notifyMemberIds: normalizeNotifyMemberIds(body.notifyMemberIds) ?? [] }
       : {}),
     ...("muted" in body ? { muted: Boolean(body.muted) } : {}),
   };
@@ -264,10 +312,9 @@ export async function runScriptRoutine(
 
   const effectiveNotifyMode: "inbox_only" | "chat_and_wake" =
     routine.notifyMode === "chat_and_wake" ? "chat_and_wake" : "inbox_only";
+  const notifyTarget = normalizeNotifyTarget(routine.notifyTarget);
 
-  if (routine.muted === true) {
-    // Muted script routines still execute and record exitCode/output, but suppress inbox alerts and pushes.
-  } else if (exitCode !== 0 && effectiveNotifyMode === "inbox_only") {
+  const deliverOwnerInboxAlert = () => {
     const summaryText = outputSnippet
       ? outputSnippet.slice(0, 300)
       : `脚本退出码 ${exitCode}`;
@@ -364,20 +411,122 @@ export async function runScriptRoutine(
         { baseDir: store.dataDir },
       ).catch(() => {});
     }
-  } else if (exitCode !== 0 && effectiveNotifyMode === "chat_and_wake" && routine.onFailureWakeBotId && routine.onFailureThreadId) {
-    const targetThreadId = routine.onFailureThreadId;
+  };
+
+  if (routine.muted === true) {
+    // Muted script routines still execute and record exitCode/output, but suppress inbox alerts and pushes.
+  } else if (exitCode !== 0 && notifyTarget === "owner_only") {
+    // Strictly private to owner: inbox + paired mobiles (and optional personal bot DM if chat_and_wake); NEVER P2P-broadcast to group peers.
+    deliverOwnerInboxAlert();
+    if (effectiveNotifyMode === "chat_and_wake" && routine.onFailureWakeBotId) {
+      const wakeBotId = routine.onFailureWakeBotId;
+      const posted = store.mutate("script_routine_owner_dm_alert", (snap, helpers) => {
+        const bot = snap.bots.find((b) => b.id === wakeBotId);
+        if (!bot) return null;
+        const dmThread = snap.threads.find((t) => t.id === bot.dmThreadId);
+        if (!dmThread) return null;
+        const alertText = [
+          `@${bot.name} ⚠️ 零 Token 脚本巡检失败：**${routine.name}**（exitCode=${exitCode}）`,
+          `命令：\`${initial.command}\``,
+          outputSnippet ? `输出摘要：\n\`\`\`\n${outputSnippet.slice(0, 500)}\n\`\`\`` : "",
+          "请排查原因并给出修复建议。",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const msg: Message = {
+          id: makeId("msg"),
+          threadId: dmThread.id,
+          role: "system",
+          senderName: "脚本巡检引擎",
+          kind: "text",
+          text: alertText,
+          createdAt: now,
+        };
+        (snap.messagesByThread[dmThread.id] ??= []).push(msg);
+        dmThread.hidden = false;
+        dmThread.lastMessagePreview = alertText.slice(0, 120);
+        dmThread.lastMessageAt = now;
+        helpers.emitMessage(msg);
+        return { msg: structuredClone(msg), botId: bot.id, threadId: dmThread.id };
+      });
+      if (posted) {
+        wokeBot = true;
+        alertMessage = posted.msg;
+        if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+          try {
+            dispatchBotToThread(store, {
+              fromBotId: posted.botId,
+              targetThreadId: posted.threadId,
+              text: posted.msg.text,
+            });
+          } catch {
+            // ignore dispatch error
+          }
+        }
+      }
+    }
+  } else if (exitCode !== 0 && notifyTarget === "specific_members") {
+    const postedList = store.mutate("script_routine_member_dm_alert", (snap, helpers) => {
+      const dmThreadIds = resolveMemberDmThreadIds(snap, routine.notifyMemberIds);
+      if (dmThreadIds.length === 0) return [];
+      const alertText = [
+        `⚠️ 脚本巡检失败：**${routine.name}**（exitCode=${exitCode}）`,
+        `命令：\`${initial.command}\``,
+        outputSnippet ? `输出摘要：\n\`\`\`\n${outputSnippet.slice(0, 500)}\n\`\`\`` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const out: Message[] = [];
+      for (const dmThreadId of dmThreadIds) {
+        const thread = snap.threads.find((t) => t.id === dmThreadId);
+        if (!thread) continue;
+        const msg: Message = {
+          id: makeId("msg"),
+          threadId: dmThreadId,
+          role: "system",
+          senderName: "脚本巡检引擎",
+          kind: "text",
+          text: alertText,
+          createdAt: now,
+        };
+        (snap.messagesByThread[dmThreadId] ??= []).push(msg);
+        thread.hidden = false;
+        thread.lastMessagePreview = alertText.slice(0, 120);
+        thread.lastMessageAt = now;
+        helpers.emitMessage(msg);
+        out.push(structuredClone(msg));
+      }
+      return out;
+    });
+    if (postedList.length > 0) {
+      alertMessage = postedList[0] ?? null;
+      for (const msg of postedList) {
+        pushMessageToP2pIfRegistered(store, msg.threadId, msg);
+      }
+    } else {
+      // Fallback to owner inbox if no member DM threads matched
+      deliverOwnerInboxAlert();
+    }
+  } else if (exitCode !== 0 && effectiveNotifyMode === "inbox_only" && notifyTarget !== "room_all") {
+    deliverOwnerInboxAlert();
+  } else if (
+    exitCode !== 0 &&
+    ((effectiveNotifyMode === "chat_and_wake" && routine.onFailureWakeBotId && routine.onFailureThreadId) ||
+      (notifyTarget === "room_all" && routine.onFailureThreadId))
+  ) {
+    const targetThreadId = routine.onFailureThreadId!;
     const wakeBotId = routine.onFailureWakeBotId;
 
     const posted = store.mutate("script_routine_failure_alert", (snap, helpers) => {
       const thread = snap.threads.find((t) => t.id === targetThreadId);
       if (!thread) return null;
-      const bot = snap.bots.find((b) => b.id === wakeBotId);
+      const bot = wakeBotId ? snap.bots.find((b) => b.id === wakeBotId) : undefined;
       const botMention = bot ? `@${bot.name} ` : "";
       const alertText = [
         `${botMention}⚠️ 零 Token 脚本巡检失败：**${routine.name}**（exitCode=${exitCode}）`,
         `命令：\`${initial.command}\``,
         outputSnippet ? `输出摘要：\n\`\`\`\n${outputSnippet.slice(0, 500)}\n\`\`\`` : "",
-        "请排查原因并给出修复建议。",
+        effectiveNotifyMode === "chat_and_wake" && wakeBotId ? "请排查原因并给出修复建议。" : "",
       ]
         .filter(Boolean)
         .join("\n");
@@ -395,24 +544,31 @@ export async function runScriptRoutine(
       thread.lastMessagePreview = alertText.slice(0, 120);
       thread.lastMessageAt = now;
       helpers.emitMessage(msg);
-      return { msg: structuredClone(msg), botId: bot?.id ?? wakeBotId };
+      return { msg: structuredClone(msg), botId: bot?.id ?? wakeBotId ?? null };
     });
 
     if (posted) {
-      wokeBot = true;
       alertMessage = posted.msg;
-      if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
-        try {
-          dispatchBotToThread(store, {
-            fromBotId: posted.botId,
-            targetThreadId,
-            text: posted.msg.text,
-          });
-        } catch {
-          // ignore dispatch error if bot cannot be woken right now
+      pushMessageToP2pIfRegistered(store, targetThreadId, posted.msg);
+      if (effectiveNotifyMode === "chat_and_wake" && posted.botId) {
+        wokeBot = true;
+        if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+          try {
+            dispatchBotToThread(store, {
+              fromBotId: posted.botId,
+              targetThreadId,
+              text: posted.msg.text,
+            });
+          } catch {
+            // ignore dispatch error if bot cannot be woken right now
+          }
         }
       }
+    } else {
+      deliverOwnerInboxAlert();
     }
+  } else if (exitCode !== 0 && notifyTarget === "room_all") {
+    deliverOwnerInboxAlert();
   }
 
   return {

@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import { decideSheetReviewWhole, isWholeSheetReview, legacySheetWholeBaseline, trustedReviewSheets } from "./tool-doc-ops.ts";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -23,11 +25,17 @@ import {
   type WorkflowNetEdge,
   type WorkflowNetNode,
   type WorkflowTopMode,
+  applyHunkDecisions,
   canFileAccessManage,
   canFileAccessWrite,
   compileSkillForModel,
+  diffLines,
   normalizeDesignFirstMode,
+  sanitizeEditorCapsules,
 } from "@3pace/shared";
+import { attachEditorCapsule } from "./runtime/pdf-ai-context.ts";
+import { stampCapsuleReaders } from "./runtime/capsule-authz.ts";
+import { stripCapsuleReferencesFromText } from "./file-center-guards.ts";
 import {
   detectPromptScoreboardDomain,
   normalizeModelStem,
@@ -88,7 +96,9 @@ import {
 import {
   applySheetCenterAndOps,
   isPathInsideAnyRoot,
+  normalizeIncomingContextCapsule,
   resolveCanonicalPathForBoundary,
+  stampPeerCapsule,
 } from "./tool-doc-ops.ts";
 
 interface ParsedSlashInvocation {
@@ -927,6 +937,10 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
 
     for (const tl of snap.taskLines) {
       if (tl.status !== "running") continue;
+      // Workflow-net task lines are resumed cleanly by workflow-net runtime; never flash them to failed/blocked on restart
+      if (tl.id.startsWith("tl_wf_")) {
+        continue;
+      }
       // Loops with persisted state are resumed cleanly by resumeInterruptedLoopsOnStartup()
       if (
         tl.liveTaskCard?.loopState &&
@@ -1579,6 +1593,12 @@ function makeFallbackCardBot(snap: AppBootstrapSnapshot, card: ActionCardPayload
 }
 
 export interface PostThreadExecOptions {
+  /**
+   * Server-derived principals that must all be allowed to read the message's context capsule (HTTP route: the
+   * authenticated request identity + the claimed sender). Absent = internal caller: an existing server stamp on the
+   * capsule is kept, else the sender / local owner.
+   */
+  capsuleReaders?: string[];
   customRunner?: (ctx: {
     bot: Bot;
     threadId: string;
@@ -1896,6 +1916,13 @@ export function dispatchIncomingPeerMessageToLocalBots(
   execOpts?: PostThreadExecOptions,
   peerRunContext?: P2pPeerRunContext | null,
 ): DispatchIncomingPeerBotsResult {
+  // a peer's capsule is read on behalf of the verified peer only (its own stamp is discarded)
+  if (incomingMsg.contextCapsule) {
+    incomingMsg.contextCapsule = stampPeerCapsule(
+      incomingMsg.contextCapsule,
+      incomingMsg.senderFriendId || incomingMsg.senderUserId || "",
+    );
+  }
   // Never trigger on bot-authored or system messages to prevent P2P bot loops.
   const isHumanAuthor =
     !incomingMsg.senderBotId &&
@@ -1956,6 +1983,7 @@ export function dispatchIncomingPeerMessageToLocalBots(
 
   const settings = loadUserSettings(store);
   const callerUserId = incomingMsg.senderFriendId || incomingMsg.senderUserId || "remote_friend";
+
   const allowedBots = matchedBots.filter((bot) => {
     const perm = checkBotCallPermission({
       bot,
@@ -2093,7 +2121,8 @@ export function dispatchIncomingPeerMessageToLocalBots(
           handoffDepth: 0,
           visitedBotIds: new Set(initialVisited),
           senderUserId: callerUserId,
-          contextCapsule: incomingMsg.contextCapsule ?? null,
+          // peer-supplied stamp is discarded: readable only on behalf of the transport-verified peer
+          contextCapsule: stampCapsuleReaders(incomingMsg.contextCapsule ?? null, [callerUserId]),
           isDispatchMode: false,
           dispatchStrategy: "auto",
           leadBotId,
@@ -3378,6 +3407,12 @@ export function detectExplicitWorkflowDirective(rawText: string): ExplicitWorkfl
   return null;
 }
 
+let testRunnerOverride: PostThreadExecOptions["customRunner"] | null = null;
+/** Test-only: default `customRunner` for messages posted without one (ignored outside THREE_PACE_TEST_MODE). */
+export function setBotRunnerOverrideForTests(runner: PostThreadExecOptions["customRunner"] | null): void {
+  testRunnerOverride = runner ?? null;
+}
+
 export function postThreadMessage(
   store: ThreePaceStore,
   threadId: string,
@@ -3387,6 +3422,8 @@ export function postThreadMessage(
     replyToId?: string | null;
     attachments?: Message["attachments"];
     contextCapsule?: FileContextCapsule | null;
+    /** Untrusted request data: validated with `sanitizeEditorCapsules` before it is stored. */
+    contextCapsules?: unknown;
     kind?: "text" | "skill_share";
     skillShare?: Message["skillShare"];
     senderUserId?: string;
@@ -3405,6 +3442,52 @@ export function postThreadMessage(
   },
   execOpts?: PostThreadExecOptions,
 ) {
+  // Test seam (THREE_PACE_TEST_MODE only): lets HTTP-level tests observe the real prompt of a routed message.
+  if (!execOpts?.customRunner && testRunnerOverride && process.env.THREE_PACE_TEST_MODE === "1") {
+    execOpts = { ...execOpts, customRunner: testRunnerOverride };
+  }
+  // Context capsule intake (all server-owned): Track 7 binds the sanitised structured capsule sent in
+  // `contextCapsules` for the chip's target; Track 1 then sanitises it, stamps who may read it and the doc head.
+  if (body.contextCapsule) {
+    const meId = store.getSnapshotReadOnly().me.id;
+    const readers =
+      execOpts?.capsuleReaders ??
+      (Array.isArray(body.contextCapsule.authorizedReaders) && body.contextCapsule.authorizedReaders.length > 0
+        ? body.contextCapsule.authorizedReaders // internal re-post of a stored, already stamped capsule
+        : [body.senderUserId || meId]);
+    const headOf = (id: string) => store.vault?.getHead(id)?.versionId ?? null;
+    const getDoc = (id: string) => store.getSnapshotReadOnly().docs.find((d) => d.id === id);
+    // no head / selection contract is stamped for a doc the readers cannot read
+    const canRead = (id: string, who: readonly string[]) => {
+      const snap = store.getSnapshotReadOnly();
+      const doc = snap.docs.find((d) => d.id === id);
+      return (
+        Boolean(doc) &&
+        who.length > 0 &&
+        who.every((u) => checkFileAccess({ doc: doc!, userId: u, userProjectIds: getUserProjectIds(snap, u), requiredAccess: "read" }).allowed)
+      );
+    };
+    const bound = attachEditorCapsule(body.contextCapsule, sanitizeEditorCapsules(body.contextCapsules), headOf);
+    let capsule = normalizeIncomingContextCapsule(bound, readers, { getDoc, headOf, canRead });
+    // Track 7: a PDF page / pdf_template selection carries the server head too (stale check), only when every
+    // reader may read the target
+    const pdfDoc = capsule?.editor ? getDoc(capsule.editor.targetId) : undefined;
+    if (capsule?.editor && pdfDoc && (pdfDoc.kind === "pdf" || pdfDoc.kind === "pdf_template") && capsule.editor.source === "doc") {
+      if (canRead(pdfDoc.id, capsule.authorizedReaders ?? [])) capsule = { ...capsule, serverHeadVersionId: headOf(pdfDoc.id) };
+      else {
+        const { editor: _hidden, ...rest } = capsule;
+        void _hidden;
+        capsule = rest;
+      }
+    }
+    body = { ...body, contextCapsule: capsule };
+  }
+  // Track 9 · file references travel only as structured capsules (authorized per executing bot below); names, ids,
+  // paths or capsule JSON pasted into the text by an old client are removed before storage and prompting.
+  if (typeof body.text === "string" && (body.contextCapsules || body.contextCapsule)) {
+    const cleaned = stripCapsuleReferencesFromText(body.text, body.contextCapsules, body.contextCapsule);
+    if (cleaned !== body.text) body = { ...body, text: cleaned };
+  }
   const settings = loadUserSettings(store);
   const normalizedClientMsgId =
     typeof body.clientMsgId === "string" && body.clientMsgId.trim() ? body.clientMsgId.trim() : undefined;
@@ -3779,6 +3862,7 @@ export function postThreadMessage(
       !existingMsgs.some((m) => m.id === normalizedClientMsgId)
         ? normalizedClientMsgId
         : null;
+    const contextCapsules = sanitizeEditorCapsules(body.contextCapsules);
     const userMsg: Message & { clientMsgId?: string } = {
       id: safeClientMsgId ?? makeId("msg"), threadId, role: "user", senderUserId, senderName,
       kind: body.kind === "skill_share" && body.skillShare ? "skill_share" : "text",
@@ -3786,6 +3870,7 @@ export function postThreadMessage(
       ...(normalizedClientMsgId ? { clientMsgId: normalizedClientMsgId } : {}),
       ...(safeAttachments?.length ? { attachments: safeAttachments } : {}),
       contextCapsule: body.contextCapsule ?? null,
+      ...(contextCapsules ? { contextCapsules } : {}),
       skillShare: body.skillShare ?? null,
       createdAt: now,
     };
@@ -3816,6 +3901,7 @@ export function postThreadMessage(
     if (midFlightSteeringPrefix) {
       effectivePrompt = `${midFlightSteeringPrefix}\n\n[用户新消息]\n${effectivePrompt}`;
     }
+    // Track 9 · capsules are authorized per executing bot inside startThreadAiRun (authorizeCapsulesForRun).
     const botMessages: Message[] = [];
     let createdReview: ReviewDiffItem | null = null;
     if (!bot) return { response: { ok: true, message: userMsg, botMessages, thread, reviewDiff: null }, deferredAiList: [] };
@@ -5073,10 +5159,57 @@ export function resolveActionCard(
 }
 
 export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, action: "accept" | "revert") {
+  // A sheet review with cell hunks is settled hunk by hunk through the same path as single-cell and batch
+  // decisions: the workbook must still equal "AI result minus hunks already rejected" (else DIFF_STALE, nothing
+  // written), and a revert only puts the AI cells back — never the whole pre-AI workbook over later human work.
+  const existing = store.getSnapshotReadOnly().reviewDiffs.find((r) => r.id === reviewId);
+  if (isWholeSheetReview(existing)) {
+    // every sheet_apply_ops review — any size, zero-hunk structural ones included — settles in one transaction
+    // that first checks the AI-result baseline
+    const out = decideSheetReviewWhole(store, reviewId, action === "revert" ? "reject" : "accept");
+    if (!out.ok) {
+      // keep the decision layer's status / code / current head (409 DIFF_STALE, 409 VERSION_NOT_FOUND, …)
+      const message = out.code === "DIFF_STALE" && out.message.startsWith("该审阅已整单") ? `DIFF_STALE: ${out.message}` : out.code === "DIFF_STALE" ? `DIFF_STALE: 表格在 AI 改动后已被修改，整单${action === "revert" ? "还原" : "接受"}未写入（${out.message}）` : `${out.code}: ${out.message}`;
+      throw new ReviewDecisionError(out.status, out.code, message, out.headVersionId ?? null);
+    }
+    return { ok: true, review: out.review, doc: out.doc ?? store.getSnapshotReadOnly().docs.find((d) => d.id === existing!.docId) ?? null };
+  }
+  if (existing?.kind === "sheet" && (existing.status === "accepted" || existing.status === "reverted")) {
+    // a settled legacy sheet review is final: the same decision again is an idempotent retry (existing result, nothing
+    // written — the baseline check would otherwise see the decided hunks and answer DIFF_STALE); the opposite decision
+    // is refused. Terminal states never change, so this read needs no transaction.
+    const doc = existing.docId ? store.getSnapshotReadOnly().docs.find((d) => d.id === existing.docId) ?? null : null;
+    if (existing.status === (action === "accept" ? "accepted" : "reverted")) {
+      return { ok: true, review: structuredClone(existing), doc: doc ? structuredClone(doc) : null };
+    }
+    const done = existing.status === "accepted" ? "接受" : "还原";
+    throw new ReviewDecisionError(409, "DIFF_STALE", `DIFF_STALE: 该审阅已整单${done}，不能再整单${action === "accept" ? "接受" : "还原"}`, doc ? store.vault?.getHead(doc.id)?.versionId ?? null : null);
+  }
   return store.mutate(`review_${action}`, (snap, helpers) => {
     const review = snap.reviewDiffs.find((r) => r.id === reviewId);
     if (!review) throw new Error(`ReviewDiff not found: ${reviewId}`);
+    // board proposals are decided only through vault/board-decision.ts (ACL, project policy, base versions);
+    // flipping their statuses here would bypass every check and leave the ghosts unsettled
+    if (review.kind === "board") throw new Error("Board reviews are decided through the board decision path");
+    // legacy whole-review accept (message card): a local file is settled only while it still holds the AI text
+    if (action === "accept" && review.kind === "code" && review.localFilePath && (review.status === "pending" || review.status === "partial")) {
+      const target = localReviewWriteTarget(store, snap, review);
+      if (target) assertLocalReviewDiskCurrent(target, review.afterText);
+    }
 
+    if (review.kind === "sheet") {
+      // only reachable for a sheet review outside the cell-hunk shape. Accept AND revert settle the review only while
+      // the FULL current workbook (this draft) still equals the AI-result version — checked before anything changes,
+      // so a refusal (thrown) leaves body, versions and review state exactly as they were
+      const target = review.docId ? snap.docs.find((d) => d.id === review.docId) : undefined;
+      const base = target ? legacySheetWholeBaseline(store, review, target, action) : ({ ok: false, code: "DIFF_STALE", message: "目标表格不存在" } as const);
+      if (!base.ok) throw new ReviewDecisionError(409, base.code, `${base.code}: ${base.message}`, target ? store.vault?.getHead(target.id)?.versionId ?? null : null);
+      // a revert restores the FULL pre-AI workbook: it must be recoverable before anything changes (the text-hunk
+      // shape has no per-cell fallback — restoring only the summary text would leave the AI cells in place)
+      if (action === "revert" && !trustedReviewSheets(helpers, review.id)) {
+        throw new ReviewDecisionError(409, "VERSION_NOT_FOUND", "VERSION_NOT_FOUND: 改前工作簿快照缺失或损坏，无法整单还原，未写入", store.vault?.getHead(target!.id)?.versionId ?? null);
+      }
+    }
     review.status = action === "accept" ? "accepted" : "reverted";
     if (Array.isArray(review.hunks)) {
       for (const hunk of review.hunks) {
@@ -5091,8 +5224,8 @@ export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, actio
 
     if (action === "revert") {
       if (review.kind === "sheet" && updatedDoc) {
-        const savedSheets = helpers.getReviewSheets(review.id);
-        if (savedSheets) updatedDoc.sheets = savedSheets;
+        // baseline checked at the top of this transaction (before any review state changed)
+        updatedDoc.sheets = trustedReviewSheets(helpers, review.id)!; // verified at the top of this transaction
         updatedDoc.content = review.beforeText;
         updatedDoc.updatedAt = Date.now();
       } else if (review.kind === "doc" && updatedDoc) {
@@ -5101,60 +5234,286 @@ export function resolveReviewDiff(store: ThreePaceStore, reviewId: string, actio
       } else if (review.kind === "code") {
         if (updatedDoc) { updatedDoc.content = review.beforeText; updatedDoc.updatedAt = Date.now(); }
         if (review.localFilePath) {
-          const resolved = path.resolve(review.localFilePath);
-          // Never allow writing/reverting directly inside store.dataDir (contains 3pace.db & secrets);
-          // allow mounted folders, bot/group/thread workspace roots (cwd/addDirs), and the dedicated sandbox subdir.
-          const workspace = resolveThreadExecutionWorkspace(snap, review.threadId);
-          const reviewBot = snap.bots.find((b) => b.id === review.botId) as
-            | (Bot & { workingDir?: string | null })
-            | undefined;
-          const reviewGroup = snap.groups.find((g) => g.threadId === review.threadId) as
-            | (Group & { workingDir?: string | null })
-            | undefined;
-          const sandboxRoot = resolveCanonicalPathForBoundary(path.resolve(store.dataDir, "sandbox"));
-          const canonicalDataDir = resolveCanonicalPathForBoundary(store.dataDir);
-          const allowedRoots = Array.from(
-            new Set(
-              [
-                ...(snap.mountedFolders ?? []).map((f) => f.rootPath),
-                sandboxRoot,
-                reviewBot?.workingDir,
-                reviewGroup?.workingDir,
-                review.workspaceRoot,
-                ...workspace.addDirs,
-                workspace.cwd,
-              ]
-                .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-                .map((p) => resolveCanonicalPathForBoundary(path.resolve(p))),
-            ),
-          );
-          const canonicalTarget = resolveCanonicalPathForBoundary(resolved);
-          const isInsideProtectedDataDir =
-            (canonicalTarget === canonicalDataDir || canonicalTarget.startsWith(canonicalDataDir + path.sep)) &&
-            !(canonicalTarget === sandboxRoot || canonicalTarget.startsWith(sandboxRoot + path.sep));
-          if (
-            !isProtectedAppBundlePath(canonicalTarget) &&
-            !isInsideProtectedDataDir &&
-            isPathInsideAnyRoot(canonicalTarget, allowedRoots)
-          ) {
-            if (review.existedBefore === false) {
-              try {
-                if (fs.existsSync(canonicalTarget) && fs.statSync(canonicalTarget).isFile()) {
-                  fs.unlinkSync(canonicalTarget);
-                }
-              } catch {
-                // ignore unlink failure
-              }
-            } else {
-              fs.mkdirSync(path.dirname(canonicalTarget), { recursive: true });
-              fs.writeFileSync(canonicalTarget, review.beforeText, "utf8");
-            }
+          const canonicalTarget = localReviewWriteTarget(store, snap, review);
+          if (canonicalTarget) {
+            // never overwrite / unlink / recreate a file that moved on (or vanished) after the AI edit
+            commitLocalReviewChange(canonicalTarget, review.afterText, undefined, review.existedBefore === false ? null : review.beforeText);
           }
         }
       }
     }
     return { ok: true, review, doc: updatedDoc };
   });
+}
+
+let localReviewRaceHook: (() => void) | null = null;
+let localReviewAfterLinkHook: (() => void) | null = null;
+/**
+ * Test seam: runs after the disk version check and right before the file is swapped ("before_swap", default), or
+ * right after the candidate was published at the target ("after_link").
+ */
+export function setLocalReviewRaceHookForTests(hook: (() => void) | null, phase: "before_swap" | "after_link" = "before_swap"): void {
+  if (!hook) {
+    localReviewRaceHook = null;
+    localReviewAfterLinkHook = null;
+  } else if (phase === "after_link") localReviewAfterLinkHook = hook;
+  else localReviewRaceHook = hook;
+}
+
+/** A whole-review decision refused by the decision layer, with its HTTP status and structured code. */
+export class ReviewDecisionError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly headVersionId: string | null = null,
+  ) {
+    super(message);
+  }
+}
+
+/** A local file moved on after the AI wrote it: resolving must not touch it. */
+export class LocalReviewConflictError extends Error {
+  readonly code = "DIFF_STALE" as const;
+}
+
+const normalizeEol = (s: string) => s.replace(/\r\n/g, "\n");
+
+function diskMatches(disk: Buffer, expected: string, expectedSha256?: string): boolean {
+  if (normalizeEol(disk.toString("utf8")) !== normalizeEol(expected)) return false;
+  return !expectedSha256 || crypto.createHash("sha256").update(disk).digest("hex") === expectedSha256;
+}
+
+const STALE_MSG = "DIFF_STALE: 文件在 AI 改动后已被修改或删除，未写入";
+const isErrno = (err: unknown, code: string) => (err as NodeJS.ErrnoException | null)?.code === code;
+
+/** Settling without a write (accept): the disk must still hold exactly the AI text (missing file → stale). */
+function assertLocalReviewDiskCurrent(target: string, afterText: string, expectedSha256?: string): void {
+  let disk: Buffer;
+  try {
+    disk = fs.readFileSync(target);
+  } catch (err) {
+    if (isErrno(err, "ENOENT")) throw new LocalReviewConflictError(STALE_MSG);
+    throw err;
+  }
+  if (!diskMatches(disk, afterText, expectedSha256)) throw new LocalReviewConflictError(STALE_MSG);
+}
+
+/**
+ * Conditional replace of a local file (`next === null` → delete it), only if the disk still holds `expected`.
+ * `store.mutate` + a plain rename cannot do this across processes, so the swap is done on inodes:
+ *   1. read + compare (missing file → stale: a revert must never recreate a deleted file);
+ *   2. stage `next` in a temp file next to the target;
+ *   3. rename the live inode aside (atomic; ENOENT → it was deleted meanwhile → stale);
+ *   4. re-read the inode we now hold — a write that landed between 1 and 3 is detected → put it back, stale;
+ *   5. link() the staged file in (EEXIST → someone recreated the path → theirs wins, stale);
+ *   6. re-read the aside inode once more (writes through an fd still open on the old inode) → roll back, stale.
+ * Every stale outcome leaves the disk as the other writer left it; the caller's transaction aborts so the review
+ * stays pending.
+ */
+function commitLocalReviewChange(target: string, expected: string, expectedSha256: string | undefined, next: string | null): void {
+  let disk: Buffer;
+  try {
+    disk = fs.readFileSync(target);
+  } catch (err) {
+    if (isErrno(err, "ENOENT")) throw new LocalReviewConflictError(STALE_MSG);
+    throw err;
+  }
+  if (!diskMatches(disk, expected, expectedSha256)) throw new LocalReviewConflictError(STALE_MSG);
+
+  const dir = path.dirname(target);
+  const tag = `${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
+  const staged = next === null ? null : path.join(dir, `.${path.basename(target)}.tp-new-${tag}`);
+  const aside = path.join(dir, `.${path.basename(target)}.tp-old-${tag}`);
+  if (staged !== null) {
+    const mode = fs.statSync(target).mode & 0o7777;
+    fs.writeFileSync(staged, next as string, { encoding: "utf8", mode, flag: "wx" });
+  }
+  const dropStaged = () => {
+    if (staged) fs.rmSync(staged, { force: true });
+  };
+  /** Put the held inode back at `target` without clobbering anything created there meanwhile. */
+  const putBack = () => {
+    try {
+      fs.linkSync(aside, target);
+      fs.rmSync(aside, { force: true });
+    } catch {
+      // the path was recreated by someone else: keep both (theirs at target, the held copy next to it)
+    }
+  };
+
+  localReviewRaceHook?.();
+  try {
+    fs.renameSync(target, aside);
+  } catch (err) {
+    dropStaged();
+    if (isErrno(err, "ENOENT")) throw new LocalReviewConflictError(STALE_MSG);
+    throw err;
+  }
+  if (!diskMatches(fs.readFileSync(aside), expected, expectedSha256)) {
+    dropStaged();
+    putBack();
+    throw new LocalReviewConflictError(STALE_MSG);
+  }
+  const stagedIno = staged !== null ? fs.lstatSync(staged).ino : -1;
+  if (staged !== null) {
+    try {
+      fs.linkSync(staged, target);
+    } catch (err) {
+      dropStaged();
+      if (isErrno(err, "EEXIST")) {
+        fs.rmSync(aside, { force: true }); // the held inode is the AI text the newcomer superseded
+        throw new LocalReviewConflictError(STALE_MSG);
+      }
+      putBack();
+      throw err;
+    }
+    dropStaged();
+    localReviewAfterLinkHook?.();
+  }
+  if (!diskMatches(fs.readFileSync(aside), expected, expectedSha256)) {
+    if (staged !== null) restoreHeldOverOurCandidate(target, aside, stagedIno, next as string);
+    else putBack();
+    throw new LocalReviewConflictError(STALE_MSG);
+  }
+  fs.rmSync(aside, { force: true });
+}
+
+/**
+ * A late write reached the held (aside) inode after our candidate was published. Put the held inode back ONLY in
+ * place of our own candidate — never over a save that replaced it meanwhile:
+ *   - atomically move whatever is at `target` into a quarantine name (one rename, no window to clobber);
+ *   - target missing (deleted after publish) → leave it missing; the held copy (late write) stays at `aside`;
+ *   - ours (staged inode AND identical raw bytes) → drop it, then link() the held inode in (EEXIST → a newer save
+ *     arrived: keep it and the held copy next to it);
+ *   - not ours (another editor's save) → link it straight back (EEXIST → an even newer save; keep both) and keep the
+ *     held copy next to the target.
+ */
+function restoreHeldOverOurCandidate(target: string, aside: string, stagedIno: number, candidateText: string): void {
+  const quarantine = `${aside}.q`;
+  try {
+    fs.renameSync(target, quarantine);
+  } catch {
+    // ENOENT: the target was deleted after publish — that deletion is the newest state, never re-link the held inode
+    // over it (the late write stays in the `aside` copy); any other error: cannot inspect safely, leave as is
+    return;
+  }
+  let ours = false;
+  try {
+    // ours = our inode AND byte-for-byte our candidate (raw bytes, no EOL normalisation): an editor may have saved
+    // IN PLACE into it, even if only the line endings changed
+    ours =
+      fs.lstatSync(quarantine).ino === stagedIno && fs.readFileSync(quarantine).equals(Buffer.from(candidateText, "utf8"));
+  } catch {
+    ours = false;
+  }
+  if (!ours) {
+    try {
+      fs.linkSync(quarantine, target);
+      fs.rmSync(quarantine, { force: true });
+    } catch {
+      // an even newer save is at target: keep the quarantined save next to it
+    }
+    return; // held copy stays at `aside`
+  }
+  fs.rmSync(quarantine, { force: true });
+  try {
+    fs.linkSync(aside, target);
+    fs.rmSync(aside, { force: true });
+  } catch {
+    // a newer save took the path: keep the held copy next to it
+  }
+}
+
+/**
+ * Canonical path a local code review may write, or null when it is outside every allowed root (mounted folders,
+ * bot / group / thread workspaces, the sandbox) or inside the protected data dir / app bundle.
+ */
+function localReviewWriteTarget(store: ThreePaceStore, snap: AppBootstrapSnapshot, review: ReviewDiffItem): string | null {
+  if (!review.localFilePath) return null;
+  const resolved = path.resolve(review.localFilePath);
+  const workspace = resolveThreadExecutionWorkspace(snap, review.threadId);
+  const reviewBot = snap.bots.find((b) => b.id === review.botId) as (Bot & { workingDir?: string | null }) | undefined;
+  const reviewGroup = snap.groups.find((g) => g.threadId === review.threadId) as (Group & { workingDir?: string | null }) | undefined;
+  const sandboxRoot = resolveCanonicalPathForBoundary(path.resolve(store.dataDir, "sandbox"));
+  const canonicalDataDir = resolveCanonicalPathForBoundary(store.dataDir);
+  const allowedRoots = Array.from(
+    new Set(
+      [
+        ...(snap.mountedFolders ?? []).map((f) => f.rootPath),
+        sandboxRoot,
+        reviewBot?.workingDir,
+        reviewGroup?.workingDir,
+        review.workspaceRoot,
+        ...workspace.addDirs,
+        workspace.cwd,
+      ]
+        .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        .map((p) => resolveCanonicalPathForBoundary(path.resolve(p))),
+    ),
+  );
+  const canonicalTarget = resolveCanonicalPathForBoundary(resolved);
+  // Never write inside store.dataDir (3pace.db & secrets) except its sandbox subdir.
+  const isInsideProtectedDataDir =
+    (canonicalTarget === canonicalDataDir || canonicalTarget.startsWith(canonicalDataDir + path.sep)) &&
+    !(canonicalTarget === sandboxRoot || canonicalTarget.startsWith(sandboxRoot + path.sep));
+  if (isProtectedAppBundlePath(canonicalTarget) || isInsideProtectedDataDir || !isPathInsideAnyRoot(canonicalTarget, allowedRoots)) return null;
+  return canonicalTarget;
+}
+
+export type ResolveLocalReviewResult =
+  | { ok: true; decision: "accepted" | "reverted"; text: string; review: ReviewDiffItem }
+  | { ok: false; code: "NOT_FOUND" | "NOT_LOCAL" | "NOT_PENDING" | "FORBIDDEN_PATH" | "DIFF_STALE"; error: string };
+
+/**
+ * Track 3: per-hunk resolve of an AI edit to a LOCAL file, atomically on the server: in one store transaction the
+ * target is boundary-checked, the disk is compared with the review's afterText (and the client's expected hash),
+ * the hunk decisions are merged and written (temp + rename) and the review is settled. A stale disk writes nothing
+ * and keeps the review pending. Rejecting every hunk reverts (beforeText / unlink a created file); rejecting none
+ * only settles the review (the AI text is already on disk).
+ */
+export function resolveLocalCodeReview(
+  store: ThreePaceStore,
+  reviewId: string,
+  input: { rejectHunkIds: readonly string[]; expectedSha256?: string },
+): ResolveLocalReviewResult {
+  try {
+    return store.mutate("review_local_resolved", (snap) => {
+      const review = snap.reviewDiffs.find((r) => r.id === reviewId);
+      if (!review) return { ok: false as const, code: "NOT_FOUND" as const, error: `ReviewDiff not found: ${reviewId}` };
+      if (!review.localFilePath) return { ok: false as const, code: "NOT_LOCAL" as const, error: "不是本地文件审阅" };
+      if (review.status !== "pending" && review.status !== "partial") {
+        return { ok: false as const, code: "NOT_PENDING" as const, error: "审阅已处理" };
+      }
+      const target = localReviewWriteTarget(store, snap, review);
+      if (!target) return { ok: false as const, code: "FORBIDDEN_PATH" as const, error: "目标文件不在允许的目录内" };
+      const hunks = review.hunks?.length ? review.hunks : diffLines(review.beforeText, review.afterText, review.id);
+      const known = new Set(hunks.map((h) => h.id));
+      const reject = new Set(input.rejectHunkIds.filter((id) => known.has(id)));
+      const textHunks = hunks.filter((h) => h.anchor.kind === "text");
+      const revertAll = textHunks.length > 0 && textHunks.every((h) => reject.has(h.id));
+      let text = normalizeEol(review.afterText);
+      if (reject.size === 0) {
+        // accept-all writes nothing, but only settles a review whose AI text is still exactly what is on disk
+        assertLocalReviewDiskCurrent(target, review.afterText, input.expectedSha256);
+      } else {
+        if (revertAll && review.existedBefore === false) {
+          text = "";
+          commitLocalReviewChange(target, review.afterText, input.expectedSha256, null);
+        } else {
+          text = revertAll ? normalizeEol(review.beforeText) : applyHunkDecisions(review.afterText, hunks, reject);
+          commitLocalReviewChange(target, review.afterText, input.expectedSha256, text);
+        }
+      }
+      const decision = revertAll ? ("reverted" as const) : ("accepted" as const);
+      review.status = decision;
+      review.hunks = hunks.map((h) => ({ ...h, status: reject.has(h.id) ? ("rejected" as const) : ("accepted" as const) }));
+      return { ok: true as const, decision, text, review: structuredClone(review) };
+    });
+  } catch (err) {
+    if (err instanceof LocalReviewConflictError) return { ok: false, code: "DIFF_STALE", error: err.message };
+    throw err;
+  }
 }
 
 function cleanNeedsYouForRemovedMessages(snap: AppBootstrapSnapshot, removed: Message[]): void {
@@ -5197,6 +5556,8 @@ export function retryOrEditThreadMessage(
   threadId: string,
   messageId: string,
   newText?: string,
+  /** Authenticated identity of whoever triggered the retry (HTTP route / verified peer); never from the body. */
+  retry?: { retrierUserId?: string; retrierId?: string },
 ) {
   // Stop any in-flight AI runs and clear queued turns for this thread before mutating/retrying
   stopThreadAndClearQueues(store, threadId);
@@ -5239,13 +5600,18 @@ export function retryOrEditThreadMessage(
     cleanNeedsYouForRemovedMessages(snap, removed);
   });
 
+  // Track 1: a retried capsule keeps its ORIGINAL server stamp and additionally requires the retrier; a capsule
+  // that was never stamped stays unreadable (never re-stamped as the local owner).
+  const originalReaders = (targetCapsule as FileContextCapsule | null)?.authorizedReaders;
+  const stamped = Array.isArray(originalReaders) ? originalReaders.filter((r): r is string => typeof r === "string" && r.length > 0) : [];
+  const capsuleReaders = stamped.length > 0 ? [...new Set([...stamped, ...((retry?.retrierUserId ?? retry?.retrierId) ? [(retry?.retrierUserId ?? retry?.retrierId)!] : [])])] : [];
   return postThreadMessage(store, threadId, {
     text: targetUserPrompt,
     contextCapsule: targetCapsule,
     ...(targetAttachments?.length ? { attachments: targetAttachments } : {}),
     ...(targetReplyToId !== undefined ? { replyToId: targetReplyToId } : {}),
     ...(targetBotId ? { targetBotId } : {}),
-  });
+  }, { capsuleReaders });
 }
 
 export const CONTEXT_COMPACT_DIVIDER_TEXT = "── 已压缩上下文以保持响应速度（历史聊天记录已完整保留）──";

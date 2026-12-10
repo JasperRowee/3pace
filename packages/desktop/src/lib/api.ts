@@ -27,6 +27,7 @@ import type {
   EventTriggerRule,
   FileAccessGrant,
   FileAccessLevel,
+  EditorSelectionCapsule,
   FileContextCapsule,
   Group,
   GroupRecipientRouting,
@@ -444,6 +445,7 @@ export const desktopApi = {
     replyToId?: string | null;
     attachments?: ChatAttachment[];
     contextCapsule?: FileContextCapsule | null;
+    contextCapsules?: EditorSelectionCapsule[] | null;
     kind?: "text" | "skill_share";
     skillShare?: SkillSharePayload | null;
     workflowMode?: "chat" | "orchestrated" | WorkflowExecutionMode;
@@ -471,6 +473,8 @@ export const desktopApi = {
     sizeBytes?: number;
     dataBase64?: string;
     sourcePath?: string;
+    /** upload FOR this doc: the server records the provenance (used to authorize inlining in bot renders) */
+    docId?: string;
   }): Promise<ChatAttachment | null> {
     const res = await reqJson<{ ok?: boolean; attachment?: ChatAttachment } & ChatAttachment>("/api/attachments", {
       method: "POST",
@@ -814,6 +818,21 @@ export const desktopApi = {
     };
   },
 
+  /** Atomic per-hunk resolve of a LOCAL file review (server compares the disk, merges, writes, settles). */
+  async resolveLocalReview(
+    reviewId: string,
+    rejectHunkIds: string[],
+    expectedSha256?: string,
+  ): Promise<{ ok: true; decision: "accepted" | "reverted"; text: string } | { ok: false; code: string }> {
+    const res = await reqJson(`/api/reviews/${encodeURIComponent(reviewId)}/resolve-local`, {
+      method: "POST",
+      body: JSON.stringify({ rejectHunkIds, ...(expectedSha256 ? { expectedSha256 } : {}) }),
+    });
+    const data = (res.data ?? {}) as { ok?: boolean; decision?: "accepted" | "reverted"; text?: string; code?: string };
+    if (res.ok && data.ok && data.decision) return { ok: true, decision: data.decision, text: typeof data.text === "string" ? data.text : "" };
+    return { ok: false, code: data.code ?? (res.status === 409 ? "DIFF_STALE" : "REQUEST_FAILED") };
+  },
+
   async resolveReview(reviewId: string, decision: "accepted" | "reverted"): Promise<boolean> {
     const res = await reqJson(`/api/reviews/${encodeURIComponent(reviewId)}/resolve`, {
       method: "POST",
@@ -1040,6 +1059,13 @@ export const desktopApi = {
   ) =>
     reqJson(`/api/docs/${encodeURIComponent(docId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
 
+  /** sheet save carrying its base (per-cell patch or full workbook + base fingerprint): full answer, incl. 409 */
+  patchSheet: (docId: string, save: Record<string, unknown>) =>
+    reqJson<{ ok?: boolean; code?: string; status?: string; reason?: string; error?: string; conflicts?: string[]; doc?: { sheets?: import("@3pace/shared").SheetTab[] } }>(
+      `/api/docs/${encodeURIComponent(docId)}`,
+      { method: "PATCH", body: JSON.stringify(save) },
+    ).then((r) => ({ status: r.status, data: r.data })),
+
   updateDoc: (
     docId: string,
     patch: Omit<Partial<DocItem>, "category" | "parentId"> & {
@@ -1090,6 +1116,15 @@ export const desktopApi = {
     );
     if (!res.ok || !res.data) return [];
     return Array.isArray(res.data) ? res.data : (res.data.tree ?? res.data.nodes ?? []);
+  },
+
+  /** One level of a mounted folder (direct children; sub directories come back unexpanded). Throws on failure. */
+  async fetchFolderLevel(folderId: string, relativePath: string): Promise<LocalFileNode[]> {
+    const res = await reqJson<{ tree?: LocalFileNode[]; nodes?: LocalFileNode[]; message?: string; error?: string }>(
+      `/api/folders/${encodeURIComponent(folderId)}/tree?path=${encodeURIComponent(relativePath)}`,
+    );
+    if (!res.ok || !res.data) throw new Error(res.data?.message ?? res.data?.error ?? "读取文件夹失败");
+    return res.data.tree ?? res.data.nodes ?? [];
   },
 
   async fetchFolderFile(folderId: string, relativePath: string): Promise<string> {
@@ -2635,6 +2670,23 @@ export const desktopApi = {
       ok: Boolean(res.ok && res.data?.ok !== false),
       messageId: res.data?.messageId,
       error: res.data?.error ?? (!res.ok ? `发送邮件失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async fetchInboxEmailThread(itemId: string): Promise<{
+    ok: boolean;
+    messages: InboxEmailThreadMessage[];
+    error?: string;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      messages?: InboxEmailThreadMessage[];
+      error?: string;
+    }>(`/api/inbox/${encodeURIComponent(itemId)}/thread`);
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      messages: Array.isArray(res.data?.messages) ? res.data.messages : [],
+      error: res.data?.error ?? (!res.ok ? `加载邮件上下文失败 (HTTP ${res.status})` : undefined),
     };
   },
 
@@ -4571,6 +4623,17 @@ export type InboxItemKind =
   | "resource_shared"
   | "friend_removed"
   | "group_removed";
+
+export interface InboxEmailThreadMessage {
+  id: string;
+  from: string;
+  to?: string;
+  subject?: string;
+  date: string;
+  timestampMs?: number;
+  body: string;
+  isSent?: boolean;
+}
 
 export interface InboxItemClient {
   id: string;

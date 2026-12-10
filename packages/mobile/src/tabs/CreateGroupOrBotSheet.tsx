@@ -113,6 +113,7 @@ export function CreateGroupOrBotSheet({
 
   // Inline quick-create bot inside Group mode
   const [inlineBotOpen, setInlineBotOpen] = useState(false);
+  const [inlineAvatarOpen, setInlineAvatarOpen] = useState(false);
   const [inlineBotName, setInlineBotName] = useState("");
   const [inlineBotRole, setInlineBotRole] = useState("");
   const [inlineBotShape, setInlineBotShape] = useState<string>(() => randomLivingLook().shape);
@@ -396,6 +397,7 @@ export function CreateGroupOrBotSheet({
       const nextInlineLook = randomLivingLook(inlineBotShape, inlineBotColor);
       setInlineBotShape(nextInlineLook.shape);
       setInlineBotColor(nextInlineLook.color);
+      setInlineAvatarOpen(false);
       setInlineBotOpen(false);
       await triggerRefresh();
     } catch {
@@ -744,6 +746,51 @@ export function CreateGroupOrBotSheet({
                         />
                       </div>
                     </div>
+
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <button
+                        type="button"
+                        onClick={() => setInlineAvatarOpen((v) => !v)}
+                        className="tp-tap"
+                        style={{
+                          height: 26,
+                          minHeight: 26,
+                          padding: "0 9px",
+                          borderRadius: 999,
+                          border: "0.5px solid var(--m-border)",
+                          background: inlineAvatarOpen ? "var(--m-subtle)" : "var(--m-surface)",
+                          color: "var(--m-ink-2)",
+                          fontSize: 11.5,
+                          fontWeight: 500,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                        }}
+                      >
+                        <span>{inlineAvatarOpen ? "收起外观与配饰" : "自定义外观与配饰"}</span>
+                        <ChevronDown
+                          size={12}
+                          style={{
+                            transform: inlineAvatarOpen ? "rotate(180deg)" : undefined,
+                            transition: "transform 0.15s ease",
+                          }}
+                        />
+                      </button>
+                    </div>
+
+                    {inlineAvatarOpen && (
+                      <LivingAvatarEditor
+                        compact
+                        tabbed
+                        initialTab="accessory"
+                        seed="mobile-inline-bot"
+                        name={inlineBotName.trim() || "Bot"}
+                        shape={inlineBotShape}
+                        color={inlineBotColor}
+                        onChangeShape={setInlineBotShape}
+                        onChangeColor={setInlineBotColor}
+                      />
+                    )}
 
                     {enginesLoading ? (
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>

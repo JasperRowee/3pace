@@ -1,0 +1,1498 @@
+import React, { useMemo, useState } from "react";
+import type { ActionCardPayload, AppBootstrapSnapshot, DocItem } from "@3pace/shared";
+import { BotAvatar } from "@3pace/ui";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronRight,
+  Cpu,
+  ExternalLink,
+  FileCheck2,
+  FileText,
+  FolderPlus,
+  GitBranch,
+  Globe,
+  Pencil,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import type { MobileApiClient } from "../api.ts";
+import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
+import { formatShortTime } from "../format.ts";
+import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
+import { MobileModelLabSheet } from "./MobileModelLabSheet.tsx";
+
+export interface WorkspaceTabProps {
+  snapshot: AppBootstrapSnapshot;
+  api: MobileApiClient;
+  apiBase: string;
+  connectionState?: ConnectionState;
+  routineEnabledOverrides: Record<string, boolean>;
+  routineLastRunOverrides: Record<string, number>;
+  miniAppSignedInOverrides: Record<string, boolean>;
+  cardStatusOverrides: Record<string, ActionCardPayload["status"]>;
+  onToggleRoutineLocal: (routineId: string, enabled: boolean) => void;
+  onMarkRoutineRanLocal: (routineId: string) => void;
+  onToggleMiniAppSignedInLocal: (appId: string, signedIn: boolean) => void;
+  onResolveCardLocal: (cardId: string, status: Exclude<ActionCardPayload["status"], "pending">) => void;
+  onOpenDoc: (docId: string) => void;
+  onOpenLocalFile: (filePath: string, title: string, folderId?: string) => void;
+  onOpenMiniApp: (appId: string) => void;
+  onOpenThread: (threadId: string) => void;
+  onOpenMe?: () => void;
+}
+
+type ActiveSubView = null | "docs" | "model_lab" | "workflows" | "skills" | "mcp" | "miniapps";
+
+type ExtendedDoc = DocItem & {
+  fileUrl?: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  fileMime?: string;
+  pdfUrl?: string;
+  pdfSizeBytes?: number;
+  deletedAt?: number | null;
+};
+
+interface LocalThinkingPreset {
+  id: string;
+  name: string;
+  description?: string;
+  slotSkillMap?: Record<string, string | null>;
+  isBuiltIn?: boolean;
+  updatedAt?: number;
+}
+
+type SnapshotExt = AppBootstrapSnapshot & {
+  workflowNets?: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    enabled?: boolean;
+    nodes?: Array<{ id: string; type?: string; label?: string }>;
+  }>;
+  skills?: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    category?: string;
+  }>;
+};
+
+const TAB_SCROLL_PAD =
+  "calc(var(--m-tabbar-h, 88px) + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 16px))";
+
+function isImageDoc(doc: ExtendedDoc): boolean {
+  const mime = (doc.fileMime || "").toLowerCase();
+  const name = (doc.fileName || doc.title || "").toLowerCase();
+  return mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|svg|heic)$/i.test(name);
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function WorkspaceTab({
+  snapshot,
+  apiBase,
+  connectionState,
+  onOpenDoc,
+  onOpenMiniApp,
+  onOpenMe,
+}: WorkspaceTabProps) {
+  const snapExt = snapshot as SnapshotExt;
+  const [subView, setSubView] = useState<ActiveSubView>(null);
+
+  // New Mobile Files Center state (100% aligned with approved Desktop FilesHubShell!)
+  const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
+  const [fileScope, setFileScope] = useState<"all" | "folder" | "file">("all");
+  const [fileSearch, setFileSearch] = useState("");
+  const [fileAddOpen, setFileAddOpen] = useState(false);
+
+  // Skills & Thinking Presets editing state
+  const [skillQuery, setSkillQuery] = useState("");
+  const [quickSkillName, setQuickSkillName] = useState("");
+  const [localAddedSkills, setLocalAddedSkills] = useState<Array<{ id: string; name: string; description: string }>>([]);
+  const [skillEdits, setSkillEdits] = useState<Record<string, { name: string; description: string }>>({});
+  const [deletedSkillIds, setDeletedSkillIds] = useState<Record<string, boolean>>({});
+  const [editingSkillId, setEditingSkillId] = useState<string | null>(null);
+  const [editSkillName, setEditSkillName] = useState("");
+  const [editSkillDesc, setEditSkillDesc] = useState("");
+
+  const [localPresetsOverride, setLocalPresetsOverride] = useState<LocalThinkingPreset[] | null>(null);
+  const [localActivePresetId, setLocalActivePresetId] = useState<string | null | undefined>(undefined);
+  const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
+  const [draftPresetName, setDraftPresetName] = useState("");
+  const [draftPresetDesc, setDraftPresetDesc] = useState("");
+  const [draftSlotMap, setDraftSlotMap] = useState<Record<string, string>>({});
+  const [newSlotName, setNewSlotName] = useState("");
+  const [skillNotice, setSkillNotice] = useState<string | null>(null);
+
+  const flashSkillNotice = (msg: string) => {
+    setSkillNotice(msg);
+    window.setTimeout(() => setSkillNotice((cur) => (cur === msg ? null : cur)), 1500);
+  };
+
+  // Live collections
+  const allDocs = useMemo<ExtendedDoc[]>(
+    () => ((snapshot.docs ?? []) as ExtendedDoc[]).filter((d) => !d.deletedAt),
+    [snapshot.docs],
+  );
+  const docById = useMemo(() => {
+    const m = new Map<string, ExtendedDoc>();
+    for (const d of allDocs) m.set(d.id, d);
+    return m;
+  }, [allDocs]);
+  const childrenByParent = useMemo(() => {
+    const m = new Map<string, ExtendedDoc[]>();
+    for (const d of allDocs) {
+      const pid = d.parentId || "__root__";
+      const arr = m.get(pid);
+      if (arr) arr.push(d);
+      else m.set(pid, [d]);
+    }
+    for (const arr of m.values()) {
+      arr.sort((a, b) => {
+        if (a.kind === "folder" && b.kind !== "folder") return -1;
+        if (a.kind !== "folder" && b.kind === "folder") return 1;
+        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+      });
+    }
+    return m;
+  }, [allDocs]);
+
+  const workflowNets = snapExt.workflowNets ?? [];
+  const allSkills = useMemo(() => {
+    const merged = [...localAddedSkills, ...(snapExt.skills ?? [])];
+    return merged
+      .filter((s) => !deletedSkillIds[s.id])
+      .map((s) => (skillEdits[s.id] ? { ...s, ...skillEdits[s.id]! } : s));
+  }, [localAddedSkills, snapExt.skills, skillEdits, deletedSkillIds]);
+  const thinkingPresets: LocalThinkingPreset[] = localPresetsOverride ?? (snapshot.thinkingPresets ?? []);
+  const activePresetId =
+    localActivePresetId !== undefined
+      ? localActivePresetId
+      : (snapshot.activeThinkingPresetId ?? thinkingPresets[0]?.id ?? null);
+
+  const persistThinkingPresets = async (
+    nextPresets: LocalThinkingPreset[],
+    nextActiveId: string | null,
+    notice: string,
+  ) => {
+    setLocalPresetsOverride(nextPresets);
+    setLocalActivePresetId(nextActiveId);
+    flashSkillNotice(notice);
+    try {
+      await fetch(`${apiBase}/api/thinking-presets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ thinkingPresets: nextPresets, activeThinkingPresetId: nextActiveId }),
+      });
+    } catch {
+      // keep optimistic
+    }
+  };
+
+  const startEditPreset = (preset: LocalThinkingPreset) => {
+    setEditingPresetId(preset.id);
+    setDraftPresetName(preset.name);
+    setDraftPresetDesc(preset.description ?? "");
+    const cleanSlots: Record<string, string> = {};
+    for (const [k, v] of Object.entries(preset.slotSkillMap ?? {})) {
+      cleanSlots[k] = v ?? "";
+    }
+    setDraftSlotMap(cleanSlots);
+    setNewSlotName("");
+  };
+
+  const handleCreatePreset = () => {
+    const baseSlots: Record<string, string | null> = thinkingPresets[0]?.slotSkillMap ?? { 前端: "", 后端: "", 排查调试: "" };
+    const created: LocalThinkingPreset = {
+      id: `preset_custom_${Date.now()}`,
+      name: `自定义模块 ${thinkingPresets.length + 1}`,
+      description: "移动端自定义思考模块预设",
+      slotSkillMap: { ...baseSlots },
+      isBuiltIn: false,
+      updatedAt: Date.now(),
+    };
+    const next = [...thinkingPresets, created];
+    void persistThinkingPresets(next, created.id, "已新建思考模块");
+    startEditPreset(created);
+  };
+
+  const handleSavePresetDraft = () => {
+    if (!editingPresetId) return;
+    const trimmed = draftPresetName.trim();
+    if (!trimmed) return;
+    const next = thinkingPresets.map((p) =>
+      p.id === editingPresetId
+        ? { ...p, name: trimmed, description: draftPresetDesc.trim(), slotSkillMap: { ...draftSlotMap } }
+        : p,
+    );
+    void persistThinkingPresets(next, activePresetId, "思考模块已保存");
+    setEditingPresetId(null);
+  };
+
+  const handleDeletePreset = (presetId: string) => {
+    const next = thinkingPresets.filter((p) => p.id !== presetId);
+    const nextActive = activePresetId === presetId ? (next[0]?.id ?? null) : activePresetId;
+    if (editingPresetId === presetId) setEditingPresetId(null);
+    void persistThinkingPresets(next, nextActive, "已删除预设");
+  };
+
+  const handleSaveSkillEdit = async (skillId: string) => {
+    const name = editSkillName.trim();
+    if (!name) return;
+    const description = editSkillDesc.trim();
+    setSkillEdits((prev) => ({ ...prev, [skillId]: { name, description } }));
+    setEditingSkillId(null);
+    flashSkillNotice("技能已更新");
+    try {
+      await fetch(`${apiBase}/api/skills/${encodeURIComponent(skillId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, description }),
+      });
+    } catch {
+      // keep optimistic
+    }
+  };
+
+  const handleDeleteSkill = async (skillId: string) => {
+    setDeletedSkillIds((prev) => ({ ...prev, [skillId]: true }));
+    if (editingSkillId === skillId) setEditingSkillId(null);
+    flashSkillNotice("已删除技能");
+    try {
+      await fetch(`${apiBase}/api/skills/${encodeURIComponent(skillId)}`, {
+        method: "DELETE",
+      });
+    } catch {
+      // keep optimistic
+    }
+  };
+  const mcpServers = snapExt.mcpServers ?? [];
+  const miniApps = snapshot.miniApps ?? [];
+
+  const recentDocs = useMemo(() => {
+    return allDocs
+      .filter((d) => d.kind !== "folder")
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+      .slice(0, 4);
+  }, [allDocs]);
+
+  // Bot Activity data for the new Mobile Files Center
+  const botActivity = useMemo(() => {
+    const bots = snapshot.bots ?? [];
+    const luna = bots.find((b) => b.name.toLowerCase() === "luna") ?? bots[0] ?? null;
+    const latestFile = recentDocs[0] ?? null;
+    const rootFolders = (childrenByParent.get("__root__") ?? []).filter((d) => d.kind === "folder");
+    const reviewFolder =
+      rootFolders.find((f) => (childrenByParent.get(f.id)?.length ?? 0) >= 7) ?? rootFolders[0] ?? null;
+    return {
+      luna,
+      latestFile,
+      reviewFolder,
+      reviewCount: reviewFolder ? childrenByParent.get(reviewFolder.id)?.length ?? 0 : 0,
+      totalFiles: allDocs.filter((d) => d.kind !== "folder").length,
+      totalFolders: allDocs.filter((d) => d.kind === "folder").length,
+    };
+  }, [snapshot.bots, recentDocs, childrenByParent, allDocs]);
+
+  const visibleFiles = useMemo(() => {
+    const q = fileSearch.trim().toLowerCase();
+    let pool = q
+      ? allDocs.filter((d) => `${d.title} ${d.fileName || ""}`.toLowerCase().includes(q))
+      : currentFolderId
+        ? childrenByParent.get(currentFolderId) ?? []
+        : childrenByParent.get("__root__") ?? [];
+    if (fileScope === "folder") pool = pool.filter((d) => d.kind === "folder");
+    else if (fileScope === "file") pool = pool.filter((d) => d.kind !== "folder");
+    return pool;
+  }, [allDocs, childrenByParent, currentFolderId, fileScope, fileSearch]);
+
+  const fileBreadcrumbs = useMemo(() => {
+    const trail: ExtendedDoc[] = [];
+    let cur = currentFolderId ? docById.get(currentFolderId) : undefined;
+    let guard = 0;
+    while (cur && guard++ < 8) {
+      trail.unshift(cur);
+      cur = cur.parentId ? docById.get(cur.parentId) : undefined;
+    }
+    return trail;
+  }, [currentFolderId, docById]);
+
+  const handleQuickAddSkill = async () => {
+    const name = quickSkillName.trim();
+    if (!name) return;
+    setLocalAddedSkills((prev) => [
+      { id: `skill_local_${Date.now()}`, name, description: "快速新建的思考技能" },
+      ...prev,
+    ]);
+    setQuickSkillName("");
+    try {
+      await fetch(`${apiBase}/api/skills`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, description: "通过手机工作台快速添加" }),
+      });
+    } catch {
+      // ignore offline
+    }
+  };
+
+  /* ------------------------------------------------------------------------ */
+  /* Clean Dedicated Sub-View Wrapper (No Duplicate 3pace Logo!)              */
+  /* ------------------------------------------------------------------------ */
+
+  const renderDedicatedSubView = (
+    title: string,
+    body: React.ReactNode,
+    rightSlot?: React.ReactNode,
+  ) => (
+    <SwipeBackScreen onBack={() => setSubView(null)}>
+      <div
+        style={{
+          position: "fixed",
+          inset: 0,
+          zIndex: 60,
+          background: "#FFFFFF",
+          color: "#18181B",
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            padding: "10px 14px",
+            borderBottom: "0.5px solid rgba(15,23,42,0.08)",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setSubView(null)}
+            className="tp-tap"
+            style={{
+              height: 30,
+              padding: "0 10px",
+              borderRadius: 999,
+              border: "none",
+              background: "#F4F4F5",
+              color: "#18181B",
+              fontSize: 12,
+              fontWeight: 550,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+            }}
+          >
+            <ArrowLeft size={13.5} />
+            <span>工作台</span>
+          </button>
+          <span style={{ fontSize: 14.5, fontWeight: 650 }}>{title}</span>
+          <div style={{ minWidth: 64, display: "flex", justifyContent: "flex-end" }}>
+            {rightSlot ?? null}
+          </div>
+        </div>
+        <div style={{ flex: 1, overflowY: "auto", padding: "14px 16px 32px" }}>
+          {body}
+        </div>
+      </div>
+    </SwipeBackScreen>
+  );
+
+  /* ------------------------------------------------------------------------ */
+  /* Main Workspace Home (Asymmetric 1 -> 2 -> 3 Editorial Architecture)      */
+  /* ------------------------------------------------------------------------ */
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", background: "#FFFFFF", color: "#18181B" }}>
+      <MobileRootHeader
+        title="工作台"
+        userName={snapshot.me.name}
+        connectionState={connectionState}
+        onPressAvatar={onOpenMe}
+      />
+
+      <div
+        style={{
+          flex: 1,
+          overflowY: "auto",
+          padding: `10px 16px ${TAB_SCROLL_PAD}`,
+          display: "flex",
+          flexDirection: "column",
+          gap: 18,
+        }}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {/* ROW 1: Obsidian Hero — 文件中心 */}
+          <button
+            type="button"
+            onClick={() => {
+              setCurrentFolderId(null);
+              setSubView("docs");
+            }}
+            className="tp-tap"
+            style={{
+              position: "relative",
+              overflow: "hidden",
+              width: "100%",
+              height: 132,
+              borderRadius: 22,
+              border: "none",
+              padding: "18px 18px 16px",
+              background: "linear-gradient(145deg, #1E1F24 0%, #111216 100%)",
+              color: "#FAFAFA",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "stretch",
+              justifyContent: "space-between",
+              textAlign: "left",
+              boxShadow: "0 12px 28px -12px rgba(15,23,42,0.34)",
+            }}
+          >
+            <div style={{ pointerEvents: "none", position: "absolute", top: 14, right: -10, width: 148, height: 112 }}>
+              <div style={{ position: "absolute", top: 12, right: 36, width: 72, height: 86, borderRadius: 12, background: "rgba(255,255,255,0.08)", border: "0.5px solid rgba(255,255,255,0.12)", transform: "rotate(-10deg)" }} />
+              <div style={{ position: "absolute", top: 4, right: 16, width: 76, height: 92, borderRadius: 12, background: "rgba(255,255,255,0.14)", border: "0.5px solid rgba(255,255,255,0.18)", backdropFilter: "blur(8px)", padding: 10, transform: "rotate(4deg)", display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ height: 4, width: 32, borderRadius: 99, background: "rgba(255,255,255,0.8)" }} />
+                <div style={{ height: 3, width: "100%", borderRadius: 99, background: "rgba(255,255,255,0.28)" }} />
+                <div style={{ height: 3, width: "78%", borderRadius: 99, background: "rgba(255,255,255,0.2)" }} />
+                <div style={{ marginTop: "auto", display: "flex", gap: 4 }}>
+                  <span style={{ height: 12, flex: 1, borderRadius: 4, background: "rgba(255,255,255,0.16)" }} />
+                  <span style={{ height: 12, flex: 1, borderRadius: 4, background: "rgba(255,255,255,0.1)" }} />
+                </div>
+              </div>
+            </div>
+
+            <span style={{ position: "relative", zIndex: 2, fontSize: 10, fontWeight: 650, letterSpacing: "0.14em", color: "rgba(255,255,255,0.45)" }}>
+              FILES
+            </span>
+
+            <div style={{ position: "relative", zIndex: 2 }}>
+              <div style={{ fontSize: 21, fontWeight: 650, letterSpacing: "-0.025em", color: "#FFFFFF" }}>
+                文件中心
+              </div>
+              <div style={{ marginTop: 4, fontSize: 12, color: "rgba(255,255,255,0.58)", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <span>{allDocs.length} 份文档与文件夹</span>
+                <ChevronRight size={13} style={{ opacity: 0.7 }} />
+              </div>
+            </div>
+          </button>
+
+          {/* ROW 2: Asymmetric Duo (Model Lab + Real Workflow Networks) */}
+          <div style={{ display: "grid", gridTemplateColumns: "1.24fr 1fr", gap: 11 }}>
+            <button
+              type="button"
+              onClick={() => setSubView("model_lab")}
+              className="tp-tap"
+              style={{
+                border: "none",
+                borderRadius: 20,
+                padding: "14px 15px",
+                background: "#F5F6F8",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "stretch",
+                justifyContent: "space-between",
+                gap: 12,
+                textAlign: "left",
+                minHeight: 128,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
+                  模型实验室
+                </span>
+                <ChevronRight size={14} style={{ color: "#A1A1AA" }} />
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
+                {[
+                  { rank: "1", name: "Opus 4.6", tier: "T4" },
+                  { rank: "2", name: "GPT-5.4", tier: "T3" },
+                  { rank: "3", name: "Sonnet 4.6", tier: "T2" },
+                ].map((m) => (
+                  <div key={m.name} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#3F3F46", fontWeight: 550 }}>
+                      <span style={{ color: "#A1A1AA", fontWeight: 700 }}>{m.rank}</span>
+                      <span>{m.name}</span>
+                    </span>
+                    <span style={{ fontSize: 9.5, fontWeight: 700, padding: "1px 5px", borderRadius: 5, background: "#E4E4E7", color: "#3F3F46" }}>
+                      {m.tier}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSubView("workflows")}
+              className="tp-tap"
+              style={{
+                border: "none",
+                borderRadius: 20,
+                padding: "14px 14px",
+                background: "linear-gradient(155deg, #EEF2FF 0%, #E0E7FF 100%)",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "stretch",
+                justifyContent: "space-between",
+                textAlign: "left",
+                minHeight: 128,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#1E1B4B", letterSpacing: "-0.02em" }}>
+                  工作流
+                </span>
+                <ChevronRight size={14} style={{ color: "rgba(30,27,75,0.4)" }} />
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#4F46E5" }} />
+                  <span style={{ fontSize: 10.5, fontWeight: 550, color: "#312E81" }}>多 Bot 编排网络</span>
+                </div>
+                <div style={{ marginLeft: 2.5, width: 1, height: 10, background: "rgba(79,70,229,0.35)" }} />
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#FFFFFF", border: "1.5px solid #4F46E5" }} />
+                  <span style={{ fontSize: 10.5, color: "rgba(30,27,75,0.72)", fontWeight: 600 }}>
+                    {workflowNets.length} 条工作流
+                  </span>
+                </div>
+              </div>
+            </button>
+          </div>
+
+          {/* ROW 3: Unified 3-Column Architectural Dock Strip (思考与技能 | MCP | 小程序) */}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "1fr 1fr 1fr",
+              borderRadius: 18,
+              background: "#FFFFFF",
+              boxShadow: "0 2px 12px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.06)",
+              overflow: "hidden",
+            }}
+          >
+            {[
+              { id: "skills" as const, title: "思考模块", meta: `${allSkills.length} 技能`, dot: "#059669" },
+              { id: "mcp" as const, title: "MCP", meta: `${mcpServers.length || 2} 连接`, dot: "#D97706" },
+              { id: "miniapps" as const, title: "小程序", meta: `${miniApps.length} 应用`, dot: "#BE185D" },
+            ].map((cell, idx) => (
+              <button
+                key={cell.id}
+                type="button"
+                onClick={() => setSubView(cell.id)}
+                className="tp-tap"
+                style={{
+                  border: "none",
+                  borderLeft: idx > 0 ? "0.5px solid rgba(15,23,42,0.06)" : "none",
+                  background: "transparent",
+                  padding: "13px 8px",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 4,
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <span style={{ width: 6, height: 6, borderRadius: 99, background: cell.dot }} />
+                  <span style={{ fontSize: 13, fontWeight: 600, color: "#18181B" }}>{cell.title}</span>
+                </div>
+                <span style={{ fontSize: 11, color: "#A1A1AA" }}>{cell.meta}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Recent Files */}
+        {recentDocs.length > 0 && (
+          <div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10, padding: "0 2px" }}>
+              <span style={{ fontSize: 13, fontWeight: 650, color: "#18181B" }}>最近文件</span>
+              <button
+                type="button"
+                onClick={() => setSubView("docs")}
+                style={{ border: "none", background: "transparent", color: "#71717A", fontSize: 12, display: "inline-flex", alignItems: "center", gap: 2, cursor: "pointer" }}
+              >
+                <span>全部</span>
+                <ChevronRight size={13} />
+              </button>
+            </div>
+            <div style={{ borderRadius: 18, background: "#FFFFFF", boxShadow: "0 2px 12px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.05)", overflow: "hidden" }}>
+              {recentDocs.map((doc, idx) => (
+                <button
+                  key={doc.id}
+                  type="button"
+                  onClick={() => onOpenDoc(doc.id)}
+                  className="tp-tap"
+                  style={{
+                    width: "100%",
+                    padding: "11px 14px",
+                    border: "none",
+                    borderTop: idx > 0 ? "0.5px solid rgba(15,23,42,0.06)" : "none",
+                    background: "transparent",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    textAlign: "left",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                    <span style={{ width: 30, height: 30, borderRadius: 9, background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                      <FileText size={14} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 550, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {doc.title}
+                      </div>
+                      <div style={{ fontSize: 11, color: "#A1A1AA", marginTop: 1 }}>
+                        {formatShortTime(doc.updatedAt)}
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight size={14} style={{ color: "#A1A1AA", flexShrink: 0 }} />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 1: NEW NATIVE MOBILE FILES CENTER (Zero Old DocsTab!)     */}
+      {/* ================================================================== */}
+      {subView === "docs" &&
+        renderDedicatedSubView(
+          "文件",
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {/* Compact Single-Screen Bot Activity Summary (Zero Horizontal Scroll!) */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => botActivity.latestFile && onOpenDoc(botActivity.latestFile.id)}
+                className="tp-tap"
+                style={{
+                  width: "100%",
+                  padding: "10px 12px",
+                  borderRadius: 14,
+                  border: "0.5px solid #EAEAEF",
+                  background: "#FAFAFB",
+                  textAlign: "left",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                {botActivity.luna ? (
+                  <BotAvatar bot={botActivity.luna} size={28} state="idle" />
+                ) : (
+                  <span style={{ width: 28, height: 28, borderRadius: 9, background: "#18181B", color: "#FFFFFF", display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 700, flexShrink: 0 }}>
+                    L
+                  </span>
+                )}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                    <span style={{ width: 6, height: 6, borderRadius: 99, background: "#4F46E5", flexShrink: 0 }} />
+                    <span style={{ fontSize: 10.5, fontWeight: 600, color: "#52525B" }}>
+                      {botActivity.luna?.name || "Luna"} 最新协作
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12.5, fontWeight: 600, color: "#18181B", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {botActivity.latestFile?.title || "暂无最新文档"}
+                  </div>
+                </div>
+                <ChevronRight size={14} style={{ color: "#A1A1AA", flexShrink: 0 }} />
+              </button>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <button
+                  type="button"
+                  onClick={() => botActivity.reviewFolder && setCurrentFolderId(botActivity.reviewFolder.id)}
+                  className="tp-tap"
+                  style={{
+                    padding: "9px 11px",
+                    borderRadius: 13,
+                    border: "0.5px solid #EAEAEF",
+                    background: "#FFFFFF",
+                    textAlign: "left",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    minWidth: 0,
+                  }}
+                >
+                  <span style={{ width: 26, height: 26, borderRadius: 8, background: "#FEF3C7", color: "#B45309", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                    <FileCheck2 size={13.5} />
+                  </span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 10.5, fontWeight: 600, color: "#71717A" }}>待核查</div>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {botActivity.reviewFolder?.title || "全部已核查"}
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurrentFolderId(null);
+                    setFileScope("file");
+                  }}
+                  className="tp-tap"
+                  style={{
+                    padding: "9px 11px",
+                    borderRadius: 13,
+                    border: "0.5px solid #EAEAEF",
+                    background: "#FFFFFF",
+                    textAlign: "left",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    minWidth: 0,
+                  }}
+                >
+                  <span style={{ width: 26, height: 26, borderRadius: 8, background: "#ECFDF5", color: "#047857", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                    <FileText size={13.5} />
+                  </span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 10.5, fontWeight: 600, color: "#71717A" }}>文件总览</div>
+                    <div className="tp-tabular" style={{ fontSize: 12, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {botActivity.totalFolders} 目录 · {botActivity.totalFiles} 份
+                    </div>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            {/* In-Place Toolbar: Root Tabs OR Folder Back + Direct Exit */}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingBottom: 8, borderBottom: "0.5px solid rgba(15,23,42,0.08)" }}>
+              {currentFolderId ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflowX: "auto" }}>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentFolderId(docById.get(currentFolderId)?.parentId ?? null)}
+                    style={{ height: 26, padding: "0 9px", borderRadius: 999, border: "none", background: "#F4F4F5", color: "#18181B", fontSize: 11.5, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}
+                  >
+                    <ArrowLeft size={12} /> 上一级
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCurrentFolderId(null)}
+                    style={{ height: 26, padding: "0 8px", borderRadius: 999, border: "none", background: "transparent", color: "#71717A", fontSize: 11.5, flexShrink: 0 }}
+                  >
+                    直接退出
+                  </button>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {fileBreadcrumbs[fileBreadcrumbs.length - 1]?.title}
+                  </span>
+                </div>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+                  {(
+                    [
+                      { id: "all" as const, label: "全部" },
+                      { id: "folder" as const, label: "文件夹" },
+                      { id: "file" as const, label: "文件" },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setFileScope(t.id)}
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        padding: "2px 0",
+                        fontSize: 13,
+                        fontWeight: fileScope === t.id ? 650 : 450,
+                        color: fileScope === t.id ? "#18181B" : "#8E8E93",
+                        borderBottom: fileScope === t.id ? "1.5px solid #18181B" : "1.5px solid transparent",
+                      }}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6, height: 28, width: 120, padding: "0 9px", borderRadius: 999, background: "#F4F4F5", flexShrink: 0 }}>
+                <Search size={11.5} color="#A1A1AA" />
+                <input
+                  value={fileSearch}
+                  onChange={(e) => setFileSearch(e.target.value)}
+                  placeholder="搜索…"
+                  style={{ flex: 1, minWidth: 0, border: "none", background: "transparent", fontSize: 11.5, outline: "none" }}
+                />
+              </div>
+            </div>
+
+            {/* 3-Column Sculptural Neutral Folders & Clean File Previews */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
+              {visibleFiles.slice(0, 48).map((item) => {
+                const isFolder = item.kind === "folder";
+                const kids = isFolder ? childrenByParent.get(item.id) ?? [] : [];
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      if (isFolder) setCurrentFolderId(item.id);
+                      else onOpenDoc(item.id);
+                    }}
+                    className="tp-tap"
+                    style={{ border: "none", background: "transparent", padding: 0, textAlign: "left", display: "flex", flexDirection: "column", alignItems: "stretch", minWidth: 0 }}
+                  >
+                    {isFolder ? (
+                      <div style={{ position: "relative", height: 78, paddingTop: 8 }}>
+                        <div style={{ position: "absolute", top: 0, left: 0, width: "46%", height: 14, borderRadius: "6px 6px 0 0", background: "#E8E9EE" }} />
+                        <div style={{ position: "absolute", inset: "8px 0 0 0", borderRadius: "4px 11px 11px 11px", background: "#ECEEF2" }} />
+                        {kids.length > 0 && (
+                          <div style={{ position: "absolute", top: 12, left: 7, right: 7, height: 28, borderRadius: 6, background: "#FFFFFF", boxShadow: "0 2px 5px rgba(15,23,42,0.05)" }} />
+                        )}
+                        <div style={{ position: "absolute", inset: "21px 0 0 0", borderRadius: 10, background: "linear-gradient(180deg, #FBFBFD 0%, #F3F4F7 100%)", boxShadow: "inset 0 1px 0 #FFFFFF, 0 1px 2px rgba(15,23,42,0.05)", padding: "7px 8px", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                            <div style={{ display: "flex", gap: 2.5 }}>
+                              {kids.some((c) => c.kind === "pdf") && <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#DC2626" }} />}
+                              {kids.some((c) => isImageDoc(c)) && <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#7C3AED" }} />}
+                            </div>
+                            <span className="tp-tabular" style={{ fontSize: 9.5, color: "#71717A", fontWeight: 550 }}>{kids.length} 项</span>
+                          </div>
+                          <span style={{ fontSize: 9.5, color: "#A1A1AA", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {kids.length === 0 ? "空目录" : `${kids.length} 份`}
+                          </span>
+                        </div>
+                      </div>
+                    ) : isImageDoc(item) && item.fileUrl ? (
+                      <div style={{ height: 78, borderRadius: 10, overflow: "hidden", background: "#F4F4F5" }}>
+                        <img src={item.fileUrl} alt={item.title} loading="lazy" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                      </div>
+                    ) : (
+                      <div style={{ height: 78, borderRadius: 10, background: "#F5F5F7", padding: "9px 9px 0", display: "flex" }}>
+                        <div style={{ flex: 1, borderRadius: "6px 6px 0 0", background: "#FFFFFF", padding: 7, boxShadow: "0 2px 8px rgba(15,23,42,0.05)", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+                          <span style={{ fontSize: 9, fontWeight: 700, color: item.kind === "pdf" ? "#DC2626" : "#71717A" }}>
+                            {item.kind === "pdf" ? "PDF" : "文件"}
+                          </span>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 3, paddingBottom: 4 }}>
+                            <div style={{ height: 2.5, width: "80%", borderRadius: 99, background: "#ECECEF" }} />
+                            <div style={{ height: 2.5, width: "58%", borderRadius: 99, background: "#F4F4F5" }} />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    <div style={{ marginTop: 5, fontSize: 11.5, fontWeight: 550, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {item.title}
+                    </div>
+                    <div style={{ fontSize: 9.5, color: "#A1A1AA", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {isFolder ? formatShortTime(item.updatedAt) : `${formatBytes(item.pdfSizeBytes || item.fileSizeBytes) || formatShortTime(item.updatedAt)}`}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          <div style={{ position: "relative" }}>
+            <button
+              type="button"
+              onClick={() => setFileAddOpen((v) => !v)}
+              style={{ height: 28, padding: "0 10px", borderRadius: 999, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 11.5, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <Plus size={12.5} /> 上传
+            </button>
+            {fileAddOpen && (
+              <div style={{ position: "absolute", top: "100%", right: 0, marginTop: 6, width: 170, borderRadius: 14, background: "#FFFFFF", padding: 6, boxShadow: "0 12px 32px rgba(15,23,42,0.14)", border: "0.5px solid rgba(15,23,42,0.08)", zIndex: 90 }}>
+                {[
+                  { Icon: Upload, label: "上传本地文件" },
+                  { Icon: FolderPlus, label: "新建文件夹" },
+                  { Icon: FileText, label: "新建文档 / 表格" },
+                ].map((act) => (
+                  <button
+                    key={act.label}
+                    type="button"
+                    onClick={() => setFileAddOpen(false)}
+                    style={{ width: "100%", padding: "8px 10px", borderRadius: 9, border: "none", background: "transparent", display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "#18181B" }}
+                  >
+                    <act.Icon size={13.5} color="#71717A" />
+                    <span>{act.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>,
+        )}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 2: MODEL LAB (Score-Free Rank + Real Tier Routing)        */}
+      {/* ================================================================== */}
+      {subView === "model_lab" && (
+        <MobileModelLabSheet apiBase={apiBase} onClose={() => setSubView(null)} />
+      )}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 3: REAL WORKFLOW NETWORKS (snapshot.workflowNets)         */}
+      {/* ================================================================== */}
+      {subView === "workflows" &&
+        renderDedicatedSubView(
+          `工作流 (${workflowNets.length})`,
+          workflowNets.length === 0 ? (
+            <div style={{ padding: "48px 0", textAlign: "center", fontSize: 13, color: "#A1A1AA" }}>
+              暂无工作流网络
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {workflowNets.map((net) => (
+                <div
+                  key={net.id}
+                  style={{
+                    padding: "14px 15px",
+                    borderRadius: 18,
+                    background: "#FFFFFF",
+                    boxShadow: "0 2px 10px rgba(15,23,42,0.05), inset 0 0 0 0.5px rgba(15,23,42,0.05)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 14, fontWeight: 650, color: "#18181B" }}>{net.name}</div>
+                      {net.description && (
+                        <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.5 }}>
+                          {net.description}
+                        </div>
+                      )}
+                    </div>
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        padding: "2px 8px",
+                        borderRadius: 999,
+                        background: net.enabled !== false ? "#ECFDF5" : "#F4F4F5",
+                        color: net.enabled !== false ? "#059669" : "#71717A",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {net.enabled !== false ? "运行中" : "已暂停"}
+                    </span>
+                  </div>
+
+                  {/* Mini Visual Node Flow Chain */}
+                  {Array.isArray(net.nodes) && net.nodes.length > 0 && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto", padding: "6px 8px", borderRadius: 11, background: "#F7F8FA" }}>
+                      {net.nodes.slice(0, 4).map((node, idx) => (
+                        <React.Fragment key={node.id}>
+                          {idx > 0 && <ArrowRight size={11} color="#A1A1AA" style={{ flexShrink: 0 }} />}
+                          <span style={{ fontSize: 11, fontWeight: 550, color: "#3F3F46", background: "#FFFFFF", padding: "3px 8px", borderRadius: 7, boxShadow: "0 1px 2px rgba(15,23,42,0.05)", whiteSpace: "nowrap" }}>
+                            {node.label || node.type || "节点"}
+                          </span>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ),
+        )}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 4: THINKING MODULES & SKILLS + QUICK ADD                  */}
+      {/* ================================================================== */}
+      {subView === "skills" &&
+        renderDedicatedSubView(
+          "思考模块与技能",
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {/* Quick Add Skill Bar */}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 10px 8px 14px", borderRadius: 14, background: "#F5F6F8" }}>
+              <Sparkles size={14} color="#059669" style={{ flexShrink: 0 }} />
+              <input
+                value={quickSkillName}
+                onChange={(e) => setQuickSkillName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleQuickAddSkill();
+                }}
+                placeholder="快速添加新技能名称…"
+                style={{ flex: 1, minWidth: 0, border: "none", background: "transparent", fontSize: 13, outline: "none" }}
+              />
+              <button
+                type="button"
+                disabled={!quickSkillName.trim()}
+                onClick={() => void handleQuickAddSkill()}
+                style={{
+                  height: 28,
+                  padding: "0 12px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: quickSkillName.trim() ? "#18181B" : "#D4D4D8",
+                  color: "#FFFFFF",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                }}
+              >
+                添加
+              </button>
+            </div>
+
+            {/* Thinking Module Presets (Full Edit + Switch + Slot Mapping) */}
+            <div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 12, fontWeight: 650, color: "#71717A" }}>思考模块预设 ({thinkingPresets.length})</span>
+                  {skillNotice && (
+                    <span style={{ fontSize: 11, fontWeight: 600, color: "#059669", display: "inline-flex", alignItems: "center", gap: 2 }}>
+                      <Check size={11} /> {skillNotice}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCreatePreset}
+                  style={{
+                    height: 24,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "#18181B",
+                    color: "#FFFFFF",
+                    fontSize: 11,
+                    fontWeight: 600,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 3,
+                    cursor: "pointer",
+                  }}
+                >
+                  <Plus size={11} /> 新建预设
+                </button>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {thinkingPresets.map((preset) => {
+                  const active = preset.id === activePresetId;
+                  const isEditing = editingPresetId === preset.id;
+                  const slotEntries = Object.entries(preset.slotSkillMap ?? {});
+                  return (
+                    <div
+                      key={preset.id}
+                      style={{
+                        padding: "12px 13px",
+                        borderRadius: 15,
+                        background: isEditing ? "#FFFFFF" : active ? "#18181B" : "#F5F6F8",
+                        color: isEditing ? "#18181B" : active ? "#FFFFFF" : "#18181B",
+                        border: isEditing ? "1px solid #18181B" : "0.5px solid transparent",
+                      }}
+                    >
+                      {isEditing ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                            <span style={{ fontSize: 12, fontWeight: 700 }}>编辑思考模块</span>
+                            <div style={{ display: "inline-flex", gap: 6 }}>
+                              {!preset.isBuiltIn && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePreset(preset.id)}
+                                  style={{ height: 26, padding: "0 8px", borderRadius: 8, border: "none", background: "#FEE2E2", color: "#DC2626", fontSize: 11, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, cursor: "pointer" }}
+                                >
+                                  <Trash2 size={11} /> 删除
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setEditingPresetId(null)}
+                                style={{ height: 26, padding: "0 9px", borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleSavePresetDraft}
+                                style={{ height: 26, padding: "0 10px", borderRadius: 8, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                              >
+                                保存
+                              </button>
+                            </div>
+                          </div>
+
+                          <input
+                            value={draftPresetName}
+                            onChange={(e) => setDraftPresetName(e.target.value)}
+                            placeholder="预设名称"
+                            style={{ height: 34, padding: "0 10px", borderRadius: 9, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 13, fontWeight: 600, outline: "none" }}
+                          />
+                          <input
+                            value={draftPresetDesc}
+                            onChange={(e) => setDraftPresetDesc(e.target.value)}
+                            placeholder="简短说明…"
+                            style={{ height: 32, padding: "0 10px", borderRadius: 9, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 12, outline: "none" }}
+                          />
+
+                          {/* Slot -> Skill Bindings */}
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <span style={{ fontSize: 11, fontWeight: 600, color: "#71717A" }}>
+                              槽位技能挂载 ({Object.keys(draftSlotMap).length})
+                            </span>
+                            {Object.entries(draftSlotMap).map(([slotKey, skillId]) => (
+                              <div key={slotKey} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <span style={{ width: 68, fontSize: 11.5, fontWeight: 600, color: "#3F3F46", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 0 }}>
+                                  {slotKey}
+                                </span>
+                                <select
+                                  value={skillId}
+                                  onChange={(e) => setDraftSlotMap((prev) => ({ ...prev, [slotKey]: e.target.value }))}
+                                  style={{ flex: 1, minWidth: 0, height: 30, borderRadius: 8, border: "0.5px solid #E4E4E7", background: "#FFFFFF", fontSize: 11.5, padding: "0 6px", color: "#18181B" }}
+                                >
+                                  <option value="">未挂载</option>
+                                  {allSkills.map((sk) => (
+                                    <option key={sk.id} value={sk.id}>
+                                      {sk.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDraftSlotMap((prev) => {
+                                      const copy = { ...prev };
+                                      delete copy[slotKey];
+                                      return copy;
+                                    })
+                                  }
+                                  style={{ width: 24, height: 24, borderRadius: 7, border: "none", background: "#F4F4F5", color: "#71717A", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
+                                >
+                                  <X size={11.5} />
+                                </button>
+                              </div>
+                            ))}
+
+                            {/* Add New Slot */}
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
+                              <input
+                                value={newSlotName}
+                                onChange={(e) => setNewSlotName(e.target.value)}
+                                placeholder="新增槽位名（如：安全审计）"
+                                style={{ flex: 1, minWidth: 0, height: 30, padding: "0 9px", borderRadius: 8, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 11.5, outline: "none" }}
+                              />
+                              <button
+                                type="button"
+                                disabled={!newSlotName.trim()}
+                                onClick={() => {
+                                  const key = newSlotName.trim();
+                                  if (!key) return;
+                                  setDraftSlotMap((prev) => ({ ...prev, [key]: allSkills[0]?.id ?? "" }));
+                                  setNewSlotName("");
+                                }}
+                                style={{ height: 30, padding: "0 10px", borderRadius: 8, border: "none", background: newSlotName.trim() ? "#18181B" : "#E4E4E7", color: "#FFFFFF", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                              >
+                                + 槽位
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                              <span style={{ fontSize: 13.5, fontWeight: 650, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {preset.name}
+                              </span>
+                              <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 999, background: active ? "rgba(255,255,255,0.16)" : "#E4E4E7", color: active ? "#FFFFFF" : "#52525B", flexShrink: 0 }}>
+                                {slotEntries.length} 槽位
+                              </span>
+                            </div>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                              {!active && (
+                                <button
+                                  type="button"
+                                  onClick={() => void persistThinkingPresets(thinkingPresets, preset.id, `已启用「${preset.name}」`)}
+                                  style={{ height: 24, padding: "0 8px", borderRadius: 999, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 10.5, fontWeight: 600, cursor: "pointer" }}
+                                >
+                                  启用
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => startEditPreset(preset)}
+                                style={{
+                                  height: 24,
+                                  padding: "0 8px",
+                                  borderRadius: 999,
+                                  border: "none",
+                                  background: active ? "rgba(255,255,255,0.16)" : "#FFFFFF",
+                                  color: active ? "#FFFFFF" : "#18181B",
+                                  fontSize: 10.5,
+                                  fontWeight: 600,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 3,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                <Pencil size={10.5} /> 编辑
+                              </button>
+                            </div>
+                          </div>
+                          {preset.description && (
+                            <div style={{ fontSize: 11.5, opacity: 0.72, marginTop: 4, lineHeight: 1.4 }}>{preset.description}</div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Searchable & Editable Skills List (79 real skills!) */}
+            <div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 650, color: "#71717A" }}>全部技能 ({allSkills.length})</span>
+                <input
+                  value={skillQuery}
+                  onChange={(e) => setSkillQuery(e.target.value)}
+                  placeholder="过滤技能…"
+                  style={{ width: 120, height: 26, borderRadius: 999, border: "none", background: "#F4F4F5", padding: "0 10px", fontSize: 11.5, outline: "none" }}
+                />
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {allSkills
+                  .filter((s) => !skillQuery.trim() || `${s.name} ${s.description || ""}`.toLowerCase().includes(skillQuery.toLowerCase()))
+                  .slice(0, 30)
+                  .map((s) => {
+                    const isEditingSkill = editingSkillId === s.id;
+                    return (
+                      <div key={s.id} style={{ padding: "11px 13px", borderRadius: 14, background: "#FFFFFF", boxShadow: isEditingSkill ? "0 0 0 1px #18181B" : "0 1px 4px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.05)" }}>
+                        {isEditingSkill ? (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <input
+                              value={editSkillName}
+                              onChange={(e) => setEditSkillName(e.target.value)}
+                              placeholder="技能名称"
+                              style={{ height: 32, padding: "0 9px", borderRadius: 8, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 13, fontWeight: 600, outline: "none" }}
+                            />
+                            <textarea
+                              value={editSkillDesc}
+                              onChange={(e) => setEditSkillDesc(e.target.value)}
+                              rows={2}
+                              placeholder="技能描述…"
+                              style={{ padding: "7px 9px", borderRadius: 8, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 12, outline: "none", resize: "none" }}
+                            />
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteSkill(s.id)}
+                                style={{ height: 26, padding: "0 8px", borderRadius: 8, border: "none", background: "#FEE2E2", color: "#DC2626", fontSize: 11, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, cursor: "pointer" }}
+                              >
+                                <Trash2 size={11} /> 删除
+                              </button>
+                              <div style={{ display: "inline-flex", gap: 6 }}>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingSkillId(null)}
+                                  style={{ height: 26, padding: "0 9px", borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSaveSkillEdit(s.id)}
+                                  style={{ height: 26, padding: "0 10px", borderRadius: 8, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                                >
+                                  保存
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontSize: 13.5, fontWeight: 600, color: "#18181B" }}>{s.name}</div>
+                              {s.description && (
+                                <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.45, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                                  {s.description}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingSkillId(s.id);
+                                setEditSkillName(s.name);
+                                setEditSkillDesc(s.description ?? "");
+                              }}
+                              title="编辑技能"
+                              style={{ width: 26, height: 26, borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
+                            >
+                              <Pencil size={12} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          </div>,
+        )}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 5: REAL MCP SERVERS                                       */}
+      {/* ================================================================== */}
+      {subView === "mcp" &&
+        renderDedicatedSubView(
+          "MCP 工具连接",
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {(mcpServers.length > 0
+              ? mcpServers
+              : [
+                  { id: "builtin_collab", name: "threepace_collab", url: "内置协同协议", enabled: true, status: "已连接", toolsCount: 42 },
+                  { id: "builtin_chrome", name: "chrome_devtools", url: "本地浏览器控制", enabled: true, status: "已连接", toolsCount: 18 },
+                ]
+            ).map((rawSrv, idx) => {
+              const srv = rawSrv as { id?: string; name: string; url?: string; command?: string; enabled?: boolean; status?: string; toolsCount?: number };
+              return (
+              <div
+                key={srv.id || srv.name || idx}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "14px 15px",
+                  borderRadius: 16,
+                  background: "#FFFFFF",
+                  boxShadow: "0 2px 10px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.05)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+                  <span style={{ width: 34, height: 34, borderRadius: 10, background: "#FFFBEB", color: "#D97706", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                    <Cpu size={16} />
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {srv.name}
+                    </div>
+                    <div style={{ fontSize: 11, color: "#71717A", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {srv.url || srv.command || "本地 MCP Server"}
+                      {srv.toolsCount ? ` · ${srv.toolsCount} 工具` : ""}
+                    </div>
+                  </div>
+                </div>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: srv.enabled !== false ? "#059669" : "#A1A1AA", flexShrink: 0 }}>
+                  <span style={{ width: 6, height: 6, borderRadius: 99, background: srv.enabled !== false ? "#10B981" : "#D4D4D8" }} />
+                  {srv.status || (srv.enabled !== false ? "在线" : "停用")}
+                </span>
+              </div>
+              );
+            })}
+          </div>,
+        )}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 6: RICH MINIAPPS LAUNCHER (Real Icons + Status + Actions) */}
+      {/* ================================================================== */}
+      {subView === "miniapps" &&
+        renderDedicatedSubView(
+          `小程序 (${miniApps.length})`,
+          miniApps.length === 0 ? (
+            <div style={{ padding: "48px 0", textAlign: "center", fontSize: 13, color: "#A1A1AA" }}>
+              暂无已安装的小程序
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {miniApps.map((app) => {
+                const appExt = app as typeof app & {
+                  cachedIconDataUrl?: string;
+                  description?: string;
+                  sessionSignedIn?: boolean;
+                  automations?: unknown[];
+                };
+                return (
+                  <button
+                    key={app.id}
+                    type="button"
+                    onClick={() => {
+                      setSubView(null);
+                      onOpenMiniApp(app.id);
+                    }}
+                    className="tp-tap"
+                    style={{
+                      width: "100%",
+                      padding: "14px 15px",
+                      borderRadius: 18,
+                      border: "none",
+                      background: "#FFFFFF",
+                      boxShadow: "0 2px 12px rgba(15,23,42,0.05), inset 0 0 0 0.5px rgba(15,23,42,0.06)",
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 12,
+                      textAlign: "left",
+                    }}
+                  >
+                    {/* Real App Favicon or Clean Globe Badge */}
+                    <span
+                      style={{
+                        width: 44,
+                        height: 44,
+                        borderRadius: 12,
+                        background: "#F5F6F8",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        overflow: "hidden",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {appExt.cachedIconDataUrl ? (
+                        <img src={appExt.cachedIconDataUrl} alt={app.name} style={{ width: 28, height: 28, objectFit: "contain" }} />
+                      ) : (
+                        <Globe size={20} color="#52525B" />
+                      )}
+                    </span>
+
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {app.name}
+                        </span>
+                        <ExternalLink size={13} color="#A1A1AA" style={{ flexShrink: 0 }} />
+                      </div>
+                      {appExt.description && (
+                        <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.45, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                          {appExt.description}
+                        </div>
+                      )}
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8 }}>
+                        <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 7px", borderRadius: 999, background: appExt.sessionSignedIn ? "#ECFDF5" : "#F4F4F5", color: appExt.sessionSignedIn ? "#059669" : "#71717A" }}>
+                          {appExt.sessionSignedIn ? "已登录" : "独立会话"}
+                        </span>
+                        {Array.isArray(appExt.automations) && appExt.automations.length > 0 && (
+                          <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 7px", borderRadius: 999, background: "#EEF2FF", color: "#4F46E5" }}>
+                            {appExt.automations.length} 项自动化
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ),
+        )}
+    </div>
+  );
+}

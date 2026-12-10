@@ -88,6 +88,40 @@ import {
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { listWorkflowNetRuns, startEphemeralWorkflowNetRun } from "./runtime/workflow-net.ts";
 import { startProposedWorkflow } from "./runtime/workflow-compiler.ts";
+
+const TERMINAL_TASK_CARD_PHASES = new Set(["completed", "failed", "cancelled"]);
+
+function mergeLiveTaskCardPayloads(
+  existing: LiveTaskCardPayload | null | undefined,
+  incoming: LiveTaskCardPayload,
+): LiveTaskCardPayload {
+  if (!existing) return structuredClone(incoming);
+  const existingTerminal = TERMINAL_TASK_CARD_PHASES.has(String(existing.phase));
+  const incomingTerminal = TERMINAL_TASK_CARD_PHASES.has(String(incoming.phase));
+  const keepExistingTerminal = existingTerminal && !incomingTerminal;
+  const mergedPhase = keepExistingTerminal ? existing.phase : incoming.phase;
+  const existingUpdated = existing.updatedAt || 0;
+  const incomingUpdated = incoming.updatedAt || 0;
+  return {
+    ...existing,
+    ...incoming,
+    phase: mergedPhase,
+    startedAt: existing.startedAt || incoming.startedAt,
+    updatedAt: Math.max(existingUpdated, incomingUpdated),
+    steps:
+      keepExistingTerminal && existing.steps && existing.steps.length > 0
+        ? existing.steps
+        : incoming.steps && incoming.steps.length > 0
+          ? incoming.steps
+          : existing.steps,
+    workers:
+      keepExistingTerminal && existing.workers && existing.workers.length > 0
+        ? existing.workers
+        : incoming.workers && incoming.workers.length > 0
+          ? incoming.workers
+          : existing.workers,
+  };
+}
 import { buildRealWorkflowAgentExecutorForStore } from "./routes-ext.ts";
 import {
   notifyBotCompletedForWakeups,
@@ -2972,10 +3006,15 @@ function handleBotTurnCompleteHandoff(
       const threadMsgs = (draft.messagesByThread[info.threadId] ??= []);
       const existingCard =
         (tl.cardMessageId ? threadMsgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
-        threadMsgs.find((m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id);
+        threadMsgs.find((m) => m.liveTaskCard?.taskLineId === tl.id);
       if (existingCard) {
-        existingCard.text = tl.liveTaskCard.title;
-        existingCard.liveTaskCard = structuredClone(tl.liveTaskCard);
+        const mergedCard = mergeLiveTaskCardPayloads(existingCard.liveTaskCard, tl.liveTaskCard);
+        tl.liveTaskCard = structuredClone(mergedCard);
+        existingCard.kind = "task_card";
+        if (!existingCard.text?.trim() || existingCard.text.trim() === (existingCard.liveTaskCard?.title ?? "").trim()) {
+          existingCard.text = mergedCard.title;
+        }
+        existingCard.liveTaskCard = structuredClone(mergedCard);
         tl.cardMessageId = existingCard.id;
         helpers.emitMessage(existingCard);
         return structuredClone(existingCard);
@@ -4874,10 +4913,13 @@ export function resolveActionCard(
             }
             tl.liveTaskCard.updatedAt = now;
             const tCardMsg = (snap.messagesByThread[targetMsg.threadId] ?? []).find(
-              (m) => m.kind === "task_card" && m.liveTaskCard?.taskLineId === tl.id,
+              (m) => m.liveTaskCard?.taskLineId === tl.id,
             );
             if (tCardMsg) {
-              tCardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+              tCardMsg.kind = "task_card";
+              tCardMsg.liveTaskCard = structuredClone(
+                mergeLiveTaskCardPayloads(tCardMsg.liveTaskCard, tl.liveTaskCard),
+              );
               helpers.emitMessage(tCardMsg);
               p2pMessages.push({ threadId: targetMsg.threadId, message: structuredClone(tCardMsg) });
             }
@@ -5647,7 +5689,13 @@ export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mo
     }
 
     // Non-destructive Claude Code-style compaction: NEVER delete visible chat history!
-    const nonDividerMsgs = list.filter((m) => !(m.role === "system" && m.text === CONTEXT_COMPACT_DIVIDER_TEXT));
+    const nonDividerMsgs = list.filter(
+      (m) =>
+        !(
+          m.role === "system" &&
+          (m.text === CONTEXT_COMPACT_DIVIDER_TEXT || m.text.includes("已压缩上下文以保持响应速度"))
+        ),
+    );
     if (nonDividerMsgs.length <= 6) {
       return { ok: true, mode, remaining: list.length, compacted: false };
     }
@@ -5681,17 +5729,7 @@ export function clearOrCompactThread(store: ThreePaceStore, threadId: string, mo
     thread.compactedAt = now;
     thread.compactedUpToMessageId = compactedUpTo?.id ?? null;
 
-    const dividerMsg: Message = {
-      id: makeId("msg"),
-      threadId,
-      role: "system",
-      kind: "text",
-      text: CONTEXT_COMPACT_DIVIDER_TEXT,
-      createdAt: now,
-    };
-    list.push(dividerMsg);
-    snap.messagesByThread[threadId] = list;
-    helpers.emitMessage(dividerMsg);
+    // Silent compaction: update contextSummary/compactedAt/compactedUpToMessageId without inserting a visible system divider
     return {
       ok: true,
       mode,
@@ -6392,19 +6430,34 @@ export function executeGreenlightedPlanForBot(
       ],
     };
     const replyText = `${bot.name} 已收到「开工」批准，正在按已确认方案执行落地。`;
-    const replyMsg: Message = {
-      id: makeId("msg"),
-      threadId,
-      role: "bot",
-      senderBotId: bot.id,
-      senderName: bot.name,
-      kind: "task_card",
-      text: replyText,
-      replyToId: messageId,
-      liveTaskCard: structuredClone(liveTaskCard),
-      contextCapsule: targetMsg.contextCapsule ?? null,
-      createdAt: now,
-    };
+    const threadMsgs = (snap.messagesByThread[threadId] ??= []);
+    const existingTaskMsg = threadMsgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
+    let emittedMsg: Message;
+    if (existingTaskMsg) {
+      const mergedCard = mergeLiveTaskCardPayloads(existingTaskMsg.liveTaskCard, liveTaskCard);
+      existingTaskMsg.kind = "task_card";
+      existingTaskMsg.liveTaskCard = structuredClone(mergedCard);
+      if (!existingTaskMsg.text?.trim() || existingTaskMsg.text.trim() === (existingTaskMsg.liveTaskCard?.title ?? "").trim()) {
+        existingTaskMsg.text = replyText;
+      }
+      emittedMsg = existingTaskMsg;
+    } else {
+      const replyMsg: Message = {
+        id: makeId("msg"),
+        threadId,
+        role: "bot",
+        senderBotId: bot.id,
+        senderName: bot.name,
+        kind: "task_card",
+        text: replyText,
+        replyToId: messageId,
+        liveTaskCard: structuredClone(liveTaskCard),
+        contextCapsule: targetMsg.contextCapsule ?? null,
+        createdAt: now,
+      };
+      threadMsgs.push(replyMsg);
+      emittedMsg = replyMsg;
+    }
     snap.taskLines ??= [];
     snap.taskLines.unshift({
       id: taskLineId,
@@ -6412,8 +6465,8 @@ export function executeGreenlightedPlanForBot(
       title,
       status: "running",
       leadBotId: bot.id,
-      cardMessageId: replyMsg.id,
-      liveTaskCard: structuredClone(liveTaskCard),
+      cardMessageId: emittedMsg.id,
+      liveTaskCard: structuredClone(emittedMsg.liveTaskCard ?? liveTaskCard),
       steps: [
         {
           id: stepId,
@@ -6429,11 +6482,10 @@ export function executeGreenlightedPlanForBot(
       source: "live",
       updatedAt: now,
     });
-    (snap.messagesByThread[threadId] ??= []).push(replyMsg);
     thread.hidden = false;
     thread.lastMessagePreview = replyText;
-    thread.lastMessageAt = replyMsg.createdAt;
-    helpers.emitMessage(replyMsg);
+    thread.lastMessageAt = emittedMsg.createdAt;
+    helpers.emitMessage(emittedMsg);
 
     return {
       response: {
@@ -6444,7 +6496,7 @@ export function executeGreenlightedPlanForBot(
         explicitBotId: bot.id,
         executionPrompt,
         taskLineId,
-        botMessages: [replyMsg],
+        botMessages: [emittedMsg],
       },
       deferred: null,
       consumeUnlockForBotId: bot.id,

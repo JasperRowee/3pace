@@ -217,6 +217,189 @@ function formatDomain(rawUrl?: string): string {
   }
 }
 
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "com.cn",
+  "org.cn",
+  "net.cn",
+  "gov.cn",
+  "com.hk",
+  "com.tw",
+  "co.jp",
+  "ne.jp",
+  "or.jp",
+  "com.sg",
+  "com.au",
+  "co.kr",
+  "com.br",
+  "co.in",
+]);
+
+function extractWebHostname(rawUrl?: string): string {
+  if (!rawUrl) return "";
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return "";
+  try {
+    const host = new URL(trimmed).hostname.replace(/^www\./i, "").toLowerCase();
+    if (!host || !host.includes(".")) return "";
+    if (/^(localhost|127\.|192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.|0\.0\.0\.0)/i.test(host)) {
+      return "";
+    }
+    return host;
+  } catch {
+    return "";
+  }
+}
+
+function extractRegistrableDomain(hostname: string): string {
+  const parts = hostname.split(".").filter(Boolean);
+  if (parts.length <= 2) return hostname;
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return lastTwo;
+}
+
+const MONOGRAM_TINTS: ReadonlyArray<{ bg: string; fg: string; border: string }> = [
+  { bg: "#EEF2FF", fg: "#3730A3", border: "rgba(55, 48, 163, 0.14)" },
+  { bg: "#ECFDF5", fg: "#065F46", border: "rgba(6, 95, 70, 0.14)" },
+  { bg: "#F0F9FF", fg: "#075985", border: "rgba(7, 89, 133, 0.14)" },
+  { bg: "#F5F3FF", fg: "#5B21B6", border: "rgba(91, 33, 182, 0.14)" },
+  { bg: "#FFFBEB", fg: "#92400E", border: "rgba(146, 64, 14, 0.14)" },
+  { bg: "#FFF1F2", fg: "#9F1239", border: "rgba(159, 18, 57, 0.14)" },
+];
+
+function getMonogramTint(seed: string): { bg: string; fg: string; border: string } {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return MONOGRAM_TINTS[hash % MONOGRAM_TINTS.length]!;
+}
+
+function deriveWebAppMonogram(name?: string, fallbackDomain?: string): string {
+  const trimmed = (name || "").trim();
+  if (trimmed) {
+    const first = trimmed[0]!;
+    if (/[\u4e00-\u9fa5]/.test(first)) return first;
+    const alnum = trimmed.match(/[a-zA-Z0-9]/);
+    if (alnum) return alnum[0].toUpperCase();
+  }
+  const domainFirst = (fallbackDomain || "").replace(/^www\./i, "").match(/[a-zA-Z0-9]/);
+  return (domainFirst ? domainFirst[0] : "A").toUpperCase();
+}
+
+function WebAppFavicon({
+  app,
+  size = 44,
+}: {
+  app: Pick<
+    MiniAppItem,
+    "id" | "name" | "kind" | "url" | "appKind" | "iconMode" | "iconPreset" | "cachedIconDataUrl"
+  > & { iconUrl?: string };
+  size?: number;
+}) {
+  const appKind = useMemo(() => inferMiniAppKind(app), [app.appKind, app.kind, app.url]);
+  const hostname = useMemo(() => extractWebHostname(app.url), [app.url]);
+  const rootDomain = useMemo(() => (hostname ? extractRegistrableDomain(hostname) : ""), [hostname]);
+
+  const candidates = useMemo(() => {
+    if (app.iconMode === "preset" || appKind !== "web" || !hostname) return [];
+    const list: Array<{ src: string; checkSmall: boolean }> = [];
+    const explicit = app.iconUrl?.trim() || app.cachedIconDataUrl?.trim();
+    if (explicit) {
+      list.push({ src: explicit, checkSmall: false });
+    }
+    const subFavicon = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(hostname)}&sz=64`;
+    if (!list.some((c) => c.src === subFavicon)) {
+      list.push({ src: subFavicon, checkSmall: true });
+    }
+    if (rootDomain && rootDomain !== hostname) {
+      const rootFavicon = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(rootDomain)}&sz=64`;
+      if (!list.some((c) => c.src === rootFavicon)) {
+        list.push({ src: rootFavicon, checkSmall: true });
+      }
+    }
+    return list;
+  }, [app.iconMode, app.iconUrl, app.cachedIconDataUrl, appKind, hostname, rootDomain]);
+
+  const [stageIndex, setStageIndex] = useState(0);
+
+  useEffect(() => {
+    setStageIndex(0);
+  }, [app.url, app.iconUrl, app.cachedIconDataUrl, app.iconMode]);
+
+  if (app.iconMode === "preset" || appKind !== "web" || !hostname) {
+    return <MiniAppIcon app={app} size={size} />;
+  }
+
+  const radius = size >= 40 ? 12 : 9;
+  const active = candidates[stageIndex];
+
+  if (active) {
+    const imgSize = Math.round(size * 0.58);
+    return (
+      <div
+        className="flex shrink-0 items-center justify-center overflow-hidden"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: radius,
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+          boxShadow: "0 1px 2px rgba(13, 13, 13, 0.04)",
+        }}
+      >
+        <img
+          key={active.src}
+          src={active.src}
+          alt=""
+          width={imgSize}
+          height={imgSize}
+          onError={() => setStageIndex((i) => i + 1)}
+          onLoad={(e) => {
+            const img = e.currentTarget;
+            if (img.naturalWidth === 0 || (active.checkSmall && (img.naturalWidth <= 16 || img.naturalHeight <= 16))) {
+              setStageIndex((i) => i + 1);
+            }
+          }}
+          style={{
+            width: imgSize,
+            height: imgSize,
+            borderRadius: 5,
+            objectFit: "contain",
+          }}
+        />
+      </div>
+    );
+  }
+
+  const monogram = deriveWebAppMonogram(app.name, rootDomain || hostname);
+  const tint = getMonogramTint(rootDomain || hostname || app.name);
+
+  return (
+    <div
+      className="flex shrink-0 items-center justify-center rounded-xl select-none"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: radius,
+        background: tint.bg,
+        color: tint.fg,
+        border: `0.5px solid ${tint.border}`,
+        fontSize: Math.round(size * 0.42),
+        fontWeight: 600,
+        letterSpacing: "-0.02em",
+      }}
+    >
+      {monogram}
+    </div>
+  );
+}
+
 function stripHtmlPlainText(html?: string): string {
   if (!html) return "";
   return html
@@ -1386,7 +1569,7 @@ function MiniAppWallCard({
       }}
     >
       {/* Left: 44x44 Crisp App Icon */}
-      <MiniAppIcon app={app} size={44} />
+      <WebAppFavicon app={app} size={44} />
 
       {/* Middle: App Name + Type Badge + Project Tag + Automation Count + Owner/Sharer */}
       <div className="min-w-0 flex-1">
@@ -2324,7 +2507,7 @@ function MiniAppEditorModal({
                 >
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5">
-                      <MiniAppIcon app={previewApp} size={34} />
+                      <WebAppFavicon app={previewApp} size={34} />
                       <div>
                         <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>图标设置</div>
                         <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 1 }}>
@@ -3227,84 +3410,70 @@ export function MiniAppsView() {
   // Calm Centered Wall Mode
   if (!activeApp) {
     return (
-      <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-        <header className="app-drag-region shrink-0 px-8 pt-7 pb-3">
-          <div className="mx-auto flex w-full max-w-[900px] flex-col">
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div>
-                <h1 className="tp-title" style={{ fontSize: 23, fontWeight: 600, lineHeight: 1.18 }}>
+      <div className="flex h-full w-full flex-col overflow-hidden bg-white text-[#18181B]">
+        <header className="app-drag-region shrink-0 px-11 pt-9 pb-3 select-none">
+          <div className="flex w-full flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="app-no-drag flex items-baseline gap-2.5">
+                <h1
+                  onClick={surfaceMode === "store" ? () => setSurfaceMode("mine") : undefined}
+                  className={cn(
+                    "m-0 text-[26px] leading-[1.15] font-semibold tracking-[-0.03em] text-[#18181B]",
+                    surfaceMode === "store" && "cursor-pointer",
+                  )}
+                >
                   小程序
                 </h1>
-                <p className="mt-1.5" style={{ fontSize: 13, color: "var(--ink-tertiary)" }}>
-                  统一管理网页应用、本地 IDE 程序与专属自动化，独立保持会话并随时唤起 AI 协同。
-                </p>
-              </div>
-              <div className="app-no-drag flex items-center gap-2.5">
-                <div
-                  role="tablist"
-                  aria-label="小程序视图切换"
-                  className="inline-flex items-center gap-0.5 rounded-[10px] p-0.5"
-                  style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={surfaceMode === "mine"}
-                    onClick={() => setSurfaceMode("mine")}
-                    className={cn(
-                      "flex cursor-pointer items-center gap-1.5 rounded-[8px] border-0 px-3 py-1.5 text-[12.5px] outline-none transition-all",
-                      surfaceMode === "mine"
-                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                        : "bg-transparent font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    <LayoutGrid size={13} strokeWidth={surfaceMode === "mine" ? 1.8 : 1.5} />
-                    <span>我的小程序</span>
-                    <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
-                      {snapshot.miniApps.length}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={surfaceMode === "store"}
-                    onClick={() => setSurfaceMode("store")}
-                    className={cn(
-                      "flex cursor-pointer items-center gap-1.5 rounded-[8px] border-0 px-3 py-1.5 text-[12.5px] outline-none transition-all",
-                      surfaceMode === "store"
-                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                        : "bg-transparent font-normal text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
-                    )}
-                  >
-                    <Store size={13} strokeWidth={surfaceMode === "store" ? 1.8 : 1.5} />
-                    <span>小程序商城</span>
-                    {storeApps.length > 0 ? (
-                      <span
-                        className="tp-tabular rounded-full px-1.5 py-[1px] text-[10.5px] font-medium"
-                        style={{
-                          background: surfaceMode === "store" ? "var(--ink-primary)" : "var(--bg-hover)",
-                          color: surfaceMode === "store" ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                        }}
-                      >
-                        {storeApps.length}
-                      </span>
-                    ) : null}
-                  </button>
-                </div>
-
-                {surfaceMode === "mine" ? (
-                  filter === "automation" && automationSubTab === "triggers" ? (
-                    <Button size="sm" variant="primary" onClick={() => setTriggerCreateSignal((n) => n + 1)}>
-                      <Plus size={14} /> 新建触发器
-                    </Button>
-                  ) : (
-                    <Button size="sm" variant="primary" onClick={handleOpenCreate}>
-                      <Plus size={14} /> 新建小程序
-                    </Button>
-                  )
+                {surfaceMode === "store" ? (
+                  <span className="text-[13px] font-normal text-[#71717A]">· 商城</span>
                 ) : null}
               </div>
+              <div className="app-no-drag flex items-center gap-2">
+                {surfaceMode === "mine" ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setSurfaceMode("store")}
+                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-transparent px-2.5 text-[12px] font-normal text-[#71717A] transition-colors hover:bg-[#F4F4F5] hover:text-[#18181B]"
+                    >
+                      <Store size={13} strokeWidth={1.6} className="text-[#A1A1AA]" />
+                      <span>商城</span>
+                    </button>
+                    {filter === "automation" && automationSubTab === "triggers" ? (
+                      <button
+                        type="button"
+                        onClick={() => setTriggerCreateSignal((n) => n + 1)}
+                        className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-3.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90"
+                      >
+                        <Plus size={13.5} strokeWidth={2.2} />
+                        <span>新建触发器</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleOpenCreate}
+                        className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-3.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90"
+                      >
+                        <Plus size={13.5} strokeWidth={2.2} />
+                        <span>新建小程序</span>
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setSurfaceMode("mine")}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-transparent px-2.5 text-[12px] font-medium text-[#71717A] transition-colors hover:bg-[#F4F4F5] hover:text-[#18181B]"
+                  >
+                    <ArrowLeft size={13} />
+                    <span>返回我的小程序</span>
+                  </button>
+                )}
+              </div>
             </div>
+            <p className="mt-1.5 m-0 text-[13px] text-[#71717A]">
+              统一管理网页应用、本地 IDE 程序与专属自动化，独立保持会话并随时唤起 AI 协同。
+            </p>
 
             {surfaceMode === "mine" ? (
               <div
@@ -3407,8 +3576,8 @@ export function MiniAppsView() {
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto px-8 pt-4 pb-12">
-          <div className="mx-auto w-full max-w-[900px]">
+        <div className="flex-1 overflow-y-auto px-11 pt-4 pb-12">
+          <div className="w-full max-w-[1040px]">
             {surfaceMode === "store" ? (
               <div className="flex flex-col gap-3">
                 {storeError ? (
@@ -4241,7 +4410,7 @@ export function MiniAppsView() {
                   style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
                 >
                   <div className="flex min-w-0 items-center gap-3.5">
-                    <MiniAppIcon app={activeApp} size={46} />
+                    <WebAppFavicon app={activeApp} size={46} />
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <h2 className="m-0 truncate" style={{ fontSize: 16, fontWeight: 600, color: "var(--ink-primary)" }}>

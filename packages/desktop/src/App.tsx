@@ -398,7 +398,7 @@ function AppShell() {
             style={{ display: activeSection === "messages" ? "flex" : "none" }}
           >
             {!sidebarCollapsed ? <AppSidebar /> : null}
-            <MessagesView />
+            <MessagesView isActive={activeSection === "messages"} />
             {sidebarCollapsed ? (
               <button
                 type="button"

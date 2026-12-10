@@ -488,7 +488,7 @@ function ImPluginsPanel({
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-[860px] flex-col gap-5 pt-2">
+    <div className="flex w-full max-w-[960px] flex-col gap-5 pt-2">
       {/* Top Status & Principle Strip */}
       <section
         className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] px-4 py-3"
@@ -1560,7 +1560,7 @@ function MinimalThinkingAndSkillsPanel({
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-[880px] flex-col gap-7 pt-2">
+    <div className="flex w-full max-w-[960px] flex-col gap-7 pt-2">
       {/* Clear 1-line distinction banner */}
       <div
         className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
@@ -2485,18 +2485,13 @@ export function StudioView() {
   const shareSkillCategory = shareSkill ? normalizeThinkingCategory(shareSkill.category) : "";
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-      <header className="app-drag-region shrink-0 px-8 pt-7 pb-3">
-        <div className="mx-auto flex w-full max-w-[880px] flex-col">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h1 className="tp-title" style={{ fontSize: 22, fontWeight: 500, lineHeight: 1.2 }}>
-                {t("nav.studio", "插件")}
-              </h1>
-              <p className="mt-1.5" style={{ fontSize: 13, fontWeight: 400, color: "var(--ink-tertiary)" }}>
-                连接常用外部应用与本地服务，一页配置思考模块方案与自适应技能。
-              </p>
-            </div>
+    <div className="flex h-full w-full flex-col overflow-hidden bg-white text-[#18181B]">
+      <header className="app-drag-region shrink-0 px-11 pt-9 pb-3 select-none">
+        <div className="flex w-full flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <h1 className="app-no-drag m-0 text-[26px] leading-[1.15] font-semibold tracking-[-0.03em] text-[#18181B]">
+              {t("nav.studio", "插件")}
+            </h1>
 
             {inlineNotice ? (
               <div
@@ -2541,6 +2536,9 @@ export function StudioView() {
               </div>
             ) : null}
           </div>
+          <p className="mt-1.5 m-0 text-[13px] font-normal text-[#71717A]">
+            连接常用外部应用与本地服务，一页配置思考模块方案与自适应技能。
+          </p>
 
           <div
             className="app-no-drag mt-5 flex items-center gap-6"
@@ -2568,8 +2566,8 @@ export function StudioView() {
         </div>
       </header>
 
-      <div className="w-full flex-1 overflow-y-auto px-8 pb-12">
-        <div className="mx-auto w-full max-w-[880px]">
+      <div className="w-full flex-1 overflow-y-auto px-11 pb-12">
+        <div className="w-full max-w-[960px]">
           {tab === "apps" ? <ConnectAppsPanel /> : null}
 
           {tab === "im_plugins" ? (

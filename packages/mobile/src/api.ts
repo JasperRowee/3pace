@@ -1353,13 +1353,14 @@ export type SheetSaveResult =
 async function requestJson<T = unknown>(
   url: string,
   init?: RequestInit,
+  timeoutMs = 15_000,
 ): Promise<{ ok: boolean; data: T | null }> {
   if (isDemoModeActive()) {
     return buildDemoRequestResponse<T>(url);
   }
   const ownController =
     !init?.signal && typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timeoutId = ownController ? setTimeout(() => ownController.abort(), 15_000) : null;
+  const timeoutId = ownController ? setTimeout(() => ownController.abort(), timeoutMs) : null;
   try {
     const res = await fetch(url, {
       cache: "no-store",
@@ -2342,7 +2343,11 @@ export function createMobileApi(
       if (botId && botId.trim()) {
         qs.set("botId", botId.trim());
       }
-      const res = await requestJson<UsageHeatmapResponse>(`${base}/api/usage/heatmap?${qs.toString()}`);
+      const res = await requestJson<UsageHeatmapResponse>(
+        `${base}/api/usage/heatmap?${qs.toString()}`,
+        undefined,
+        60_000,
+      );
       return res.ok && res.data ? res.data : null;
     },
 

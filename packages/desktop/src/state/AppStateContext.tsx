@@ -31,12 +31,20 @@ function playSoftChime(): void {
   }
 }
 
-function fireDesktopNotification(title: string, body: string, onClick?: () => void): void {
+function fireDesktopNotification(title: string, body: string, onClick?: () => void, threadId?: string): void {
   try {
-    if (typeof window === "undefined" || !("Notification" in window)) return;
+    if (typeof window === "undefined") return;
     if (window.localStorage.getItem("3pace-notifications") === "false") return;
+    const trimmedBody = body.slice(0, 140);
+    const nativeShow = window.threePace?.showNotification;
+    if (typeof nativeShow === "function") {
+      void nativeShow({ title, body: trimmedBody, ...(threadId ? { threadId } : {}), silent: true });
+      playSoftChime();
+      return;
+    }
+    if (!("Notification" in window)) return;
     const show = () => {
-      const n = new Notification(title, { body: body.slice(0, 140), silent: true });
+      const n = new Notification(title, { body: trimmedBody, silent: true });
       if (onClick) {
         n.onclick = () => {
           window.focus();
@@ -227,7 +235,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const notifiedMsgIdsRef = useRef<Set<string>>(new Set());
+  const lastThreadNotifyAtRef = useRef<Map<string, number>>(new Map());
   const pendingOptimisticMsgsRef = useRef<Map<string, { threadId: string; msg: Message; sentAt: number }>>(new Map());
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const refreshPendingRef = useRef(false);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const THREAD_NOTIFY_THROTTLE_MS = 6_000;
+  const SHORT_ACK_RE =
+    /^(?:收到|好的|明白|了解|好嘞|没问题|开始|正在|已收到|已派发|已安排|已转交|马上|我来|先帮你|让我|got it|on it|sure|ok|okay|working on|starting|dispatching|routing)/i;
 
   const isViewingThreadNow = (threadId: string): boolean => {
     if (typeof document === "undefined") return false;
@@ -247,6 +263,74 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     return true;
   };
 
+  const canNotifyThread = (threadId: string, opts?: { isApproval?: boolean }): boolean => {
+    if (opts?.isApproval || !threadId) return true;
+    const last = lastThreadNotifyAtRef.current.get(threadId) ?? 0;
+    return Date.now() - last >= THREAD_NOTIFY_THROTTLE_MS;
+  };
+
+  const recordThreadNotified = (threadId: string): void => {
+    if (!threadId) return;
+    const map = lastThreadNotifyAtRef.current;
+    map.set(threadId, Date.now());
+    if (map.size > 200) {
+      const first = map.keys().next().value;
+      if (first) map.delete(first);
+    }
+  };
+
+  const isRemoteFriendBot = (botId: string | undefined | null): boolean => {
+    if (!botId) return false;
+    const bot = snapshotRef.current.bots.find((b) => b.id === botId) as
+      | (Bot & { isRemoteFriendBot?: boolean; isRemote?: boolean; ownerNodeId?: string | null })
+      | undefined;
+    if (!bot) return false;
+    if (bot.isRemoteFriendBot || bot.isRemote) return true;
+    const myNodeId = (snapshotRef.current.me as { irohNodeId?: string | null } | undefined)?.irohNodeId;
+    if (bot.ownerNodeId && myNodeId && bot.ownerNodeId !== myNodeId) return true;
+    return false;
+  };
+
+  const hasActiveTaskInThread = (threadId: string): boolean => {
+    const snap = snapshotRef.current;
+    if (
+      snap.taskLines?.some((tl) => {
+        if (tl.threadId !== threadId) return false;
+        if (tl.status === "running") return true;
+        const phase = String(tl.liveTaskCard?.phase ?? "");
+        return (
+          phase === "running" ||
+          phase === "planning" ||
+          phase === "dispatching" ||
+          phase === "summarizing"
+        );
+      })
+    ) {
+      return true;
+    }
+    const msgs = snap.messagesByThread[threadId] ?? [];
+    for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 8); i--) {
+      const phase = String(msgs[i]?.liveTaskCard?.phase ?? "");
+      if (
+        phase === "running" ||
+        phase === "planning" ||
+        phase === "dispatching" ||
+        phase === "summarizing"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isShortAckOrRoutingMessage = (threadId: string, text: string): boolean => {
+    const clean = text.replace(/\s+/g, " ").trim();
+    if (!clean) return true;
+    if (hasActiveTaskInThread(threadId) && clean.length <= 120) return true;
+    if (clean.length <= 45 && SHORT_ACK_RE.test(clean)) return true;
+    return false;
+  };
+
   // Sync macOS Dock red badge count with live unread threads + unread inbox
   useEffect(() => {
     const threadUnread = snapshot.threads
@@ -258,7 +342,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     bridge?.setDockBadge?.(total);
   }, [snapshot.threads, snapshot.inbox]);
 
-  const refreshSnapshot = useCallback(async () => {
+  const executeSnapshotFetch = useCallback(async () => {
     const data = await desktopApi.fetchBootstrap();
     if (data) {
       setSnapshot((prev) => {
@@ -357,18 +441,62 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     setLoading(false);
   }, []);
 
+  const refreshSnapshot = useCallback(async () => {
+    if (refreshTimerRef.current) {
+      clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
+    if (refreshInFlightRef.current) {
+      refreshPendingRef.current = true;
+      await refreshInFlightRef.current;
+      return;
+    }
+    const run = (async () => {
+      try {
+        await executeSnapshotFetch();
+      } finally {
+        refreshInFlightRef.current = null;
+        if (refreshPendingRef.current) {
+          refreshPendingRef.current = false;
+          if (!refreshTimerRef.current) {
+            refreshTimerRef.current = setTimeout(() => {
+              refreshTimerRef.current = null;
+              void refreshSnapshot();
+            }, 350);
+          }
+        }
+      }
+    })();
+    refreshInFlightRef.current = run;
+    await run;
+  }, [executeSnapshotFetch]);
+
+  const scheduleDebouncedRefresh = useCallback(() => {
+    if (refreshInFlightRef.current) {
+      refreshPendingRef.current = true;
+      return;
+    }
+    if (refreshTimerRef.current) {
+      clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      void refreshSnapshot();
+    }, 350);
+  }, [refreshSnapshot]);
+
   useEffect(() => {
     void refreshSnapshot();
     const docSeq = new DocSeqTracker();
     let sawDisconnect = false;
-    return desktopApi.subscribeEvents(
+    const unsub = desktopApi.subscribeEvents(
       (ev) => {
         if (ev.type === "ready") return;
 
         // Track 0 incremental doc events: a docSeq gap means we missed events → full refresh.
         if (
           routeDocEvent(ev, docSeq, {
-            refresh: () => void refreshSnapshot(),
+            refresh: () => scheduleDebouncedRefresh(),
             forward: (docEv) => window.dispatchEvent(new CustomEvent(DOC_EVENT_WINDOW_EVENT, { detail: docEv })),
           })
         ) {
@@ -489,17 +617,6 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                 ? { ...b, busy: false, turnPhase: "idle" as const, activeThreadId: null }
                 : b,
             );
-            if (!viewingNow && ev.text.trim() && markNotifiedOnce(`${ev.messageId}:done`)) {
-              const th = prev.threads.find((t) => t.id === ev.threadId);
-              const senderName = bot?.name ?? "3pace AI";
-              const cleanText = ev.text.replace(/\s+/g, " ").trim();
-              const title = th?.kind === "group" && th.title ? th.title : senderName;
-              const body = th?.kind === "group" ? `${senderName}：${cleanText}` : cleanText;
-              fireDesktopNotification(title, body, () => {
-                setActiveSection("messages");
-                setActiveThreadId(ev.threadId);
-              });
-            }
             return {
               ...prev,
               bots: nextBots,
@@ -507,7 +624,32 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
               messagesByThread: { ...prev.messagesByThread, [ev.threadId]: nextMsgs },
             };
           });
-          void refreshSnapshot();
+          const viewingDoneNow = isViewingThreadNow(ev.threadId);
+          const cleanDoneText = ev.text.replace(/\s+/g, " ").trim();
+          if (
+            !viewingDoneNow &&
+            cleanDoneText &&
+            !isShortAckOrRoutingMessage(ev.threadId, cleanDoneText) &&
+            canNotifyThread(ev.threadId) &&
+            markNotifiedOnce(`msg:${ev.messageId}`)
+          ) {
+            recordThreadNotified(ev.threadId);
+            const th = snapshotRef.current.threads.find((t) => t.id === ev.threadId);
+            const bot = snapshotRef.current.bots.find((b) => b.id === ev.botId);
+            const senderName = bot?.name ?? "3pace AI";
+            const title = th?.kind === "group" && th.title ? th.title : senderName;
+            const body = th?.kind === "group" ? `${senderName}：${cleanDoneText}` : cleanDoneText;
+            fireDesktopNotification(
+              title,
+              body,
+              () => {
+                setActiveSection("messages");
+                setActiveThreadId(ev.threadId);
+              },
+              ev.threadId,
+            );
+          }
+          scheduleDebouncedRefresh();
           return;
         }
 
@@ -524,7 +666,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             return { ...prev, processes: nextProcesses };
           });
           if (!found) {
-            void refreshSnapshot();
+            scheduleDebouncedRefresh();
           }
           return;
         }
@@ -562,22 +704,38 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
               pendingOptimisticMsgsRef.current.delete(incoming.id);
             }
             if (incoming.kind === "action_card" && incoming.actionCard?.status === "pending") {
-              fireDesktopNotification(
-                `待你确认 · ${incoming.actionCard.botName}`,
-                incoming.actionCard.actionSummary,
-                () => {
-                  setActiveSection("messages");
-                  setActiveThreadId(evThreadId);
-                },
-              );
+              if (
+                !isViewingThreadNow(evThreadId) &&
+                !isRemoteFriendBot(incoming.actionCard.botId) &&
+                markNotifiedOnce(`action:${incoming.id}`)
+              ) {
+                recordThreadNotified(evThreadId);
+                fireDesktopNotification(
+                  `待你确认 · ${incoming.actionCard.botName}`,
+                  incoming.actionCard.actionSummary,
+                  () => {
+                    setActiveSection("messages");
+                    setActiveThreadId(evThreadId);
+                  },
+                  evThreadId,
+                );
+              }
             } else if (incoming.kind === "task_card" || incoming.liveTaskCard) {
               const phase = String(incoming.liveTaskCard?.phase ?? "");
+              const isApprovalPhase = phase === "awaiting_approval";
+              const isTerminalNotifyPhase = phase === "failed" || phase === "completed";
               if (
-                phase === "awaiting_approval" ||
-                phase === "failed" ||
-                (phase === "completed" && !isViewingThreadNow(evThreadId))
+                (isApprovalPhase || isTerminalNotifyPhase) &&
+                !isViewingThreadNow(evThreadId) &&
+                !(isApprovalPhase && isRemoteFriendBot(incoming.liveTaskCard?.leadBotId))
               ) {
-                if (markNotifiedOnce(`${incoming.id}:${phase}`)) {
+                const dedupeKey = isApprovalPhase
+                  ? `action:${incoming.id}:awaiting_approval`
+                  : phase === "failed"
+                    ? `msg:${incoming.id}:failed`
+                    : `msg:${incoming.id}`;
+                if (canNotifyThread(evThreadId, { isApproval: isApprovalPhase }) && markNotifiedOnce(dedupeKey)) {
+                  recordThreadNotified(evThreadId);
                   const th = snapshotRef.current.threads.find((t) => t.id === evThreadId);
                   const leadBot = incoming.liveTaskCard?.leadBotId
                     ? snapshotRef.current.bots.find((b) => b.id === incoming.liveTaskCard?.leadBotId)
@@ -588,7 +746,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                     th?.title ||
                     "3pace";
                   const title =
-                    phase === "awaiting_approval"
+                    isApprovalPhase
                       ? `待你审批 · ${senderName}`
                       : phase === "failed"
                         ? `任务执行失败 · ${senderName}`
@@ -597,17 +755,22 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                           : senderName;
                   const cleanCompletedText = (incoming.text ?? "").replace(/\s+/g, " ").trim();
                   const body =
-                    phase === "awaiting_approval"
+                    isApprovalPhase
                       ? `${senderName} 提交了执行计划，待你审批`
                       : phase === "failed"
                         ? incoming.liveTaskCard?.title || "任务执行失败"
                         : th?.kind === "group"
                           ? `${senderName}：${cleanCompletedText || incoming.liveTaskCard?.title || "任务已完成"}`
                           : cleanCompletedText || incoming.liveTaskCard?.title || "任务已完成";
-                  fireDesktopNotification(title, body, () => {
-                    setActiveSection("messages");
-                    setActiveThreadId(evThreadId);
-                  });
+                  fireDesktopNotification(
+                    title,
+                    body,
+                    () => {
+                      setActiveSection("messages");
+                      setActiveThreadId(evThreadId);
+                    },
+                    evThreadId,
+                  );
                 }
               }
             } else if (
@@ -623,15 +786,22 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                   ? `[文件] ${incoming.attachments[0]!.name}`
                   : "";
               const preview = rawText || attText;
-              if (preview && markNotifiedOnce(incoming.id)) {
+              const suppressAck = !attText && isShortAckOrRoutingMessage(evThreadId, rawText);
+              if (preview && !suppressAck && canNotifyThread(evThreadId) && markNotifiedOnce(`msg:${incoming.id}`)) {
+                recordThreadNotified(evThreadId);
                 const th = snapshotRef.current.threads.find((t) => t.id === evThreadId);
                 const senderName = incoming.senderName?.trim() || th?.title || "3pace";
                 const title = th?.kind === "group" && th.title ? th.title : senderName;
                 const body = th?.kind === "group" ? `${senderName}：${preview}` : preview;
-                fireDesktopNotification(title, body, () => {
-                  setActiveSection("messages");
-                  setActiveThreadId(evThreadId);
-                });
+                fireDesktopNotification(
+                  title,
+                  body,
+                  () => {
+                    setActiveSection("messages");
+                    setActiveThreadId(evThreadId);
+                  },
+                  evThreadId,
+                );
               }
             }
             setSnapshot((prev) => {
@@ -676,9 +846,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
               };
             });
           }
+          return;
         }
 
-        void refreshSnapshot();
+        scheduleDebouncedRefresh();
       },
       (connected) => {
         // Reconnect: the snapshot refresh covers whatever was missed, restart seq tracking.
@@ -692,7 +863,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         setServerConnected(connected);
       },
     );
-  }, [refreshSnapshot]);
+    return () => {
+      unsub();
+      if (refreshTimerRef.current) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
+  }, [refreshSnapshot, scheduleDebouncedRefresh]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

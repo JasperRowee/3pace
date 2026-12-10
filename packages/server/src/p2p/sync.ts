@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   type ActionCardPayload,
   type Bot,
@@ -161,6 +162,78 @@ function mergeIncomingActionCard(
   const localReason = existing?.emailDraft?.reason;
   if (localReason === undefined || !incoming.emailDraft || existing?.id !== incoming.id) return incoming;
   return { ...incoming, emailDraft: { ...incoming.emailDraft, reason: localReason } };
+}
+
+const TERMINAL_TASK_CARD_PHASES = new Set(["completed", "failed", "cancelled"]);
+
+function mergeLiveTaskCardPayloads(
+  existing: LiveTaskCardPayload | null | undefined,
+  incoming: LiveTaskCardPayload,
+): LiveTaskCardPayload {
+  if (!existing) return structuredClone(incoming);
+  const existingTerminal = TERMINAL_TASK_CARD_PHASES.has(String(existing.phase));
+  const incomingTerminal = TERMINAL_TASK_CARD_PHASES.has(String(incoming.phase));
+  const keepExistingTerminal = existingTerminal && !incomingTerminal;
+  const mergedPhase = keepExistingTerminal ? existing.phase : incoming.phase;
+  const existingUpdated = existing.updatedAt || 0;
+  const incomingUpdated = incoming.updatedAt || 0;
+  return {
+    ...existing,
+    ...incoming,
+    phase: mergedPhase,
+    startedAt: existing.startedAt || incoming.startedAt,
+    updatedAt: Math.max(existingUpdated, incomingUpdated),
+    steps:
+      keepExistingTerminal && existing.steps && existing.steps.length > 0
+        ? existing.steps
+        : incoming.steps && incoming.steps.length > 0
+          ? incoming.steps
+          : existing.steps,
+    workers:
+      keepExistingTerminal && existing.workers && existing.workers.length > 0
+        ? existing.workers
+        : incoming.workers && incoming.workers.length > 0
+          ? incoming.workers
+          : existing.workers,
+  };
+}
+
+let cachedLocalAppVersion: string | null | undefined;
+
+function getLocalAppVersion(): string | null {
+  if (cachedLocalAppVersion !== undefined) return cachedLocalAppVersion;
+  const envVer = process.env.THREE_PACE_APP_VERSION?.trim();
+  if (envVer) {
+    cachedLocalAppVersion = envVer.replace(/^v/i, "");
+    return cachedLocalAppVersion;
+  }
+  try {
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.resolve(thisDir, "../../package.json"),
+      path.resolve(thisDir, "../../../../package.json"),
+      path.resolve(process.cwd(), "package.json"),
+    ];
+    for (const pkgPath of candidates) {
+      if (!fs.existsSync(pkgPath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: unknown };
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        cachedLocalAppVersion = parsed.version.trim().replace(/^v/i, "");
+        return cachedLocalAppVersion;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  cachedLocalAppVersion = null;
+  return cachedLocalAppVersion;
+}
+
+function normalizeIncomingAppVersion(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().replace(/^v/i, "");
+  if (!trimmed || trimmed.length > 32) return null;
+  return trimmed;
 }
 const MAX_P2P_ATTACHMENT_BLOB_BYTES = 20 * 1024 * 1024;
 const MAX_P2P_PROXY_RESPONSE_BYTES = 15 * 1024 * 1024;
@@ -526,6 +599,7 @@ export interface P2pPeerProfilePayload {
   bio: string;
   avatarUrl: string | null;
   presence: "online" | "focus" | "busy";
+  appVersion?: string | null;
   publicBots: P2pBotProfile[];
 }
 
@@ -622,6 +696,7 @@ export interface P2pProfileUpdatePayload {
   bio: string;
   avatarUrl: string | null;
   presence: "online" | "focus" | "busy";
+  appVersion?: string | null;
   relayUrl: string | null;
   directAddrs: string[];
   updatedAt: number;
@@ -2644,6 +2719,7 @@ export class P2pSyncCoordinator {
       bio: snap.me.bio ?? "",
       avatarUrl: snap.me.avatarUrl ?? null,
       presence: snap.me.presence ?? "online",
+      appVersion: getLocalAppVersion(),
       publicBots,
     };
   }
@@ -2663,6 +2739,7 @@ export class P2pSyncCoordinator {
         bio: string;
         avatarUrl: string | null;
         presence: "online" | "focus" | "busy";
+        appVersion?: string | null;
         online: boolean;
         publicBots: P2pBotProfile[];
       };
@@ -2702,6 +2779,7 @@ export class P2pSyncCoordinator {
     const avatarUrl = typeof res.data.avatarUrl === "string" ? res.data.avatarUrl : null;
     const presence: "online" | "focus" | "busy" =
       res.data.presence === "focus" || res.data.presence === "busy" ? res.data.presence : "online";
+    const appVersion = normalizeIncomingAppVersion(res.data.appVersion);
     const publicBots = Array.isArray(res.data.publicBots) ? (res.data.publicBots as P2pBotProfile[]) : [];
     return {
       ok: true,
@@ -2712,6 +2790,7 @@ export class P2pSyncCoordinator {
       bio,
       avatarUrl,
       presence,
+      appVersion,
       publicBots,
       profile: {
         nodeId,
@@ -2719,6 +2798,7 @@ export class P2pSyncCoordinator {
         bio,
         avatarUrl,
         presence,
+        appVersion,
         online: presence === "online",
         publicBots,
       },
@@ -2769,6 +2849,7 @@ export class P2pSyncCoordinator {
       this.store.dataDir,
       typeof body.fromAvatarUrl === "string" && body.fromAvatarUrl.trim() ? body.fromAvatarUrl.trim() : null,
     );
+    const fromAppVersion = normalizeIncomingAppVersion(body.fromAppVersion ?? body.appVersion);
     const greeting =
       typeof body.greeting === "string" && body.greeting.trim()
         ? body.greeting.trim()
@@ -2802,6 +2883,7 @@ export class P2pSyncCoordinator {
         }
         if (fromBio) existingFriend.bio = fromBio;
         if (fromAvatarUrl) existingFriend.avatarUrl = fromAvatarUrl;
+        if (fromAppVersion) existingFriend.appVersion = fromAppVersion;
         return {
           ok: true,
           accepted: true,
@@ -2809,6 +2891,7 @@ export class P2pSyncCoordinator {
           name: snap.me.name,
           bio: snap.me.bio ?? "",
           avatarUrl: snap.me.avatarUrl ?? null,
+          appVersion: getLocalAppVersion(),
           relayUrl: p2pStatus?.relayUrl ?? null,
           directAddrs: p2pStatus?.directAddrs ?? [],
         };
@@ -3025,6 +3108,7 @@ export class P2pSyncCoordinator {
       fromName: snap.me.name,
       fromBio: snap.me.bio ?? "",
       fromAvatarUrl: snap.me.avatarUrl ?? null,
+      fromAppVersion: getLocalAppVersion(),
       fromRelayUrl: status?.relayUrl ?? null,
       fromDirectAddrs: status?.directAddrs ?? [],
     };
@@ -3094,6 +3178,7 @@ export class P2pSyncCoordinator {
           ? body.avatarUrl.trim()
           : null,
     );
+    const fromAppVersion = normalizeIncomingAppVersion(body.fromAppVersion ?? body.appVersion);
     const storedNodeId = mergeRelayIntoNodeId(`iroh://${rawId}`, fromRelayUrl, fromDirectAddrs);
 
     this.p2p?.registerPeer(`iroh://${rawId}`);
@@ -3109,6 +3194,7 @@ export class P2pSyncCoordinator {
           name: fromName,
           note: "",
           ...(fromBio ? { bio: fromBio } : {}),
+          ...(fromAppVersion ? { appVersion: fromAppVersion } : {}),
           avatarUrl: fromAvatarUrl,
           irohNodeId: storedNodeId,
           status: "online",
@@ -3122,6 +3208,7 @@ export class P2pSyncCoordinator {
         if (fromName) friend.name = fromName;
         if (fromBio) friend.bio = fromBio;
         if (fromAvatarUrl !== null) friend.avatarUrl = fromAvatarUrl;
+        if (fromAppVersion) friend.appVersion = fromAppVersion;
         friend.status = "online";
         friend.lastSeenAt = now;
         friend.removedByPeer = false;
@@ -3294,6 +3381,7 @@ export class P2pSyncCoordinator {
       typeof response.avatarUrl === "string" && response.avatarUrl.trim()
         ? response.avatarUrl.trim()
         : null;
+    const remoteAppVersion = normalizeIncomingAppVersion(response.appVersion ?? response.fromAppVersion);
     const remoteRelayUrl =
       typeof response.relayUrl === "string" && response.relayUrl.trim()
         ? response.relayUrl.trim()
@@ -3312,6 +3400,7 @@ export class P2pSyncCoordinator {
       target.status = isPending ? "pending_out" : "online";
       if (remoteBio) target.bio = remoteBio;
       if (remoteAvatarUrl) target.avatarUrl = remoteAvatarUrl;
+      if (remoteAppVersion) target.appVersion = remoteAppVersion;
       if (remoteRelayUrl || (remoteDirectAddrs && remoteDirectAddrs.length > 0)) {
         target.irohNodeId = mergeRelayIntoNodeId(target.irohNodeId, remoteRelayUrl, remoteDirectAddrs);
       }
@@ -3339,6 +3428,7 @@ export class P2pSyncCoordinator {
       fromName: snap.me.name,
       fromBio: snap.me.bio ?? "",
       fromAvatarUrl: snap.me.avatarUrl ?? null,
+      fromAppVersion: getLocalAppVersion(),
       greeting,
       fromRelayUrl: status?.relayUrl ?? null,
       fromDirectAddrs: status?.directAddrs ?? [],
@@ -5163,6 +5253,7 @@ export class P2pSyncCoordinator {
       bio: snap.me.bio ?? "",
       avatarUrl: snap.me.avatarUrl ?? null,
       presence: snap.me.presence ?? "online",
+      appVersion: getLocalAppVersion(),
       relayUrl: status?.relayUrl ?? null,
       directAddrs: status?.directAddrs ?? [],
       updatedAt: Date.now(),
@@ -5263,6 +5354,10 @@ export class P2pSyncCoordinator {
       }
       if (typeof body.bio === "string") {
         friend.bio = body.bio.trim();
+      }
+      const incomingAppVersion = normalizeIncomingAppVersion(body.appVersion);
+      if (incomingAppVersion) {
+        friend.appVersion = incomingAppVersion;
       }
       if (body.avatarUrl === null || typeof body.avatarUrl === "string") {
         const rawAvatar =
@@ -8973,7 +9068,7 @@ export class P2pSyncCoordinator {
             if (msg.actionCard) target.actionCard = mergeIncomingActionCard(target.actionCard, msg.actionCard);
             if (!isLocalOwnedBot) {
               if (msg.liveTaskCard) {
-                target.liveTaskCard = msg.liveTaskCard;
+                target.liveTaskCard = mergeLiveTaskCardPayloads(target.liveTaskCard, msg.liveTaskCard);
                 target.kind = "task_card";
               } else if (msg.kind === "task_card") {
                 target.kind = "task_card";
@@ -9078,7 +9173,7 @@ export class P2pSyncCoordinator {
             const isLocalOwnedBot = isLocalOwnedBotMessage(snap, target);
             if (!isLocalOwnedBot) {
               if (msg.liveTaskCard) {
-                target.liveTaskCard = msg.liveTaskCard;
+                target.liveTaskCard = mergeLiveTaskCardPayloads(target.liveTaskCard, msg.liveTaskCard);
                 target.kind = "task_card";
               } else if (msg.kind === "task_card") {
                 target.kind = "task_card";
@@ -9310,6 +9405,56 @@ export class P2pSyncCoordinator {
       const threadMsgs = (snap.messagesByThread[resolvedThread.id] ??= []);
       if (threadMsgs.some((m) => m.id === normalized.id)) {
         return { ok: true, deduplicated: true, threadId: resolvedThread.id, message: normalized };
+      }
+
+      // Deduplicate task_card messages by liveTaskCard.taskLineId: update in place instead of appending a duplicate bubble
+      const incomingTaskLineId = normalized.liveTaskCard?.taskLineId?.trim();
+      if (incomingTaskLineId) {
+        const existingByTaskLine = threadMsgs.find(
+          (m) => m.liveTaskCard?.taskLineId?.trim() === incomingTaskLineId,
+        );
+        if (existingByTaskLine) {
+          const mergedCard = mergeLiveTaskCardPayloads(
+            existingByTaskLine.liveTaskCard,
+            normalized.liveTaskCard!,
+          );
+          existingByTaskLine.liveTaskCard = mergedCard;
+          existingByTaskLine.kind = "task_card";
+          const incomingTextTrim = (normalized.text || "").trim();
+          const existingTextTrim = (existingByTaskLine.text || "").trim();
+          const existingIsTitle =
+            existingTextTrim === (existingByTaskLine.liveTaskCard?.title ?? "").trim();
+          if (
+            incomingTextTrim &&
+            (!existingTextTrim || existingIsTitle || incomingTextTrim.length > existingTextTrim.length)
+          ) {
+            existingByTaskLine.text = normalized.text;
+          }
+          if (normalized.attachments && normalized.attachments.length > (existingByTaskLine.attachments?.length ?? 0)) {
+            existingByTaskLine.attachments = normalized.attachments;
+          }
+          if (normalized.blindResult !== undefined) {
+            existingByTaskLine.blindResult = normalized.blindResult;
+          }
+          const incomingTools = (normalized as Message & { toolCalls?: unknown[] }).toolCalls;
+          const existingTools = (existingByTaskLine as Message & { toolCalls?: unknown[] }).toolCalls;
+          if (Array.isArray(incomingTools) && incomingTools.length >= (existingTools?.length ?? 0)) {
+            (existingByTaskLine as Message & { toolCalls?: unknown[] }).toolCalls = incomingTools;
+          }
+          const taskCardPreview = formatTaskCardPreview(existingByTaskLine);
+          if (threadMsgs[threadMsgs.length - 1]?.id === existingByTaskLine.id) {
+            resolvedThread.lastMessagePreview =
+              taskCardPreview ||
+              existingByTaskLine.text ||
+              resolvedThread.lastMessagePreview;
+            resolvedThread.lastMessageAt = Math.max(
+              resolvedThread.lastMessageAt,
+              existingByTaskLine.createdAt,
+            );
+          }
+          helpers.emitMessage(existingByTaskLine);
+          return { ok: true, deduplicated: false, threadId: resolvedThread.id, message: existingByTaskLine };
+        }
       }
 
       // Remove matching synthetic p2p_live_* streaming placeholder(s) for the same bot before inserting final reply

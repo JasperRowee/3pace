@@ -16,7 +16,7 @@ import {
   Mail,
   Maximize2,
   MessageSquare,
-  PanelLeftClose,
+  PanelLeft,
   PanelLeftOpen,
   PenLine,
   Plus,
@@ -657,13 +657,16 @@ function MailSenderAvatar({
   name,
   avatarUrl,
   size = 38,
+  rounded,
 }: {
   email: string;
   name: string;
   avatarUrl?: string;
   size?: number;
+  rounded?: number;
 }) {
   const [faviconFailed, setFaviconFailed] = useState(false);
+  const borderRadius = rounded ?? 999;
   const brandSlug = resolveBrandSlugFromEmail(email);
   if (brandSlug) {
     return (
@@ -671,7 +674,7 @@ function MailSenderAvatar({
         style={{
           width: size,
           height: size,
-          borderRadius: 999,
+          borderRadius,
           background: "#FFFFFF",
           border: "1px solid rgba(15, 23, 42, 0.08)",
           boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
@@ -695,7 +698,7 @@ function MailSenderAvatar({
         style={{
           width: size,
           height: size,
-          borderRadius: 999,
+          borderRadius,
           background: "#FFFFFF",
           border: "1px solid rgba(15, 23, 42, 0.08)",
           boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
@@ -723,7 +726,7 @@ function MailSenderAvatar({
       style={{
         width: size,
         height: size,
-        borderRadius: 999,
+        borderRadius,
         background: tone.bg,
         color: tone.fg,
         fontSize: Math.max(11, Math.round(size * 0.35)),
@@ -914,7 +917,7 @@ const HtmlEmailBubbleFrame = memo(function HtmlEmailBubbleFrame({
   );
 });
 
-/** Memoized sidebar conversation row */
+/** Memoized sidebar conversation row — 1:1 aligned with AppSidebar.tsx */
 const MailConversationRow = memo(function MailConversationRow({
   conv,
   selected,
@@ -927,45 +930,55 @@ const MailConversationRow = memo(function MailConversationRow({
   onSelect: (key: string) => void;
 }) {
   const key = conv.senderEmail.toLowerCase();
+  const unread = unreadCount > 0;
   return (
     <button
       type="button"
       onClick={() => onSelect(key)}
-      className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-2 text-left transition-colors hover:bg-[#f4f4f5]"
-      style={{
-        background: selected ? "#ececef" : undefined,
-      }}
+      aria-current={selected ? "page" : undefined}
+      className={`tp-row tp-press flex w-full items-center gap-3 px-2.5 py-2 text-left${selected ? " tp-is-active" : ""}`}
     >
-      <div className="relative shrink-0">
-        <MailSenderAvatar
-          email={conv.senderEmail}
-          name={conv.senderName}
-          avatarUrl={conv.avatarUrl}
-          size={36}
-        />
-        {unreadCount > 0 && (
-          <span
-            className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white"
-            style={{ background: "#18181b" }}
-          >
-            {unreadCount}
-          </span>
-        )}
-      </div>
+      <MailSenderAvatar
+        email={conv.senderEmail}
+        name={conv.senderName}
+        avatarUrl={conv.avatarUrl}
+        size={40}
+        rounded={12}
+      />
 
-      <div className="min-w-0 flex-1">
-        <div className="flex items-baseline justify-between gap-1.5">
-          <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
-            {conv.senderName || conv.senderEmail}
-          </span>
-          <span className="tp-tabular shrink-0 text-[10.5px] text-[var(--ink-muted)]">
-            {formatTimeShort(conv.latestTimestampMs)}
-          </span>
-        </div>
-        <div className="mt-0.5 truncate text-[12px] text-[var(--ink-muted)]">
+      <span className="min-w-0 flex-1">
+        <span
+          className="block truncate"
+          style={{
+            fontSize: 14,
+            fontWeight: unread ? 600 : 500,
+            letterSpacing: "-0.01em",
+            color: "var(--ink-primary)",
+          }}
+        >
+          {conv.senderName || conv.senderEmail}
+        </span>
+        <span
+          className="mt-0.5 block truncate"
+          style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}
+        >
           {conv.previewText}
-        </div>
-      </div>
+        </span>
+      </span>
+
+      {unread ? (
+        <span
+          className="tp-tabular flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1"
+          style={{
+            background: "var(--accent)",
+            color: "var(--accent-ink)",
+            fontSize: 10.5,
+            fontWeight: 600,
+          }}
+        >
+          {unreadCount > 99 ? "99+" : unreadCount}
+        </span>
+      ) : null}
     </button>
   );
 });
@@ -2788,119 +2801,136 @@ export function ChatMailShell() {
       className="relative flex h-full w-full min-h-0 flex-1 overflow-hidden"
       style={{ background: "#FFFFFF", color: "#18181B" }}
     >
-      {/* Left Navigation — Calm Chat-style Sidebar (264px) */}
+      {/* Left Navigation — 1:1 Aligned with Messages Sidebar (264px) */}
       {sidebarOpen && (
         <aside
+          aria-label="邮件"
           className="flex h-full w-[264px] shrink-0 flex-col select-none"
           style={{
-            background: "var(--bg-sidebar, #fafafa)",
+            background: "var(--bg-panel)",
             borderRight: "0.5px solid var(--edge-hairline)",
           }}
         >
-          {/* Clean Sidebar Header */}
-          <div
-            className="flex h-[52px] shrink-0 items-center justify-between px-3"
-            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-          >
-            <div className="flex items-center gap-1.5 pl-1">
-              <span className="text-[13px] font-semibold tracking-tight text-[var(--ink-primary)]">
-                收件箱
-              </span>
-              <span
-                className="inline-flex h-1.5 w-1.5 rounded-full"
-                style={{ background: "#10B981" }}
-                title={`每 30 秒自动同步 · 上次同步 ${formatTimeShort(lastSyncAt)}`}
-              />
-            </div>
-
-            <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => setSearchOpen((v) => !v)}
-                title="搜索邮件"
-                className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-              >
-                <Search size={14} strokeWidth={1.8} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setSidebarOpen(false)}
-                title="收起侧栏"
-                className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-              >
-                <PanelLeftClose size={14} strokeWidth={1.8} />
-              </button>
-            </div>
+          {/* Title bar: three quiet tools on the right (matches AppSidebar.tsx) */}
+          <div className="app-drag-region flex h-[48px] shrink-0 items-center justify-end gap-0.5 pr-3">
+            <button
+              type="button"
+              aria-label="搜索邮件"
+              title="搜索邮件"
+              onClick={() => setSearchOpen((v) => !v)}
+              className="tp-icon-btn app-no-drag"
+              style={{ width: 30, height: 30, borderRadius: 9 }}
+            >
+              <Search size={16} strokeWidth={1.65} />
+            </button>
+            <button
+              type="button"
+              aria-label="同步邮箱"
+              title={`立即同步全部邮箱 · 上次同步 ${formatTimeShort(lastSyncAt)}`}
+              onClick={() => void handleManualSync()}
+              disabled={scanning}
+              className="tp-icon-btn app-no-drag"
+              style={{ width: 30, height: 30, borderRadius: 9 }}
+            >
+              <RefreshCw size={15.5} strokeWidth={1.65} className={scanning ? "animate-spin" : ""} />
+            </button>
+            <button
+              type="button"
+              aria-label="收起侧栏"
+              title="收起侧栏"
+              onClick={() => setSidebarOpen(false)}
+              className="tp-icon-btn app-no-drag"
+              style={{ width: 30, height: 30, borderRadius: 9 }}
+            >
+              <PanelLeft size={16} strokeWidth={1.65} />
+            </button>
           </div>
 
-          {searchOpen && (
-            <div className="px-2.5 pt-2 pb-1">
+          {searchOpen ? (
+            <div className="px-3 pb-2 pt-0.5">
               <div
-                className="flex h-8 items-center gap-1.5 rounded-lg bg-white px-2.5"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
+                className="flex h-[34px] items-center gap-2 rounded-full pl-3 pr-1.5"
+                style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-strong)" }}
               >
-                <Search size={12} className="text-[var(--ink-muted)]" />
+                <Search size={14} style={{ color: "var(--ink-tertiary)" }} className="shrink-0" />
                 <input
                   autoFocus
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setSearch("");
+                      setSearchOpen(false);
+                    }
+                  }}
                   placeholder="搜索发件人或内容…"
-                  className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--ink-primary)] outline-none"
+                  className="min-w-0 flex-1 bg-transparent outline-none"
+                  style={{ fontSize: 13, color: "var(--ink-primary)" }}
                 />
-                {search && (
-                  <button
-                    type="button"
-                    onClick={() => setSearch("")}
-                    className="cursor-pointer border-0 bg-transparent text-[var(--ink-muted)]"
-                  >
-                    <X size={12} />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  aria-label="关闭搜索"
+                  onClick={() => {
+                    setSearch("");
+                    setSearchOpen(false);
+                  }}
+                  className="tp-icon-btn"
+                  style={{ width: 24, height: 24, borderRadius: 999 }}
+                >
+                  <X size={13} />
+                </button>
               </div>
             </div>
-          )}
+          ) : null}
 
-          {/* Pinned Centered Card: 3pace System Notifications (Matches Personal Assistant Card) */}
-          <div
-            className="flex justify-center px-3 py-2.5"
-            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-          >
-            <button
-              type="button"
-              onClick={() => setSelectedKey("3pace-system")}
-              className="tp-press relative flex w-[136px] cursor-pointer flex-col items-center gap-1.5 rounded-[14px] border-0 py-2.5 outline-none transition-colors hover:bg-[#f4f4f5]"
-              style={{
-                background: selectedKey === "3pace-system" ? "#ececef" : "transparent",
-              }}
-            >
-              <div className="relative">
-                <ThreePaceSystemMark size={44} />
-                {systemUnreadCount > 0 && (
-                  <span
-                    className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-semibold text-white"
-                    style={{ background: "#EF4444" }}
-                  >
-                    {systemUnreadCount}
-                  </span>
-                )}
-              </div>
-              <div className="flex flex-col items-center">
-                <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">3pace</span>
-                <span className="text-[10.5px] text-[var(--ink-muted)]">
-                  系统通知 · {systemNotifications.length} 条
+          <div className="flex-1 overflow-y-auto px-3 pb-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {/* Pinned Centered Card: 3pace (Matches AppSidebar Celine Hero Card) */}
+            <div className="flex justify-center pt-1 pb-4">
+              <button
+                type="button"
+                onClick={() => setSelectedKey("3pace-system")}
+                aria-current={selectedKey === "3pace-system" ? "page" : undefined}
+                className={`tp-row tp-press flex w-[104px] flex-col items-center gap-2 rounded-2xl px-2 pt-4 pb-3 text-left${
+                  selectedKey === "3pace-system" ? " tp-is-active" : ""
+                }`}
+              >
+                <span className="relative">
+                  <ThreePaceSystemMark size={44} />
+                  {systemUnreadCount > 0 ? (
+                    <span
+                      className="tp-tabular pointer-events-none absolute -top-1 -right-2 flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1"
+                      style={{
+                        background: "var(--status-danger)",
+                        color: "#fff",
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        border: "2px solid var(--bg-panel)",
+                      }}
+                    >
+                      {systemUnreadCount > 99 ? "99+" : systemUnreadCount}
+                    </span>
+                  ) : null}
                 </span>
-              </div>
-            </button>
-          </div>
+                <span
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 600,
+                    letterSpacing: "-0.01em",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  3pace
+                </span>
+              </button>
+            </div>
 
-          {/* Grouped Mail Conversations List */}
-          <div className="flex-1 overflow-y-auto px-2 py-2">
+            {/* Grouped Mail Conversations List */}
             {filteredConversations.length === 0 ? (
               <div className="px-4 py-10 text-center text-[12px] text-[var(--ink-muted)]">
                 {search ? "无匹配邮件" : "该邮箱暂无会话"}
               </div>
             ) : (
-              <div className="flex flex-col gap-0.5">
+              <div className="flex flex-col gap-px">
                 {filteredConversations.map((conv) => {
                   const key = conv.senderEmail.toLowerCase();
                   const unreadCount =

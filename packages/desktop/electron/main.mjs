@@ -14,6 +14,8 @@ import {
   desktopCapturer,
   dialog,
   ipcMain,
+  nativeImage,
+  Notification,
   screen,
   session,
   ShareMenu,
@@ -2116,6 +2118,73 @@ function registerIpcHandlers() {
 
   ipcMain.handle("threePace:consumePendingShares", async () => {
     return pendingIncomingShares.splice(0, pendingIncomingShares.length);
+  });
+
+  let cachedNotificationIcon;
+  const getNotificationIcon = () => {
+    if (cachedNotificationIcon !== undefined) return cachedNotificationIcon;
+    const candidates = [
+      path.join(__dirname, "../assets/icon-1024.png"),
+      path.join(__dirname, "../build/icon.png"),
+      process.resourcesPath ? path.join(process.resourcesPath, "assets/icon-1024.png") : null,
+      process.resourcesPath ? path.join(process.resourcesPath, "build/icon.png") : null,
+      path.join(REPO_ROOT, "packages/desktop/assets/icon-1024.png"),
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate)) {
+          const img = nativeImage.createFromPath(candidate);
+          if (img && !img.isEmpty()) {
+            cachedNotificationIcon = img;
+            return img;
+          }
+        }
+      } catch {
+        // ignore invalid icon path
+      }
+    }
+    cachedNotificationIcon = null;
+    return null;
+  };
+
+  ipcMain.handle("threePace:showNotification", (_event, payload = {}) => {
+    try {
+      if (!Notification.isSupported()) {
+        return { ok: false, error: "Notifications not supported" };
+      }
+      const title = typeof payload?.title === "string" && payload.title.trim() ? payload.title.trim() : "3pace";
+      const body = typeof payload?.body === "string" ? payload.body.slice(0, 200) : "";
+      const icon = getNotificationIcon();
+      const notification = new Notification({
+        title,
+        body,
+        ...(icon ? { icon } : {}),
+        silent: payload?.silent !== false,
+      });
+      notification.on("click", () => {
+        const win = getMainWindow();
+        if (win && !win.isDestroyed()) {
+          if (process.platform === "darwin") {
+            app.focus({ steal: true });
+          }
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+          try {
+            win.webContents.send("threePace:notificationClicked", {
+              ...(typeof payload?.threadId === "string" ? { threadId: payload.threadId } : {}),
+              ...(typeof payload?.tag === "string" ? { tag: payload.tag } : {}),
+            });
+          } catch {
+            // ignore
+          }
+        }
+      });
+      notification.show();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 }
 

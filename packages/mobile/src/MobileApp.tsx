@@ -37,10 +37,10 @@ import {
 import { SheetMobileViewer } from "./screens/SheetMobileViewer.tsx";
 import { ChatsTab } from "./tabs/ChatsTab.tsx";
 import { ContactsTab } from "./tabs/ContactsTab.tsx";
-import { DocsTab } from "./tabs/DocsTab.tsx";
-import { HubTab } from "./tabs/HubTab.tsx";
+import { InboxSheet } from "./tabs/InboxSheet.tsx";
 import { MeTab } from "./tabs/MeTab.tsx";
 import { PlansTab } from "./tabs/PlansTab.tsx";
+import { WorkspaceTab } from "./tabs/WorkspaceTab.tsx";
 import { useDuoLayout } from "./useDuoLayout.ts";
 import { useStandaloneBridge } from "./useStandaloneBridge.ts";
 
@@ -102,6 +102,7 @@ export function MobileApp({
     onRefresh: propOnRefresh,
     theme: propTheme,
     onToggleTheme: propOnToggleTheme,
+    embeddedPreview,
   });
 
   const { isDuoWide, isSplitWide, railEdge } = useDuoLayout({ embeddedPreview });
@@ -335,7 +336,7 @@ export function MobileApp({
     setActiveTab("me");
   };
   const openContacts = () => {
-    pushScreen({ kind: "contacts", section: "friends", nonce: Date.now() });
+    pushScreen({ kind: "contacts", section: "bots", nonce: Date.now() });
   };
   const openTeam = (projectId?: string | null) => {
     pushScreen({
@@ -475,7 +476,7 @@ export function MobileApp({
         return;
       }
       if (detail.kind === "approval") {
-        setActiveTab("hub");
+        setActiveTab("workspace");
         setStack([]);
         return;
       }
@@ -905,6 +906,20 @@ export function MobileApp({
                 onRefresh={onRefresh}
               />
             ))}
+        {activeTab === "mail" && (
+          <InboxSheet
+            embeddedTab
+            snapshot={snapshot}
+            api={api}
+            connectionState={connectionState}
+            cardStatusOverrides={cardStatusOverrides}
+            onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
+            onOpenThread={openThread}
+            onOpenMe={openMeTab}
+            onClose={() => setActiveTab("chats")}
+            onRefresh={onRefresh}
+          />
+        )}
         {activeTab === "plans" && (
           <PlansTab
             snapshot={snapshot}
@@ -918,22 +933,11 @@ export function MobileApp({
             onOpenMe={openMeTab}
           />
         )}
-        {activeTab === "docs" && (
-          <DocsTab
+        {activeTab === "workspace" && (
+          <WorkspaceTab
             snapshot={snapshot}
             api={api}
-            connectionState={connectionState}
-            onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
-            onOpenLocalFile={(filePath, title, folderId) =>
-              pushScreen({ kind: "local_file", filePath, title, folderId })
-            }
-            onOpenMe={openMeTab}
-          />
-        )}
-        {activeTab === "hub" && (
-          <HubTab
-            snapshot={snapshot}
-            api={api}
+            apiBase={apiBase}
             connectionState={connectionState}
             routineEnabledOverrides={routineEnabledOverrides}
             routineLastRunOverrides={routineLastRunOverrides}
@@ -943,6 +947,10 @@ export function MobileApp({
             onMarkRoutineRanLocal={(id) => setRoutineLastRunOverrides((p) => ({ ...p, [id]: Date.now() }))}
             onToggleMiniAppSignedInLocal={(id, s) => setMiniAppSignedInOverrides((p) => ({ ...p, [id]: s }))}
             onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
+            onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
+            onOpenLocalFile={(filePath, title, folderId) =>
+              pushScreen({ kind: "local_file", filePath, title, folderId })
+            }
             onOpenMiniApp={(appId) => pushScreen({ kind: "mini_app", appId })}
             onOpenThread={openThread}
             onOpenMe={openMeTab}

@@ -108,6 +108,7 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
   // AGENTS.md / systemPrompt draft
   const [draftPrompt, setDraftPrompt] = useState("");
   const [savingPrompt, setSavingPrompt] = useState(false);
+  const [savingDispatchScope, setSavingDispatchScope] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -177,6 +178,21 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
       setTab("card");
     } finally {
       setSavingAppearance(false);
+    }
+  };
+
+  const handleChangeDispatchScope = async (nextScope: "all" | "real_members_only") => {
+    if (!bot || !isLocalOwner || !isPersonalAssistant || savingDispatchScope) return;
+    const currentScope = bot.dispatchScope ?? "all";
+    if (currentScope === nextScope) return;
+    setSavingDispatchScope(true);
+    setSavedNotice(null);
+    try {
+      await updateBot(bot.id, { dispatchScope: nextScope });
+      setSavedNotice(nextScope === "real_members_only" ? "已切换为仅派发真实成员" : "已切换为全部可用");
+      window.setTimeout(() => setSavedNotice(null), 2000);
+    } finally {
+      setSavingDispatchScope(false);
     }
   };
 
@@ -472,6 +488,82 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
                   </div>
                 </div>
               </div>
+
+              {/* 2. Personal Assistant Dispatch Scope */}
+              {isPersonalAssistant && isLocalOwner ? (
+                <div
+                  className="flex flex-col gap-2 rounded-[14px] p-3.5"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <User size={13.5} style={{ color: "var(--ink-tertiary)" }} />
+                      <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>
+                        助理派发范围
+                      </span>
+                    </div>
+                    <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      控制助理能否调度 AI 成员
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    {(
+                      [
+                        {
+                          value: "all" as const,
+                          title: "全部可用",
+                          desc: "AI 协作 + 真人成员",
+                        },
+                        {
+                          value: "real_members_only" as const,
+                          title: "仅派发真实成员",
+                          desc: "只负责协调/转交真人，不派 AI 干活",
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (bot.dispatchScope ?? "all") === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          disabled={savingDispatchScope}
+                          onClick={() => void handleChangeDispatchScope(opt.value)}
+                          className="tp-press flex cursor-pointer flex-col items-start gap-0.5 rounded-[10px] px-3 py-2 text-left transition-colors disabled:opacity-60"
+                          style={{
+                            background: active
+                              ? "color-mix(in srgb, var(--accent-primary, #111827) 8%, var(--bg-canvas))"
+                              : "var(--bg-canvas)",
+                            border: active
+                              ? "1px solid var(--ink-primary)"
+                              : "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          <div className="flex w-full items-center justify-between gap-1.5">
+                            <span
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: active ? 600 : 500,
+                                color: "var(--ink-primary)",
+                              }}
+                            >
+                              {opt.title}
+                            </span>
+                            {active ? (
+                              <Check size={12} style={{ color: "var(--ink-primary)" }} className="shrink-0" />
+                            ) : null}
+                          </div>
+                          <span style={{ fontSize: 11, color: "var(--ink-muted)", lineHeight: 1.35 }}>
+                            {opt.desc}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
 
               {/* 2. Bot-scoped 3pace Token Squares & Model Usage Share */}
               <ThreePaceActivitySection

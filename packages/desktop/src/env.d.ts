@@ -87,6 +87,13 @@ export interface ThreePaceElectronBridge {
   showNativeShareMenu?: (
     payload: Record<string, unknown>,
   ) => Promise<{ ok?: boolean; error?: string }>;
+  showNotification?: (payload: {
+    title: string;
+    body: string;
+    threadId?: string;
+    tag?: string;
+    silent?: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
   setDockBadge?: (count: number) => Promise<boolean>;
   getPathForFile?: (file: File) => string;
   printToPdf?: (payload: PrintToPdfPayload) => Promise<PrintToPdfResult>;

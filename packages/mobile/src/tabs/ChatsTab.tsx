@@ -336,53 +336,7 @@ export function ChatsTab({
               <Users size={18} strokeWidth={1.85} />
             </button>
 
-            <button
-              type="button"
-              aria-label={t("inbox.title", "收件箱")}
-              onClick={() => {
-                setPlusMenuOpen(false);
-                setInboxOpen(true);
-              }}
-              className="tp-tap"
-              style={{
-                position: "relative",
-                width: 36,
-                minWidth: 36,
-                height: 36,
-                minHeight: 36,
-                borderRadius: 11,
-                border: "none",
-                background: "transparent",
-                color: "var(--m-ink)",
-              }}
-            >
-              <Mail size={18} strokeWidth={1.85} />
-              {inboxUnreadCount > 0 && (
-                <span
-                  className="tp-tabular"
-                  style={{
-                    position: "absolute",
-                    top: 3,
-                    right: 2,
-                    minWidth: 16,
-                    height: 16,
-                    padding: "0 4px",
-                    borderRadius: 999,
-                    background: "var(--m-capsule-bg)",
-                    color: "var(--m-capsule-ink)",
-                    border: "1.5px solid var(--m-canvas)",
-                    fontSize: 9.5,
-                    fontWeight: 700,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    lineHeight: 1,
-                  }}
-                >
-                  {inboxUnreadCount > 9 ? "9+" : inboxUnreadCount}
-                </span>
-              )}
-            </button>
+            {/* Mail moved to dedicated first-class "邮件" tab */}
 
             <button
               type="button"

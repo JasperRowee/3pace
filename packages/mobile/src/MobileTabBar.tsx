@@ -10,6 +10,7 @@ import {
   Home,
   LayoutGrid,
   List,
+  Mail,
   MessageSquare,
   Pin,
   Plus,
@@ -20,13 +21,14 @@ import {
 } from "lucide-react";
 import { useMobileI18n } from "./lib/i18n.tsx";
 
-export type MobileTabId = "chats" | "plans" | "hub" | "docs" | "me";
+export type MobileTabId = "chats" | "mail" | "plans" | "workspace" | "me";
 
 export type MobileTabOrientation = "bottom" | "right" | "left";
 
 export interface MobileTabBarProps {
   activeTab: MobileTabId;
   totalUnread: number;
+  mailUnread?: number;
   needsYouCount?: number;
   hidden?: boolean;
   orientation?: MobileTabOrientation;
@@ -90,6 +92,7 @@ function triggerLightHaptic(): void {
 export function MobileTabBar({
   activeTab,
   totalUnread,
+  mailUnread = 0,
   needsYouCount = 0,
   hidden = false,
   orientation = "bottom",
@@ -104,9 +107,9 @@ export function MobileTabBar({
   const { t } = useMobileI18n();
   const items = [
     { id: "chats", label: t("nav.messages", "消息"), Icon: MessageSquare, badge: totalUnread },
-    { id: "plans", label: t("nav.routines", "计划"), Icon: CalendarCheck2, badge: 0 },
-    { id: "hub", label: t("nav.studio", "插件"), Icon: AppWindow, badge: needsYouCount },
-    { id: "docs", label: t("nav.docs", "文件"), Icon: FolderOpen, badge: 0 },
+    { id: "mail", label: "邮件", Icon: Mail, badge: mailUnread },
+    { id: "plans", label: "日程", Icon: CalendarCheck2, badge: 0 },
+    { id: "workspace", label: "工作台", Icon: LayoutGrid, badge: needsYouCount },
     { id: "me", label: t("nav.me", "我的"), Icon: User, badge: 0 },
   ] as const;
 

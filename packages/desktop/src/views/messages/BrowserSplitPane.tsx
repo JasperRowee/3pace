@@ -32,6 +32,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
 
 const DEFAULT_PROFILE_LIST: BrowserProfileInfo[] = [
@@ -94,30 +95,214 @@ function normalizeNavUrl(raw: string): string {
   return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
 }
 
-function isVisibleOverlayElement(el: Element): boolean {
-  if (!(el instanceof HTMLElement)) return true;
-  if (el.hidden) return false;
-  const style = window.getComputedStyle(el);
-  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-    return false;
-  }
-  const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
+type ExtendedWebviewElement = ElectronWebviewElement & {
+  getTitle?: () => string;
+  isLoading?: () => boolean;
+};
+
+interface WebviewTabState {
+  id: string;
+  initialUrl: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
 }
 
-function hasBlockingModalInDom(): boolean {
-  if (typeof document === "undefined") return false;
-  if (document.visibilityState === "hidden") return true;
-  if (document.querySelector(".tp-modal-backdrop")) return true;
-  const dialogs = document.querySelectorAll('[role="dialog"]');
-  for (const el of dialogs) {
-    if (isVisibleOverlayElement(el)) return true;
-  }
-  const fixedOverlays = document.querySelectorAll(".fixed.inset-0");
-  for (const el of fixedOverlays) {
-    if (isVisibleOverlayElement(el)) return true;
-  }
-  return false;
+interface WebviewNavigationEvent extends Event {
+  url?: string;
+  isMainFrame?: boolean;
+}
+
+interface WebviewTitleEvent extends Event {
+  title?: string;
+}
+
+interface WebviewFailLoadEvent extends Event {
+  errorCode?: number;
+  errorDescription?: string;
+  validatedURL?: string;
+  isMainFrame?: boolean;
+}
+
+interface WebviewNewWindowEvent extends Event {
+  url?: string;
+}
+
+let nextWebviewTabSeq = 1;
+function createWebviewTab(url: string): WebviewTabState {
+  const normalized = normalizeNavUrl(url);
+  return {
+    id: `wv-tab-${nextWebviewTabSeq++}`,
+    initialUrl: normalized,
+    url: normalized,
+    title: "",
+    loading: true,
+    canGoBack: false,
+    canGoForward: false,
+  };
+}
+
+interface WebviewTabFrameProps {
+  tab: WebviewTabState;
+  partition: string;
+  active: boolean;
+  onRegisterRef: (tabId: string, el: ExtendedWebviewElement | null) => void;
+  onUpdateTab: (tabId: string, patch: Partial<WebviewTabState>) => void;
+  onFailLoad: (tabId: string, message: string) => void;
+  onOpenNewTab: (url: string) => void;
+}
+
+function WebviewTabFrame({
+  tab,
+  partition,
+  active,
+  onRegisterRef,
+  onUpdateTab,
+  onFailLoad,
+  onOpenNewTab,
+}: WebviewTabFrameProps) {
+  const elRef = useRef<ExtendedWebviewElement | null>(null);
+  const readyRef = useRef(false);
+
+  const setRef = useCallback(
+    (node: HTMLElement | null) => {
+      const wv = node as ExtendedWebviewElement | null;
+      elRef.current = wv;
+      if (wv) {
+        // Ensure allowpopups is set as an HTML attribute (matching Electron <webview> spec)
+        wv.setAttribute("allowpopups", "");
+      }
+      onRegisterRef(tab.id, wv);
+    },
+    [tab.id, onRegisterRef],
+  );
+
+  useEffect(() => {
+    const el = elRef.current;
+    if (!el) return;
+    readyRef.current = false;
+
+    const readNavState = (fallbackUrl?: string) => {
+      if (!readyRef.current) {
+        return fallbackUrl ? { url: fallbackUrl } : {};
+      }
+      const patch: Partial<WebviewTabState> = {};
+      try {
+        const u = el.getURL?.();
+        if (u) patch.url = u;
+        else if (fallbackUrl) patch.url = fallbackUrl;
+      } catch {
+        if (fallbackUrl) patch.url = fallbackUrl;
+      }
+      try {
+        const t = el.getTitle?.();
+        if (typeof t === "string" && t) patch.title = t;
+      } catch {
+        // ignore
+      }
+      try {
+        patch.canGoBack = Boolean(el.canGoBack?.());
+        patch.canGoForward = Boolean(el.canGoForward?.());
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof el.isLoading === "function") {
+          patch.loading = Boolean(el.isLoading());
+        }
+      } catch {
+        // ignore
+      }
+      return patch;
+    };
+
+    const onDomReady = () => {
+      readyRef.current = true;
+      onUpdateTab(tab.id, readNavState());
+    };
+
+    const onDidNavigate = (event: Event) => {
+      const navEvent = event as WebviewNavigationEvent;
+      onUpdateTab(tab.id, readNavState(navEvent.url));
+    };
+
+    const onDidNavigateInPage = (event: Event) => {
+      const navEvent = event as WebviewNavigationEvent;
+      if (navEvent.isMainFrame === false) return;
+      onUpdateTab(tab.id, readNavState(navEvent.url));
+    };
+
+    const onDidStartLoading = () => {
+      onUpdateTab(tab.id, { loading: true });
+    };
+
+    const onDidStopLoading = () => {
+      onUpdateTab(tab.id, { ...readNavState(), loading: false });
+    };
+
+    const onPageTitleUpdated = (event: Event) => {
+      const titleEvent = event as WebviewTitleEvent;
+      if (typeof titleEvent.title === "string") {
+        onUpdateTab(tab.id, { title: titleEvent.title });
+      }
+    };
+
+    const onDidFailLoad = (event: Event) => {
+      const failEvent = event as WebviewFailLoadEvent;
+      // ERR_ABORTED (-3) happens normally on redirects or cancelled loads
+      if (failEvent.errorCode === -3) return;
+      if (failEvent.isMainFrame === false) return;
+      onUpdateTab(tab.id, { loading: false });
+      const desc = failEvent.errorDescription || `加载失败 (${failEvent.errorCode ?? "unknown"})`;
+      onFailLoad(tab.id, desc);
+    };
+
+    const onNewWindow = (event: Event) => {
+      const nwEvent = event as WebviewNewWindowEvent;
+      const targetUrl = typeof nwEvent.url === "string" ? nwEvent.url.trim() : "";
+      if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+        onOpenNewTab(targetUrl);
+      }
+    };
+
+    el.addEventListener("dom-ready", onDomReady);
+    el.addEventListener("did-navigate", onDidNavigate);
+    el.addEventListener("did-navigate-in-page", onDidNavigateInPage);
+    el.addEventListener("did-start-loading", onDidStartLoading);
+    el.addEventListener("did-stop-loading", onDidStopLoading);
+    el.addEventListener("page-title-updated", onPageTitleUpdated);
+    el.addEventListener("did-fail-load", onDidFailLoad);
+    el.addEventListener("new-window", onNewWindow);
+
+    return () => {
+      el.removeEventListener("dom-ready", onDomReady);
+      el.removeEventListener("did-navigate", onDidNavigate);
+      el.removeEventListener("did-navigate-in-page", onDidNavigateInPage);
+      el.removeEventListener("did-start-loading", onDidStartLoading);
+      el.removeEventListener("did-stop-loading", onDidStopLoading);
+      el.removeEventListener("page-title-updated", onPageTitleUpdated);
+      el.removeEventListener("did-fail-load", onDidFailLoad);
+      el.removeEventListener("new-window", onNewWindow);
+    };
+  }, [tab.id, partition, onUpdateTab, onFailLoad, onOpenNewTab]);
+
+  // Do NOT pass `useragent` attribute — keep Electron's pure Chromium UA consistent with Sec-CH-UA.
+  return (
+    <webview
+      ref={setRef}
+      partition={partition}
+      allowpopups={true}
+      src={tab.initialUrl}
+      style={{
+        width: "100%",
+        height: "100%",
+        display: active ? "flex" : "none",
+        background: "#ffffff",
+      }}
+    />
+  );
 }
 
 export interface BrowserSplitPaneProps {
@@ -127,11 +312,27 @@ export interface BrowserSplitPaneProps {
 }
 
 export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPaneProps) {
-  const hasNativeSplit =
-    typeof window !== "undefined" && typeof window.threePace?.browserAttachSplit === "function";
+  const isElectronWebview =
+    typeof window !== "undefined" &&
+    (typeof window.threePace !== "undefined" ||
+      typeof window.threePaceDesktop !== "undefined" ||
+      /Electron/i.test(navigator.userAgent));
 
+  // Web-mode fallback state
   const [running, setRunning] = useState(false);
   const [launching, setLaunching] = useState(false);
+  const [screenshot, setScreenshot] = useState<LiveBrowserScreenshotResponse | null>(null);
+  const [remoteTabs, setRemoteTabs] = useState<LiveBrowserTabInfo[]>([]);
+
+  // Electron DOM-embedded <webview> multi-tab state
+  const [webviewTabs, setWebviewTabs] = useState<WebviewTabState[]>(() =>
+    isElectronWebview ? [createWebviewTab(initialUrl || "https://www.google.com")] : [],
+  );
+  const [activeWebviewTabId, setActiveWebviewTabId] = useState<string | null>(() =>
+    isElectronWebview ? webviewTabs[0]?.id ?? null : null,
+  );
+
+  // Shared UI & OAuth / Chrome sync state
   const [openingSystemChrome, setOpeningSystemChrome] = useState(false);
   const [openingHeadedChrome, setOpeningHeadedChrome] = useState(false);
   const [syncingCookies, setSyncingCookies] = useState(false);
@@ -142,36 +343,55 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   const [oauthStatusNotice, setOauthStatusNotice] = useState<string | null>(null);
   const [poppingOut, setPoppingOut] = useState(false);
   const [activeBotName, setActiveBotName] = useState<string | null>(null);
-  const [urlInput, setUrlInput] = useState(initialUrl || "https://www.google.com");
-  const [currentUrl, setCurrentUrl] = useState("");
+  const [urlInput, setUrlInput] = useState(normalizeNavUrl(initialUrl || "https://www.google.com"));
+  const [currentUrl, setCurrentUrl] = useState(
+    isElectronWebview ? normalizeNavUrl(initialUrl || "https://www.google.com") : "",
+  );
   const [currentTitle, setCurrentTitle] = useState("");
-  const [tabs, setTabs] = useState<LiveBrowserTabInfo[]>([]);
   const [profiles, setProfiles] = useState<BrowserProfileInfo[]>(DEFAULT_PROFILE_LIST);
   const [activeProfileId, setActiveProfileId] = useState<string>("default");
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [creatingProfileOpen, setCreatingProfileOpen] = useState(false);
   const [newProfileName, setNewProfileName] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
-  const [screenshot, setScreenshot] = useState<LiveBrowserScreenshotResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [overlayBlocking, setOverlayBlocking] = useState<boolean>(() => hasBlockingModalInDom());
-  const [nativeAttached, setNativeAttached] = useState(false);
 
-  const viewportContainerRef = useRef<HTMLDivElement | null>(null);
+  const webviewRefs = useRef<Map<string, ExtendedWebviewElement>>(new Map());
   const imgRef = useRef<HTMLImageElement | null>(null);
   const profileAreaRef = useRef<HTMLDivElement | null>(null);
   const urlFocusedRef = useRef(false);
   const pollingInFlightRef = useRef(false);
   const lastWheelAtRef = useRef(0);
-  const attachedRef = useRef(false);
-  const detachedRef = useRef(true);
   const currentUrlRef = useRef(currentUrl);
   currentUrlRef.current = currentUrl;
+  const activeWebviewTabIdRef = useRef(activeWebviewTabId);
+  activeWebviewTabIdRef.current = activeWebviewTabId;
+  const prevRoomIdRef = useRef(roomId);
 
-  const activeTabId = useMemo(
-    () => tabs.find((t) => t.active)?.id ?? tabs[0]?.id,
-    [tabs],
+  const activeWebviewTab = useMemo(
+    () =>
+      webviewTabs.find((t) => t.id === activeWebviewTabId) ??
+      webviewTabs[0] ??
+      null,
+    [webviewTabs, activeWebviewTabId],
   );
+
+  const activeRemoteTabId = useMemo(
+    () => remoteTabs.find((t) => t.active)?.id ?? remoteTabs[0]?.id,
+    [remoteTabs],
+  );
+
+  const displayTabs: LiveBrowserTabInfo[] = useMemo(() => {
+    if (isElectronWebview) {
+      return webviewTabs.map((t) => ({
+        id: t.id,
+        url: t.url,
+        title: t.title,
+        active: t.id === (activeWebviewTab?.id ?? null),
+      }));
+    }
+    return remoteTabs;
+  }, [isElectronWebview, webviewTabs, activeWebviewTab?.id, remoteTabs]);
 
   const activeProfile = useMemo(
     () =>
@@ -191,6 +411,58 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   const showOAuthBanner =
     headedLoginActive ||
     ((isOnStrictOAuth || requiresHeadedLogin) && dismissedOAuthUrl !== (currentUrl || "__oauth__"));
+
+  const isLoadingActive = isElectronWebview ? Boolean(activeWebviewTab?.loading) : launching;
+  const canGoBack = isElectronWebview ? Boolean(activeWebviewTab?.canGoBack) : running;
+  const canGoForward = isElectronWebview ? Boolean(activeWebviewTab?.canGoForward) : running;
+  const canReload = isElectronWebview ? Boolean(activeWebviewTab) : running;
+  const canNewTab = isElectronWebview ? true : running;
+
+  const registerWebviewRef = useCallback((tabId: string, el: ExtendedWebviewElement | null) => {
+    if (el) {
+      webviewRefs.current.set(tabId, el);
+    } else {
+      webviewRefs.current.delete(tabId);
+    }
+  }, []);
+
+  const handleUpdateWebviewTab = useCallback(
+    (tabId: string, patch: Partial<WebviewTabState>) => {
+      setWebviewTabs((prev) =>
+        prev.map((t) => (t.id === tabId ? { ...t, ...patch } : t)),
+      );
+      if (tabId === activeWebviewTabIdRef.current) {
+        if (patch.url) {
+          setCurrentUrl(patch.url);
+          if (!urlFocusedRef.current) {
+            setUrlInput(patch.url);
+          }
+        }
+        if (patch.title !== undefined) {
+          setCurrentTitle(patch.title);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleWebviewFailLoad = useCallback((tabId: string, message: string) => {
+    if (tabId === activeWebviewTabIdRef.current) {
+      setError(message);
+    }
+  }, []);
+
+  const handleOpenNewWebviewTab = useCallback((url = "https://www.google.com") => {
+    const tab = createWebviewTab(url);
+    setWebviewTabs((prev) => [...prev, tab]);
+    setActiveWebviewTabId(tab.id);
+    setCurrentUrl(tab.url);
+    setCurrentTitle(tab.title);
+    setError(null);
+    if (!urlFocusedRef.current) {
+      setUrlInput(tab.url);
+    }
+  }, []);
 
   const applyStatusResponse = useCallback(
     (res: {
@@ -212,26 +484,29 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
           setHeadedLoginTip(null);
         }
       }
-      if (res.running !== undefined) {
-        setRunning(Boolean(res.running));
-        if (!res.running) {
-          setScreenshot(null);
-          setActiveBotName(null);
-          setRequiresHeadedLogin(false);
-          setHeadedLoginTip(null);
-        }
-      }
-      if (Array.isArray(res.tabs)) setTabs(res.tabs);
       if (Array.isArray(res.profiles) && res.profiles.length > 0) setProfiles(res.profiles);
       if (res.profileId) setActiveProfileId(res.profileId);
       if (res.activeBotName !== undefined) setActiveBotName(res.activeBotName ?? null);
-      if (res.url) {
-        setCurrentUrl(res.url);
-        if (!urlFocusedRef.current) setUrlInput(res.url);
+
+      if (!isElectronWebview) {
+        if (res.running !== undefined) {
+          setRunning(Boolean(res.running));
+          if (!res.running) {
+            setScreenshot(null);
+            setActiveBotName(null);
+            setRequiresHeadedLogin(false);
+            setHeadedLoginTip(null);
+          }
+        }
+        if (Array.isArray(res.tabs)) setRemoteTabs(res.tabs);
+        if (res.url) {
+          setCurrentUrl(res.url);
+          if (!urlFocusedRef.current) setUrlInput(res.url);
+        }
+        if (res.title) setCurrentTitle(res.title);
       }
-      if (res.title) setCurrentTitle(res.title);
     },
-    [],
+    [isElectronWebview],
   );
 
   const syncStatus = useCallback(async () => {
@@ -246,53 +521,24 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     return res;
   }, [roomId, applyStatusResponse]);
 
-  const detachNativeSplit = useCallback(
-    (targetRoomId?: string) => {
-      if (!hasNativeSplit) return;
-      if (detachedRef.current && !attachedRef.current) return;
-      detachedRef.current = true;
-      attachedRef.current = false;
-      setNativeAttached(false);
-      void window.threePace?.browserDetachSplit?.({ roomId: targetRoomId ?? roomId });
-    },
-    [hasNativeSplit, roomId],
-  );
-
-  const readViewportBounds = useCallback(() => {
-    const el = viewportContainerRef.current;
-    if (!el) return null;
-    const rect = el.getBoundingClientRect();
-    const width = Math.round(rect.width);
-    const height = Math.round(rect.height);
-    if (width < 40 || height < 40) return null;
-    return {
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
-      width,
-      height,
-    };
-  }, []);
-
-  // Watch DOM for modals/dialogs or document visibility changes so native WebContentsView NEVER covers overlays
+  // Defensive cleanup: ensure no legacy floating native WebContentsView ever lingers over our DOM <webview>
   useEffect(() => {
-    if (!hasNativeSplit) return;
-    const checkOverlay = () => {
-      setOverlayBlocking(hasBlockingModalInDom());
-    };
-    checkOverlay();
-    const observer = new MutationObserver(checkOverlay);
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["class", "aria-modal", "role", "style", "hidden"],
-    });
-    document.addEventListener("visibilitychange", checkOverlay);
-    return () => {
-      observer.disconnect();
-      document.removeEventListener("visibilitychange", checkOverlay);
-    };
-  }, [hasNativeSplit]);
+    if (!isElectronWebview) return;
+    void window.threePace?.browserDetachSplit?.({ roomId });
+  }, [isElectronWebview, roomId]);
+
+  // Reset webview tab when switching rooms
+  useEffect(() => {
+    if (!isElectronWebview) return;
+    if (prevRoomIdRef.current === roomId) return;
+    prevRoomIdRef.current = roomId;
+    const freshTab = createWebviewTab(initialUrl || "https://www.google.com");
+    setWebviewTabs([freshTab]);
+    setActiveWebviewTabId(freshTab.id);
+    setCurrentUrl(freshTab.url);
+    setCurrentTitle("");
+    if (!urlFocusedRef.current) setUrlInput(freshTab.url);
+  }, [isElectronWebview, roomId, initialUrl]);
 
   // Close profile menu on outside click / Escape
   useEffect(() => {
@@ -317,7 +563,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     };
   }, [profileMenuOpen]);
 
-  // Ensure room browser is running & sync status on mount / room switch
+  // Sync profiles & room browser status (and launch remote browser only in non-Electron web mode)
   useEffect(() => {
     let cancelled = false;
     setError(null);
@@ -333,7 +579,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     const init = async () => {
       const status = await syncStatus();
       if (cancelled) return;
-      if (!status.running) {
+      if (!isElectronWebview && !status.running) {
         setLaunching(true);
         try {
           const targetUrl = normalizeNavUrl(initialUrl || urlInput || "https://www.google.com");
@@ -365,121 +611,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       window.clearInterval(statusTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomId]);
-
-  // Native Electron WebContentsView attach / bounds sync / detach lifecycle
-  const shouldSuspendNative = overlayBlocking || profileMenuOpen;
-
-  useEffect(() => {
-    if (!hasNativeSplit) return;
-    if (shouldSuspendNative) {
-      if (attachedRef.current) {
-        detachNativeSplit(roomId);
-      }
-      return;
-    }
-
-    let cancelled = false;
-    let rafId = 0;
-
-    const syncBounds = (isInitial: boolean) => {
-      if (cancelled) return;
-      const bounds = readViewportBounds();
-      if (!bounds) return;
-
-      if (isInitial || !attachedRef.current) {
-        attachedRef.current = true;
-        detachedRef.current = false;
-        setNativeAttached(true);
-        void window.threePace
-          ?.browserAttachSplit?.({
-            roomId,
-            bounds,
-            url: currentUrlRef.current || normalizeNavUrl(initialUrl || urlInput),
-            profileId: activeProfileId,
-          })
-          .then((res) => {
-            if (cancelled) return;
-            if (res && res.ok === false) {
-              attachedRef.current = false;
-              detachedRef.current = true;
-              setNativeAttached(false);
-              if (res.error) setError(res.error);
-            }
-          })
-          .catch(() => {
-            if (!cancelled) {
-              attachedRef.current = false;
-              detachedRef.current = true;
-              setNativeAttached(false);
-            }
-          });
-      } else {
-        void window.threePace?.browserUpdateSplitBounds?.({
-          roomId,
-          bounds,
-        });
-      }
-    };
-
-    const scheduleBoundsUpdate = () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
-      rafId = window.requestAnimationFrame(() => {
-        rafId = 0;
-        syncBounds(false);
-      });
-    };
-
-    // Initial attach on next frame so layout has settled
-    rafId = window.requestAnimationFrame(() => {
-      rafId = 0;
-      syncBounds(true);
-    });
-
-    const el = viewportContainerRef.current;
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleBoundsUpdate) : null;
-    if (el && ro) ro.observe(el);
-    window.addEventListener("resize", scheduleBoundsUpdate);
-
-    return () => {
-      cancelled = true;
-      if (rafId) window.cancelAnimationFrame(rafId);
-      ro?.disconnect();
-      window.removeEventListener("resize", scheduleBoundsUpdate);
-      detachNativeSplit(roomId);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasNativeSplit, shouldSuspendNative, roomId, readViewportBounds, detachNativeSplit]);
-
-  // Explicitly resync native WebContentsView bounds whenever top banners appear/disappear
-  useEffect(() => {
-    if (!hasNativeSplit || shouldSuspendNative || !attachedRef.current) return;
-    let raf1 = 0;
-    let raf2 = 0;
-    const pushBounds = () => {
-      if (!attachedRef.current) return;
-      const bounds = readViewportBounds();
-      if (!bounds) return;
-      void window.threePace?.browserUpdateSplitBounds?.({ roomId, bounds });
-    };
-    raf1 = window.requestAnimationFrame(() => {
-      pushBounds();
-      raf2 = window.requestAnimationFrame(pushBounds);
-    });
-    return () => {
-      if (raf1) window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
-  }, [
-    hasNativeSplit,
-    shouldSuspendNative,
-    roomId,
-    readViewportBounds,
-    showOAuthBanner,
-    oauthStatusNotice,
-    error,
-    headedLoginTip,
-  ]);
+  }, [roomId, isElectronWebview]);
 
   // Auto-dismiss transient cookie sync status notice
   useEffect(() => {
@@ -490,9 +622,9 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     return () => window.clearTimeout(timer);
   }, [oauthStatusNotice]);
 
-  // Fallback interactive JPEG preview polling when NOT using native WebContentsView (web mode or native suspended)
+  // Fallback interactive JPEG preview polling ONLY in non-Electron web mode
   useEffect(() => {
-    if (!running || (hasNativeSplit && nativeAttached && !shouldSuspendNative)) return;
+    if (isElectronWebview || !running) return;
 
     let cancelled = false;
     const captureOnce = async () => {
@@ -500,7 +632,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       pollingInFlightRef.current = true;
       try {
-        const res = await desktopApi.browserScreenshot(roomId, activeTabId);
+        const res = await desktopApi.browserScreenshot(roomId, activeRemoteTabId);
         if (cancelled) return;
         if (res.ok && res.dataUrl) {
           setScreenshot(res);
@@ -526,11 +658,21 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [running, hasNativeSplit, nativeAttached, shouldSuspendNative, roomId, activeTabId]);
+  }, [isElectronWebview, running, roomId, activeRemoteTabId]);
+
+  const getActiveWebview = (): ExtendedWebviewElement | null => {
+    const id = activeWebviewTab?.id;
+    if (!id) return null;
+    return webviewRefs.current.get(id) ?? null;
+  };
 
   const handleLaunch = async (targetUrl?: string) => {
-    if (launching) return;
     const url = normalizeNavUrl(targetUrl || urlInput || "https://www.google.com");
+    if (isElectronWebview) {
+      handleOpenNewWebviewTab(url);
+      return;
+    }
+    if (launching) return;
     setLaunching(true);
     setError(null);
     setUrlInput(url);
@@ -551,11 +693,33 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     const url = normalizeNavUrl(raw ?? urlInput);
     setUrlInput(url);
     setError(null);
+
+    if (isElectronWebview) {
+      const wv = getActiveWebview();
+      if (!wv || !activeWebviewTab) {
+        handleOpenNewWebviewTab(url);
+        return;
+      }
+      setCurrentUrl(url);
+      setWebviewTabs((prev) =>
+        prev.map((t) => (t.id === activeWebviewTab.id ? { ...t, url, loading: true } : t)),
+      );
+      try {
+        await wv.loadURL(url);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes("ERR_ABORTED")) {
+          setError(msg);
+        }
+      }
+      return;
+    }
+
     if (!running) {
       await handleLaunch(url);
       return;
     }
-    const res = await desktopApi.browserNavigate(url, roomId, activeTabId);
+    const res = await desktopApi.browserNavigate(url, roomId, activeRemoteTabId);
     if (res.ok) {
       applyStatusResponse(res);
     } else if (res.error) {
@@ -563,10 +727,42 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     }
   };
 
-  const sendSimpleAction = async (
-    action: "back" | "forward" | "reload" | "new_tab" | "select_tab" | "close_tab",
+  const handleNavAction = async (
+    action: "back" | "forward" | "reload" | "new_tab" | "select_tab",
     extra?: { tabId?: string; url?: string },
   ) => {
+    setError(null);
+    if (isElectronWebview) {
+      if (action === "new_tab") {
+        handleOpenNewWebviewTab(extra?.url || "https://www.google.com");
+        return;
+      }
+      if (action === "select_tab" && extra?.tabId) {
+        const target = webviewTabs.find((t) => t.id === extra.tabId);
+        if (target) {
+          setActiveWebviewTabId(target.id);
+          setCurrentUrl(target.url);
+          setCurrentTitle(target.title);
+          if (!urlFocusedRef.current) setUrlInput(target.url);
+        }
+        return;
+      }
+      const wv = getActiveWebview();
+      if (!wv) return;
+      try {
+        if (action === "back") {
+          if (wv.canGoBack()) wv.goBack();
+        } else if (action === "forward") {
+          if (wv.canGoForward()) wv.goForward();
+        } else if (action === "reload") {
+          wv.reload();
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
     if (!running) return;
     const res = await desktopApi.browserAction({ roomId, action, ...extra });
     applyStatusResponse(res);
@@ -575,21 +771,43 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
 
   const handleCloseTab = async (tabId: string) => {
     setError(null);
-    const idx = tabs.findIndex((t) => t.id === tabId);
-    if (idx !== -1) {
-      const remaining = tabs.filter((t) => t.id !== tabId);
+    if (isElectronWebview) {
+      const idx = webviewTabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return;
+      const remaining = webviewTabs.filter((t) => t.id !== tabId);
+      webviewRefs.current.delete(tabId);
+      setWebviewTabs(remaining);
       if (remaining.length === 0) {
-        setTabs([]);
+        setActiveWebviewTabId(null);
+        setCurrentUrl("");
+        setCurrentTitle("");
+        if (!urlFocusedRef.current) setUrlInput("https://www.google.com");
+      } else if (tabId === activeWebviewTab?.id) {
+        const nextIdx = Math.min(idx, remaining.length - 1);
+        const nextActive = remaining[nextIdx]!;
+        setActiveWebviewTabId(nextActive.id);
+        setCurrentUrl(nextActive.url);
+        setCurrentTitle(nextActive.title);
+        if (!urlFocusedRef.current) setUrlInput(nextActive.url);
+      }
+      return;
+    }
+
+    const idx = remoteTabs.findIndex((t) => t.id === tabId);
+    if (idx !== -1) {
+      const remaining = remoteTabs.filter((t) => t.id !== tabId);
+      if (remaining.length === 0) {
+        setRemoteTabs([]);
         setCurrentUrl("");
         setCurrentTitle("");
         if (!urlFocusedRef.current) setUrlInput("https://www.google.com");
       } else {
-        const closedWasActive = Boolean(tabs[idx]?.active);
+        const closedWasActive = Boolean(remoteTabs[idx]?.active);
         const nextIdx = Math.min(idx, remaining.length - 1);
         const nextTabs = closedWasActive
           ? remaining.map((t, i) => ({ ...t, active: i === nextIdx }))
           : remaining;
-        setTabs(nextTabs);
+        setRemoteTabs(nextTabs);
         if (closedWasActive) {
           const nextActive = nextTabs[nextIdx];
           if (nextActive) {
@@ -612,6 +830,20 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     setProfileMenuOpen(false);
     setCreatingProfileOpen(false);
     setError(null);
+    if (isElectronWebview) {
+      // Preserve current URLs when remounting webviews under the new partition
+      setWebviewTabs((prev) =>
+        prev.map((t) => ({
+          ...t,
+          initialUrl: normalizeNavUrl(t.url || t.initialUrl),
+          loading: true,
+          canGoBack: false,
+          canGoForward: false,
+        })),
+      );
+      void desktopApi.browserAction({ roomId, action: "set_profile", profileId }).catch(() => {});
+      return;
+    }
     if (running) {
       const res = await desktopApi.browserAction({ roomId, action: "set_profile", profileId });
       applyStatusResponse(res);
@@ -658,7 +890,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     setDismissedOAuthUrl(null);
     setHeadedLoginActive(true);
     try {
-      const targetUrl = normalizeNavUrl(currentUrl || "https://console.cloud.google.com/");
+      const targetUrl = normalizeNavUrl(currentUrl || urlInput || "https://console.cloud.google.com/");
       const res = await desktopApi.openLiveBrowserHeaded(roomId, targetUrl, activeProfileId);
       if (res.ok) {
         applyStatusResponse(res);
@@ -701,10 +933,19 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       setRequiresHeadedLogin(false);
       setHeadedLoginTip(null);
       setOauthStatusNotice(`已同步 ${importedCount} 条 Cookie，正在刷新页面…`);
-      const reloadRes = await desktopApi.browserAction({ roomId, action: "reload" });
-      applyStatusResponse(reloadRes);
-      if (!reloadRes.ok && reloadRes.error) {
-        setError(reloadRes.error);
+
+      if (isElectronWebview) {
+        try {
+          getActiveWebview()?.reload();
+        } catch {
+          // ignore webview reload race
+        }
+      } else {
+        const reloadRes = await desktopApi.browserAction({ roomId, action: "reload" });
+        applyStatusResponse(reloadRes);
+        if (!reloadRes.ok && reloadRes.error) {
+          setError(reloadRes.error);
+        }
       }
     } finally {
       setSyncingCookies(false);
@@ -734,7 +975,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     setPoppingOut(true);
     setError(null);
     try {
-      detachNativeSplit(roomId);
+      void window.threePace?.browserDetachSplit?.({ roomId });
       if (typeof window.threePace?.browserPopoutWindow === "function") {
         const res = await window.threePace.browserPopoutWindow({ roomId });
         if (res?.ok === false && res.error) {
@@ -755,11 +996,11 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   };
 
   const handleCloseSplit = () => {
-    detachNativeSplit(roomId);
+    void window.threePace?.browserDetachSplit?.({ roomId });
     onClose();
   };
 
-  // Fallback JPEG interaction handlers
+  // Fallback JPEG interaction handlers (non-Electron web mode)
   const translateCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const el = imgRef.current;
     if (!el) return null;
@@ -794,12 +1035,12 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   };
 
   const handleViewportClick = (e: ReactMouseEvent<HTMLImageElement>) => {
-    if (!running) return;
+    if (isElectronWebview || !running) return;
     const pt = translateCoords(e.clientX, e.clientY);
     if (!pt) return;
     void desktopApi.browserAction({
       roomId,
-      tabId: activeTabId,
+      tabId: activeRemoteTabId,
       action: "click",
       x: pt.x,
       y: pt.y,
@@ -807,7 +1048,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   };
 
   const handleViewportWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
-    if (!running || (hasNativeSplit && nativeAttached)) return;
+    if (isElectronWebview || !running) return;
     const now = Date.now();
     if (now - lastWheelAtRef.current < 80) return;
     lastWheelAtRef.current = now;
@@ -819,7 +1060,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     if (deltaY === 0) return;
     void desktopApi.browserAction({
       roomId,
-      tabId: activeTabId,
+      tabId: activeRemoteTabId,
       action: "wheel",
       x: pt.x,
       y: pt.y,
@@ -828,20 +1069,20 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   };
 
   const handleViewportKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (!running || (hasNativeSplit && nativeAttached)) return;
+    if (isElectronWebview || !running) return;
     if (e.metaKey || e.ctrlKey) return;
     if (SPECIAL_KEYS.has(e.key)) {
       e.preventDefault();
       if (e.key === " ") {
-        void desktopApi.browserAction({ roomId, tabId: activeTabId, action: "type", text: " " });
+        void desktopApi.browserAction({ roomId, tabId: activeRemoteTabId, action: "type", text: " " });
       } else {
-        void desktopApi.browserAction({ roomId, tabId: activeTabId, action: "key", key: e.key });
+        void desktopApi.browserAction({ roomId, tabId: activeRemoteTabId, action: "key", key: e.key });
       }
       return;
     }
     if (e.key.length === 1) {
       e.preventDefault();
-      void desktopApi.browserAction({ roomId, tabId: activeTabId, action: "type", text: e.key });
+      void desktopApi.browserAction({ roomId, tabId: activeRemoteTabId, action: "type", text: e.key });
     }
   };
 
@@ -875,18 +1116,18 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
             </span>
           ) : null}
 
-          {tabs.length > 0 ? (
-            tabs.map((tab) => (
+          {displayTabs.length > 0 ? (
+            displayTabs.map((tab) => (
               <div
                 key={tab.id}
                 role="tab"
                 tabIndex={0}
                 aria-selected={Boolean(tab.active)}
-                onClick={() => void sendSimpleAction("select_tab", { tabId: tab.id })}
+                onClick={() => void handleNavAction("select_tab", { tabId: tab.id })}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    void sendSimpleAction("select_tab", { tabId: tab.id });
+                    void handleNavAction("select_tab", { tabId: tab.id });
                   }
                 }}
                 className={cn(
@@ -928,8 +1169,8 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
             type="button"
             aria-label="新建标签页"
             title="新建标签页"
-            disabled={!running}
-            onClick={() => void sendSimpleAction("new_tab", { url: "https://www.google.com" })}
+            disabled={!canNewTab}
+            onClick={() => void handleNavAction("new_tab", { url: "https://www.google.com" })}
             className="inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35"
           >
             <Plus size={12} />
@@ -956,8 +1197,8 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
         <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
-            disabled={!running}
-            onClick={() => void sendSimpleAction("back")}
+            disabled={!canGoBack}
+            onClick={() => void handleNavAction("back")}
             title="后退"
             aria-label="后退"
             className="tp-press inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35"
@@ -966,8 +1207,8 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
           </button>
           <button
             type="button"
-            disabled={!running}
-            onClick={() => void sendSimpleAction("forward")}
+            disabled={!canGoForward}
+            onClick={() => void handleNavAction("forward")}
             title="前进"
             aria-label="前进"
             className="tp-press inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35"
@@ -976,13 +1217,17 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
           </button>
           <button
             type="button"
-            disabled={!running}
-            onClick={() => void sendSimpleAction("reload")}
+            disabled={!canReload}
+            onClick={() => void handleNavAction("reload")}
             title="刷新"
             aria-label="刷新"
             className="tp-press inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-35"
           >
-            <RotateCw size={12.5} strokeWidth={1.8} />
+            <RotateCw
+              size={12.5}
+              strokeWidth={1.8}
+              className={isLoadingActive ? "animate-spin" : undefined}
+            />
           </button>
         </div>
 
@@ -1136,8 +1381,8 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
           type="button"
           disabled={openingSystemChrome}
           onClick={() => void handleOpenSystemChrome()}
-          title="用系统 Chrome 打开（适合 Google OAuth 登录等场景）"
-          aria-label="系统 Chrome 打开"
+          title="用真实 Chrome 打开"
+          aria-label="用真实 Chrome 打开"
           className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45"
           style={{ border: "0.5px solid var(--edge-hairline)" }}
         >
@@ -1180,7 +1425,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
             <ShieldAlert size={13} className="shrink-0 text-[var(--ink-secondary)]" />
             <span className="truncate text-[11.5px] text-[var(--ink-secondary)]">
               {headedLoginTip ||
-                "Google 等严格 OAuth 页面禁止内嵌窗口直接登录，可一键在正版 Chrome 登录并同步回来"}
+                "如遇严格 OAuth 校验拦截，可一键用真实 Chrome 登录后同步登录态"}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -1271,20 +1516,46 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
         </div>
       ) : null}
 
-      {/* Viewport Container: Native WebContentsView overlays this rect in Electron; JPEG interactive preview in web mode */}
+      {/* Viewport Container: DOM-embedded Electron <webview> (one per open tab); JPEG preview in web mode */}
       <div
-        ref={viewportContainerRef}
-        tabIndex={0}
+        tabIndex={isElectronWebview ? -1 : 0}
         onWheel={handleViewportWheel}
         onKeyDown={handleViewportKeyDown}
         className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden outline-none"
         style={{ background: "var(--bg-subtle)" }}
       >
-        {hasNativeSplit && nativeAttached && !shouldSuspendNative ? (
-          <div className="pointer-events-none flex flex-col items-center gap-1.5 text-[11.5px] text-[var(--ink-muted)]">
-            <Globe size={18} strokeWidth={1.5} className="opacity-50" />
-            <span>原生浏览器视图已挂载</span>
-          </div>
+        {isElectronWebview ? (
+          webviewTabs.length > 0 ? (
+            <div className="relative h-full w-full overflow-hidden bg-white">
+              {webviewTabs.map((tab) => (
+                <WebviewTabFrame
+                  key={`${tab.id}:${browserPartition}`}
+                  tab={tab}
+                  partition={browserPartition}
+                  active={tab.id === (activeWebviewTab?.id ?? null)}
+                  onRegisterRef={registerWebviewRef}
+                  onUpdateTab={handleUpdateWebviewTab}
+                  onFailLoad={handleWebviewFailLoad}
+                  onOpenNewTab={handleOpenNewWebviewTab}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-2.5 text-center">
+              <Globe size={20} strokeWidth={1.6} className="text-[var(--ink-muted)]" />
+              <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                暂无打开的标签页
+              </span>
+              <button
+                type="button"
+                onClick={() => handleOpenNewWebviewTab("https://www.google.com")}
+                className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[8px] border-0 bg-[var(--ink-primary)] px-3 text-[12px] font-medium text-[var(--bg-canvas)]"
+              >
+                <Plus size={12} />
+                <span>新建标签页</span>
+              </button>
+            </div>
+          )
         ) : running && screenshot?.dataUrl ? (
           <img
             ref={imgRef}

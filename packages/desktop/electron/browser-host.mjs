@@ -118,14 +118,13 @@ export function configureBrowserPartitionSession(partition) {
   const ses = session.fromPartition(normalized);
   if (!globallyConfiguredBrowserPartitions.has(normalized)) {
     globallyConfiguredBrowserPartitions.add(normalized);
-    const cleanUa = stripElectronUserAgent(ses.getUserAgent());
-    ses.setUserAgent(cleanUa);
-    globallyConfiguredPartitionUAs.set(normalized, cleanUa);
+    // Keep Electron's pure Chromium User-Agent so it stays consistent with Sec-CH-UA Client Hints.
+    globallyConfiguredPartitionUAs.set(normalized, ses.getUserAgent());
   }
   return {
     partition: normalized,
     session: ses,
-    userAgent: globallyConfiguredPartitionUAs.get(normalized) || stripElectronUserAgent(ses.getUserAgent()),
+    userAgent: globallyConfiguredPartitionUAs.get(normalized) || ses.getUserAgent(),
   };
 }
 
@@ -533,7 +532,7 @@ export function createBrowserHost({
   }
 
   function createTabInRoom(room, { url = "about:blank", activate = true, botName = null } = {}) {
-    const { partition, userAgent } = configurePartition(room.profileId);
+    const { partition } = configurePartition(room.profileId);
     const view = new WebContentsView({
       webPreferences: {
         partition,
@@ -546,11 +545,6 @@ export function createBrowserHost({
     });
 
     const wc = view.webContents;
-    try {
-      wc.setUserAgent(userAgent);
-    } catch {
-      // ignore
-    }
 
     const tab = {
       id: `tab-${tabSeq++}`,

@@ -1460,6 +1460,54 @@ function formatElapsedCompact(ms: number): string | null {
   return sec > 0 ? `${min}m${sec}s` : `${min}m`;
 }
 
+function QuietToolTraceHeader({
+  toolCalls,
+  fallbackCount = 0,
+}: {
+  toolCalls: RecordedToolCall[];
+  fallbackCount?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const count = toolCalls.length > 0 ? toolCalls.length : fallbackCount;
+  if (count <= 0) return null;
+  const canExpand = toolCalls.length > 0;
+  return (
+    <div className="flex flex-col gap-1">
+      <button
+        type="button"
+        disabled={!canExpand}
+        onClick={() => canExpand && setOpen((v) => !v)}
+        className={cn(
+          "inline-flex w-fit items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-muted)] transition-colors",
+          canExpand ? "cursor-pointer hover:text-[var(--ink-secondary)]" : "cursor-default",
+        )}
+      >
+        <span>{`已查看 ${count} 项`}</span>
+        {canExpand ? (
+          open ? <ChevronDown size={11} className="shrink-0 opacity-70" /> : <ChevronRight size={11} className="shrink-0 opacity-70" />
+        ) : null}
+      </button>
+      {open && toolCalls.length > 0 ? (
+        <div
+          className="flex flex-col gap-0.5 rounded-[8px] px-2.5 py-1.5 text-[11px] text-[var(--ink-tertiary)]"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          {toolCalls.map((step, idx) => (
+            <div key={step.id || `${step.name}-${idx}`} className="flex items-center gap-1.5 truncate">
+              <Check size={10} className="shrink-0 text-[var(--ink-muted)]" />
+              <span className="truncate font-medium text-[var(--ink-secondary)]">{step.name}</span>
+              {step.summary ? <span className="truncate text-[var(--ink-muted)]">{step.summary}</span> : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function SettledScaffoldingFooter({
   toolCalls,
   narrationSegments = [],
@@ -4400,6 +4448,25 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     msg.liveTaskCard &&
       (liveTaskPhase === "proposed" || liveTaskPhase === "awaiting_approval"),
   );
+  // Foreground vs Background Hot Bubble Tiering:
+  // Completed solo/read-only foreground replies (no background workers, no claimPool, no blindResult,
+  // no loopState, and steps <= 1) render as a clean normal chat bubble, NOT a heavy boxed LiveTaskCard.
+  const isLightweightForegroundLiveCard = Boolean(
+    effectiveLiveTaskCard &&
+      effectiveLiveTaskCard.phase === "completed" &&
+      hasTextBody &&
+      !isInteractiveLiveTaskCard &&
+      !isLiveDraft &&
+      !(effectiveLiveTaskCard.workers && effectiveLiveTaskCard.workers.length > 0) &&
+      !(effectiveLiveTaskCard.claimPool?.tasks && effectiveLiveTaskCard.claimPool.tasks.length > 0) &&
+      !effectiveLiveTaskCard.blindResult &&
+      !effectiveLiveTaskCard.loopState &&
+      (effectiveLiveTaskCard.steps?.length ?? 0) <= 1 &&
+      (!effectiveLiveTaskCard.mode || effectiveLiveTaskCard.mode === "solo"),
+  );
+  const renderableLiveTaskCard: LiveTaskCardPayload | null | undefined =
+    isLightweightForegroundLiveCard ? null : effectiveLiveTaskCard;
+
   const isTerminalFinishedWithBody = Boolean(
     !isRemoteHuman &&
       !isLiveDraft &&
@@ -4408,7 +4475,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       hasTextBody,
   );
   const shouldFoldLiveTaskCard = Boolean(
-    isTerminalFinishedWithBody && msg.liveTaskCard && !isInteractiveLiveTaskCard,
+    isTerminalFinishedWithBody && renderableLiveTaskCard && !isInteractiveLiveTaskCard,
   );
   const shouldFoldWorkflowSteps = Boolean(
     isTerminalFinishedWithBody && msg.workflowSteps && msg.workflowSteps.length > 0,
@@ -4430,8 +4497,25 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     isTerminalFinishedWithBody && hasVisibleTaskLineSteps,
   );
 
+  const lightweightToolCount =
+    toolCalls.length > 0
+      ? toolCalls.length
+      : isLightweightForegroundLiveCard
+        ? (effectiveLiveTaskCard?.toolCallCount ?? 0)
+        : 0;
+  const useQuietForegroundToolHeader = Boolean(
+    isTerminalFinishedWithBody &&
+      !isStopped &&
+      !renderableLiveTaskCard &&
+      !shouldFoldWorkflowSteps &&
+      !shouldFoldTaskLineSteps &&
+      narrationSegments.length === 0 &&
+      lightweightToolCount > 0,
+  );
+
   const hasSettledScaffolding =
     !isRemoteHuman &&
+    !useQuietForegroundToolHeader &&
     (toolCalls.length > 0 ||
       narrationSegments.length > 0 ||
       isStopped ||
@@ -4574,7 +4658,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     !isLiveDraft &&
     !isAwaitingApproval &&
     !loopState &&
-    !msg.liveTaskCard &&
+    !renderableLiveTaskCard &&
+    !useQuietForegroundToolHeader &&
     !hasWorkflowSteps &&
     !hasVisibleTaskLineSteps &&
     !hasResolvedActionCard &&
@@ -4697,14 +4782,21 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
       ) : null}
 
-      {effectiveLiveTaskCard && !shouldFoldLiveTaskCard ? (
+      {renderableLiveTaskCard && !shouldFoldLiveTaskCard ? (
         <LiveTaskCard
-          key={effectiveLiveTaskCard.taskLineId || msg.id}
-          card={effectiveLiveTaskCard}
+          key={renderableLiveTaskCard.taskLineId || msg.id}
+          card={renderableLiveTaskCard}
           modelOptions={modelOptions ?? []}
           onRefresh={onRefresh}
           canApprove={canApproveLiveTask}
           approverOwnerName={liveTaskLeadBot?.ownerName}
+        />
+      ) : null}
+
+      {useQuietForegroundToolHeader ? (
+        <QuietToolTraceHeader
+          toolCalls={toolCalls}
+          fallbackCount={lightweightToolCount}
         />
       ) : null}
 
@@ -4825,7 +4917,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         />
       ) : null}
 
-      {!isLiveDraft && !isMessageLiveGenerating && !hasActiveLiveTask ? (
+      {!isLiveDraft && !isMessageLiveGenerating && !hasActiveLiveTask && !useQuietForegroundToolHeader ? (
         <SettledScaffoldingFooter
           toolCalls={toolCalls}
           narrationSegments={narrationSegments}
@@ -4835,10 +4927,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           foldedWorkflowNode={
             shouldFoldLiveTaskCard || shouldFoldWorkflowSteps || shouldFoldTaskLineSteps ? (
               <>
-                {shouldFoldLiveTaskCard && effectiveLiveTaskCard ? (
+                {shouldFoldLiveTaskCard && renderableLiveTaskCard ? (
                   <LiveTaskCard
-                    key={`folded-${effectiveLiveTaskCard.taskLineId || msg.id}`}
-                    card={effectiveLiveTaskCard}
+                    key={`folded-${renderableLiveTaskCard.taskLineId || msg.id}`}
+                    card={renderableLiveTaskCard}
                     modelOptions={modelOptions ?? []}
                     onRefresh={onRefresh}
                     canApprove={canApproveLiveTask}

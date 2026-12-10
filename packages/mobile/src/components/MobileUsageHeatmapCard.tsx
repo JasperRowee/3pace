@@ -117,12 +117,20 @@ export function MobileUsageHeatmapCard({
   const tierLabels = isZh ? TIER_LABELS_ZH : TIER_LABELS_EN;
   const [scope, setScope] = useState<"all" | "3pace">(fixedScope ?? "3pace");
   const effectiveScope = fixedScope ?? scope;
-  const [data, setData] = useState<UsageHeatmapResponse | null>(null);
+  const normalizedProvider = provider?.trim() || null;
+  const cacheKey = `3pace-mobile-heatmap-v1:${effectiveScope}:${normalizedProvider ?? "all"}`;
+  const [data, setData] = useState<UsageHeatmapResponse | null>(() => {
+    if (typeof window === "undefined") return null;
+    try {
+      const raw = window.localStorage.getItem(cacheKey);
+      return raw ? (JSON.parse(raw) as UsageHeatmapResponse) : null;
+    } catch {
+      return null;
+    }
+  });
   const [loading, setLoading] = useState(false);
   const [selectedDay, setSelectedDay] = useState<UsageHeatmapDay | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-
-  const normalizedProvider = provider?.trim() || null;
 
   const loadHeatmap = useCallback(async () => {
     if (!api) return;
@@ -131,6 +139,11 @@ export function MobileUsageHeatmapCard({
       const res = await api.fetchUsageHeatmap(effectiveScope, 140, normalizedProvider);
       if (res) {
         setData(res);
+        try {
+          window.localStorage.setItem(cacheKey, JSON.stringify(res));
+        } catch {
+          // ignore quota
+        }
         setSelectedDay((prev) => {
           if (prev) {
             const match = res.series.find((d) => d.date === prev.date);
@@ -142,7 +155,7 @@ export function MobileUsageHeatmapCard({
     } finally {
       setLoading(false);
     }
-  }, [api, effectiveScope, normalizedProvider]);
+  }, [api, effectiveScope, normalizedProvider, cacheKey]);
 
   useEffect(() => {
     void loadHeatmap();

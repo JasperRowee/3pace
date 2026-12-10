@@ -1,6 +1,6 @@
 import type { ComposioAccountSlot } from "@3pace/shared";
 import { Button, Modal, Switch } from "@3pace/ui";
-import { Check, ExternalLink, KeyRound, Loader2, Mail, Pencil, Plug, Plus, RefreshCw, Search, ShieldCheck, Trash2, X } from "lucide-react";
+import { Check, ExternalLink, KeyRound, Loader2, Pencil, Plug, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import {
@@ -789,288 +789,185 @@ export function ConnectAppsPanel() {
     [snapshot.mcpServers],
   );
 
+  const orderedDirectApps = useMemo(() => {
+    const imapApps = directApps.filter((a) => a.authKind === "imap" || a.slug === "mail_native");
+    const restApps = directApps.filter((a) => a.authKind !== "imap" && a.slug !== "mail_native");
+    return [...imapApps, ...restApps];
+  }, [directApps]);
+
   const showKeySetup = !status.configured || editingKey;
   const visibleError = actionError ?? status.error ?? null;
   const totalCatalogCount = visibleApps.length || 86;
 
   return (
-    <div className="mx-auto flex w-full max-w-[860px] flex-col gap-6 pt-2">
-      {/* Native Direct Apps Section (原生直连 · 零中转) */}
+    <div className="flex w-full max-w-[960px] flex-col gap-6 pt-2">
+      {/* Native Direct Apps Section */}
       <section className="flex flex-col gap-3">
         <div
           className="flex flex-wrap items-center justify-between gap-2 pb-2"
           style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex min-w-0 flex-col gap-0.5">
-            <div className="flex items-center gap-2">
-              <ShieldCheck size={14} strokeWidth={1.8} style={{ color: "var(--ink-primary)" }} />
+            <div className="flex items-baseline gap-2">
               <h2
                 className="m-0 font-medium"
                 style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink-primary)" }}
               >
-                原生直连 · 零中转
+                原生直连
               </h2>
-              <span
-                className="tp-tabular inline-flex items-center rounded-full px-2 py-0.5"
-                style={{
-                  fontSize: 11,
-                  fontWeight: 500,
-                  background:
-                    directConnectedCount > 0
-                      ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
-                      : "var(--bg-subtle)",
-                  color: directConnectedCount > 0 ? "var(--status-online)" : "var(--ink-tertiary)",
-                }}
-              >
-                已直连 {directConnectedCount} / {directApps.length || 7}
+              <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                已连接 {directConnectedCount} / {orderedDirectApps.length || 7}
               </span>
             </div>
             <p className="m-0" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
               凭证仅保存在本机 0600 权限文件中，直连官方 API 或本机协议，无需第三方云中转
             </p>
           </div>
-          <Button size="xs" variant="ghost" disabled={directLoading} onClick={() => void loadDirectApps(false)}>
-            <RefreshCw size={11.5} className={directLoading ? "animate-spin" : ""} />
-            刷新状态
-          </Button>
+          <div className="flex items-center gap-2">
+            {mailNotice ? (
+              <span style={{ fontSize: 11.5, color: "var(--status-online)", fontWeight: 500 }}>
+                {mailNotice}
+              </span>
+            ) : null}
+            <Button size="xs" variant="ghost" disabled={directLoading} onClick={() => void loadDirectApps(false)}>
+              <RefreshCw size={11.5} className={directLoading ? "animate-spin" : ""} />
+              刷新状态
+            </Button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-          {directApps.map((app) => {
+          {orderedDirectApps.map((app) => {
             const isBusy = directBusySlug === app.slug;
-            const isImap = app.authKind === "imap";
+            const isImap = app.authKind === "imap" || app.slug === "mail_native";
             const mailAccounts = Array.isArray(app.accounts) ? app.accounts : [];
-            const gmailAccounts = Array.isArray(app.gmailAccounts) ? app.gmailAccounts : [];
+            const primarySubtitle = isImap
+              ? mailAccounts.length > 0
+                ? `${mailAccounts[0]!.email}${mailAccounts.length > 1 ? ` 等 ${mailAccounts.length} 个邮箱` : ""}`
+                : app.connected && app.accountLabel
+                  ? app.accountLabel
+                  : app.description
+              : app.connected && app.accountLabel
+                ? app.tokenHint
+                  ? `${app.accountLabel} · ${app.tokenHint}`
+                  : app.accountLabel
+                : app.description;
 
             return (
               <div
                 key={app.slug}
-                className={`flex flex-col justify-between gap-2.5 rounded-[12px] px-3.5 py-3 transition-colors${isImap ? " md:col-span-2" : ""}`}
+                className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)]"
                 style={{
-                  background: isImap
-                    ? "linear-gradient(135deg, var(--bg-card) 0%, color-mix(in srgb, var(--status-online) 4%, var(--bg-card)) 100%)"
-                    : "var(--bg-card)",
-                  border: app.connected
-                    ? "0.5px solid color-mix(in srgb, var(--status-online) 40%, var(--edge-hairline))"
-                    : isImap
-                      ? "0.5px solid var(--edge-strong)"
-                      : "0.5px solid var(--edge-hairline)",
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
                 }}
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <BrandLogo slug={app.iconSlug} name={app.name} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className="truncate font-medium"
-                          style={{ fontSize: isImap ? 14 : 13.5, fontWeight: isImap ? 600 : 560, color: "var(--ink-primary)" }}
-                        >
-                          {app.name}
-                        </span>
-                        {isImap ? (
-                          <span
-                            className="inline-flex shrink-0 items-center rounded-full px-2 py-0.5"
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 600,
-                              background: "var(--ink-primary)",
-                              color: "var(--bg-canvas)",
-                            }}
-                          >
-                            推荐 · 置顶直连
-                          </span>
-                        ) : null}
-                        <span
-                          className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5"
-                          style={{
-                            fontSize: 10.5,
-                            fontWeight: 500,
-                            background: app.connected
-                              ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
-                              : "var(--bg-subtle)",
-                            color: app.connected ? "var(--status-online)" : "var(--ink-muted)",
-                          }}
-                        >
-                          {app.connected ? (
-                            <>
-                              <span
-                                className="h-1.5 w-1.5 rounded-full"
-                                style={{ background: "var(--status-online)" }}
-                              />
-                              已直连 · 零中转
-                            </>
-                          ) : isImap ? (
-                            "点击配置 IMAP / SMTP"
-                          ) : (
-                            "未连接"
-                          )}
-                        </span>
-                      </div>
-                      <div
-                        className="mt-0.5 truncate"
-                        title={app.description}
-                        style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <BrandLogo slug={app.iconSlug} name={app.name} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="truncate font-medium"
+                        style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
                       >
-                        {app.connected && app.accountLabel ? (
-                          <span className="inline-flex items-center gap-1.5">
-                            <span style={{ color: "var(--ink-secondary)", fontWeight: 500 }}>
-                              {app.accountLabel}
-                            </span>
-                            {app.tokenHint ? (
-                              <>
-                                <span style={{ color: "var(--ink-muted)" }}>·</span>
-                                <span className="font-mono-code" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                                  {app.tokenHint}
-                                </span>
-                              </>
-                            ) : null}
-                          </span>
-                        ) : (
-                          app.description
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {isImap ? (
-                      <button
-                        type="button"
-                        onClick={() => openMailConfigModal()}
-                        className="tp-press inline-flex h-[28px] items-center gap-1.5 rounded-full px-3.5 font-medium transition-colors cursor-pointer"
-                        style={{
-                          background: "var(--ink-primary)",
-                          color: "var(--bg-canvas)",
-                          border: "none",
-                          fontSize: 11.5,
-                          fontWeight: 550,
-                        }}
+                        {app.name}
+                      </span>
+                      <span
+                        className="shrink-0"
+                        style={{ fontSize: 10.5, fontWeight: 450, color: "var(--ink-muted)" }}
                       >
-                        <Mail size={11.5} />
-                        <span>{mailAccounts.length > 0 ? "添加邮箱" : "配置邮箱"}</span>
-                      </button>
-                    ) : app.connected && app.canDisconnect ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => openDirectConnectModal(app)}
-                          className="tp-press inline-flex h-[26px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
-                          style={{
-                            background: "var(--bg-subtle)",
-                            border: "0.5px solid var(--edge-hairline)",
-                            color: "var(--ink-secondary)",
-                            fontSize: 11,
-                            fontWeight: 500,
-                          }}
-                        >
-                          更换
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleDisconnectDirectApp(app)}
-                          className="tp-press inline-flex h-[26px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
-                          style={{
-                            background: "transparent",
-                            border: "0.5px solid var(--edge-hairline)",
-                            color: "var(--ink-tertiary)",
-                            fontSize: 11,
-                            fontWeight: 500,
-                          }}
-                        >
-                          {isBusy ? "断开中…" : "断开"}
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => openDirectConnectModal(app)}
-                        className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors cursor-pointer"
-                        style={{
-                          background: app.connected ? "var(--bg-subtle)" : "var(--ink-primary)",
-                          color: app.connected ? "var(--ink-secondary)" : "var(--bg-canvas)",
-                          border: app.connected ? "0.5px solid var(--edge-hairline)" : "none",
-                          fontSize: 11.5,
-                          fontWeight: 500,
-                        }}
-                      >
-                        {app.connected ? "配置 Token" : "连接"}
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {isImap && (mailAccounts.length > 0 || gmailAccounts.length > 0 || mailNotice) ? (
-                  <div className="flex flex-wrap items-center gap-1.5 pl-[44px]">
-                    {mailAccounts.map((acc) => {
-                      const deleting = Boolean(acc.id && mailDeletingId === acc.id);
-                      return (
+                        直连
+                      </span>
+                      {app.connected ? (
                         <span
-                          key={acc.id || acc.email}
-                          className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5"
-                          style={{
-                            background: "color-mix(in srgb, var(--status-online) 8%, var(--bg-subtle))",
-                            border: "0.5px solid color-mix(in srgb, var(--status-online) 28%, var(--edge-hairline))",
-                            fontSize: 11,
-                            color: "var(--ink-secondary)",
-                          }}
+                          className="inline-flex shrink-0 items-center gap-1"
+                          style={{ fontSize: 11, fontWeight: 450, color: "var(--ink-tertiary)" }}
                         >
                           <span
                             className="h-1.5 w-1.5 rounded-full"
                             style={{ background: "var(--status-online)" }}
                           />
-                          <span className="max-w-[200px] truncate" style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
-                            {acc.email}
-                          </span>
-                          <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-                            {acc.provider.toUpperCase()}
-                          </span>
-                          {acc.id ? (
-                            <button
-                              type="button"
-                              aria-label={`解绑 ${acc.email}`}
-                              title="解绑此邮箱"
-                              disabled={deleting}
-                              onClick={() => void handleDeleteMailAccount(acc)}
-                              className="ml-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)] cursor-pointer"
-                            >
-                              {deleting ? <Loader2 size={9} className="animate-spin" /> : <X size={9.5} />}
-                            </button>
-                          ) : null}
+                          已连接
                         </span>
-                      );
-                    })}
-                    {gmailAccounts.map((gAcc) => (
-                      <span
-                        key={gAcc.id || gAcc.email}
-                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5"
+                      ) : null}
+                    </div>
+                    <div
+                      className="mt-0.5 truncate"
+                      title={primarySubtitle}
+                      style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                    >
+                      {primarySubtitle}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {isImap ? (
+                    <button
+                      type="button"
+                      onClick={() => openMailConfigModal()}
+                      className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-primary)",
+                        fontSize: 12,
+                        fontWeight: 500,
+                      }}
+                    >
+                      {mailAccounts.length > 0 || app.connected ? "管理" : "配置"}
+                    </button>
+                  ) : app.connected && app.canDisconnect ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => openDirectConnectModal(app)}
+                        className="tp-press inline-flex h-[26px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
                         style={{
                           background: "var(--bg-subtle)",
                           border: "0.5px solid var(--edge-hairline)",
-                          fontSize: 11,
                           color: "var(--ink-secondary)",
+                          fontSize: 11.5,
+                          fontWeight: 500,
                         }}
                       >
-                        <span
-                          className="h-1.5 w-1.5 rounded-full"
-                          style={{ background: "var(--status-online)" }}
-                        />
-                        <span style={{ color: "var(--ink-primary)", fontWeight: 500 }}>
-                          Gmail · {gAcc.label || gAcc.email}
-                        </span>
-                        <span style={{ fontSize: 10, color: "var(--ink-muted)" }}>OAuth</span>
-                      </span>
-                    ))}
-                    {mailNotice ? (
-                      <span style={{ fontSize: 11, color: "var(--status-online)", fontWeight: 500 }}>
-                        {mailNotice}
-                      </span>
-                    ) : null}
-                  </div>
-                ) : null}
+                        更换
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleDisconnectDirectApp(app)}
+                        className="tp-press inline-flex h-[26px] items-center rounded-full px-2.5 transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
+                        style={{
+                          background: "transparent",
+                          border: "0.5px solid var(--edge-hairline)",
+                          color: "var(--ink-tertiary)",
+                          fontSize: 11.5,
+                          fontWeight: 500,
+                        }}
+                      >
+                        {isBusy ? "断开中…" : "断开"}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => openDirectConnectModal(app)}
+                      className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                        color: "var(--ink-primary)",
+                        fontSize: 12,
+                        fontWeight: 500,
+                      }}
+                    >
+                      {app.connected ? "配置" : "连接"}
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -1940,8 +1837,50 @@ export function ConnectAppsPanel() {
         {(() => {
           const activePreset =
             MAIL_PROVIDER_PRESETS.find((p) => p.id === mailProvider) ?? MAIL_PROVIDER_PRESETS[0]!;
+          const mailApp = directApps.find((a) => a.authKind === "imap" || a.slug === "mail_native");
+          const boundMailAccounts = Array.isArray(mailApp?.accounts) ? mailApp.accounts : [];
           return (
             <div className="flex flex-col gap-3.5">
+              {boundMailAccounts.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>已绑定邮箱</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {boundMailAccounts.map((acc) => {
+                      const deleting = Boolean(acc.id && mailDeletingId === acc.id);
+                      return (
+                        <span
+                          key={acc.id || acc.email}
+                          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            fontSize: 11.5,
+                            color: "var(--ink-primary)",
+                          }}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ background: "var(--status-online)" }}
+                          />
+                          <span className="max-w-[220px] truncate font-medium">{acc.email}</span>
+                          {acc.id ? (
+                            <button
+                              type="button"
+                              aria-label={`解绑 ${acc.email}`}
+                              title="解绑此邮箱"
+                              disabled={deleting}
+                              onClick={() => void handleDeleteMailAccount(acc)}
+                              className="flex h-3.5 w-3.5 items-center justify-center rounded-full border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)] cursor-pointer"
+                            >
+                              {deleting ? <Loader2 size={9} className="animate-spin" /> : <X size={9.5} />}
+                            </button>
+                          ) : null}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
               <div className="flex flex-col gap-1.5">
                 <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>选择邮箱服务商</span>
                 <div className="flex flex-wrap gap-1.5">

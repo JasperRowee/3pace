@@ -2173,16 +2173,107 @@ export function ChatStream({
   }, [messages]);
 
   const { visibleMessages, suppressedPendingMessages } = useMemo(() => {
-    const visible: Message[] = [];
+    const rawVisible: Message[] = [];
     const suppressed: Message[] = [];
     for (const m of messages) {
+      // Hide historical context compaction divider notices silently
+      if (m.role === "system" && typeof m.text === "string" && m.text.includes("已压缩上下文以保持响应速度")) {
+        continue;
+      }
       const diffsCount = reviewDiffsByMessageId.get(m.id)?.length ?? 0;
       if (isUnconfirmedPendingMessage(m, diffsCount)) {
         suppressed.push(m);
       } else {
-        visible.push(m);
+        rawVisible.push(m);
       }
     }
+
+    // 1) Deduplicate task_card / liveTaskCard messages sharing the same liveTaskCard.taskLineId:
+    //    keep the most terminal / latest one in place, dropping stale duplicate running cards.
+    const terminalPhases = new Set(["completed", "failed", "cancelled"]);
+    const taskCardScore = (m: Message, idx: number): number => {
+      const card = m.liveTaskCard;
+      const phase = String(card?.phase ?? "");
+      const phaseRank = terminalPhases.has(phase)
+        ? 3_000_000_000_000
+        : phase === "summarizing"
+          ? 2_000_000_000_000
+          : 1_000_000_000_000;
+      const updated = card?.updatedAt || m.createdAt || 0;
+      return phaseRank + updated + idx;
+    };
+    const winnerIndexByTaskLineId = new Map<string, { idx: number; score: number }>();
+    for (let i = 0; i < rawVisible.length; i += 1) {
+      const m = rawVisible[i]!;
+      const tlId = m.liveTaskCard?.taskLineId?.trim();
+      if (!tlId) continue;
+      const score = taskCardScore(m, i);
+      const prev = winnerIndexByTaskLineId.get(tlId);
+      if (!prev || score >= prev.score) {
+        winnerIndexByTaskLineId.set(tlId, { idx: i, score });
+      }
+    }
+    const dedupedVisible = rawVisible.filter((m, idx) => {
+      const tlId = m.liveTaskCard?.taskLineId?.trim();
+      if (!tlId) return true;
+      return winnerIndexByTaskLineId.get(tlId)?.idx === idx;
+    });
+
+    // 2) Hide empty-text bot messages carrying only toolCalls/toolTrace (zero text, zero attachments,
+    //    zero liveTaskCard) when followed by a task card or reply from the same bot within 2 minutes.
+    const getBotIdentity = (m: Message): string | null => {
+      const rm = m as Message & { isRemoteFriend?: boolean; senderFriendId?: string | null; botId?: string | null };
+      if (m.role !== "bot" || rm.isRemoteFriend || rm.senderFriendId) return null;
+      return (
+        m.senderBotId?.trim() ||
+        rm.botId?.trim() ||
+        m.liveTaskCard?.leadBotId?.trim() ||
+        m.senderName?.trim().toLowerCase() ||
+        null
+      );
+    };
+    const visible = dedupedVisible.filter((m, idx) => {
+      const rm = m as Message & {
+        streaming?: boolean;
+        toolCalls?: unknown[];
+        toolTrace?: unknown[];
+        isRemoteFriend?: boolean;
+        senderFriendId?: string | null;
+      };
+      if (m.role !== "bot" || rm.isRemoteFriend || rm.senderFriendId || rm.streaming) return true;
+      const hasToolOnly =
+        (Array.isArray(rm.toolCalls) && rm.toolCalls.length > 0) ||
+        (Array.isArray(rm.toolTrace) && rm.toolTrace.length > 0);
+      const isEmptyTextToolOnly =
+        hasToolOnly &&
+        !(m.text || "").trim() &&
+        !(m.attachments && m.attachments.length > 0) &&
+        !m.liveTaskCard &&
+        !m.actionCard &&
+        !m.blindResult &&
+        !m.skillShare &&
+        !m.interviewSession;
+      if (!isEmptyTextToolOnly) return true;
+      const myBotKey = getBotIdentity(m);
+      if (!myBotKey) return true;
+      for (let j = idx + 1; j < dedupedVisible.length; j += 1) {
+        const next = dedupedVisible[j]!;
+        const gapMs = (next.createdAt ?? 0) - (m.createdAt ?? 0);
+        if (gapMs > 2 * 60_000) break;
+        if (gapMs < 0) continue;
+        const nextBotKey = getBotIdentity(next);
+        if (nextBotKey && nextBotKey === myBotKey) {
+          const nextHasCardOrReply =
+            Boolean(next.liveTaskCard) ||
+            next.kind === "task_card" ||
+            Boolean((next.text || "").trim()) ||
+            Boolean(next.attachments && next.attachments.length > 0);
+          if (nextHasCardOrReply) return false;
+        }
+      }
+      return true;
+    });
+
     return { visibleMessages: visible, suppressedPendingMessages: suppressed };
   }, [messages, reviewDiffsByMessageId]);
 
@@ -3243,7 +3334,7 @@ export function ChatStream({
         <div className="min-w-0 flex-1" aria-hidden="true" />
 
         <div
-          className="transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+          className="flex items-center gap-1.5 transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
           style={{
             transform:
               rightFloatingInset > 0
@@ -3287,6 +3378,19 @@ export function ChatStream({
               }
             }}
           />
+          {thread.kind === "friend_dm" && dmFriend?.appVersion ? (
+            <span
+              className="app-no-drag pointer-events-auto tp-tabular inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium select-none"
+              title={`对方客户端版本 v${dmFriend.appVersion}`}
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                color: "var(--ink-muted)",
+              }}
+            >
+              {`v${dmFriend.appVersion}`}
+            </span>
+          ) : null}
         </div>
 
         {/* Top-Right Clean Icon Bar */}

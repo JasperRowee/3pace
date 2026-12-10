@@ -486,6 +486,8 @@ export function ContactsView() {
   const renderFriendCard = (f: Friend) => {
     const isOnline = f.status === "online";
     const lastSeen = !isOnline ? formatFriendLastSeen(f.lastSeenAt) : null;
+    const rawVersion = (f as { appVersion?: string | null }).appVersion?.trim() || null;
+    const versionBadge = rawVersion ? (rawVersion.startsWith("v") ? rawVersion : `v${rawVersion}`) : null;
     const subLabel = isOnline
       ? "在线"
       : f.status === "pending_in"
@@ -516,8 +518,26 @@ export function ContactsView() {
       >
         <PersonAvatar name={f.name} avatarUrl={f.avatarUrl} size={40} online={isOnline} />
         <div className="min-w-0 flex-1">
-          <div className="truncate" style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>
-            {f.name}
+          <div className="flex items-center gap-1.5">
+            <span className="truncate" style={{ fontSize: 14, fontWeight: 550, color: "var(--ink-primary)" }}>
+              {f.name}
+            </span>
+            {versionBadge ? (
+              <span
+                className="tp-tabular shrink-0 rounded-full px-1.5 py-0.5"
+                style={{
+                  fontSize: 10,
+                  fontWeight: 500,
+                  lineHeight: 1.1,
+                  background: "var(--bg-subtle)",
+                  color: "var(--ink-tertiary)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+                title={`3pace 客户端版本 ${versionBadge}`}
+              >
+                {versionBadge}
+              </span>
+            ) : null}
           </div>
           <div className="tp-tabular mt-0.5 truncate" style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
             {subLabel}

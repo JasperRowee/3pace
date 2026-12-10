@@ -47,6 +47,7 @@ export interface RemoteControlSheetProps {
   apiBase: string;
   api?: MobileApiClient;
   friends?: Friend[];
+  initialTarget?: "self" | string;
   onClose: () => void;
 }
 
@@ -128,7 +129,7 @@ function classifyErrorHint(code: string | undefined, fallbackMessage?: string): 
   }
 }
 
-export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: RemoteControlSheetProps) {
+export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, onClose }: RemoteControlSheetProps) {
   const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
 
   // Eligible online accepted friends for peer remote control
@@ -136,7 +137,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], onClose }: Remo
     () => friends.filter((f) => !f.removedByPeer && f.status === "online"),
     [friends],
   );
-  const [selectedTarget, setSelectedTarget] = useState<"self" | string>("self");
+  const [selectedTarget, setSelectedTarget] = useState<"self" | string>(initialTarget ?? "self");
   const [peerSessionId, setPeerSessionId] = useState<string | null>(null);
   const [peerState, setPeerState] = useState<"idle" | "requesting" | "pending" | "active" | "error">("idle");
   const [peerError, setPeerError] = useState<string | null>(null);

@@ -266,6 +266,7 @@ export function MeTab({
   }, [api, onRefreshEngines]);
 
   const [remoteControlOpen, setRemoteControlOpen] = useState(false);
+  const [remoteControlTarget, setRemoteControlTarget] = useState<"self" | string>("self");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [profileHomeOpen, setProfileHomeOpen] = useState(false);
   const [mobileConnectInfo, setMobileConnectInfo] = useState<{
@@ -1207,18 +1208,17 @@ export function MeTab({
                   }}
                   className="tp-hairline-t"
                   style={{
-                    padding: "10px 15px",
+                    padding: "11px 15px",
                     display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
+                    flexDirection: "column",
+                    gap: 7,
                     cursor: "pointer",
                     background: isHeatmapFocused ? "var(--m-subtle)" : "transparent",
                     transition: "background-color 140ms ease",
                   }}
                 >
-                  {/* Left: Authentic Brand Logo + Account Name + CLI/API Tag + Reset Time */}
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
+                  {/* Row 1: Brand Logo + Account Name + Badges + Right-Aligned Monthly Cost / Status */}
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                     <span
                       style={{
                         width: 30,
@@ -1243,7 +1243,7 @@ export function MeTab({
                         <span
                           style={{
                             fontSize: 13.5,
-                            fontWeight: 500,
+                            fontWeight: 600,
                             color: "var(--m-ink)",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
@@ -1280,22 +1280,6 @@ export function MeTab({
                         >
                           {row.connBadge}
                         </span>
-                        {row.monthlyCostLabel && (
-                          <span
-                            className="tp-tabular"
-                            style={{
-                              fontSize: 9.5,
-                              fontWeight: 500,
-                              padding: "1px 5px",
-                              borderRadius: 5,
-                              background: "var(--m-subtle)",
-                              color: "var(--m-ink-2)",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {row.monthlyCostLabel}
-                          </span>
-                        )}
                       </div>
                       {(row.email || resetText) && (
                         <div
@@ -1313,17 +1297,45 @@ export function MeTab({
                         </div>
                       )}
                     </div>
+                    {row.monthlyCostLabel ? (
+                      <span
+                        className="tp-tabular"
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          padding: "2px 7px",
+                          borderRadius: 6,
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-2)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {row.monthlyCostLabel}
+                      </span>
+                    ) : quotaLines.length === 0 ? (
+                      <span
+                        className="tp-tabular"
+                        style={{
+                          fontSize: 11,
+                          fontWeight: row.usageSummary ? 500 : 400,
+                          color: row.usageSummary ? "var(--m-ink-2)" : "var(--m-ink-3)",
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {row.usageSummary ?? row.fallbackLabel}
+                      </span>
+                    ) : null}
                   </div>
 
-                  {/* Right: Compact 1-Line (Gemini) or 2-Line (5h + 7d) Progress Bars */}
-                  {quotaLines.length > 0 ? (
+                  {/* Row 2: Clean Non-Overlapping Quota Bars (indented to align with account name) */}
+                  {quotaLines.length > 0 && (
                     <div
                       style={{
-                        width: 148,
-                        flexShrink: 0,
+                        paddingLeft: 40,
                         display: "flex",
                         flexDirection: "column",
-                        gap: 5,
+                        gap: 4,
                       }}
                     >
                       {quotaLines.map((line) => {
@@ -1338,16 +1350,16 @@ export function MeTab({
                         return (
                           <div
                             key={line.label}
-                            style={{ display: "flex", alignItems: "center", gap: 5 }}
+                            style={{ display: "flex", alignItems: "center", gap: 7 }}
                           >
                             <span
                               className="tp-tabular"
                               style={{
-                                width: 22,
+                                width: 18,
                                 fontSize: 10,
                                 fontWeight: 580,
                                 color: "var(--m-ink-3)",
-                                textAlign: "right",
+                                textAlign: "left",
                                 flexShrink: 0,
                               }}
                             >
@@ -1356,7 +1368,7 @@ export function MeTab({
                             <div
                               style={{
                                 flex: 1,
-                                height: 3.5,
+                                height: 4,
                                 borderRadius: 999,
                                 background: "var(--m-subtle)",
                                 overflow: "hidden",
@@ -1374,7 +1386,7 @@ export function MeTab({
                             <span
                               className="tp-tabular"
                               style={{
-                                width: 28,
+                                width: 32,
                                 fontSize: 10.5,
                                 fontWeight: 600,
                                 color: "var(--m-ink-2)",
@@ -1388,22 +1400,6 @@ export function MeTab({
                         );
                       })}
                     </div>
-                  ) : (
-                    <span
-                      className="tp-tabular"
-                      style={{
-                        fontSize: 11.5,
-                        fontWeight: row.usageSummary ? 500 : 400,
-                        color: row.usageSummary ? "var(--m-ink-2)" : "var(--m-ink-3)",
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        maxWidth: 185,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {row.usageSummary ?? row.fallbackLabel}
-                    </span>
                   )}
                 </div>
               );
@@ -1411,136 +1407,201 @@ export function MeTab({
           )}
         </div>
 
-        {/* 5. 远程控制 & 设置入口 */}
-        <div
-          style={{
-            borderRadius: 20,
-            border: "0.5px solid var(--edge-hairline)",
-            background: "var(--bg-elevated)",
-            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.025)",
-            overflow: "hidden",
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => setRemoteControlOpen(true)}
-            className="tp-tap"
-            style={{
-              width: "100%",
-              minHeight: 52,
-              padding: "12px 16px",
-              border: "none",
-              borderBottom: "0.5px solid var(--edge-hairline)",
-              background: "transparent",
-              color: "var(--m-ink)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 500 }}>
-              <span
+        {/* 5. 远程控制设备列表（本机 Mac + 所有可进入的设备） */}
+        {(() => {
+          const peerDevices = [...snapshot.friends]
+            .filter((f) => !f.removedByPeer)
+            .sort((a, b) => (a.status === "online" ? -1 : 1) - (b.status === "online" ? -1 : 1));
+          const totalDevices = 1 + peerDevices.length;
+          return (
+            <div
+              style={{
+                borderRadius: 20,
+                border: "0.5px solid var(--edge-hairline)",
+                background: "var(--bg-elevated)",
+                boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.025)",
+                overflow: "hidden",
+              }}
+            >
+              <div
                 style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 10,
-                  background: "var(--m-subtle)",
-                  display: "inline-flex",
+                  padding: "12px 15px 10px",
+                  display: "flex",
                   alignItems: "center",
-                  justifyContent: "center",
-                  color: "var(--m-ink-2)",
+                  justifyContent: "space-between",
+                  gap: 8,
                 }}
               >
-                <Monitor size={15.5} strokeWidth={1.9} />
-              </span>
-              <span>远程控制电脑</span>
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>
-              <span>{mobileConnectInfo?.remoteControlEnabled ? "已配对 Mac" : "控制电脑屏幕"}</span>
-              <ChevronRight size={15} />
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setModelLabOpen(true)}
-            className="tp-tap"
-            style={{
-              width: "100%",
-              minHeight: 52,
-              padding: "12px 16px",
-              border: "none",
-              borderBottom: "0.5px solid var(--edge-hairline)",
-              background: "transparent",
-              color: "var(--m-ink)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 500 }}>
-              <span
+                <span style={{ fontSize: 13, fontWeight: 500, color: "var(--m-ink)" }}>
+                  远程控制设备
+                </span>
+                <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--m-ink-3)" }}>
+                  {totalDevices} 台可接入
+                </span>
+              </div>
+
+              {/* Self Paired Mac */}
+              <button
+                type="button"
+                onClick={() => {
+                  setRemoteControlTarget("self");
+                  setRemoteControlOpen(true);
+                }}
+                className="tp-tap tp-hairline-t"
                 style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 10,
-                  background: "var(--m-subtle)",
-                  display: "inline-flex",
+                  width: "100%",
+                  minHeight: 54,
+                  padding: "11px 15px",
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--m-ink)",
+                  display: "flex",
                   alignItems: "center",
-                  justifyContent: "center",
-                  color: "var(--m-ink-2)",
+                  justifyContent: "space-between",
+                  gap: 10,
                 }}
               >
-                <FlaskConical size={15.5} strokeWidth={1.9} />
-              </span>
-              <span>模型实验室</span>
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>
-              <span>排名与档位路由</span>
-              <ChevronRight size={15} />
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="tp-tap"
-            style={{
-              width: "100%",
-              minHeight: 52,
-              padding: "12px 16px",
-              border: "none",
-              background: "transparent",
-              color: "var(--m-ink)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 10, fontSize: 14, fontWeight: 500 }}>
-              <span
-                style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 10,
-                  background: "var(--m-subtle)",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  color: "var(--m-ink-2)",
-                }}
-              >
-                <Settings size={15.5} strokeWidth={1.9} />
-              </span>
-              <span>{t("nav.settings", "设置")}</span>
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--m-ink-3)" }}>
-              <span>{activeLanguagePack?.nativeName ?? "English"} · {theme === "dark" ? "Dark" : "Light"}</span>
-              <ChevronRight size={15} />
-            </span>
-          </button>
-        </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  <span
+                    style={{
+                      width: 32,
+                      height: 32,
+                      borderRadius: 10,
+                      background: "var(--m-ink)",
+                      color: "var(--m-canvas)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Monitor size={15.5} strokeWidth={1.9} />
+                  </span>
+                  <div style={{ minWidth: 0, textAlign: "left" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span
+                        style={{
+                          fontSize: 14,
+                          fontWeight: 600,
+                          color: "var(--m-ink)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {snapshot.me.deviceName || "我的 Mac"}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 9.5,
+                          fontWeight: 600,
+                          padding: "1px 5px",
+                          borderRadius: 5,
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink-2)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        本机
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                      {mobileConnectInfo?.remoteControlEnabled ? "已配对 · 一键控屏" : "已连接宿主机 · 点击进入"}
+                    </div>
+                  </div>
+                </div>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  <span
+                    style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: 999,
+                      background: "#22C55E",
+                    }}
+                  />
+                  <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
+                </span>
+              </button>
+
+              {/* Peer Devices (Friends who can be remotely controlled) */}
+              {peerDevices.map((friend) => {
+                const isOnline = friend.status === "online";
+                return (
+                  <button
+                    key={friend.id}
+                    type="button"
+                    onClick={() => {
+                      setRemoteControlTarget(friend.id);
+                      setRemoteControlOpen(true);
+                    }}
+                    className="tp-tap tp-hairline-t"
+                    style={{
+                      width: "100%",
+                      minHeight: 54,
+                      padding: "11px 15px",
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--m-ink)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      opacity: isOnline ? 1 : 0.62,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                      <span
+                        style={{
+                          width: 32,
+                          height: 32,
+                          borderRadius: 10,
+                          background: "var(--m-subtle)",
+                          color: "var(--m-ink)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fontSize: 13,
+                          fontWeight: 600,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {friend.name.slice(0, 1)}
+                      </span>
+                      <div style={{ minWidth: 0, textAlign: "left" }}>
+                        <div
+                          style={{
+                            fontSize: 14,
+                            fontWeight: 500,
+                            color: "var(--m-ink)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {friend.name} 的电脑
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--m-ink-3)", marginTop: 1 }}>
+                          {isOnline ? "在线 · 可发起远程协助" : "当前离线"}
+                        </div>
+                      </div>
+                    </div>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <span
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 999,
+                          background: isOnline ? "#22C55E" : "var(--m-ink-3)",
+                        }}
+                      />
+                      <ChevronRight size={15} style={{ color: "var(--m-ink-3)" }} />
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {/* 5c. 版本 footer + 隐私与技术支持 */}
         <div
@@ -1597,6 +1658,7 @@ export function MeTab({
           apiBase={apiBase}
           api={api}
           friends={snapshot.friends}
+          initialTarget={remoteControlTarget}
           onClose={() => {
             setRemoteControlOpen(false);
             void fetchMobileConnectInfo();

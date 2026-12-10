@@ -300,6 +300,7 @@ export interface StandaloneBridgeInput {
   onRefresh?: () => Promise<void>;
   theme?: "light" | "dark";
   onToggleTheme?: () => void;
+  embeddedPreview?: boolean;
 }
 
 function deriveInitialSyncAt(cached: AppBootstrapSnapshot | null): number {
@@ -775,6 +776,7 @@ export function useStandaloneBridge({
   onRefresh: propOnRefresh,
   theme: propTheme,
   onToggleTheme: propOnToggleTheme,
+  embeddedPreview = false,
 }: StandaloneBridgeInput) {
   const demoMode = isDemoModeUrl();
   const [nativeConfig, setNativeConfig] = useState<ThreePaceNativeConfig>(() => getNativeConfig() ?? {});
@@ -900,7 +902,9 @@ export function useStandaloneBridge({
     };
   }, []);
 
-  const effectiveApiBase = (failoverApiBase?.trim() || nativeConfig.apiBase?.trim() || apiBase || "").replace(/\/+$/, "");
+  const effectiveApiBase = embeddedPreview
+    ? (apiBase || "").replace(/\/+$/, "")
+    : (failoverApiBase?.trim() || nativeConfig.apiBase?.trim() || apiBase || "").replace(/\/+$/, "");
   const activePairToken = nativeConfig.pairToken?.trim() || "";
   const canUseRelativeOrigin =
     typeof window !== "undefined" &&
@@ -908,7 +912,7 @@ export function useStandaloneBridge({
 
   // Passively record alternate LAN / Tailnet / tunnel URLs from the host whenever connected
   const syncAlternateUrls = useCallback(async (base: string) => {
-    if (demoMode) return;
+    if (demoMode || embeddedPreview) return;
     const headers = getAuthHeaders();
     try {
       const target = base ? `${base}/api/connect/mobile` : "/api/connect/mobile";
@@ -1271,6 +1275,14 @@ export function useStandaloneBridge({
 
     const probeAndRecover = async (forceReconnect: boolean) => {
       if (disposed || probingRef.current) return;
+      if (embeddedPreview) {
+        setIsOffline(false);
+        setConnectionState("connected");
+        if (forceReconnect) {
+          void (threadsCountRef.current === 0 ? fetchAutoBootstrap(effectiveApiBase) : fetchDeltaSync(effectiveApiBase));
+        }
+        return;
+      }
       probingRef.current = true;
       const guardController = typeof AbortController !== "undefined" ? new AbortController() : null;
       let guardTimer: number | null = null;

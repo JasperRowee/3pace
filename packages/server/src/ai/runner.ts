@@ -3206,13 +3206,14 @@ export function buildDynamicTurnContext(
     (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
   );
   const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
+  const isRealMembersOnlyAssistant = isPrimaryAssistant && bot.dispatchScope === "real_members_only";
   const isReadOnlyDiscussion = resolveEffectiveWorkflowTopMode(group) === "discuss";
 
   // 1. Live member / teammate busy-idle statuses (volatile per turn — kept OUT of static prefix; omitted in read-only discussion)
   const otherTeammates = (snap.bots ?? [])
     .filter((b) => b.id !== bot.id)
     .sort((a, b) => a.id.localeCompare(b.id));
-  if (!isReadOnlyDiscussion && (isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
+  if (!isReadOnlyDiscussion && !isRealMembersOnlyAssistant && (isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
     const busyOrActive = otherTeammates
       .slice(0, 12)
       .map((b) => {
@@ -3521,6 +3522,7 @@ export function buildSplitPromptContext(
   }
 
   const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
+  const isRealMembersOnlyAssistant = isPrimaryAssistant && bot.dispatchScope === "real_members_only";
   const collabServerUrl = (
     process.env.THREEPACE_SERVER_URL || `http://127.0.0.1:${process.env.PORT || SERVER_PORT}`
   ).replace(/\/+$/, "");
@@ -3528,7 +3530,27 @@ export function buildSplitPromptContext(
   const otherTeammates = (snap.bots ?? [])
     .filter((b) => b.id !== bot.id)
     .sort((a, b) => a.id.localeCompare(b.id));
-  if (!isReadOnlyDiscussion && (isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
+  if (isRealMembersOnlyAssistant) {
+    const humanFriends = (snap.friends ?? [])
+      .filter((f) => !f.removedByPeer && f.status !== "pending_in" && f.status !== "pending_out")
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const humanSummary =
+      humanFriends.length > 0
+        ? humanFriends.map((f) => `- ${f.name} (id=${f.id}${f.note ? `, note=${f.note}` : ""})`).join("\n")
+        : "- (当前暂无其他已添加的真人好友成员)";
+    parts.push(
+      [
+        "[Personal Assistant Dispatch Scope — Real Human Members Only (仅派发真实成员)]",
+        "The user has configured you to「仅派发真实成员」mode.",
+        "STRICT RULES:",
+        "- NEVER spawn AI workers or run AI delegation workflows: do NOT call `spawn_workers`, `run_ephemeral_workflow`, `run_workflow_net`, `dispatch_parallel_tasks`, `start_blind_review`, or `coordinate_bots` targeting any AI bot.",
+        "- NEVER delegate tasks to AI teammates or output `[[dispatch: ...]]` to trigger AI bots.",
+        "- Your role is strictly to communicate with the user and coordinate / hand off / dispatch tasks ONLY to real human members (friends and human teammates, e.g. via `contact_member`, `post_to_room` addressed to real people, or drafting clear handoff messages for the user).",
+        "Available real human members:",
+        humanSummary,
+      ].join("\n"),
+    );
+  } else if (!isReadOnlyDiscussion && (isGroup || isPrimaryAssistant) && otherTeammates.length > 0) {
     // Deterministically sorted by ID with NO volatile busy/idle flags so prefix cache stays 100% warm
     const teammateSummary = otherTeammates
       .slice(0, 12)

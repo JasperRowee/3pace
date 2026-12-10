@@ -64,6 +64,8 @@ export interface Friend {
   irohNodeId: string;
   status: "online" | "offline" | "pending_in" | "pending_out";
   lastSeenAt?: number | null;
+  /** Peer's 3pace app version (e.g. "0.8.3"), exchanged during P2P profile/reconcile sync */
+  appVersion?: string | null;
   remoteControlPolicy?: FriendRemoteControlPolicy;
   dmThreadId: string;
   addedAt: number;
@@ -395,6 +397,8 @@ export interface Bot {
   maxConcurrency?: number;
   /** Whether proactive auto-patrol is enabled for this bot */
   autoPatrolEnabled?: boolean;
+  /** Personal assistant dispatch scope: "all" (AI + real human members, default) or "real_members_only" (coordinate/handoff to humans only, never spawn/delegate to AI) */
+  dispatchScope?: "all" | "real_members_only";
   currentActivity?: string | null;
   dmThreadId: string;
   createdAt: number;

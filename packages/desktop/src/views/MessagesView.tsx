@@ -53,7 +53,11 @@ function detectDestructiveShellCommand(command: string): string | null {
   return null;
 }
 
-export function MessagesView() {
+export interface MessagesViewProps {
+  isActive?: boolean;
+}
+
+export function MessagesView({ isActive = true }: MessagesViewProps) {
   const { snapshot, activeThreadId, refreshSnapshot } = useAppState();
   const chatWrapperRef = useRef<HTMLDivElement | null>(null);
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -136,6 +140,13 @@ export function MessagesView() {
   }, [activeThreadKey, optimisticScreenByThread, group?.sharedScreen]);
 
   const activeScreenKind = effectiveSharedScreen?.activeKind ?? null;
+
+  // Safety net: detach any legacy native split WebContentsView whenever Messages tab is hidden
+  useEffect(() => {
+    if (!isActive) {
+      void window.threePace?.browserDetachSplit?.({ roomId: activeThreadKey || undefined });
+    }
+  }, [isActive, activeThreadKey]);
 
   // Reset standalone expanded overlays & detach native split browser when switching threads;
   // also avoid keeping "screen" forced open when switching to a thread with no active screen session.

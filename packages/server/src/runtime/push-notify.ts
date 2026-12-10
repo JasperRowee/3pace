@@ -205,7 +205,7 @@ const STORE_FILENAME = "mobile-push.json";
 const PUSH_TIMEOUT_MS = 4_000;
 const APNS_JWT_TTL_MS = 45 * 60 * 1000;
 const DIRECT_APNS_GATEWAY = "direct://apns";
-const COALESCE_WINDOW_MS = 3_000;
+const COALESCE_WINDOW_MS = 8_000;
 const COALESCE_PRUNE_AGE_MS = 60_000;
 const COALESCE_MAX_ENTRIES = 512;
 const MESSAGE_DEDUPE_TTL_MS = 10 * 60 * 1000;
@@ -909,10 +909,17 @@ export async function notifyPairedMobiles(
     }
   }
 
-  // Per-thread 3s coalescing throttle ONLY for rapid "message" bursts (NEVER throttle "mention", "approval", or "test")
+  // Per-thread 8s coalescing throttle for non-approval/non-failure "message" bursts
+  // (NEVER throttle "mention", "approval", "test", or task-failure alerts)
   pruneLastPushedByThread(nowMs);
   const threadKey = typeof event.threadId === "string" ? event.threadId.trim() : "";
-  if (event.kind === "message" && threadKey) {
+  const isFailurePush =
+    event.kind === "message" &&
+    ((event.title?.includes("失败") ?? false) ||
+      (event.body?.includes("失败") ?? false) ||
+      /\bfail(?:ed|ure)?\b/i.test(`${event.title ?? ""} ${event.body ?? ""}`));
+  const shouldThrottleThread = event.kind === "message" && !isFailurePush && Boolean(threadKey);
+  if (shouldThrottleThread) {
     const prevPushedAt = lastPushedByThread.get(threadKey);
     if (prevPushedAt !== undefined && nowMs - prevPushedAt < COALESCE_WINDOW_MS) {
       return {
@@ -936,6 +943,17 @@ export async function notifyPairedMobiles(
       skipped: true,
       skippedReason: "no_registered_devices",
     };
+  }
+
+  // Optimistically reserve dedupe/coalesce slots before async network I/O so concurrent bursts
+  // from the same task (e.g. bot_done + task_card:completed + message_created) coalesce cleanly.
+  const prevMsgSeenAt = msgIdKey ? seenPushedMessageIds.get(msgIdKey) : undefined;
+  const prevThreadPushedAt = threadKey ? lastPushedByThread.get(threadKey) : undefined;
+  if (msgIdKey) {
+    seenPushedMessageIds.set(msgIdKey, nowMs);
+  }
+  if (shouldThrottleThread) {
+    lastPushedByThread.set(threadKey, nowMs);
   }
 
   const apnsConfig = loadApnsDirectConfig(baseDir);
@@ -1044,16 +1062,26 @@ export async function notifyPairedMobiles(
     }),
   );
 
-  // Record messageId dedupe and coalescing timestamp AFTER at least one push actually succeeded
+  // Record messageId dedupe and coalescing timestamp AFTER at least one push actually succeeded;
+  // roll back optimistic reservations if no device received the push.
   if (delivered > 0) {
     const deliveredAt = Date.now();
     if (msgIdKey) {
       seenPushedMessageIds.set(msgIdKey, deliveredAt);
       pruneSeenPushedMessageIds(deliveredAt);
     }
-    if (event.kind === "message" && threadKey) {
+    if (threadKey && event.kind !== "test") {
       lastPushedByThread.set(threadKey, deliveredAt);
       pruneLastPushedByThread(deliveredAt);
+    }
+  } else {
+    if (msgIdKey && seenPushedMessageIds.get(msgIdKey) === nowMs) {
+      if (prevMsgSeenAt !== undefined) seenPushedMessageIds.set(msgIdKey, prevMsgSeenAt);
+      else seenPushedMessageIds.delete(msgIdKey);
+    }
+    if (shouldThrottleThread && lastPushedByThread.get(threadKey) === nowMs) {
+      if (prevThreadPushedAt !== undefined) lastPushedByThread.set(threadKey, prevThreadPushedAt);
+      else lastPushedByThread.delete(threadKey);
     }
   }
 

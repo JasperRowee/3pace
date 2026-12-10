@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { renderPdfCapsuleForBot } from "../runtime/pdf-ai-context.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -43,6 +44,7 @@ import {
   normalizeDesignFirstMode,
   compileSkillForModel,
   mapWorkflowEffortToNative,
+  DocItem,
 } from "@3pace/shared";
 import { saveUploadedAttachment } from "../attachments.ts";
 import {
@@ -54,8 +56,10 @@ import {
 } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { evaluateDocAccess, resolveVaultActor, type VaultActor } from "../vault/doc-access.ts";
+import { gateLegacyCapsule, renderResolvedCapsules, resolveExecutionCapsules } from "../file-center-guards.ts";
 import { guardExecutionDirs, isLegacyWorkbenchPath } from "../legacy-paths.ts";
-import { isPathInsideAnyRoot, resolveCanonicalPathForBoundary } from "../tool-doc-ops.ts";
+import { authorizeCapsuleRead, isPathInsideAnyRoot, renderDocSelectionForBot, renderSheetSelectionForBot, resolveCanonicalPathForBoundary } from "../tool-doc-ops.ts";
 import {
   type WorkerCustomRunner,
   abortTaskLineWorkers,
@@ -301,10 +305,16 @@ export interface TurnWorkflowSnapshot {
 interface ActiveRun extends StreamRunHandle {
   botId: string;
   bot: Bot;
+  /** verified initiator of this turn: P2P-verified friend id or the server-derived sender of the user message */
+  requesterUserId?: string | null;
   threadId?: string;
   sessionRole?: "worker" | "front";
   messageId: string;
   userPrompt: string;
+  /** user-turn text WITHOUT any resolved capsule block (what a soft steer may merge back) */
+  basePrompt?: string;
+  /** user messages whose structured capsules this run carried (re-authorized on continuation, never re-used expanded) */
+  capsuleMessages?: Message[];
   streamedText: string;
   toolCalls: RecordedToolCall[];
   docRefs: MessageDocRef[];
@@ -765,6 +775,18 @@ function isP2pSharedThread(snap: AppBootstrapSnapshot, threadId: string): boolea
   return false;
 }
 
+/**
+ * Verified initiator of the bot turn running in `threadId` (a tool call bound to that bot + thread by a signed MCP
+ * session acts on behalf of this user). null when no such run is active.
+ */
+export function activeRunRequester(threadId: string | null | undefined, botId: string | null | undefined): string | null {
+  if (!threadId || !botId) return null;
+  for (const run of activeRuns.values()) {
+    if (run.botId === botId && run.threadId === threadId && !run.aborted) return run.requesterUserId ?? null;
+  }
+  return null;
+}
+
 export function recordDocRefsForActiveRun(
   store: ThreePaceStore,
   threadId: string | undefined,
@@ -1038,6 +1060,36 @@ export function ensureAntigravityCollabMcpRegistered(
       existingServers.threepace_collab = desiredEntry;
       current.mcpServers = existingServers;
       fs.writeFileSync(configPath, `${JSON.stringify(current, null, 2)}\n`, "utf8");
+    }
+
+    // Also mirror into sibling `<geminiRoot>/config/mcp_config.json`, which `agy` CLI reads natively (`agy mcp list`).
+    const agyCliConfigDir = path.join(path.dirname(resolvedDir), "config");
+    const agyCliConfigPath = path.join(agyCliConfigDir, "mcp_config.json");
+    if (agyCliConfigPath !== configPath) {
+      try {
+        fs.mkdirSync(agyCliConfigDir, { recursive: true });
+        let cliCfg: Record<string, unknown> = {};
+        if (fs.existsSync(agyCliConfigPath)) {
+          const rawCli = fs.readFileSync(agyCliConfigPath, "utf8").trim();
+          if (rawCli) {
+            const parsedCli = JSON.parse(rawCli) as unknown;
+            if (parsedCli && typeof parsedCli === "object" && !Array.isArray(parsedCli)) {
+              cliCfg = parsedCli as Record<string, unknown>;
+            }
+          }
+        }
+        const cliServers =
+          cliCfg.mcpServers && typeof cliCfg.mcpServers === "object" && !Array.isArray(cliCfg.mcpServers)
+            ? { ...(cliCfg.mcpServers as Record<string, unknown>) }
+            : {};
+        if (JSON.stringify(cliServers.threepace_collab ?? null) !== nextSerialized) {
+          cliServers.threepace_collab = desiredEntry;
+          cliCfg.mcpServers = cliServers;
+          fs.writeFileSync(agyCliConfigPath, `${JSON.stringify(cliCfg, null, 2)}\n`, "utf8");
+        }
+      } catch {
+        // non-fatal
+      }
     }
     return configPath;
   } catch {
@@ -3053,6 +3105,31 @@ export interface SplitPromptContext {
   resumeDynamicContext: string;
 }
 
+/**
+ * One rule for every turn that dispatched / gated work (MCP `spawn_workers` mid-turn, the server-parsed plan, or a
+ * normal turn whose TaskLine still has live workers): since v0.6.10 background workers never lock the lead, so the
+ * finished turn releases it. Only another active turn of the lead itself keeps it busy (left untouched here).
+ * Worker progress stays visible as activity text without blocking new messages.
+ */
+export function releaseLeadAfterTurnInDraft(
+  draft: AppBootstrapSnapshot,
+  botId: string,
+  threadId: string,
+  opts: { hasOtherActiveRuns: boolean; awaitingApproval: boolean; workersActive: boolean },
+): void {
+  if (opts.hasOtherActiveRuns) return;
+  const b = draft.bots.find((item) => item.id === botId);
+  if (!b) return;
+  b.busy = false;
+  b.turnPhase = opts.awaitingApproval ? "waiting_approval" : "idle";
+  b.activeThreadId = opts.awaitingApproval ? threadId : null;
+  b.activeSurface = null;
+  if (opts.awaitingApproval) b.currentActivity = "等你拍板";
+  else if (opts.workersActive) {
+    if (!b.currentActivity?.startsWith("统筹执行中")) b.currentActivity = "派单协作中";
+  } else b.currentActivity = null;
+}
+
 export function buildDynamicTurnContext(
   snap: AppBootstrapSnapshot,
   threadId: string,
@@ -3066,6 +3143,8 @@ export function buildDynamicTurnContext(
     sessionRole?: "worker" | "front";
     workerSnapshot?: ActiveWorkerSnapshot | null;
     steeringQueuedForWorker?: boolean;
+    /** who sent the message carrying `contextCapsule` (authorises the capsule read) */
+    requesterUserId?: string | null;
   },
 ): string {
   const includeHistory = options?.includeHistory !== false;
@@ -3130,18 +3209,41 @@ export function buildDynamicTurnContext(
     parts.push(ssLines.join("\n"));
   }
 
-  // 3. Per-turn context capsule (volatile per turn)
+  // 3. Per-turn context capsule (volatile per turn). Content is read only after the sender, this bot and the target
+  // are authorised; a denied resource contributes nothing (not even its title).
   if (contextCapsule) {
-    const doc = snap.docs.find((d) => d.id === contextCapsule.targetId);
-    if (doc?.kind === "sheet" && doc.sheets?.[0]) {
-      const preview = doc.sheets[0].rows.slice(0, 30).map((r) => r.map((c) => c.raw).join("\t")).join("\n");
-      parts.push(`[Attached Sheet: ${doc.title}${contextCapsule.selectionLabel ? ` (${contextCapsule.selectionLabel})` : ""}]\n${preview}`);
-    } else if (doc) {
-      parts.push(`[Attached Doc: ${doc.title}]\n${doc.content.slice(0, 6000)}`);
-    } else if (contextCapsule.targetKind === "local_file" && fs.existsSync(contextCapsule.targetId)) {
+    // server-stamped readers (route identity / claimed sender / verified peer) AND the turn's resolved requester;
+    // a capsule without a server stamp is never read
+    const stamped = Array.isArray(contextCapsule.authorizedReaders) ? contextCapsule.authorizedReaders : [];
+    const readers = stamped.length > 0 ? [...stamped, options?.requesterUserId ?? ""] : [];
+    const access = authorizeCapsuleRead(snap, contextCapsule, { readers, bot });
+    if (access.ok && access.kind === "doc") {
+      const doc = access.doc;
+      // Track 7: a PDF page selection / pdf_template fill-in request is an explicit contract, not the doc body
+      const pdfContract = renderPdfCapsuleForBot(doc, contextCapsule);
+      if (pdfContract) {
+        parts.push(pdfContract);
+      } else if (doc.kind === "sheet") {
+        // Track 2: a cell selection → the server-recomputed summary of the SELECTED sheet / range + exact
+        // sheet_apply_ops inputs; without a usable selection, a bounded preview of the first sheet
+        const selection = renderSheetSelectionForBot(doc, contextCapsule);
+        if (selection) parts.push(selection);
+        else if (doc.sheets?.[0]) {
+          const preview = doc.sheets[0].rows.slice(0, 30).map((r) => r.map((c) => c.raw).join("\t")).join("\n");
+          parts.push(`[Attached Sheet: ${doc.title} · ${doc.sheets[0].title}]\n${preview}`);
+        }
+      } else {
+        parts.push(`[Attached Doc: ${doc.title}]\n${doc.content.slice(0, 6000)}`);
+        // Track 1: structured doc selection → exact doc_apply_ops inputs (doc id, verified base version, live blocks)
+        const selection = renderDocSelectionForBot(doc, contextCapsule);
+        if (selection) parts.push(selection);
+      }
+    } else if (access.ok && access.kind === "local_file") {
       try {
-        parts.push(`[Attached File: ${contextCapsule.title}]\n${fs.readFileSync(contextCapsule.targetId, "utf8").slice(0, 6000)}`);
+        parts.push(`[Attached File: ${path.basename(access.path)}]\n${fs.readFileSync(access.path, "utf8").slice(0, 6000)}`);
       } catch { /* ignore unreadable file */ }
+    } else if (!access.ok && access.code !== "NOT_FOUND") {
+      parts.push(`[附带的上下文资源未授权，未读取（${access.code}）]`);
     }
   }
 
@@ -3279,6 +3381,8 @@ export function buildSplitPromptContext(
     readOnly?: boolean;
     emailConnected?: boolean;
     serverPort?: number | string | null;
+    /** sender of the message carrying `contextCapsule` */
+    requesterUserId?: string | null;
   },
 ): SplitPromptContext {
   const settings = store ? loadUserSettings(store) : null;
@@ -3837,6 +3941,11 @@ export function buildSplitPromptContext(
   if (sharedSpecProjectId || group) {
     const SHARED_SPEC_TITLE_RE = /设计规范|规范|design|spec|记忆|memory|概览|overview|手册/i;
     const MAX_SHARED_SPEC_CHARS = 3500;
+    const specBotActor: VaultActor = { ...resolveVaultActor(snap, snap.me.id), botId: bot.id };
+    const specAudience = group?.memberFriendIds ?? [];
+    const sharedSpecReadable = (doc: DocItem) =>
+      evaluateDocAccess(snap, doc, specBotActor, "read").allowed &&
+      specAudience.every((fid) => audienceMayReadSharedDoc(snap, doc, fid));
     const candidateDocs = (snap.docs ?? [])
       .filter((doc) => {
         const matchesScope =
@@ -3845,7 +3954,9 @@ export function buildSplitPromptContext(
         if (!matchesScope) return false;
         if (typeof doc.content !== "string" || doc.content.trim().length === 0) return false;
         const isPinned = (doc as { pinned?: boolean }).pinned === true;
-        return isPinned || SHARED_SPEC_TITLE_RE.test(doc.title ?? "");
+        if (!isPinned && !SHARED_SPEC_TITLE_RE.test(doc.title ?? "")) return false;
+        // Track 9 · re-check read access before injection: this bot's read policy and every human who sees the reply.
+        return sharedSpecReadable(doc);
       })
       .sort((a, b) => {
         const aPinned = (a as { pinned?: boolean }).pinned === true ? 0 : 1;
@@ -3904,6 +4015,7 @@ export function buildSplitPromptContext(
   const systemPrompt = parts.filter(Boolean).join("\n\n");
   const dynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: true,
+    requesterUserId: options?.requesterUserId ?? null,
     now,
     userPrompt,
     sessionRole: options?.sessionRole,
@@ -3912,6 +4024,7 @@ export function buildSplitPromptContext(
   });
   const resumeDynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: false,
+    requesterUserId: options?.requesterUserId ?? null,
     now,
     userPrompt,
     sessionRole: options?.sessionRole,
@@ -5760,8 +5873,8 @@ export function steerThreadAiRun(
   store: ThreePaceStore,
   threadId: string,
   steeringText: string,
-  opts?: { taskLineId?: string; botId?: string; skipFront?: boolean },
-): { steered: boolean; mergedPrompt: string; previousPartial: string } {
+  opts?: { taskLineId?: string; botId?: string; skipFront?: boolean; mergeOnlyForBotId?: string },
+): { steered: boolean; mergedPrompt: string; previousPartial: string; previousCapsuleMessages: Message[] } {
   const skipFront = opts?.skipFront !== false;
   const matchesRun = (run: ActiveRun | undefined): boolean => {
     if (!run) return false;
@@ -5783,7 +5896,7 @@ export function steerThreadAiRun(
   }
   const prev = matchedKey ? activeRuns.get(matchedKey) : undefined;
   if (!prev || !matchedKey) {
-    return { steered: false, mergedPrompt: steeringText, previousPartial: "" };
+    return { steered: false, mergedPrompt: steeringText, previousPartial: "", previousCapsuleMessages: [] };
   }
   prev.steered = true;
   activeRuns.delete(matchedKey);
@@ -5824,9 +5937,25 @@ export function steerThreadAiRun(
     taskLineId: prev.taskLineId ?? null,
   });
 
+  // Track 9 · a continuation for ANOTHER bot never inherits the previous bot's prompt; a continuation for the same
+  // bot merges only the previous BASE text — capsule references are re-authorized by the caller, never re-used expanded.
+  if (opts?.mergeOnlyForBotId && prev.botId !== opts.mergeOnlyForBotId) {
+    return { steered: true, mergedPrompt: steeringText, previousPartial: "", previousCapsuleMessages: [] };
+  }
   const partialSection = partial ? `\n\n[Partial Draft Before Steering]\n${partial.slice(0, 1200)}` : "";
-  const mergedPrompt = `${prev.userPrompt}${partialSection}\n\n[User Soft-Steer Interruption]\n${steeringText}`;
-  return { steered: true, mergedPrompt, previousPartial: partial };
+  const mergedPrompt = `${prev.basePrompt ?? prev.userPrompt}${partialSection}\n\n[User Soft-Steer Interruption]\n${steeringText}`;
+  return { steered: true, mergedPrompt, previousPartial: partial, previousCapsuleMessages: prev.capsuleMessages ?? [] };
+}
+
+/**
+ * Who a turn's context capsule is read on behalf of: a P2P friend's message → that friend; a local message → the
+ * local owner. A remote message without an identifiable sender resolves to "" (capsule reads are then denied).
+ */
+export function resolveCapsuleRequester(snap: AppBootstrapSnapshot, msg: Message | null | undefined): string {
+  if (!msg) return "";
+  if (msg.senderFriendId) return msg.senderFriendId;
+  if (msg.isRemoteFriend) return msg.senderUserId && msg.senderUserId !== snap.me.id ? msg.senderUserId : "";
+  return msg.senderUserId || snap.me.id;
 }
 
 export interface StartThreadAiRunParams {
@@ -6056,18 +6185,59 @@ export function classifyToolTurnPhase(
 
 const STREAM_P2P_PUSH_INTERVAL_MS = 1_500;
 
+/**
+ * Whether a human member of the thread may read `doc`: an explicit grant (`checkFileAccess` via the vault
+ * evaluator), or a shared-workspace doc of a project / group that member belongs to. Private docs never qualify.
+ */
+function audienceMayReadSharedDoc(snap: AppBootstrapSnapshot, doc: DocItem, friendId: string): boolean {
+  if (evaluateDocAccess(snap, doc, resolveVaultActor(snap, friendId), "read").allowed) return true;
+  if (doc.visibility !== "shared") return false;
+  if (doc.projectId && snap.projects.some((p) => p.id === doc.projectId && p.memberFriendIds.includes(friendId))) return true;
+  return Boolean(doc.groupId && snap.groups.some((g) => g.id === doc.groupId && !g.removedByPeer && g.memberFriendIds.includes(friendId)));
+}
+
+/** Who sent the turn's capsules: the stored (server-stamped) user message, never a client-claimed field. */
+function capsuleSenderForRun(store: ThreePaceStore, params: StartThreadAiRunParams): string {
+  const snap = store.getSnapshotReadOnly();
+  const msg = params.userMsg;
+  if (msg?.role === "user") return msg.senderFriendId || msg.senderUserId || snap.me.id;
+  return params.triggeredByUserId || snap.me.id;
+}
+
+export function authorizeCapsulesForRun(
+  store: ThreePaceStore,
+  params: Pick<StartThreadAiRunParams, "bot" | "userMsg" | "contextCapsule" | "triggeredByUserId">,
+): { block: string; legacy: FileContextCapsule | null } {
+  const capsules = params.userMsg?.contextCapsules ?? [];
+  if (!capsules.length && !params.contextCapsule) return { block: "", legacy: null };
+  const who = { senderUserId: capsuleSenderForRun(store, params as StartThreadAiRunParams), botId: params.bot.id };
+  const block = capsules.length ? renderResolvedCapsules(resolveExecutionCapsules(store, who, capsules)) : "";
+  return { block, legacy: gateLegacyCapsule(store, who, params.contextCapsule) };
+}
+
 export function startThreadAiRun(
   store: ThreePaceStore,
   params: StartThreadAiRunParams,
 ): Message {
   const sessionRole: "worker" | "front" = params.sessionRole ?? "worker";
   const isFrontSession = sessionRole === "front";
-  const rawPrompt = params.promptText ?? params.userMsg.text;
+  // Track 9 · capsules are authorized per EXECUTING bot (sender identity from the stored message, this bot's read
+  // policy, doc ACL); a target this bot may not read never reaches its prompt, dynamic context or reply record.
+  const capsuleScope = authorizeCapsulesForRun(store, params);
+  params = { ...params, contextCapsule: capsuleScope.legacy };
+  const basePromptIn = params.promptText ?? params.userMsg.text;
   const steer =
     isFrontSession || params.allowConcurrentInThread
-      ? { steered: false, mergedPrompt: rawPrompt, previousPartial: "" }
-      : steerThreadAiRun(store, params.threadId, rawPrompt);
-  const effectivePrompt = steer.mergedPrompt;
+      ? { steered: false, mergedPrompt: basePromptIn, previousPartial: "", previousCapsuleMessages: [] as Message[] }
+      : steerThreadAiRun(store, params.threadId, basePromptIn, { mergeOnlyForBotId: params.bot.id });
+  // capsule references of the merged turns, re-resolved NOW for THIS bot under CURRENT permissions
+  const capsuleMessages = [...steer.previousCapsuleMessages, ...(params.userMsg?.contextCapsules?.length ? [params.userMsg] : [])];
+  const capsuleBlocks = [
+    ...steer.previousCapsuleMessages.map((m) => authorizeCapsulesForRun(store, { bot: params.bot, userMsg: m, contextCapsule: null }).block),
+    capsuleScope.block,
+  ].filter((b, i, all) => b && all.indexOf(b) === i);
+  const basePrompt = steer.mergedPrompt;
+  const effectivePrompt = capsuleBlocks.length ? `${basePrompt}\n\n${capsuleBlocks.join("\n\n")}` : basePrompt;
   const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const baseConcurrentKey = `${params.threadId}::${params.bot.id}`;
   const runKey = isFrontSession
@@ -6482,6 +6652,8 @@ export function startThreadAiRun(
     sessionRole,
     messageId: placeholder.id,
     userPrompt: runPromptForModel,
+    basePrompt,
+    capsuleMessages,
     streamedText: "",
     toolCalls: [],
     docRefs: [],
@@ -6489,6 +6661,7 @@ export function startThreadAiRun(
     taskStepId: resolvedTaskStepId,
     workflowSnapshot: effectiveWorkflowSnapshot,
     onTurnComplete: params.onTurnComplete,
+    requesterUserId: params.userMsg?.senderFriendId || params.userMsg?.senderUserId || null,
   };
   activeRuns.set(runKey, run);
   if (!isFrontSession) {
@@ -6536,6 +6709,7 @@ export function startThreadAiRun(
       steeringQueuedForWorker: params.steeringQueuedForWorker,
       readOnly: turnReadOnly,
       emailConnected: emailConnectedSync,
+      requesterUserId: resolveCapsuleRequester(snapForCtx, params.userMsg),
     },
   );
   let systemContext = splitCtx.systemPrompt;
@@ -7218,7 +7392,9 @@ export function startThreadAiRun(
         !needsPlanOrchestration &&
         // Workflow delivery turns only summarize worker results; verification belongs to the workers,
         // so auto-continuing here would re-run the lead (real Codex CLI) and stall the card in "summarizing".
-        !params.isWorkflowDeliveryTurn
+        !params.isWorkflowDeliveryTurn &&
+        // an injected runner IS the whole turn: continuing would resume a real Codex CLI session it never started
+        !params.customRunner
       ) {
         for (let attempt = 0; attempt < MAX_CODEX_AUTO_CONTINUE; attempt += 1) {
           if (run.aborted || run.controller.signal.aborted || timedOut) break;
@@ -7372,7 +7548,6 @@ export function startThreadAiRun(
           );
 
           if (alreadyDispatchedOrGatedByMcp) {
-            const keepBusy = hasActiveLiveWorkers(ownTlNow) || hasOtherActiveRunsForBot;
             store.mutate("plan_turn_mcp_honored", (draft) => {
               const threadMsgs = draft.messagesByThread[params.threadId];
               if (threadMsgs) {
@@ -7381,18 +7556,12 @@ export function startThreadAiRun(
                   draft.messagesByThread[params.threadId] = threadMsgs.filter((m) => m.id !== placeholder.id);
                 }
               }
-              const b = draft.bots.find((item) => item.id === params.bot.id);
-              if (b && !keepBusy) {
-                b.busy = false;
-                b.turnPhase = "idle";
-                b.activeThreadId = null;
-                b.activeSurface = null;
-                b.currentActivity = null;
-              } else if (b && keepBusy && !hasOtherActiveRunsForBot) {
-                b.busy = true;
-                b.turnPhase = "thinking";
-                b.activeThreadId = params.threadId;
-              }
+              const tl = run.taskLineId ? (draft.taskLines ?? []).find((t) => t.id === run.taskLineId) : undefined;
+              releaseLeadAfterTurnInDraft(draft, params.bot.id, params.threadId, {
+                hasOtherActiveRuns: hasOtherActiveRunsForBot,
+                awaitingApproval: tl?.status === "waiting_user" || tl?.liveTaskCard?.phase === "awaiting_approval",
+                workersActive: hasActiveLiveWorkers(tl),
+              });
             });
             emitTurnCompleteOnce(run, {
               threadId: params.threadId,
@@ -7417,6 +7586,17 @@ export function startThreadAiRun(
           const shouldTriggerAsync =
             Boolean(resolvedCustomWorkerRunner || params.customRunner) ||
             (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
+
+          // same release rule as the MCP-dispatched branch above (`releaseLeadAfterTurnInDraft`)
+          const releasePlanningTurnLead = () =>
+            store.mutate("plan_turn_dispatched", (draft) => {
+              const tl = run.taskLineId ? (draft.taskLines ?? []).find((t) => t.id === run.taskLineId) : undefined;
+              releaseLeadAfterTurnInDraft(draft, params.bot.id, params.threadId, {
+                hasOtherActiveRuns: hasOtherActiveRunsForBot,
+                awaitingApproval: tl?.status === "waiting_user" || tl?.liveTaskCard?.phase === "awaiting_approval",
+                workersActive: hasActiveLiveWorkers(tl),
+              });
+            });
 
           if (planMode === "parallel") {
             const resolvedWorkers = parsedPlan.workers.map((w) => {
@@ -7448,6 +7628,7 @@ export function startThreadAiRun(
               customWorkerRunner: resolvedCustomWorkerRunner,
               leadCustomRunner: params.customRunner,
             });
+            releasePlanningTurnLead();
             emitTurnCompleteOnce(run, {
               threadId: params.threadId,
               bot: params.bot,
@@ -7484,6 +7665,7 @@ export function startThreadAiRun(
               customWorkerRunner: resolvedCustomWorkerRunner,
               leadCustomRunner: params.customRunner,
             });
+            releasePlanningTurnLead();
             emitTurnCompleteOnce(run, {
               threadId: params.threadId,
               bot: params.bot,
@@ -7625,19 +7807,12 @@ export function startThreadAiRun(
               tl.status === "running" &&
               hasActiveLiveWorkers(tl),
           );
-          const keepLeadBusyForWorkers = ownHasActiveWorkers || hasOtherActiveDispatchedCard;
-          if (bot && !hasOtherActiveRunsForBot && !keepLeadBusyForWorkers) {
-            bot.busy = false;
-            bot.turnPhase = ownAwaitingApproval ? "waiting_approval" : "idle";
-            bot.activeThreadId = ownAwaitingApproval ? params.threadId : null;
-            bot.activeSurface = null;
-            bot.currentActivity = ownAwaitingApproval ? "等你拍板" : null;
-          } else if (bot && !hasOtherActiveRunsForBot && keepLeadBusyForWorkers) {
-            bot.busy = true;
-            bot.turnPhase = "delegating";
-            bot.activeThreadId = params.threadId;
-            bot.currentActivity = "派单协作中";
-          }
+          // workers keep running in the background; they never keep the lead busy (same rule as the dispatch branches)
+          releaseLeadAfterTurnInDraft(snap, params.bot.id, params.threadId, {
+            hasOtherActiveRuns: hasOtherActiveRunsForBot,
+            awaitingApproval: ownAwaitingApproval,
+            workersActive: ownHasActiveWorkers || hasOtherActiveDispatchedCard,
+          });
 
           const hasRealSyncedSteps = Boolean(
             ownTl &&

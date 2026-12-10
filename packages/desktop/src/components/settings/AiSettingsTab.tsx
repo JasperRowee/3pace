@@ -1,4 +1,5 @@
 import type {
+  AccountsRiskCheckResponse,
   AiEngineId,
   EngineAccountProfile,
   EngineAccountStatus,
@@ -6,7 +7,7 @@ import type {
   RuntimeEnvironmentStatus,
 } from "@3pace/shared";
 import { Badge, Button, SegmentedControl, SelectMenu, Switch, cn } from "@3pace/ui";
-import { Box, ChevronDown, ChevronRight, Download, KeyRound, Laptop, Loader2, MonitorPlay, Plus, RefreshCw, Terminal } from "lucide-react";
+import { Box, ChevronDown, ChevronRight, Download, KeyRound, Laptop, Loader2, MonitorPlay, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi, type EnginesStatusResponse, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
 import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
@@ -1234,6 +1235,38 @@ export function AiSettingsTab({
     }
   };
 
+  const [globalRisk, setGlobalRisk] = useState<AccountsRiskCheckResponse | null>(null);
+  const [globalRiskLoading, setGlobalRiskLoading] = useState(false);
+  const [globalRiskExpanded, setGlobalRiskExpanded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void desktopApi
+      .getAccountsRiskCheck()
+      .then((res) => {
+        if (!cancelled && res) setGlobalRisk(res);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleRunGlobalRiskCheck = useCallback(async () => {
+    setGlobalRiskLoading(true);
+    try {
+      const res = await desktopApi.runAccountsRiskCheck();
+      if (res) {
+        setGlobalRisk(res);
+        setGlobalRiskExpanded(true);
+      }
+    } finally {
+      setGlobalRiskLoading(false);
+    }
+  }, []);
+
   const rawTurnTimeoutSec =
     (settings.ai as { turnTimeoutSec?: number }).turnTimeoutSec ?? settings.ai.groupTimeoutSec;
   const turnTimeoutKey = String(
@@ -1263,6 +1296,134 @@ export function AiSettingsTab({
         <Button size="xs" variant="ghost" onClick={() => onReload(true)} disabled={loading}>
           <RefreshCw size={12} className={loading ? "animate-spin" : ""} /> 刷新状态
         </Button>
+      </div>
+
+      {/* Compact Global Ban-Risk Environment Health Bar (Pure White Hairline) */}
+      <div
+        className="flex flex-col rounded-[12px] px-4 py-3"
+        style={{
+          background: "var(--bg-elevated)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => (globalRisk ? setGlobalRiskExpanded((v) => !v) : void handleRunGlobalRiskCheck())}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-left outline-none"
+          >
+            {(() => {
+              const lvl = globalRisk?.overallLevel ?? null;
+              const color =
+                lvl === "high"
+                  ? "var(--status-danger)"
+                  : lvl === "medium"
+                    ? "var(--status-warning)"
+                    : lvl === "low"
+                      ? "var(--status-online)"
+                      : "var(--ink-muted)";
+              return (
+                <>
+                  {lvl === "high" ? (
+                    <ShieldAlert size={15} className="shrink-0" style={{ color }} />
+                  ) : lvl === "low" ? (
+                    <ShieldCheck size={15} className="shrink-0" style={{ color }} />
+                  ) : (
+                    <Shield size={15} className="shrink-0" style={{ color }} />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                        {lvl === "high"
+                          ? "封号环境检测 · 存在高风险账号"
+                          : lvl === "medium"
+                            ? "封号环境检测 · 存在中等风险"
+                            : lvl === "low"
+                              ? "封号环境检测 · 全部健康"
+                              : "封号环境检测（Claude / Codex / AGY）"}
+                      </span>
+                      {globalRisk ? (
+                        <span className="tp-tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          高 {globalRisk.highRiskCount} · 中 {globalRisk.mediumRiskCount} · 低 {globalRisk.lowRiskCount}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                      {globalRisk && globalRisk.results.length > 0
+                        ? globalRisk.results
+                            .slice(0, 3)
+                            .map((r) => `${r.label} (${r.level === "high" ? "高" : r.level === "medium" ? "中" : "低"})`)
+                            .join(" · ")
+                        : "检测出口 IP 与地区、IP 漂移、同引擎多号隔离、额度薅满与连轴转特征"}
+                    </div>
+                  </div>
+                  {globalRisk ? (
+                    globalRiskExpanded ? (
+                      <ChevronDown size={14} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+                    ) : (
+                      <ChevronRight size={14} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+                    )
+                  ) : null}
+                </>
+              );
+            })()}
+          </button>
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={globalRiskLoading}
+            onClick={() => void handleRunGlobalRiskCheck()}
+          >
+            {globalRiskLoading ? <Loader2 size={11.5} className="animate-spin" /> : <Shield size={11.5} />}
+            {globalRiskLoading ? "检测中" : globalRisk ? "重新检测" : "一键检测"}
+          </Button>
+        </div>
+
+        {globalRisk && globalRiskExpanded && globalRisk.results.length > 0 ? (
+          <div
+            className="mt-3 flex flex-col divide-y pt-1"
+            style={{ borderTop: "0.5px solid var(--edge-hairline)", borderColor: "var(--edge-hairline)" }}
+          >
+            {globalRisk.results.map((r) => {
+              const dotColor =
+                r.level === "high"
+                  ? "var(--status-danger)"
+                  : r.level === "medium"
+                    ? "var(--status-warning)"
+                    : "var(--status-online)";
+              const levelLabel = r.level === "high" ? "高风险" : r.level === "medium" ? "中风险" : "低风险";
+              return (
+                <div
+                  key={r.accountId}
+                  className="flex items-center justify-between gap-3 py-2"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: dotColor }} />
+                      <span className="truncate font-medium" style={{ fontSize: 12, color: "var(--ink-primary)" }}>
+                        {r.label}
+                      </span>
+                      {r.email ? (
+                        <span className="truncate" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          {r.email}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="truncate pl-3" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                      {r.headline}
+                    </div>
+                  </div>
+                  <div className="tp-tabular flex shrink-0 items-center gap-2">
+                    <span style={{ fontSize: 11, fontWeight: 500, color: dotColor }}>
+                      {levelLabel} · {r.score}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
 
       {/* Section 1: Bound & Local CLI Engines (ChatGPT, Claude, Gemini, Grok + any bound API platform) */}

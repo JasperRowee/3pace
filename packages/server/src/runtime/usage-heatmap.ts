@@ -30,10 +30,19 @@ export interface UsageHeatmapConnectedModel {
   engine: string;
 }
 
+export interface UsageHeatmapActivityPattern {
+  last7dAvgActiveHoursPerDay: number;
+  last7dMaxActiveHoursInDay: number;
+  last7dOvernightActiveDays: number;
+  last7dEstimatedUsd: number;
+  last30dEstimatedUsd: number;
+}
+
 export interface UsageHeatmapExtendedResponse extends UsageHeatmapResponse {
   botId?: string | null;
   modelShares: UsageHeatmapModelShare[];
   connectedModels: UsageHeatmapConnectedModel[];
+  activityPattern?: UsageHeatmapActivityPattern;
 }
 
 interface DayBucket {
@@ -42,6 +51,7 @@ interface DayBucket {
   cacheReadTokens: number;
   turns: number;
   estimatedUsd: number;
+  hoursMask?: number;
 }
 
 interface ModelBucket {
@@ -81,6 +91,7 @@ interface SerializedFileDayBucket {
   cacheReadTokens: number;
   turns: number;
   estimatedUsd: number;
+  hoursMask?: number;
   byModel: Record<string, ModelBucket>;
 }
 
@@ -102,7 +113,7 @@ interface PersistentHeatmapFileCache {
   entries: Record<string, SerializedCacheEntry>;
 }
 
-const PERSISTENT_CACHE_VERSION = 1;
+const PERSISTENT_CACHE_VERSION = 2;
 const PERSISTENT_CACHE_FILENAME = "usage-heatmap-file-cache.json";
 const fileSummaryCache = new Map<string, CachedFileEntry>();
 const loadedPersistentCacheDirs = new Set<string>();
@@ -127,6 +138,7 @@ function serializeSummary(summary: ParsedFileSummary): SerializedParsedFileSumma
       cacheReadTokens: b.cacheReadTokens,
       turns: b.turns,
       estimatedUsd: b.estimatedUsd,
+      hoursMask: b.hoursMask ?? 0,
       byModel,
     };
   }
@@ -161,6 +173,7 @@ function deserializeSummary(raw: SerializedParsedFileSummary): ParsedFileSummary
         cacheReadTokens: Number(b.cacheReadTokens) || 0,
         turns: Number(b.turns) || 0,
         estimatedUsd: Number(b.estimatedUsd) || 0,
+        hoursMask: Number(b.hoursMask) || 0,
         byModel,
       });
     }
@@ -306,6 +319,7 @@ function addToDayBucket(
   cacheReadTokens: number,
   turns: number,
   estimatedUsd: number,
+  hoursMask = 0,
 ): void {
   const existing = map.get(date);
   if (existing) {
@@ -314,6 +328,7 @@ function addToDayBucket(
     existing.cacheReadTokens += cacheReadTokens;
     existing.turns += turns;
     existing.estimatedUsd += estimatedUsd;
+    existing.hoursMask = (existing.hoursMask ?? 0) | hoursMask;
   } else {
     map.set(date, {
       inputTokens,
@@ -321,6 +336,7 @@ function addToDayBucket(
       cacheReadTokens,
       turns,
       estimatedUsd,
+      hoursMask,
     });
   }
 }
@@ -351,6 +367,7 @@ function addToFileDayBucket(
   cacheReadTokens: number,
   turns: number,
   estimatedUsd: number,
+  hourBit = 0,
 ): void {
   let bucket = map.get(date);
   if (!bucket) {
@@ -360,6 +377,7 @@ function addToFileDayBucket(
       cacheReadTokens: 0,
       turns: 0,
       estimatedUsd: 0,
+      hoursMask: 0,
       byModel: new Map(),
     };
     map.set(date, bucket);
@@ -369,6 +387,7 @@ function addToFileDayBucket(
   bucket.cacheReadTokens += cacheReadTokens;
   bucket.turns += turns;
   bucket.estimatedUsd += estimatedUsd;
+  bucket.hoursMask = (bucket.hoursMask ?? 0) | hourBit;
   const effectiveTokens = inputTokens + outputTokens;
   addToModelBucket(bucket.byModel, model, effectiveTokens + cacheReadTokens, effectiveTokens, turns);
 }
@@ -420,6 +439,30 @@ function pathIndicatesThreePace(rawPath: string): boolean {
   return lower.includes("3pace") || lower.includes(".3pace");
 }
 
+function lineIndicatesThreePace(line: string): boolean {
+  return (
+    line.includes("threepace_collab") ||
+    line.includes(".3pace-worktrees") ||
+    line.includes("THREE_PACE_") ||
+    line.includes("wfrun_")
+  );
+}
+
+function localHourBit(tsMs: number): number {
+  const h = new Date(tsMs).getHours();
+  return h >= 0 && h < 24 ? 1 << h : 0;
+}
+
+function countBits24(mask: number): number {
+  let n = mask & 0xffffff;
+  let c = 0;
+  while (n) {
+    n &= n - 1;
+    c += 1;
+  }
+  return c;
+}
+
 async function parseClaudeJsonlFileAsync(filePath: string): Promise<ParsedFileSummary> {
   const byDate = new Map<string, FileDayBucket>();
   const baseName = path.basename(filePath, ".jsonl");
@@ -427,6 +470,7 @@ async function parseClaudeJsonlFileAsync(filePath: string): Promise<ParsedFileSu
 
   interface ClaudeUsageRecord {
     date: string;
+    hourBit: number;
     model: string;
     inputTokens: number;
     cacheCreateTokens: number;
@@ -450,7 +494,11 @@ async function parseClaudeJsonlFileAsync(filePath: string): Promise<ParsedFileSu
         await yieldToEventLoop();
       }
 
-      if (!line || !line.includes('"output_tokens"') || !line.includes('"usage"')) continue;
+      if (!line) continue;
+      if (!isThreePaceRelated && lineCount <= 40 && lineIndicatesThreePace(line)) {
+        isThreePaceRelated = true;
+      }
+      if (!line.includes('"output_tokens"') || !line.includes('"usage"')) continue;
 
       let obj: Record<string, unknown>;
       try {
@@ -499,6 +547,7 @@ async function parseClaudeJsonlFileAsync(filePath: string): Promise<ParsedFileSu
       if (!prev || curScore >= prevScore) {
         deduped.set(key, {
           date,
+          hourBit: localHourBit(tsMs),
           model,
           inputTokens,
           cacheCreateTokens,
@@ -523,7 +572,7 @@ async function parseClaudeJsonlFileAsync(filePath: string): Promise<ParsedFileSu
       rec.cacheReadTokens,
       rec.outputTokens,
     );
-    addToFileDayBucket(byDate, rec.date, rec.model, nonCachedInput, rec.outputTokens, rec.cacheReadTokens, 1, usd);
+    addToFileDayBucket(byDate, rec.date, rec.model, nonCachedInput, rec.outputTokens, rec.cacheReadTokens, 1, usd, rec.hourBit);
   }
 
   return {
@@ -554,6 +603,9 @@ async function parseCodexJsonlFileAsync(filePath: string): Promise<ParsedFileSum
       }
 
       if (!line) continue;
+      if (!isThreePaceRelated && lineCount <= 40 && lineIndicatesThreePace(line)) {
+        isThreePaceRelated = true;
+      }
       const isMeta = line.includes('"session_meta"');
       const isTurnCtx = line.includes('"turn_context"');
       const isTokenCount = line.includes('"token_count"');
@@ -639,7 +691,7 @@ async function parseCodexJsonlFileAsync(filePath: string): Promise<ParsedFileSum
 
         const date = formatLocalDate(tsMs);
         const usd = estimateTokenCostUsd(currentModel, uncachedInput, cacheWrite, cachedInput, outputTokens);
-        addToFileDayBucket(byDate, date, currentModel, nonCachedInput, outputTokens, cachedInput, 1, usd);
+        addToFileDayBucket(byDate, date, currentModel, nonCachedInput, outputTokens, cachedInput, 1, usd, localHourBit(tsMs));
       }
     }
   } catch {
@@ -1121,7 +1173,7 @@ async function computeUsageHeatmapInternal(
 
     for (const [date, b] of summary.byDate) {
       if (!validDates.has(date)) continue;
-      addToDayBucket(dayTotals, date, b.inputTokens, b.outputTokens, b.cacheReadTokens, b.turns, b.estimatedUsd);
+      addToDayBucket(dayTotals, date, b.inputTokens, b.outputTokens, b.cacheReadTokens, b.turns, b.estimatedUsd, b.hoursMask ?? 0);
       const eff = b.inputTokens + b.outputTokens;
       addedEffective += eff;
       addedCacheRead += b.cacheReadTokens;
@@ -1142,15 +1194,15 @@ async function computeUsageHeatmapInternal(
 
   const homeDir = os.homedir();
   const dataDir = store?.dataDir || path.join(homeDir, ".3pace");
-  const isStrictThreePaceOnly = scope === "3pace" || Boolean(botIdFilter);
 
   let matchedClaudeThreePace = false;
   let matchedCodexThreePace = false;
   let matchedGrokThreePace = false;
 
-  // External CLI log scanning ONLY runs for scope === "all" (without botIdFilter).
-  // For scope === "3pace" (or botId filter), strictly aggregate 3pace-only store messages/usage.
-  if (!isStrictThreePaceOnly) {
+  // Scan CLI JSONL logs for both scope === "all" and scope === "3pace" (skipped only for per-bot filter).
+  // In scope === "3pace", only sessions tied to 3pace (cli-sessions, 3pace cwd/worktrees, or threepace_collab markers)
+  // are merged so background workflow-net / spawn_workers runs (e.g. Opus 5.5) and real cache_read tokens are included.
+  if (!botIdFilter) {
     await loadPersistentFileCache(dataDir);
     const [threePaceSessionIds, extraDirs] = await Promise.all([
       loadThreePaceCliSessionIdsAsync(dataDir),
@@ -1174,7 +1226,9 @@ async function computeUsageHeatmapInternal(
         const isThreePace =
           summary.isThreePaceRelated || (summary.sessionId !== null && threePaceSessionIds.has(summary.sessionId));
         if (isThreePace) matchedThreePace = true;
-        mergeFileSummary(summary);
+        if (scope === "all" || isThreePace) {
+          mergeFileSummary(summary);
+        }
         processedFiles += 1;
         if (!cacheHit || processedFiles % 50 === 0) {
           await yieldToEventLoop();
@@ -1272,11 +1326,11 @@ async function computeUsageHeatmapInternal(
           const canonicalProvider = normalizeProviderKey(engine);
           if (providerFilter && canonicalProvider !== providerFilter) continue;
 
-          // Avoid double counting Claude/Codex/Grok turns already captured in CLI logs when scope === "all"
-          if (!isStrictThreePaceOnly) {
+          // Avoid double counting Claude/Codex/Grok turns already captured in CLI logs
+          if (!botIdFilter) {
             if (engine === "claude" && (scope === "all" || matchedClaudeThreePace)) continue;
             if (engine === "codex" && (scope === "all" || matchedCodexThreePace)) continue;
-            if (engine === "grok" && matchedGrokThreePace) continue;
+            if (engine === "grok" && (scope === "all" || matchedGrokThreePace)) continue;
           }
 
           const rawUsage = (msg as {
@@ -1453,6 +1507,46 @@ async function computeUsageHeatmapInternal(
 
   const connectedModels: UsageHeatmapConnectedModel[] = Array.from(connectedModelMap.values());
 
+  // Compute 7d/30d burn & active-hours pattern for risk assessment
+  const OVERNIGHT_MASK = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5); // 00:00–05:59 local
+  let last7dEstimatedUsd = 0;
+  let last30dEstimatedUsd = 0;
+  let last7dActiveHoursSum = 0;
+  let last7dActiveDaysWithHours = 0;
+  let last7dMaxActiveHoursInDay = 0;
+  let last7dOvernightActiveDays = 0;
+
+  for (let idx = 0; idx < series.length; idx++) {
+    const d = series[idx]!;
+    const fromEnd = series.length - 1 - idx;
+    const rawBucket = dayTotals.get(d.date);
+    if (fromEnd < 30) {
+      last30dEstimatedUsd += d.estimatedUsd;
+    }
+    if (fromEnd < 7) {
+      last7dEstimatedUsd += d.estimatedUsd;
+      const mask = rawBucket?.hoursMask ?? 0;
+      const hrs = countBits24(mask);
+      if (hrs > 0) {
+        last7dActiveHoursSum += hrs;
+        last7dActiveDaysWithHours += 1;
+        if (hrs > last7dMaxActiveHoursInDay) last7dMaxActiveHoursInDay = hrs;
+      }
+      if ((mask & OVERNIGHT_MASK) !== 0 && hrs >= 4) {
+        last7dOvernightActiveDays += 1;
+      }
+    }
+  }
+
+  const activityPattern: UsageHeatmapActivityPattern = {
+    last7dAvgActiveHoursPerDay:
+      last7dActiveDaysWithHours > 0 ? Number((last7dActiveHoursSum / last7dActiveDaysWithHours).toFixed(1)) : 0,
+    last7dMaxActiveHoursInDay,
+    last7dOvernightActiveDays,
+    last7dEstimatedUsd: Number(last7dEstimatedUsd.toFixed(2)),
+    last30dEstimatedUsd: Number(last30dEstimatedUsd.toFixed(2)),
+  };
+
   const result: UsageHeatmapExtendedResponse = {
     ok: true,
     scope,
@@ -1463,6 +1557,7 @@ async function computeUsageHeatmapInternal(
     series,
     modelShares,
     connectedModels,
+    activityPattern,
     summary: {
       totalTokens,
       effectiveTokens,

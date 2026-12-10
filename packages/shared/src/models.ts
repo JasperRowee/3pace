@@ -2019,6 +2019,63 @@ export interface EngineAccountProfile {
   createdAt: number;
 }
 
+export type AccountRiskLevel = "low" | "medium" | "high";
+
+export interface AccountRiskCheckFactor {
+  id:
+    | "network_ip"
+    | "ip_drift"
+    | "multi_account"
+    | "channel_auth"
+    | "quota_exhaustion"
+    | "continuous_load";
+  label: string;
+  level: AccountRiskLevel;
+  summary: string;
+  detail?: string;
+  recommendation?: string;
+}
+
+export interface AccountRiskCheckResult {
+  accountId: string;
+  engine: AiEngineId;
+  label: string;
+  email?: string | null;
+  level: AccountRiskLevel;
+  score: number;
+  checkedAt: number;
+  headline: string;
+  egress?: {
+    ip?: string | null;
+    country?: string | null;
+    countryCode?: string | null;
+    city?: string | null;
+    org?: string | null;
+    isp?: string | null;
+    isHosting?: boolean | null;
+    isProxy?: boolean | null;
+    viaProxyUrl?: string | null;
+    probeError?: string | null;
+  };
+  factors: AccountRiskCheckFactor[];
+  suggestedQuotaGuard?: {
+    maxDailyPct?: number;
+    maxWeeklyPct?: number;
+    onLimitAction?: "fallback" | "warn" | "block";
+    reason: string;
+  } | null;
+}
+
+export interface AccountsRiskCheckResponse {
+  ok: true;
+  checkedAt: number;
+  overallLevel: AccountRiskLevel;
+  highRiskCount: number;
+  mediumRiskCount: number;
+  lowRiskCount: number;
+  results: AccountRiskCheckResult[];
+}
+
 export interface UsageHeatmapDay {
   date: string; // YYYY-MM-DD
   totalTokens: number;

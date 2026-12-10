@@ -1,6 +1,7 @@
 import type {
   AboutMeMemoryItem,
   AccountQuotaGuard,
+  AccountsRiskCheckResponse,
   ActionCardPayload,
   AiEngineId,
   AppBootstrapSnapshot,
@@ -1704,6 +1705,24 @@ export const desktopApi = {
 
   setActiveEngineAccount: (engine: AiEngineId, accountId: string) =>
     reqJson("/api/engines/accounts/active", { method: "POST", body: JSON.stringify({ engine, accountId }) }).then((r) => r.ok),
+
+  async getAccountsRiskCheck(opts?: { accountId?: string; engine?: AiEngineId; force?: boolean }): Promise<AccountsRiskCheckResponse | null> {
+    const params = new URLSearchParams();
+    if (opts?.accountId) params.set("accountId", opts.accountId);
+    if (opts?.engine) params.set("engine", opts.engine);
+    if (opts?.force) params.set("force", "1");
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const res = await reqJson<AccountsRiskCheckResponse>(`/api/engines/accounts/risk-check${qs}`);
+    return res.ok && res.data ? res.data : null;
+  },
+
+  async runAccountsRiskCheck(opts?: { accountId?: string; engine?: AiEngineId }): Promise<AccountsRiskCheckResponse | null> {
+    const res = await reqJson<AccountsRiskCheckResponse>("/api/engines/accounts/risk-check", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    });
+    return res.ok && res.data ? res.data : null;
+  },
 
   createMcpServer: (payload: Partial<McpServerItem> & { name: string; commandOrUrl: string }) =>
     reqJson("/api/mcp-servers", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),

@@ -1,5 +1,7 @@
 import type {
   AccountQuotaGuard,
+  AccountRiskCheckResult,
+  AccountRiskLevel,
   AiEngineId,
   EngineAccountProfile,
   EngineAccountStatus,
@@ -7,7 +9,20 @@ import type {
   ModelFamily,
 } from "@3pace/shared";
 import { BotAvatar, Button } from "@3pace/ui";
-import { Check, Loader2, Pencil, RefreshCw, Shield, Terminal, Trash2, X } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi, type EnginesStatusResponse } from "../lib/api.ts";
@@ -505,6 +520,9 @@ export function AccountDetailModal({
   const [draftMaxSingleTurnTokens, setDraftMaxSingleTurnTokens] = useState<string>("");
   const [draftMaxDailyTokens, setDraftMaxDailyTokens] = useState<string>("");
   const [draftOnLimitAction, setDraftOnLimitAction] = useState<"fallback" | "warn" | "block">("fallback");
+  const [riskResult, setRiskResult] = useState<AccountRiskCheckResult | null>(null);
+  const [riskLoading, setRiskLoading] = useState(false);
+  const [riskExpanded, setRiskExpanded] = useState(false);
 
   // Reset local modal state when opened or target account changes
   useEffect(() => {
@@ -620,6 +638,42 @@ export function AccountDetailModal({
     resolvedAccount?.proxyUrl,
     resolvedAccount?.quotaGuard,
   ]);
+
+  useEffect(() => {
+    if (!open || !resolvedAccount) return;
+    let cancelled = false;
+    setRiskExpanded(false);
+    void desktopApi
+      .getAccountsRiskCheck()
+      .then((res) => {
+        if (cancelled || !res) return;
+        const matched = res.results.find((r) => r.accountId === resolvedAccount.id) ?? null;
+        setRiskResult(matched);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, resolvedAccount?.id]);
+
+  const handleRunRiskCheck = useCallback(async () => {
+    if (!resolvedAccount) return;
+    setRiskLoading(true);
+    try {
+      const res = await desktopApi.runAccountsRiskCheck({ accountId: resolvedAccount.id });
+      const matched = res?.results.find((r) => r.accountId === resolvedAccount.id) ?? null;
+      if (matched) {
+        setRiskResult(matched);
+        if (matched.level !== "low") {
+          setRiskExpanded(true);
+        }
+      }
+    } finally {
+      setRiskLoading(false);
+    }
+  }, [resolvedAccount?.id]);
 
   const isActive = useMemo(() => {
     if (!resolvedEngine || !resolvedAccount) return false;
@@ -1210,13 +1264,10 @@ export function AccountDetailModal({
                 ) : null}
                 <span style={{ color: "var(--ink-muted)", fontSize: 11 }}>·</span>
                 <span
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium"
+                  className="inline-flex items-center gap-1 font-medium"
                   style={{
-                    fontSize: 10.5,
+                    fontSize: 11.5,
                     fontWeight: 500,
-                    background: isConnected
-                      ? "color-mix(in srgb, var(--status-online) 10%, transparent)"
-                      : "var(--bg-subtle)",
                     color: isConnected ? "var(--status-online)" : "var(--ink-tertiary)",
                   }}
                 >
@@ -1227,33 +1278,18 @@ export function AccountDetailModal({
                   {isConnected ? "已连接" : "待登录"}
                 </span>
                 {isActive ? (
-                  <span
-                    className="inline-flex items-center rounded-full px-2 py-0.5 font-medium"
-                    style={{
-                      fontSize: 10.5,
-                      fontWeight: 500,
-                      background: "var(--bg-subtle)",
-                      color: "var(--ink-primary)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
-                  >
-                    当前默认
-                  </span>
+                  <>
+                    <span style={{ color: "var(--ink-muted)", fontSize: 11 }}>·</span>
+                    <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>当前默认</span>
+                  </>
                 ) : null}
                 {(() => {
                   const planTag = resolveAccountPlanTag(resolvedEngine, resolvedAccount, effectiveQuota);
                   return planTag ? (
-                    <span
-                      className="inline-flex items-center rounded-full px-2 py-0.5 font-medium"
-                      style={{
-                        fontSize: 10.5,
-                        fontWeight: 500,
-                        background: "var(--bg-subtle)",
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      {planTag}
-                    </span>
+                    <>
+                      <span style={{ color: "var(--ink-muted)", fontSize: 11 }}>·</span>
+                      <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>{planTag}</span>
+                    </>
                   ) : null;
                 })()}
               </div>
@@ -1271,9 +1307,9 @@ export function AccountDetailModal({
         </div>
 
         {/* Body */}
-        <div className="flex flex-1 flex-col gap-5 overflow-y-auto px-6 py-5">
-          {/* Live Quota Section */}
-          <section className="flex flex-col gap-3">
+        <div className="flex flex-1 flex-col divide-y overflow-y-auto px-6" style={{ borderColor: "var(--edge-hairline)" }}>
+          {/* Live Quota Section — De-grayed clean white layout */}
+          <section className="flex flex-col gap-3 py-5" style={{ borderColor: "var(--edge-hairline)" }}>
             <div className="flex items-center justify-between">
               <span className="font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)" }}>
                 实时额度
@@ -1285,13 +1321,7 @@ export function AccountDetailModal({
               ) : null}
             </div>
 
-            <div
-              className="flex flex-col gap-3.5 rounded-[13px] p-4"
-              style={{
-                background: "var(--bg-panel)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
+            <div className="flex flex-col gap-3.5">
               {fiveHourLeft !== null || sevenDayLeft !== null ? (
                 <div className="flex flex-col gap-3.5">
                   {fiveHourLeft !== null ? (
@@ -1471,8 +1501,159 @@ export function AccountDetailModal({
             </div>
           </section>
 
-          {/* Subscription & Billing Metadata Editor */}
-          <section className="flex flex-col gap-2.5">
+          {/* 6-Dimension Ban Risk & Environment Health Check */}
+          <section className="flex flex-col gap-2.5 py-4" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => (riskResult ? setRiskExpanded((v) => !v) : void handleRunRiskCheck())}
+                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-left outline-none"
+              >
+                {(() => {
+                  const lvl: AccountRiskLevel | null = riskResult?.level ?? null;
+                  const dotColor =
+                    lvl === "high"
+                      ? "var(--status-danger)"
+                      : lvl === "medium"
+                        ? "var(--status-warning)"
+                        : lvl === "low"
+                          ? "var(--status-online)"
+                          : "var(--ink-muted)";
+                  const labelText =
+                    lvl === "high"
+                      ? "封号风险偏高"
+                      : lvl === "medium"
+                        ? "存在中等风险"
+                        : lvl === "low"
+                          ? "环境健康 · 低风险"
+                          : "封号环境检测";
+                  return (
+                    <>
+                      {lvl === "high" ? (
+                        <ShieldAlert size={14} className="shrink-0" style={{ color: dotColor }} />
+                      ) : lvl === "low" ? (
+                        <ShieldCheck size={14} className="shrink-0" style={{ color: dotColor }} />
+                      ) : (
+                        <Shield size={14} className="shrink-0" style={{ color: dotColor }} />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium" style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+                            {labelText}
+                          </span>
+                          {riskResult ? (
+                            <span
+                              className="tp-tabular shrink-0"
+                              style={{ fontSize: 11, fontWeight: 500, color: dotColor }}
+                            >
+                              {riskResult.score}/100
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="truncate" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                          {riskResult
+                            ? riskResult.headline
+                            : "检测出口 IP、漂移、多号隔离、通道合规、额度薅满与连轴转特征"}
+                        </div>
+                      </div>
+                      {riskResult ? (
+                        riskExpanded ? (
+                          <ChevronUp size={14} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+                        ) : (
+                          <ChevronDown size={14} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+                        )
+                      ) : null}
+                    </>
+                  );
+                })()}
+              </button>
+
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={riskLoading}
+                onClick={() => void handleRunRiskCheck()}
+              >
+                {riskLoading ? <Loader2 size={11.5} className="animate-spin" /> : <RefreshCw size={11.5} />}
+                {riskLoading ? "检测中" : riskResult ? "重测" : "立即检测"}
+              </Button>
+            </div>
+
+            {riskResult && riskExpanded ? (
+              <div
+                className="mt-1 flex flex-col divide-y rounded-[10px] px-3"
+                style={{
+                  border: "0.5px solid var(--edge-hairline)",
+                  borderColor: "var(--edge-hairline)",
+                }}
+              >
+                {riskResult.factors.map((f) => {
+                  const dotColor =
+                    f.level === "high"
+                      ? "var(--status-danger)"
+                      : f.level === "medium"
+                        ? "var(--status-warning)"
+                        : "var(--status-online)";
+                  return (
+                    <div
+                      key={f.id}
+                      className="flex flex-col gap-0.5 py-2.5"
+                      style={{ borderColor: "var(--edge-hairline)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-medium" style={{ fontSize: 12, color: "var(--ink-primary)" }}>
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: dotColor }} />
+                          <span>{f.label}</span>
+                        </span>
+                        <span className="truncate text-right" style={{ fontSize: 11.5, color: f.level === "low" ? "var(--ink-tertiary)" : dotColor }}>
+                          {f.summary}
+                        </span>
+                      </div>
+                      {f.detail ? (
+                        <div style={{ fontSize: 11, color: "var(--ink-muted)", lineHeight: 1.45, paddingLeft: 12 }}>
+                          {f.detail}
+                        </div>
+                      ) : null}
+                      {f.recommendation ? (
+                        <div style={{ fontSize: 11, color: "var(--ink-secondary)", lineHeight: 1.45, paddingLeft: 12 }}>
+                          建议：{f.recommendation}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+
+                {riskResult.suggestedQuotaGuard && isSubscriptionAccount ? (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+                    style={{ borderColor: "var(--edge-hairline)" }}
+                  >
+                    <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                      {riskResult.suggestedQuotaGuard.reason}
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={isBusy}
+                      onClick={() => {
+                        const sg = riskResult.suggestedQuotaGuard;
+                        if (!sg) return;
+                        if (typeof sg.maxDailyPct === "number") setDraftMaxDailyPct(String(sg.maxDailyPct));
+                        if (typeof sg.maxWeeklyPct === "number") setDraftMaxWeeklyPct(String(sg.maxWeeklyPct));
+                        if (sg.onLimitAction) setDraftOnLimitAction(sg.onLimitAction);
+                        setFeedback({ tone: "neutral", text: "已填入建议保护上限（5h 75% / 7天 85%），点击下方「保存保护」生效" });
+                      }}
+                    >
+                      一键填入建议保护
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </section>
+
+          {/* Subscription & Billing Metadata Editor — De-grayed */}
+          <section className="flex flex-col gap-3 py-5" style={{ borderColor: "var(--edge-hairline)" }}>
             <div className="flex items-center justify-between">
               <span className="font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)" }}>
                 订阅与账单
@@ -1482,13 +1663,7 @@ export function AccountDetailModal({
               </span>
             </div>
 
-            <div
-              className="flex flex-col gap-3 rounded-[13px] p-4"
-              style={{
-                background: "var(--bg-panel)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
+            <div className="flex flex-col gap-3">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1">
                   <span className="flex items-center justify-between gap-1.5" style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
@@ -1621,7 +1796,7 @@ export function AccountDetailModal({
                   <div
                     className="inline-flex items-center rounded-[8px] p-0.5"
                     style={{
-                      background: "var(--bg-subtle)",
+                      background: "transparent",
                       border: "0.5px solid var(--edge-hairline)",
                     }}
                   >
@@ -1639,12 +1814,12 @@ export function AccountDetailModal({
                           type="button"
                           disabled={isBusy}
                           onClick={() => setDraftBillingCycle(opt.id)}
-                          className="border-0 rounded-[6px] px-2.5 py-1 cursor-pointer outline-none"
+                          className="border-0 rounded-[6px] px-2.5 py-1 cursor-pointer outline-none transition-colors"
                           style={{
                             fontSize: 11,
                             fontWeight: active ? 500 : 400,
-                            background: active ? "var(--bg-elevated)" : "transparent",
-                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                            background: active ? "var(--ink-primary)" : "transparent",
+                            color: active ? "var(--bg-elevated)" : "var(--ink-tertiary)",
                           }}
                         >
                           {opt.label}
@@ -1664,7 +1839,7 @@ export function AccountDetailModal({
                       className="tp-tabular rounded-full px-2 py-0.5 cursor-pointer outline-none transition-colors hover:bg-[var(--bg-hover)]"
                       style={{
                         fontSize: 10.5,
-                        background: "var(--bg-subtle)",
+                        background: "transparent",
                         border: "0.5px solid var(--edge-hairline)",
                         color: "var(--ink-secondary)",
                       }}
@@ -1685,8 +1860,8 @@ export function AccountDetailModal({
             </div>
           </section>
 
-          {/* Per-Account Quota Guard Editor */}
-          <section className="flex flex-col gap-2.5">
+          {/* Per-Account Quota Guard Editor — De-grayed */}
+          <section className="flex flex-col gap-3 py-5" style={{ borderColor: "var(--edge-hairline)" }}>
             <div className="flex items-center justify-between">
               <span
                 className="inline-flex items-center gap-1.5 font-medium"
@@ -1700,13 +1875,7 @@ export function AccountDetailModal({
               </span>
             </div>
 
-            <div
-              className="flex flex-col gap-3 rounded-[13px] p-4"
-              style={{
-                background: "var(--bg-panel)",
-                border: "0.5px solid var(--edge-hairline)",
-              }}
-            >
+            <div className="flex flex-col gap-3">
               {isSubscriptionAccount ? (
                 <div className="flex flex-col gap-2.5">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1813,7 +1982,7 @@ export function AccountDetailModal({
                   <div
                     className="inline-flex items-center rounded-[8px] p-0.5"
                     style={{
-                      background: "var(--bg-subtle)",
+                      background: "transparent",
                       border: "0.5px solid var(--edge-hairline)",
                     }}
                   >
@@ -1831,12 +2000,12 @@ export function AccountDetailModal({
                           type="button"
                           disabled={isBusy}
                           onClick={() => setDraftOnLimitAction(opt.id)}
-                          className="border-0 rounded-[6px] px-2.5 py-1 cursor-pointer outline-none"
+                          className="border-0 rounded-[6px] px-2.5 py-1 cursor-pointer outline-none transition-colors"
                           style={{
                             fontSize: 11,
                             fontWeight: active ? 500 : 400,
-                            background: active ? "var(--bg-elevated)" : "transparent",
-                            color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                            background: active ? "var(--ink-primary)" : "transparent",
+                            color: active ? "var(--bg-elevated)" : "var(--ink-tertiary)",
                           }}
                         >
                           {opt.label}
@@ -1871,7 +2040,7 @@ export function AccountDetailModal({
           </section>
 
           {/* Per-Provider Codex-style Daily Usage Heatmap */}
-          <section className="flex flex-col gap-2.5">
+          <section className="flex flex-col gap-2.5 py-5" style={{ borderColor: "var(--edge-hairline)" }}>
             <UsageHeatmapCard
               compact
               provider={resolvedEngine.engine}
@@ -1879,8 +2048,8 @@ export function AccountDetailModal({
             />
           </section>
 
-          {/* Bound Bots Section */}
-          <section className="flex flex-col gap-2.5">
+          {/* Bound Bots Section — De-grayed */}
+          <section className="flex flex-col gap-2.5 py-5" style={{ borderColor: "var(--edge-hairline)" }}>
             <div className="flex items-center justify-between">
               <span className="font-medium" style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-tertiary)" }}>
                 使用此账号的 Bot
@@ -1891,26 +2060,11 @@ export function AccountDetailModal({
             </div>
 
             {boundBots.length === 0 ? (
-              <div
-                className="rounded-[12px] px-3.5 py-3"
-                style={{
-                  background: "var(--bg-panel)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  fontSize: 12,
-                  color: "var(--ink-muted)",
-                }}
-              >
+              <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
                 暂无 Bot 使用此账号
               </div>
             ) : (
-              <div
-                className="flex flex-col divide-y rounded-[12px] px-3"
-                style={{
-                  background: "var(--bg-panel)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  borderColor: "var(--edge-hairline)",
-                }}
-              >
+              <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
                 {boundBots.map(({ bot, explicit }) => (
                   <div
                     key={bot.id}
@@ -1934,12 +2088,11 @@ export function AccountDetailModal({
                       </div>
                     </button>
                     <span
-                      className="shrink-0 rounded-full px-2 py-0.5 font-medium"
+                      className="shrink-0"
                       style={{
-                        fontSize: 10.5,
-                        fontWeight: 500,
-                        background: "var(--bg-subtle)",
-                        color: explicit ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                        fontSize: 11,
+                        fontWeight: explicit ? 500 : 400,
+                        color: explicit ? "var(--ink-primary)" : "var(--ink-muted)",
                       }}
                     >
                       {explicit ? "已绑定" : "跟随默认"}

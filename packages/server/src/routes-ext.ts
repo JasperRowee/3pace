@@ -88,6 +88,7 @@ import {
   listImPlugins,
   queryImPluginMessages,
 } from "./runtime/im-plugins.ts";
+import { getCachedAccountsRiskCheck, runAccountsRiskCheck } from "./runtime/account-risk-check.ts";
 import { loadSentMailSync } from "./runtime/celine-watchlist.ts";
 import {
   addHeartbeatFeedbackRule,
@@ -918,6 +919,19 @@ export async function handleExtendedGetRoute(
     await refreshLiveEngineQuotas(store.dataDir, forceRefresh ? { force: true } : undefined);
     return { handled: true, status: 200, payload: { ok: true, engines: getEngineStatuses(store.dataDir, store) } };
   }
+  if (cleanPath === "/api/engines/accounts/risk-check") {
+    const accountId = query?.get("accountId")?.trim() || null;
+    const engine = (query?.get("engine")?.trim() || null) as AiEngineId | null;
+    const force = query?.get("force") === "1" || query?.get("force") === "true";
+    if (!force && !accountId && !engine) {
+      const cached = getCachedAccountsRiskCheck(store.dataDir);
+      if (cached) {
+        return { handled: true, status: 200, payload: cached };
+      }
+    }
+    const payload = await runAccountsRiskCheck(store, { accountId, engine });
+    return { handled: true, status: 200, payload };
+  }
   if (cleanPath === "/api/p2p/status") {
     const status = p2p?.getStatus() ?? {
       online: false,
@@ -1580,6 +1594,13 @@ export async function handleExtendedMutationRoute(
         : {}),
     } satisfies AddEngineAccountInput);
     return { handled: true, status: 200, payload: created };
+  }
+
+  if (method === "POST" && pathname === "/api/engines/accounts/risk-check") {
+    const accountId = typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : null;
+    const engine = typeof body.engine === "string" && body.engine.trim() ? (body.engine.trim() as AiEngineId) : null;
+    const payload = await runAccountsRiskCheck(store, { accountId, engine });
+    return { handled: true, status: 200, payload };
   }
 
   if (method === "POST" && pathname === "/api/engines/accounts/active") {

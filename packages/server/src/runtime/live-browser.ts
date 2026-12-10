@@ -7,6 +7,7 @@ import path from "node:path";
 import type {
   BrowserProfileInfo,
   LiveBrowserActionPayload as SharedLiveBrowserActionPayload,
+  LiveBrowserAiAction,
   LiveBrowserScreenshotResponse,
   LiveBrowserStatusResponse,
   LiveBrowserTabInfo,
@@ -91,6 +92,8 @@ const state: LiveBrowserState = {
 const roomActiveTargetId = new Map<string, string>();
 const roomBotName = new Map<string, string | null>();
 const roomDetached = new Map<string, boolean>();
+const roomLastAiAction = new Map<string, LiveBrowserAiAction>();
+const roomViewportSize = new Map<string, { width: number; height: number }>();
 const tabBotNames = new Map<string, string>();
 
 let launchInFlight: Promise<LiveBrowserStatus> | null = null;
@@ -98,6 +101,93 @@ let launchInFlight: Promise<LiveBrowserStatus> | null = null;
 function normalizeRoomId(roomId?: string | null): string {
   const trimmed = typeof roomId === "string" ? roomId.trim() : "";
   return trimmed || "default";
+}
+
+function formatAiActionLabel(
+  action: string,
+  opts?: {
+    url?: string;
+    x?: number;
+    y?: number;
+    text?: string;
+    key?: string;
+    deltaY?: number;
+  },
+): string {
+  switch (action) {
+    case "navigate": {
+      const raw = (opts?.url ?? "").trim();
+      const shortUrl = raw.length > 44 ? `${raw.slice(0, 44)}…` : raw;
+      return shortUrl ? `Open ${shortUrl}` : "Open page";
+    }
+    case "click": {
+      if (typeof opts?.x === "number" && typeof opts?.y === "number") {
+        return `Click (${Math.round(opts.x)}, ${Math.round(opts.y)})`;
+      }
+      return "Click";
+    }
+    case "type": {
+      const raw = String(opts?.text ?? "");
+      const preview = raw.slice(0, 24);
+      return `Type "${preview}${raw.length > 24 ? "…" : ""}"`;
+    }
+    case "wheel": {
+      if (typeof opts?.deltaY === "number" && opts.deltaY !== 0) {
+        return opts.deltaY > 0 ? "Scroll ↓" : "Scroll ↑";
+      }
+      return "Scroll";
+    }
+    case "key": {
+      const k = String(opts?.key ?? "").trim();
+      return k ? `Press ${k}` : "Press key";
+    }
+    case "eval":
+      return "Eval";
+    case "console":
+      return "Console";
+    case "back":
+      return "Back";
+    case "forward":
+      return "Forward";
+    case "reload":
+      return "Reload";
+    case "new_tab":
+      return "New tab";
+    case "select_tab":
+      return "Switch tab";
+    case "close_tab":
+      return "Close tab";
+    default:
+      return action;
+  }
+}
+
+function recordRoomAiAction(
+  roomId: string,
+  input: {
+    botName: string;
+    action: string;
+    label: string;
+    x?: number;
+    y?: number;
+    viewportWidth?: number;
+    viewportHeight?: number;
+  },
+): LiveBrowserAiAction {
+  const normRoom = normalizeRoomId(roomId);
+  const vp = roomViewportSize.get(normRoom) ?? { width: 1280, height: 840 };
+  const entry: LiveBrowserAiAction = {
+    botName: input.botName,
+    action: input.action,
+    label: input.label,
+    ...(typeof input.x === "number" && Number.isFinite(input.x) ? { x: Math.round(input.x) } : {}),
+    ...(typeof input.y === "number" && Number.isFinite(input.y) ? { y: Math.round(input.y) } : {}),
+    viewportWidth: input.viewportWidth ?? vp.width,
+    viewportHeight: input.viewportHeight ?? vp.height,
+    at: Date.now(),
+  };
+  roomLastAiAction.set(normRoom, entry);
+  return entry;
 }
 
 function sanitizeProfileId(raw: string): string {
@@ -690,6 +780,7 @@ async function buildStatus(dataDir: string, roomId?: string): Promise<LiveBrowse
   const profileDir = state.profileDir || profileDirForId(dataDir, profileId);
   const detached = Boolean(roomDetached.get(normRoom));
   const activeBotName = roomBotName.get(normRoom) ?? null;
+  const lastAiAction = roomLastAiAction.get(normRoom) ?? null;
 
   if (!isProcessAlive() || !state.port) {
     return {
@@ -703,6 +794,7 @@ async function buildStatus(dataDir: string, roomId?: string): Promise<LiveBrowse
       profiles: reg.profiles,
       detached,
       activeBotName,
+      lastAiAction,
       backend: "chrome_cdp",
       profileDir,
       port: null,
@@ -723,6 +815,7 @@ async function buildStatus(dataDir: string, roomId?: string): Promise<LiveBrowse
       profiles: reg.profiles,
       detached,
       activeBotName,
+      lastAiAction,
       backend: "chrome_cdp",
       profileDir,
       port: null,
@@ -755,6 +848,7 @@ async function buildStatus(dataDir: string, roomId?: string): Promise<LiveBrowse
       profiles: reg.profiles,
       detached,
       activeBotName,
+      lastAiAction,
       backend: "chrome_cdp",
       profileDir,
       port: state.port,
@@ -773,7 +867,12 @@ export async function getLiveBrowserStatus(
   const qs = `?roomId=${encodeURIComponent(normRoom)}`;
   const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("GET", `/browser/status${qs}`);
   if (bridged) {
-    return { ...bridged, roomId: bridged.roomId ?? normRoom, backend: "electron" };
+    return {
+      ...bridged,
+      roomId: bridged.roomId ?? normRoom,
+      lastAiAction: bridged.lastAiAction ?? roomLastAiAction.get(normRoom) ?? null,
+      backend: "electron",
+    };
   }
   return await buildStatus(dataDir, normRoom);
 }
@@ -999,7 +1098,13 @@ export async function navigateLiveBrowser(
   }
 
   if (opts?.botName?.trim()) {
-    roomBotName.set(normRoom, opts.botName.trim());
+    const actingBot = opts.botName.trim();
+    roomBotName.set(normRoom, actingBot);
+    recordRoomAiAction(normRoom, {
+      botName: actingBot,
+      action: "navigate",
+      label: formatAiActionLabel("navigate", { url: check.url }),
+    });
   }
 
   const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("POST", "/browser/navigate", {
@@ -1012,6 +1117,7 @@ export async function navigateLiveBrowser(
     const bridgedStatus: LiveBrowserStatus = {
       ...bridged,
       roomId: bridged.roomId ?? normRoom,
+      lastAiAction: bridged.lastAiAction ?? roomLastAiAction.get(normRoom) ?? null,
       backend: "electron",
     };
     return withHeadedLoginHintIfNeeded(bridgedStatus, check.url, !bridged.detached);
@@ -1102,7 +1208,14 @@ export async function captureLiveBrowserScreenshot(opts?: {
     `/browser/screenshot?${qs.toString()}`,
   );
   if (bridged) {
-    return { ...bridged, roomId: bridged.roomId ?? normRoom };
+    if (typeof bridged.width === "number" && bridged.width > 0 && typeof bridged.height === "number" && bridged.height > 0) {
+      roomViewportSize.set(normRoom, { width: bridged.width, height: bridged.height });
+    }
+    return {
+      ...bridged,
+      roomId: bridged.roomId ?? normRoom,
+      lastAiAction: bridged.lastAiAction ?? roomLastAiAction.get(normRoom) ?? null,
+    };
   }
 
   if (!isProcessAlive() || !state.port) {
@@ -1155,6 +1268,8 @@ export async function captureLiveBrowserScreenshot(opts?: {
       // keep target metadata fallback
     }
 
+    roomViewportSize.set(normRoom, { width, height });
+
     return {
       ok: true,
       dataUrl: `data:image/${format};base64,${data}`,
@@ -1166,6 +1281,7 @@ export async function captureLiveBrowserScreenshot(opts?: {
       profileId: getRoomProfileId(normRoom),
       detached: Boolean(roomDetached.get(normRoom)),
       activeBotName: roomBotName.get(normRoom) ?? null,
+      lastAiAction: roomLastAiAction.get(normRoom) ?? null,
     };
   } catch (err) {
     return {
@@ -1215,12 +1331,30 @@ export async function dispatchLiveBrowserAction(
   dataDir?: string,
 ): Promise<LiveBrowserActionResult> {
   const normRoom = normalizeRoomId(payload.roomId);
-  if (payload.botName?.trim()) {
-    roomBotName.set(normRoom, payload.botName.trim());
-  }
-
   // Normalize popout -> detach alias before sending to bridge or handling locally
   const normalizedAction = payload.action === "popout" ? "detach" : payload.action;
+
+  if (payload.botName?.trim()) {
+    const actingBot = payload.botName.trim();
+    roomBotName.set(normRoom, actingBot);
+    const numX = typeof payload.x === "number" && Number.isFinite(payload.x) ? payload.x : undefined;
+    const numY = typeof payload.y === "number" && Number.isFinite(payload.y) ? payload.y : undefined;
+    const numDeltaY =
+      typeof payload.deltaY === "number" && Number.isFinite(payload.deltaY) ? payload.deltaY : undefined;
+    recordRoomAiAction(normRoom, {
+      botName: actingBot,
+      action: normalizedAction,
+      label: formatAiActionLabel(normalizedAction, {
+        url: payload.url,
+        x: numX,
+        y: numY,
+        text: payload.text,
+        key: payload.key,
+        deltaY: numDeltaY,
+      }),
+      ...(normalizedAction === "click" || normalizedAction === "wheel" ? { x: numX, y: numY } : {}),
+    });
+  }
 
   const bridged = await callElectronBrowserBridge<LiveBrowserActionResult>("POST", "/browser/action", {
     ...payload,
@@ -1231,6 +1365,7 @@ export async function dispatchLiveBrowserAction(
     return {
       ...bridged,
       roomId: bridged.roomId ?? normRoom,
+      lastAiAction: bridged.lastAiAction ?? roomLastAiAction.get(normRoom) ?? null,
       backend: "electron",
       ...(typeof bridged.focusedEditable === "boolean" ? { focusedEditable: bridged.focusedEditable } : {}),
       ...("evalResult" in bridged ? { evalResult: bridged.evalResult } : {}),
@@ -1851,8 +1986,10 @@ export async function openLiveBrowserHeaded(
 }
 
 export async function stopLiveBrowser(opts?: { roomId?: string }): Promise<{ ok: true; stopped: boolean }> {
+  const normRoom = normalizeRoomId(opts?.roomId);
+  roomLastAiAction.delete(normRoom);
   const bridged = await callElectronBrowserBridge<{ ok: true; stopped: boolean }>("POST", "/browser/stop", {
-    roomId: normalizeRoomId(opts?.roomId),
+    roomId: normRoom,
   });
   if (bridged && typeof bridged.stopped === "boolean") {
     return { ok: true, stopped: bridged.stopped };

@@ -165,6 +165,23 @@ export function MessagesView() {
       ? `${activeThreadKey}:${group.sharedScreen.activeKind ?? ""}:${group.sharedScreen.updatedAt ?? 0}`
       : null,
   );
+  const lastSeenAiBrowserActionAtRef = useRef<number>(0);
+
+  const hasActiveBotTurnInThread = useMemo(() => {
+    if (!activeThreadKey) return false;
+    return snapshot.bots.some((b) => {
+      if (b.activeThreadId !== activeThreadKey) return false;
+      if (b.turnPhase === "waiting_approval" && !b.busy) return false;
+      return Boolean(b.busy || (b.turnPhase && b.turnPhase !== "idle"));
+    });
+  }, [snapshot.bots, activeThreadKey]);
+
+  const autoOpenBrowserDock = useCallback(() => {
+    setExpandedFile(null);
+    setFloatingDockVisible(true);
+    setActiveDockSection("screen");
+    setActiveScreenSubTab("browser");
+  }, []);
 
   useEffect(() => {
     const shared = group?.sharedScreen;
@@ -175,6 +192,7 @@ export function MessagesView() {
     if (prevThreadKeyForScreenRef.current !== activeThreadKey) {
       prevThreadKeyForScreenRef.current = activeThreadKey;
       lastSeenScreenEventRef.current = key;
+      lastSeenAiBrowserActionAtRef.current = 0;
       return;
     }
 
@@ -184,7 +202,10 @@ export function MessagesView() {
     // Only auto-open the Screen tab for a genuinely fresh live update (never stale persisted state)
     const isFreshUpdate =
       typeof shared.updatedAt === "number" && Date.now() - shared.updatedAt < 15_000;
-    if (isFreshUpdate && (shared.activeKind === "browser" || shared.activeKind === "miniapp")) {
+    const isBrowserSurface =
+      shared.activeKind === "browser" ||
+      (shared as { surface?: string }).surface === "browser";
+    if (isFreshUpdate && (isBrowserSurface || shared.activeKind === "miniapp")) {
       setExpandedFile(null);
       setFloatingDockVisible(true);
       setActiveDockSection("screen");
@@ -195,6 +216,40 @@ export function MessagesView() {
     group?.sharedScreen?.activeKind,
     group?.sharedScreen?.updatedAt,
   ]);
+
+  // Also auto-open Screen → Browser dock when a bot freshly operates the browser (status.lastAiAction < 8s),
+  // covering bot DMs and subsequent browser_action calls smoothly.
+  useEffect(() => {
+    if (!activeThreadKey || !hasActiveBotTurnInThread) return;
+    let cancelled = false;
+    const checkFreshAiBrowserAction = async () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      try {
+        const status = await desktopApi.browserStatus(activeThreadKey);
+        if (cancelled) return;
+        const actionAt = status.lastAiAction?.at;
+        if (
+          typeof actionAt === "number" &&
+          actionAt > lastSeenAiBrowserActionAtRef.current &&
+          Date.now() - actionAt < 8_000
+        ) {
+          lastSeenAiBrowserActionAtRef.current = actionAt;
+          autoOpenBrowserDock();
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    void checkFreshAiBrowserAction();
+    const timer = window.setInterval(() => {
+      void checkFreshAiBrowserAction();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeThreadKey, hasActiveBotTurnInThread, autoOpenBrowserDock]);
 
   const standaloneSidebarKind: "screen" | "file" | null =
     activeScreenKind && screenDisplayMode === "sidebar"

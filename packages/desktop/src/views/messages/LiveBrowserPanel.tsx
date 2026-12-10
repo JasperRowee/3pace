@@ -1,5 +1,6 @@
 import type {
   BrowserProfileInfo,
+  LiveBrowserAiAction,
   LiveBrowserScreenshotResponse,
   LiveBrowserTabInfo,
 } from "@3pace/shared";
@@ -38,6 +39,7 @@ import {
 import { createPortal } from "react-dom";
 import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
+import { useAppState } from "../../state/AppStateContext.tsx";
 
 const IS_ELECTRON =
   typeof window !== "undefined" &&
@@ -133,9 +135,13 @@ export function LiveBrowserPanel({
   onExpandSplitBrowser,
   splitBrowserOpen = false,
 }: LiveBrowserPanelProps) {
+  const { snapshot, refreshSnapshot } = useAppState();
   const [running, setRunning] = useState(false);
   const [detached, setDetached] = useState(false);
   const [activeBotName, setActiveBotName] = useState<string | null>(null);
+  const [lastAiAction, setLastAiAction] = useState<LiveBrowserAiAction | null>(null);
+  const [stoppingAiTakeover, setStoppingAiTakeover] = useState(false);
+  const [aiOverlayClock, setAiOverlayClock] = useState(() => Date.now());
   const [chromeAvailable, setChromeAvailable] = useState(true);
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [launching, setLaunching] = useState(false);
@@ -185,6 +191,41 @@ export function LiveBrowserPanel({
     !headedBannerDismissed &&
     (requiresHeadedLogin || isStrictOAuthUrl(currentUrl));
 
+  const hasActiveBotTurnInRoom = useMemo(() => {
+    if (!roomId) return false;
+    return snapshot.bots.some((b) => {
+      if (b.activeThreadId !== roomId) return false;
+      if (b.turnPhase === "waiting_approval" && !b.busy) return false;
+      return Boolean(b.busy || (b.turnPhase && b.turnPhase !== "idle"));
+    });
+  }, [snapshot.bots, roomId]);
+
+  const showAiActionOverlay = Boolean(
+    lastAiAction && aiOverlayClock - lastAiAction.at < 4500,
+  );
+
+  const showAiStopTakeover = Boolean(
+    roomId &&
+      running &&
+      ((lastAiAction && aiOverlayClock - lastAiAction.at < 12_000) || hasActiveBotTurnInRoom),
+  );
+
+  // Tick clock only while a recent AI action overlay / stop window is active
+  useEffect(() => {
+    if (!lastAiAction) return;
+    const age = Date.now() - lastAiAction.at;
+    setAiOverlayClock(Date.now());
+    if (age >= 12_500) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setAiOverlayClock(now);
+      if (now - lastAiAction.at >= 12_500) {
+        window.clearInterval(timer);
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [lastAiAction]);
+
   const activeTabId = useMemo(
     () => tabs.find((t) => t.active)?.id ?? tabs[0]?.id,
     [tabs],
@@ -208,6 +249,7 @@ export function LiveBrowserPanel({
       profiles?: BrowserProfileInfo[];
       detached?: boolean;
       activeBotName?: string | null;
+      lastAiAction?: LiveBrowserAiAction | null;
       chromeAvailable?: boolean;
       requiresHeadedLogin?: boolean;
       headedLoginTip?: string;
@@ -229,6 +271,7 @@ export function LiveBrowserPanel({
           setScreenshot(null);
           setDetached(false);
           setActiveBotName(null);
+          setLastAiAction(null);
           setRequiresHeadedLogin(false);
           setHeadedLoginTip(null);
         }
@@ -247,6 +290,9 @@ export function LiveBrowserPanel({
       }
       if (res.activeBotName !== undefined) {
         setActiveBotName(res.activeBotName ?? null);
+      }
+      if (res.lastAiAction !== undefined) {
+        setLastAiAction(res.lastAiAction ?? null);
       }
       if (res.url) {
         setCurrentUrl(res.url);
@@ -277,6 +323,7 @@ export function LiveBrowserPanel({
   useEffect(() => {
     setLoadingStatus(true);
     setScreenshot(null);
+    setLastAiAction(null);
     setError(null);
     setProfileMenuAnchor(null);
     setCreatingProfileOpen(false);
@@ -400,11 +447,13 @@ export function LiveBrowserPanel({
           if (res.title) setCurrentTitle(res.title);
           if (res.detached !== undefined) setDetached(Boolean(res.detached));
           if (res.activeBotName !== undefined) setActiveBotName(res.activeBotName ?? null);
+          if (res.lastAiAction !== undefined) setLastAiAction(res.lastAiAction ?? null);
           if (res.profileId) setActiveProfileId(res.profileId);
         } else if (res.error && /not running|未启动|stopped/i.test(res.error)) {
           setRunning(false);
           setDetached(false);
           setActiveBotName(null);
+          setLastAiAction(null);
           setScreenshot(null);
         }
       } finally {
@@ -487,10 +536,23 @@ export function LiveBrowserPanel({
       setRunning(false);
       setDetached(false);
       setActiveBotName(null);
+      setLastAiAction(null);
       setScreenshot(null);
       setTabs([]);
     } finally {
       setStopping(false);
+    }
+  };
+
+  const handleAiStopTakeover = async () => {
+    if (!roomId || stoppingAiTakeover) return;
+    setStoppingAiTakeover(true);
+    try {
+      await desktopApi.stopThread(roomId);
+      setLastAiAction(null);
+      await refreshSnapshot();
+    } finally {
+      setStoppingAiTakeover(false);
     }
   };
 
@@ -825,6 +887,74 @@ export function LiveBrowserPanel({
             >
               已侧面展开 · 同步预览中
             </div>
+          ) : null}
+
+          {/* Real-Time AI Action Cursor Overlay + Floating Action Pill */}
+          {showAiActionOverlay && lastAiAction ? (
+            typeof lastAiAction.x === "number" && typeof lastAiAction.y === "number" ? (
+              <div
+                className="pointer-events-none absolute z-20 transition-all duration-300 ease-out"
+                style={{
+                  left: `${Math.max(4, Math.min(96, (lastAiAction.x / (lastAiAction.viewportWidth || screenshot?.width || 1280)) * 100))}%`,
+                  top: `${Math.max(4, Math.min(96, (lastAiAction.y / (lastAiAction.viewportHeight || screenshot?.height || 840)) * 100))}%`,
+                }}
+              >
+                <div className="relative -translate-x-1 -translate-y-1">
+                  <span className="absolute -top-1.5 -left-1.5 h-5 w-5 rounded-full bg-[#111318]/25 animate-ping" />
+                  <svg
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    className="relative drop-shadow-[0_2px_4px_rgba(0,0,0,0.35)]"
+                  >
+                    <path
+                      d="M4 3L19.5 11.2L12.4 13.4L9.2 20L4 3Z"
+                      fill="#111318"
+                      stroke="#FFFFFF"
+                      strokeWidth="1.75"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <div className="mt-1 ml-2.5 inline-flex max-w-[220px] items-center gap-1.5 rounded-full bg-[#111318] px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-white shadow-md">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                    <span className="truncate">
+                      {lastAiAction.botName} · {lastAiAction.label}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 transition-all duration-300 ease-out">
+                <div className="inline-flex max-w-[260px] items-center gap-1.5 rounded-full bg-[#111318] px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-white shadow-md">
+                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
+                  <span className="truncate">
+                    {lastAiAction.botName} · {lastAiAction.label}
+                  </span>
+                </div>
+              </div>
+            )
+          ) : null}
+
+          {/* Centered Floating Red Stop Takeover Pill */}
+          {showAiStopTakeover ? (
+            <button
+              type="button"
+              disabled={stoppingAiTakeover}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleAiStopTakeover();
+              }}
+              title="立即停止 AI 操作并接管浏览器"
+              className="tp-press absolute bottom-3 left-1/2 z-30 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#e5484d] px-3.5 py-1.5 text-[11.5px] font-medium text-white shadow-lg transition-all hover:bg-[#d93d42] disabled:opacity-60"
+            >
+              {stoppingAiTakeover ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : (
+                <Square size={9.5} fill="currentColor" />
+              )}
+              <span>{stoppingAiTakeover ? "停止中…" : "Stop"}</span>
+            </button>
           ) : null}
 
           {running && screenshot?.dataUrl ? (

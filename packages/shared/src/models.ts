@@ -1461,6 +1461,17 @@ export interface LiveBrowserActionPayload {
   botName?: string;
 }
 
+export interface LiveBrowserAiAction {
+  botName: string;
+  action: string;
+  label: string;
+  x?: number;
+  y?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  at: number;
+}
+
 export interface LiveBrowserStatusResponse {
   ok: boolean;
   running: boolean;
@@ -1472,6 +1483,7 @@ export interface LiveBrowserStatusResponse {
   profiles?: BrowserProfileInfo[];
   detached?: boolean;
   activeBotName?: string | null;
+  lastAiAction?: LiveBrowserAiAction | null;
   backend?: "electron" | "chrome_cdp";
   profileDir?: string;
   port?: number | null;
@@ -1492,6 +1504,7 @@ export interface LiveBrowserScreenshotResponse {
   profileId?: string;
   detached?: boolean;
   activeBotName?: string | null;
+  lastAiAction?: LiveBrowserAiAction | null;
   error?: string;
 }
 

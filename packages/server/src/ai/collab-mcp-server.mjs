@@ -3070,6 +3070,47 @@ rl.on("line", async (line) => {
       const toolArgs = params?.arguments ?? {};
       const output = await handleToolCall(toolName, toolArgs);
       const isError = output && output.ok === false;
+      if (toolName === "browser_screenshot" && !isError && output && typeof output === "object") {
+        const rawImage =
+          typeof output.dataUrl === "string" && output.dataUrl.trim()
+            ? output.dataUrl.trim()
+            : typeof output.base64 === "string" && output.base64.trim()
+              ? output.base64.trim()
+              : typeof output.image === "string" && output.image.trim()
+                ? output.image.trim()
+                : "";
+        if (rawImage) {
+          let pureBase64 = "";
+          let detectedMimeType =
+            typeof output.mimeType === "string" && output.mimeType.startsWith("image/")
+              ? output.mimeType
+              : "image/jpeg";
+          const dataUrlMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(rawImage);
+          if (dataUrlMatch) {
+            detectedMimeType = dataUrlMatch[1];
+            pureBase64 = dataUrlMatch[2].replace(/\s+/g, "");
+          } else {
+            pureBase64 = rawImage.replace(/\s+/g, "");
+            if (typeof output.mimeType !== "string" || !output.mimeType.startsWith("image/")) {
+              if (pureBase64.startsWith("iVBOR")) {
+                detectedMimeType = "image/png";
+              } else if (pureBase64.startsWith("UklGR")) {
+                detectedMimeType = "image/webp";
+              }
+            }
+          }
+          if (pureBase64) {
+            const { dataUrl: _d, base64: _b, image: _i, ...metadataWithoutBase64 } = output;
+            sendResult(id, {
+              content: [
+                { type: "image", data: pureBase64, mimeType: detectedMimeType },
+                { type: "text", text: JSON.stringify(metadataWithoutBase64) },
+              ],
+            });
+            return;
+          }
+        }
+      }
       sendResult(id, {
         content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
         ...(isError ? { isError: true } : {}),

@@ -4383,10 +4383,34 @@ export async function handleExtendedMutationRoute(
   }
 
   if (method === "POST" && pathname === "/api/browser/action") {
+    const roomIdArg = typeof body.roomId === "string" && body.roomId.trim() ? body.roomId.trim() : "";
+    const botNameArg = typeof body.botName === "string" && body.botName.trim() ? body.botName.trim() : "";
+    const actionArg = typeof body.action === "string" ? body.action.trim() : "";
     const res = await dispatchLiveBrowserAction(
       body as unknown as Parameters<typeof dispatchLiveBrowserAction>[0],
       store.dataDir,
     );
+    if (
+      res.ok &&
+      roomIdArg &&
+      botNameArg &&
+      actionArg &&
+      actionArg !== "dock_background" &&
+      actionArg !== "close_tab" &&
+      actionArg !== "set_profile"
+    ) {
+      store.mutate("shared_screen_auto_open", (draft) => {
+        const grp = draft.groups.find((g) => g.threadId === roomIdArg || g.id === roomIdArg);
+        if (!grp) return;
+        grp.sharedScreen = {
+          ...(grp.sharedScreen ?? {}),
+          activeKind: "browser",
+          browserUrl: res.url || grp.sharedScreen?.browserUrl || null,
+          openedBy: botNameArg,
+          updatedAt: Date.now(),
+        };
+      });
+    }
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
   }
 

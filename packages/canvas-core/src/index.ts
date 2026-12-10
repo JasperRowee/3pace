@@ -27,3 +27,4 @@ export * from "./review/pending-apply.ts";
 export * from "./ops/merge3.ts";
 export * from "./image/image-scene.ts";
 export * from "./slide/index.ts";
+export * from "./vector/index.ts";

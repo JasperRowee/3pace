@@ -6230,8 +6230,48 @@ export async function runSinglePrompt(
             syncBlock,
             !opts.rawPromptMode ? opts.resumeDynamicContext : undefined,
           );
+          const resumeController = new AbortController();
+          const onParentAbortForResume = () => resumeController.abort();
+          run.controller.signal.addEventListener("abort", onParentAbortForResume, { once: true });
+          const resumeRun: typeof run = {
+            ...run,
+            controller: resumeController,
+          };
+          let resumeHasLiveness = false;
+          let resumeStartupTimedOut = false;
+          const markResumeLive = () => {
+            if (resumeHasLiveness) return;
+            resumeHasLiveness = true;
+            if (resumeStartupTimer) {
+              clearTimeout(resumeStartupTimer);
+              resumeStartupTimer = null;
+            }
+          };
+          let resumeStartupTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+            if (resumeHasLiveness || run.controller.signal.aborted) return;
+            resumeStartupTimedOut = true;
+            appendBotDebugLog(
+              opts.bot.id,
+              `[resume:auto-recover] stale ${eng} --resume produced 0 output for 45s; clearing session slot and retrying fresh`,
+            );
+            if (!explicitResumeId && opts.threadId) {
+              deleteCliSessionSlot(store.dataDir, opts.threadId, cliSessionBotId, eng, activeAccountId);
+              deleteCliSessionSlot(store.dataDir, opts.threadId, cliSessionBotId, eng);
+            }
+            resumeController.abort();
+            try {
+              resumeRun.child?.kill("SIGTERM");
+            } catch {
+              // ignore kill errors
+            }
+          }, 45_000);
+          resumeStartupTimer.unref?.();
+
           try {
-            const resumedText = await runCliEngine(eng, bin, concisePrompt, run, onDelta, {
+            const resumedText = await runCliEngine(eng, bin, concisePrompt, resumeRun, (delta) => {
+              markResumeLive();
+              onDelta(delta);
+            }, {
               model: primaryModelForEng,
               effortLevel:
                 mapWorkflowEffortToNative(opts.bot.effortLevel, eng === "antigravity" || eng === "antigravity-acp" ? "agy" : eng, primaryModelForEng) ??
@@ -6251,33 +6291,50 @@ export async function runSinglePrompt(
                     codexConfigOverrides: collabBridge.codexConfigOverrides,
                   }
                 : {}),
-              onStatus: opts.onStatus,
-              onToolEvent: opts.onToolEvent,
+              onStatus: (st) => {
+                markResumeLive();
+                opts.onStatus?.(st);
+              },
+              onToolEvent: (ev) => {
+                markResumeLive();
+                opts.onToolEvent?.(ev);
+              },
               onSessionId,
               onUsage: wrappedOnUsage,
-              onActivity: opts.onActivity,
+              onActivity: () => {
+                markResumeLive();
+                opts.onActivity?.();
+              },
               onSpawnPid: handleSpawnPid,
             });
-            if (resumedText) {
+            if (resumedText && !resumeStartupTimedOut) {
               markTurnLastSeen();
               return resumedText;
             }
             if (run.controller.signal.aborted) return "";
             if (!explicitResumeId && opts.threadId) {
               deleteCliSessionSlot(store.dataDir, opts.threadId, cliSessionBotId, eng, activeAccountId);
+              deleteCliSessionSlot(store.dataDir, opts.threadId, cliSessionBotId, eng);
             }
           } catch (resumeErr) {
             if (run.controller.signal.aborted) return "";
             resetStreamBeforeRetry();
             if (!explicitResumeId && opts.threadId) {
               deleteCliSessionSlot(store.dataDir, opts.threadId, cliSessionBotId, eng, activeAccountId);
+              deleteCliSessionSlot(store.dataDir, opts.threadId, cliSessionBotId, eng);
             }
-            if (isRateLimitOrQuotaError(resumeErr)) {
+            if (!resumeStartupTimedOut && isRateLimitOrQuotaError(resumeErr)) {
               const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
               errors.push(`${eng}: ${msg}`);
               hitRateLimit = true;
               rateLimitReason = msg;
             }
+          } finally {
+            if (resumeStartupTimer) {
+              clearTimeout(resumeStartupTimer);
+              resumeStartupTimer = null;
+            }
+            run.controller.signal.removeEventListener("abort", onParentAbortForResume);
           }
         }
 
@@ -7891,7 +7948,18 @@ export function startThreadAiRun(
   startupWatchdog = setTimeout(() => {
     if (hasStartupActivity || timedOut || run.controller.signal.aborted) return;
     startupTimedOut = true;
-    triggerTimeout("引擎长时间无响应（120s 无任何流输出），已自动中断，可点击继续重试");
+    const cliSessionBotId = sessionRole === "front" ? `${params.bot.id}::front` : params.bot.id;
+    const engCandidates = [
+      "claude",
+      "codex",
+      "gemini",
+      "antigravity",
+      "antigravity-acp",
+    ] as const;
+    for (const eng of engCandidates) {
+      deleteCliSessionSlot(store.dataDir, params.threadId, cliSessionBotId, eng);
+    }
+    triggerTimeout("引擎长时间无响应（120s 无任何流输出），已自动中断并清理异常会话缓存，可点击继续重试");
   }, STARTUP_WATCHDOG_MS);
   startupWatchdog.unref?.();
 

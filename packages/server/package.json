@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@3pace/canvas-core": "workspace:*",
+    "@3pace/kernel": "workspace:*",
     "@3pace/shared": "workspace:*",
     "@number0/iroh": "^1.2.0",
     "exceljs": "^4.4.0",

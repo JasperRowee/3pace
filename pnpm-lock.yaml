@@ -44,6 +44,9 @@ importers:
       '@3pace/canvas-core':
         specifier: workspace:*
         version: link:../canvas-core
+      '@3pace/kernel':
+        specifier: workspace:*
+        version: link:../kernel
       '@3pace/mobile':
         specifier: workspace:*
         version: link:../mobile
@@ -175,6 +178,12 @@ importers:
         specifier: ^6.3.5
         version: 6.4.6(@types/node@22.20.7)(jiti@2.7.0)(lightningcss@1.33.0)(sass@1.51.0)(tsx@4.23.15)
 
+  packages/kernel:
+    dependencies:
+      '@3pace/shared':
+        specifier: workspace:*
+        version: link:../shared
+
   packages/mobile:
     dependencies:
       '@3pace/canvas-core':
@@ -238,6 +247,9 @@ importers:
       '@3pace/canvas-core':
         specifier: workspace:*
         version: link:../canvas-core
+      '@3pace/kernel':
+        specifier: workspace:*
+        version: link:../kernel
       '@3pace/shared':
         specifier: workspace:*
         version: link:../shared

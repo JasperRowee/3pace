@@ -9,7 +9,7 @@ import { ProfileModal, type OpenProfileEventDetail } from "./components/ProfileM
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { BotProfileModal, type OpenBotProfileEventDetail } from "./views/contacts/BotProfileModal.tsx";
 import { desktopApi } from "./lib/api.ts";
-import { useAppState, type NavSection } from "./state/AppStateContext.tsx";
+import { useAppState } from "./state/AppStateContext.tsx";
 import { I18nProvider } from "./state/I18nContext.tsx";
 import { InboxView } from "./views/InboxView.tsx";
 import { MenuBarPopoverView } from "./views/MenuBarPopoverView.tsx";
@@ -20,11 +20,10 @@ import {
   RemoteScreenControlModal,
   type RemoteScreenControlTarget,
 } from "./views/RemoteScreenControlModal.tsx";
+import FilesPlaceholderView from "./views/docs/FilesPlaceholderView.tsx";
 
 const loadContactsView = () =>
   import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView }));
-const loadDocsWorkspaceView = () =>
-  import("./views/DocsWorkspaceView.tsx").then((m) => ({ default: m.DocsWorkspaceView }));
 const loadMiniAppsView = () =>
   import("./views/MiniAppsView.tsx").then((m) => ({ default: m.MiniAppsView }));
 const loadRoutinesView = () =>
@@ -33,7 +32,6 @@ const loadStudioView = () =>
   import("./views/StudioView.tsx").then((m) => ({ default: m.StudioView }));
 
 const ContactsView = lazy(loadContactsView);
-const DocsWorkspaceView = lazy(loadDocsWorkspaceView);
 const MiniAppsView = lazy(loadMiniAppsView);
 const RoutinesView = lazy(loadRoutinesView);
 const StudioView = lazy(loadStudioView);
@@ -151,19 +149,6 @@ function AppShell() {
     return new URLSearchParams(window.location.search).get("view") === "mobile";
   }, []);
 
-  const [visitedSections, setVisitedSections] = useState<Set<NavSection>>(
-    () => new Set<NavSection>(["messages", activeSection]),
-  );
-
-  useEffect(() => {
-    setVisitedSections((prev) => {
-      if (prev.has(activeSection)) return prev;
-      const next = new Set(prev);
-      next.add(activeSection);
-      return next;
-    });
-  }, [activeSection]);
-
   // Idle preload lazy tab chunks 1.5s after mount so first tab click has 0ms chunk load delay
   useEffect(() => {
     if (isStandaloneMobile) return;
@@ -171,7 +156,6 @@ function AppShell() {
     let idleHandle: number | null = null;
     const preloadAll = () => {
       if (cancelled) return;
-      void loadDocsWorkspaceView().catch(() => {});
       void loadRoutinesView().catch(() => {});
       void loadStudioView().catch(() => {});
       void loadContactsView().catch(() => {});
@@ -461,54 +445,46 @@ function AppShell() {
       <LeftNavRail />
 
       <main className="flex flex-1 min-w-0 h-full overflow-hidden">
-        {visitedSections.has("messages") || activeSection === "messages" ? (
-          <div
-            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-            style={{ display: activeSection === "messages" ? "flex" : "none" }}
-          >
-            {!sidebarCollapsed ? <AppSidebar /> : null}
-            <MessagesView isActive={activeSection === "messages"} />
-            {sidebarCollapsed ? (
-              <button
-                type="button"
-                aria-label="展开侧栏（⌘\）"
-                title="展开侧栏（⌘\）"
-                onClick={() => setSidebarCollapsed(false)}
-                className="tp-icon-btn tp-icon-btn-sm app-no-drag"
-                style={{
-                  position: "fixed",
-                  left: 84,
-                  top: 10,
-                  zIndex: 9999,
-                  width: 32,
-                  height: 32,
-                  borderRadius: 9,
-                  background: "var(--bg-elevated)",
-                  border: "0.5px solid var(--edge-hairline)",
-                  boxShadow: "0 1px 4px rgba(0, 0, 0, 0.06)",
-                  pointerEvents: "auto",
-                }}
-              >
-                <PanelLeft size={16} strokeWidth={1.8} />
-              </button>
-            ) : null}
-          </div>
-        ) : null}
+        <div
+          className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+          style={{ display: activeSection === "messages" ? "flex" : "none" }}
+        >
+          {!sidebarCollapsed ? <AppSidebar /> : null}
+          <MessagesView isActive={activeSection === "messages"} />
+          {sidebarCollapsed ? (
+            <button
+              type="button"
+              aria-label="展开侧栏（⌘\）"
+              title="展开侧栏（⌘\）"
+              onClick={() => setSidebarCollapsed(false)}
+              className="tp-icon-btn tp-icon-btn-sm app-no-drag"
+              style={{
+                position: "fixed",
+                left: 84,
+                top: 10,
+                zIndex: 9999,
+                width: 32,
+                height: 32,
+                borderRadius: 9,
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-hairline)",
+                boxShadow: "0 1px 4px rgba(0, 0, 0, 0.06)",
+                pointerEvents: "auto",
+              }}
+            >
+              <PanelLeft size={16} strokeWidth={1.8} />
+            </button>
+          ) : null}
+        </div>
 
-        {visitedSections.has("inbox") || activeSection === "inbox" ? (
-          <div
-            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-            style={{ display: activeSection === "inbox" ? "flex" : "none" }}
-          >
+        {activeSection === "inbox" ? (
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             <InboxView />
           </div>
         ) : null}
 
-        {visitedSections.has("modellab") || activeSection === "modellab" ? (
-          <div
-            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-            style={{ display: activeSection === "modellab" ? "flex" : "none" }}
-          >
+        {activeSection === "modellab" ? (
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             <ModelLabView
               isActive={activeSection === "modellab"}
               pendingRun={pendingModelLabRun}
@@ -517,55 +493,38 @@ function AppShell() {
           </div>
         ) : null}
 
-        {visitedSections.has("contacts") || activeSection === "contacts" ? (
-          <div
-            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-            style={{ display: activeSection === "contacts" ? "flex" : "none" }}
-          >
+        {activeSection === "contacts" ? (
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             <Suspense fallback={tabSuspenseFallback}>
               <ContactsView />
             </Suspense>
           </div>
         ) : null}
 
-        {visitedSections.has("docs") || activeSection === "docs" ? (
-          <div
-            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-            style={{ display: activeSection === "docs" ? "flex" : "none" }}
-          >
-            <Suspense fallback={tabSuspenseFallback}>
-              <DocsWorkspaceView />
-            </Suspense>
+        {activeSection === "docs" ? (
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            <FilesPlaceholderView />
           </div>
         ) : null}
 
-        {visitedSections.has("apps") || activeSection === "apps" ? (
-          <div
-            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-            style={{ display: activeSection === "apps" ? "flex" : "none" }}
-          >
+        {activeSection === "apps" ? (
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             <Suspense fallback={tabSuspenseFallback}>
               <MiniAppsView />
             </Suspense>
           </div>
         ) : null}
 
-        {visitedSections.has("routines") || activeSection === "routines" ? (
-          <div
-            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-            style={{ display: activeSection === "routines" ? "flex" : "none" }}
-          >
+        {activeSection === "routines" ? (
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             <Suspense fallback={tabSuspenseFallback}>
               <RoutinesView />
             </Suspense>
           </div>
         ) : null}
 
-        {visitedSections.has("studio") || activeSection === "studio" ? (
-          <div
-            className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
-            style={{ display: activeSection === "studio" ? "flex" : "none" }}
-          >
+        {activeSection === "studio" ? (
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
             <Suspense fallback={tabSuspenseFallback}>
               <StudioView />
             </Suspense>

@@ -172,6 +172,7 @@ import {
 import { handlePluginsI18nGetRoute, handlePluginsI18nMutationRoute } from "./routes-plugins-i18n.ts";
 import { handleSettingsGetRoute, handleSettingsMutationRoute } from "./routes-settings.ts";
 import { handleVoiceAndUpdaterGetRoute, handleVoiceAndUpdaterMutationRoute } from "./routes-voice-updater.ts";
+import { createKernelBridge } from "./kernel-bridge.ts";
 import { loadAssistantHeartbeatConfig, normalizeInboxItemBucket } from "./runtime/assistant-heartbeat.ts";
 import { convertOfficeFileToHtml } from "./runtime/office-preview.ts";
 import {
@@ -782,6 +783,19 @@ export function createRequestHandler(
   registerP2pMessagePusher(store, (threadId, message) => p2pMiniApp.sync.pushMessageToPeers(threadId, message));
   registerP2pBotStatusPusher(store, (payload) => p2pMiniApp.sync.pushBotTurnStatus(payload));
   registerP2pWakeupPusher(store, (payload) => p2pMiniApp.sync.pushSilentWakeup(payload));
+  const kernelBridge = createKernelBridge(store, {
+    redactSnapshot: (payload, req, url) => {
+      const snap = store.getSnapshotReadOnly();
+      const cfg = remoteAccessMgr.getConfig();
+      const actor = resolveRequestActor(snap, req, url, cfg);
+      const afterBoards = redactBoardsInPayload(payload as never, unreadableBoardIds(snap, actor));
+      const afterDesigns = redactDesignsInPayload(afterBoards, unreadableDesignIds(snap, actor));
+      return redactMediaForCaller(
+        afterDesigns as never,
+        mediaReadScope(store, req, url, cfg),
+      ) as typeof payload;
+    },
+  });
 
   interface SlimBootstrapCacheEntry {
     revision: number;
@@ -1293,6 +1307,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         return;
       }
 
+      if (await kernelBridge.handleKernelRoute(req, res, url)) return;
+
       if (method === "GET" && pathname === "/api/events") {
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
@@ -1308,6 +1324,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         let cleaned = false;
         let heartbeat: ReturnType<typeof setInterval> | null = null;
         let unsubscribe: (() => void) | null = null;
+        let detachKernel: (() => void) | null = null;
         const cleanup = () => {
           if (cleaned) return;
           cleaned = true;
@@ -1319,6 +1336,8 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             unsubscribe();
             unsubscribe = null;
           }
+          detachKernel?.();
+          detachKernel = null;
           try {
             if (!res.writableEnded) res.end();
           } catch {}
@@ -1334,6 +1353,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
             cleanup();
           }
         });
+        detachKernel = kernelBridge.attachSse(req, res, cleanup);
         heartbeat = setInterval(() => {
           if (cleaned || res.writableEnded || res.destroyed) {
             cleanup();

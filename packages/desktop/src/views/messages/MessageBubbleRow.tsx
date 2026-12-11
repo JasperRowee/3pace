@@ -3230,7 +3230,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   }, [msg.liveTaskCard, resolvedBot, snapshot.bots]);
 
   const isRemoteBot = Boolean(resolvedBot?.isRemoteFriendBot);
-  const canApproveLiveTask = !liveTaskLeadBot?.isRemoteFriendBot || Boolean(isTriggeredByMe);
+  const canApproveLiveTask = Boolean(isTriggeredByMe);
 
   const effectiveProjectId = useMemo(() => {
     if (projectId) return projectId;

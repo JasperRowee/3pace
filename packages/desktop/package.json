@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@3pace/canvas-core": "workspace:*",
+    "@3pace/kernel": "workspace:*",
     "@3pace/mobile": "workspace:*",
     "@3pace/shared": "workspace:*",
     "@3pace/ui": "workspace:*",

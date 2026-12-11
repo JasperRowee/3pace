@@ -4,6 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AiEngineId, Bot } from "@3pace/shared";
+import { getEngineStatuses } from "../ai/engines.ts";
+import { runSinglePrompt } from "../ai/runner.ts";
+import type { ThreePaceStore } from "../db.ts";
 
 export type VoiceEngineKind =
   | "local-whisper"
@@ -607,5 +611,271 @@ export async function transcribeAudio(input: TranscribeInput): Promise<Transcrib
         // ignore temp cleanup errors
       }
     }
+  }
+}
+
+export interface PolishVoiceOptions {
+  store?: ThreePaceStore;
+  preferredModel?: string | null;
+}
+
+export interface PolishVoiceResult {
+  ok: boolean;
+  text: string;
+  rawText: string;
+  polished: boolean;
+  modelUsed: string | null;
+  durationMs: number;
+  error?: string;
+}
+
+interface VoicePolishTarget {
+  engine: AiEngineId;
+  model: string;
+  accountProfileId: string | null;
+}
+
+const VOICE_POLISH_TIMEOUT_MS = 12_000;
+
+const VOICE_POLISH_SYSTEM_PROMPT = [
+  "你是语音转写润色助手。请将用户的口语语音转写文本整理为清晰、自然的书面表达：",
+  "1. 100% 保留用户的原始意图、专有名词、数字、代码/文件名和事实信息，绝不臆造、增删关键含义，也不要回答用户的问题。",
+  "2. 去除口语填充词与重复停顿（如「嗯」「啊」「那个」「就是说」「然后重复」等）。",
+  "3. 修正明显的同音错别字，添加恰当标点，必要时精简为简洁清晰的结构。",
+  "4. 仅输出润色后的最终文本本身，不要添加任何解释、前缀、引号或额外说明。",
+].join("\n");
+
+const AUTO_CHEAPEST_POLISH_CANDIDATES: Array<{
+  engines: AiEngineId[];
+  model: string;
+}> = [
+  { engines: ["gemini", "antigravity", "antigravity-acp"], model: "gemini-4-hydrogen" },
+  { engines: ["claude"], model: "claude-haiku-5-5" },
+  { engines: ["codex"], model: "gpt-6.1-terra" },
+];
+
+function resolveVoicePolishTarget(
+  store: ThreePaceStore,
+  preferredModel?: string | null,
+): VoicePolishTarget | null {
+  const connected = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
+  if (connected.length === 0) return null;
+
+  const findConnected = (engines: AiEngineId[]) =>
+    engines.map((id) => connected.find((e) => e.engine === id)).find((e) => Boolean(e));
+
+  const trimmedPref = (preferredModel ?? "").trim();
+  if (trimmedPref && trimmedPref !== "auto_cheapest") {
+    const lower = trimmedPref.toLowerCase();
+    let preferredEngines: AiEngineId[] = [];
+    if (lower.startsWith("gemini")) {
+      preferredEngines = ["gemini", "antigravity", "antigravity-acp"];
+    } else if (lower.startsWith("claude")) {
+      preferredEngines = ["claude"];
+    } else if (lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("o4") || lower.includes("codex")) {
+      preferredEngines = ["codex", "openai"];
+    }
+    const matched = findConnected(preferredEngines);
+    if (matched) {
+      return {
+        engine: matched.engine,
+        model: trimmedPref,
+        accountProfileId: matched.activeAccountId ?? null,
+      };
+    }
+  }
+
+  for (const candidate of AUTO_CHEAPEST_POLISH_CANDIDATES) {
+    const matched = findConnected(candidate.engines);
+    if (matched) {
+      return {
+        engine: matched.engine,
+        model: candidate.model,
+        accountProfileId: matched.activeAccountId ?? null,
+      };
+    }
+  }
+
+  const fallbackEngine = connected[0];
+  if (!fallbackEngine) return null;
+  return {
+    engine: fallbackEngine.engine,
+    model: fallbackEngine.defaultModel,
+    accountProfileId: fallbackEngine.activeAccountId ?? null,
+  };
+}
+
+function sanitizePolishedOutput(rawOutput: string, rawText: string): string | null {
+  let cleaned = rawOutput.trim();
+  if (!cleaned) return null;
+
+  // Guard against runner returning user-facing error banners instead of polished text
+  if (
+    cleaned.startsWith("当前尚未连接任何 AI 模型账号") ||
+    cleaned.startsWith("⚠️ 已触发账号配额护栏") ||
+    cleaned.startsWith("当前未能连接本地模型服务")
+  ) {
+    return null;
+  }
+
+  // Strip accidental single pair of wrapping quotes if original text wasn't quoted
+  const quotePairs: Array<[string, string]> = [
+    ["\"", "\""],
+    ["“", "”"],
+    ["「", "」"],
+  ];
+  for (const [open, close] of quotePairs) {
+    if (
+      cleaned.startsWith(open) &&
+      cleaned.endsWith(close) &&
+      cleaned.length > open.length + close.length &&
+      !(rawText.startsWith(open) && rawText.endsWith(close))
+    ) {
+      cleaned = cleaned.slice(open.length, -close.length).trim();
+    }
+  }
+
+  return cleaned || null;
+}
+
+export async function polishVoiceTranscript(
+  rawText: string,
+  opts: PolishVoiceOptions = {},
+): Promise<PolishVoiceResult> {
+  const startedAt = Date.now();
+  const safeRaw = typeof rawText === "string" ? rawText : "";
+  const trimmed = safeRaw.trim();
+
+  if (trimmed.length < 4) {
+    return {
+      ok: true,
+      text: trimmed,
+      rawText: safeRaw,
+      polished: false,
+      modelUsed: null,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  if (!opts.store) {
+    return {
+      ok: true,
+      text: trimmed,
+      rawText: safeRaw,
+      polished: false,
+      modelUsed: null,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const target = resolveVoicePolishTarget(opts.store, opts.preferredModel);
+  if (!target) {
+    return {
+      ok: true,
+      text: trimmed,
+      rawText: safeRaw,
+      polished: false,
+      modelUsed: null,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const isTestMode = process.env.THREE_PACE_TEST_MODE === "1" || Boolean(process.env.VITEST);
+  if (isTestMode) {
+    return {
+      ok: true,
+      text: trimmed,
+      rawText: safeRaw,
+      polished: false,
+      modelUsed: target.model,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const snap = opts.store.getSnapshot();
+  const polishBot: Bot = {
+    id: "__voice_polish__",
+    name: "Voice Polish",
+    title: "Voice Polish",
+    ownerId: snap.me.id,
+    ownerName: snap.me.name,
+    ownerDeviceName: snap.me.deviceName,
+    engine: target.engine,
+    model: target.model,
+    accountProfileId: target.accountProfileId,
+    effortLevel: "low",
+    memoryGeneral: "",
+    memoryOwnerPrivate: "",
+    systemPrompt: VOICE_POLISH_SYSTEM_PROMPT,
+    callPolicy: {
+      allowedCallers: [],
+      allowChatAndRead: true,
+      allowDocAndSheetWrite: false,
+      allowShellExecution: false,
+      allowMiniAppWrite: false,
+      allowBrowserControl: false,
+      exposeOwnerPrivateMemoryInGroups: false,
+    },
+    skillIds: [],
+    busy: false,
+    dmThreadId: "",
+    createdAt: 0,
+  };
+
+  const controller = new AbortController();
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutHandle = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`Voice polish timed out after ${VOICE_POLISH_TIMEOUT_MS}ms`));
+    }, VOICE_POLISH_TIMEOUT_MS);
+    timeoutHandle.unref?.();
+  });
+
+  const prompt = `${VOICE_POLISH_SYSTEM_PROMPT}\n\n[原始语音转写]\n${trimmed}`;
+
+  try {
+    const rawOut = await Promise.race([
+      runSinglePrompt(opts.store, {
+        bot: polishBot,
+        systemContext: "",
+        userPrompt: prompt,
+        rawPromptMode: true,
+        disableCollabMcp: true,
+        readOnly: true,
+        run: { controller },
+      }),
+      timeoutPromise,
+    ]);
+    const sanitized = sanitizePolishedOutput(rawOut, trimmed);
+    if (!sanitized) {
+      return {
+        ok: true,
+        text: trimmed,
+        rawText: safeRaw,
+        polished: false,
+        modelUsed: target.model,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+    return {
+      ok: true,
+      text: sanitized,
+      rawText: safeRaw,
+      polished: true,
+      modelUsed: target.model,
+      durationMs: Date.now() - startedAt,
+    };
+  } catch {
+    return {
+      ok: true,
+      text: trimmed,
+      rawText: safeRaw,
+      polished: false,
+      modelUsed: target.model,
+      durationMs: Date.now() - startedAt,
+    };
+  } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
   }
 }

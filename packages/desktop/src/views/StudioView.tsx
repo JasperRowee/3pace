@@ -1570,7 +1570,7 @@ function MinimalThinkingAndSkillsPanel({
         }}
       >
         <span style={{ fontSize: 12.5, fontWeight: 400, color: "var(--ink-secondary)" }}>
-          思考模块用于聊天工作流策略组合；单个技能请在聊天框输入 <code className="font-mono-code">/</code> 调用
+          思考模块仅强化思考深度与行事纪律，不再限制可调用的技能范围；所有已启用技能对全部机器人开放按需调用，也可输入 <code className="font-mono-code">/</code> 手动指定
         </span>
         <button
           type="button"
@@ -1591,14 +1591,19 @@ function MinimalThinkingAndSkillsPanel({
 
       {/* Section 1: 思考模块与预设 */}
       <section className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-baseline gap-2">
-            <h2 style={{ fontSize: 15, fontWeight: 500, color: "var(--ink-primary)", margin: 0 }}>
-              思考模块与预设
-            </h2>
-            <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
-              {orderedPresets.length} 套方案
-            </span>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex flex-col gap-1">
+            <div className="flex items-baseline gap-2">
+              <h2 style={{ fontSize: 15, fontWeight: 500, color: "var(--ink-primary)", margin: 0 }}>
+                思考模块与预设
+              </h2>
+              <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+                {orderedPresets.length} 套方案
+              </span>
+            </div>
+            <p className="m-0" style={{ fontSize: 12, fontWeight: 400, color: "var(--ink-muted)" }}>
+              思考模块仅强化思考深度与行事纪律，不再限制可调用的技能范围；所有已启用技能对全部机器人开放按需调用。
+            </p>
           </div>
           <Button size="xs" variant="secondary" onClick={() => openPresetModal(null)}>
             <Plus size={12} />
@@ -1890,6 +1895,7 @@ function MinimalThinkingAndSkillsPanel({
               const canDelete = !skill.isSuperpowerPreset;
               const confirmingDelete = confirmDeleteSkillId === skill.id;
               const isDeleting = deletingSkillId === skill.id;
+              const usageCount = typeof skill.usageCount === "number" && skill.usageCount > 0 ? skill.usageCount : 0;
 
               return (
                 <div
@@ -1935,6 +1941,22 @@ function MinimalThinkingAndSkillsPanel({
                               {cat}
                             </span>
                           ) : null}
+                          <span
+                            className="tp-tabular rounded-full px-1.5 py-0.5"
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 400,
+                              background: usageCount > 0 ? "var(--bg-subtle)" : "transparent",
+                              color: usageCount > 0 ? "var(--ink-secondary)" : "var(--ink-muted)",
+                            }}
+                            title={
+                              skill.lastUsedAt
+                                ? `最近调用：${new Date(skill.lastUsedAt).toLocaleString()}`
+                                : "尚未被自动匹配或调用"
+                            }
+                          >
+                            {usageCount > 0 ? `已调用 ${usageCount} 次` : "未调用"}
+                          </span>
                         </div>
                       </div>
 

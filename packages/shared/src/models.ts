@@ -1807,6 +1807,10 @@ export interface SkillItem {
   modelRules?: SkillModelRule[];
   /** Built-in Superpowers methodology preset skill */
   isSuperpowerPreset?: boolean;
+  /** Number of times this skill has been auto-matched or invoked via read_skill */
+  usageCount?: number;
+  /** Epoch ms when this skill was last auto-matched or invoked */
+  lastUsedAt?: number | null;
   updatedAt: number;
 }
 

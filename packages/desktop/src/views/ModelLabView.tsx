@@ -3,11 +3,12 @@ import { useAppState } from "../state/AppStateContext.tsx";
 import { App as ArenaLabApp } from "./modellab/arena-lab/App.tsx";
 
 export interface ModelLabViewProps {
+  isActive?: boolean;
   pendingRun?: { runId: string | null; nonce: number } | null;
   onConsumePendingRun?: () => void;
 }
 
-export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewProps = {}) {
+export function ModelLabView({ isActive = true, pendingRun, onConsumePendingRun }: ModelLabViewProps = {}) {
   const { snapshot } = useAppState();
 
   const initialSnapshot = useMemo(
@@ -28,7 +29,7 @@ export function ModelLabView({ pendingRun, onConsumePendingRun }: ModelLabViewPr
 
   return (
     <div className="relative h-full w-full overflow-hidden" style={{ background: "var(--bg-canvas, #ffffff)" }}>
-      <ArenaLabApp initialSnapshot={initialSnapshot} />
+      <ArenaLabApp initialSnapshot={initialSnapshot} isActive={isActive} />
     </div>
   );
 }

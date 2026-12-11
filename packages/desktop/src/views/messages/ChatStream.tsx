@@ -119,6 +119,7 @@ import {
 } from "./RoomWorkflowPanel.tsx";
 import type { InlineMemberEntity } from "./StreamingMarkdown.tsx";
 import { isBotBusyElsewhere, TopRoomPill } from "./TopRoomPill.tsx";
+import { useVoiceDraft } from "./useVoiceDraft.ts";
 
 export interface ChatStreamProps {
   dockOpen: boolean;
@@ -515,7 +516,6 @@ export function ChatStream({
   const [queueFlushTick, setQueueFlushTick] = useState(0);
   const [stopping, setStopping] = useState(false);
   const [deletingRemovedThread, setDeletingRemovedThread] = useState(false);
-  const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
   const [voiceHint, setVoiceHint] = useState<string | null>(null);
 
   // Bot Screen Modal target Bot ID
@@ -2180,6 +2180,11 @@ export function ChatStream({
       if (m.role === "system" && typeof m.text === "string" && m.text.includes("已压缩上下文以保持响应速度")) {
         continue;
       }
+      // Hide internal remote workflow dispatch messages (structured flag or legacy text prefix)
+      const isHiddenDispatch = (m as Message & { hiddenDispatch?: boolean }).hiddenDispatch === true;
+      if (isHiddenDispatch || (typeof m.text === "string" && /^@\S+\s+\[工作流「/.test(m.text.trim()))) {
+        continue;
+      }
       const diffsCount = reviewDiffsByMessageId.get(m.id)?.length ?? 0;
       if (isUnconfirmedPendingMessage(m, diffsCount)) {
         suppressed.push(m);
@@ -2923,117 +2928,23 @@ export function ChatStream({
     }, 3600);
   };
 
+  const voiceDraft = useVoiceDraft({
+    getCurrentDraft: () => draftRef.current,
+    onDraftChange: (next) => {
+      setDraft(next);
+      setCaretIndex(next.length);
+    },
+    onFinalText: () => {
+      inputRef.current?.focus();
+    },
+    onError: (msg) => {
+      showVoiceHint(msg);
+    },
+  });
+
   const handleToggleVoice = async () => {
-    if (voiceState === "transcribing") return;
-
-    if (voiceState === "recording") {
-      try {
-        mediaRecorderRef.current?.stop();
-      } catch {
-        setVoiceState("idle");
-      }
-      return;
-    }
-
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      showVoiceHint("当前环境不支持麦克风录音");
-      return;
-    }
-
-    try {
-      const recordingThreadId = currentThreadIdRef.current;
-      setVoiceHint(null);
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (isUnmountedRef.current) {
-        stream.getTracks().forEach((track) => track.stop());
-        return;
-      }
-      mediaStreamRef.current = stream;
-      audioChunksRef.current = [];
-      const preferredMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : MediaRecorder.isTypeSupported("audio/webm")
-          ? "audio/webm"
-          : MediaRecorder.isTypeSupported("audio/mp4")
-            ? "audio/mp4"
-            : "";
-      const recorder = preferredMime
-        ? new MediaRecorder(stream, { mimeType: preferredMime })
-        : new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
-      };
-
-      recorder.onstop = () => {
-        const mimeType = recorder.mimeType || preferredMime || "audio/webm";
-        const blob = new Blob(audioChunksRef.current, { type: mimeType });
-        audioChunksRef.current = [];
-        stream.getTracks().forEach((track) => track.stop());
-        mediaStreamRef.current = null;
-        mediaRecorderRef.current = null;
-
-        if (isUnmountedRef.current) return;
-
-        if (blob.size === 0) {
-          setVoiceState("idle");
-          showVoiceHint("未录到有效语音");
-          return;
-        }
-
-        setVoiceState("transcribing");
-        const reader = new FileReader();
-        reader.onloadend = async () => {
-          try {
-            const dataUrl = typeof reader.result === "string" ? reader.result : "";
-            const base64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : dataUrl;
-            const res = await desktopApi.transcribeVoice({ audioBase64: base64, mimeType });
-            if (isUnmountedRef.current) return;
-            if (res.ok && res.text.trim()) {
-              const spoken = res.text.trim();
-              if (currentThreadIdRef.current === recordingThreadId) {
-                setDraft((prev) => {
-                  const next = `${prev}${prev && !/\s$/.test(prev) ? " " : ""}${spoken}`;
-                  setCaretIndex(next.length);
-                  return next;
-                });
-                inputRef.current?.focus();
-              } else if (recordingThreadId) {
-                const prevStored = readSessionDraft(draftsMapRef.current, recordingThreadId);
-                const nextStored = `${prevStored}${prevStored && !/\s$/.test(prevStored) ? " " : ""}${spoken}`;
-                persistSessionDraft(draftsMapRef.current, recordingThreadId, nextStored);
-              }
-            } else if (res.ok) {
-              showVoiceHint("未识别到清晰文字");
-            } else {
-              showVoiceHint(res.error || "语音转文字失败");
-            }
-          } catch {
-            if (!isUnmountedRef.current) {
-              showVoiceHint("连接本地语音引擎失败");
-            }
-          } finally {
-            if (!isUnmountedRef.current) {
-              setVoiceState("idle");
-            }
-          }
-        };
-        reader.onerror = () => {
-          if (!isUnmountedRef.current) {
-            setVoiceState("idle");
-            showVoiceHint("音频编码失败");
-          }
-        };
-        reader.readAsDataURL(blob);
-      };
-
-      recorder.start();
-      setVoiceState("recording");
-    } catch {
-      showVoiceHint("无法访问麦克风，请检查系统权限");
-      setVoiceState("idle");
-    }
+    setVoiceHint(null);
+    await voiceDraft.toggleRecording();
   };
 
   const handleStop = async (botId?: string) => {
@@ -4647,37 +4558,47 @@ export function ChatStream({
 
               <span className="flex-1" />
 
-              {voiceState !== "idle" || voiceHint ? (
+              {voiceDraft.voiceState !== "idle" || voiceHint || voiceDraft.lastRawVoiceDraft ? (
                 <span
                   className="inline-flex items-center gap-1.5 px-2"
                   style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
                 >
-                  {voiceState === "recording" ? (
+                  {voiceDraft.isRecording ? (
                     <>
                       <span
                         className="inline-block h-1.5 w-1.5 rounded-full animate-pulse"
                         style={{ background: "var(--ink-primary)" }}
                       />
-                      正在听写…
+                      {voiceDraft.statusLabel || "正在聆听…"}
                     </>
-                  ) : voiceState === "transcribing" ? (
-                    "转写中…"
-                  ) : (
+                  ) : voiceDraft.isTranscribing || voiceDraft.isPolishing ? (
+                    voiceDraft.statusLabel || "梳理润色中…"
+                  ) : voiceHint ? (
                     voiceHint
-                  )}
+                  ) : voiceDraft.lastRawVoiceDraft ? (
+                    <button
+                      type="button"
+                      onClick={() => voiceDraft.restoreRawVoiceDraft()}
+                      className="cursor-pointer border-0 bg-transparent p-0 underline decoration-black/20 underline-offset-2 hover:text-[var(--ink-primary)]"
+                      style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+                      title="恢复润色前的原始口语草稿"
+                    >
+                      已润色 · 恢复原稿
+                    </button>
+                  ) : null}
                 </span>
               ) : null}
 
               <button
                 type="button"
-                aria-label={voiceState === "recording" ? "结束语音听写" : "语音听写"}
-                title={voiceState === "recording" ? "点击结束并转文字" : "本地 Whisper 语音听写"}
-                className={cn("tp-round-btn", voiceState === "recording" && "tp-is-active")}
+                aria-label={voiceDraft.isRecording ? "确认并梳理语音草稿" : "语音输入"}
+                title={voiceDraft.isRecording ? "点击确认并自动梳理润色" : "实时语音输入（确认后自动润色）"}
+                className={cn("tp-round-btn", voiceDraft.isRecording && "tp-is-active")}
                 style={{ width: 30, height: 30 }}
-                disabled={voiceState === "transcribing"}
+                disabled={voiceDraft.isTranscribing || voiceDraft.isPolishing}
                 onClick={() => void handleToggleVoice()}
               >
-                {voiceState === "recording" ? (
+                {voiceDraft.isRecording ? (
                   <Square size={10.5} fill="currentColor" />
                 ) : (
                   <Mic size={14.5} strokeWidth={1.8} />

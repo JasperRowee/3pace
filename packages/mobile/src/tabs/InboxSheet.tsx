@@ -185,8 +185,24 @@ function synthesizeGithubHtmlIfMatched(fromEmail: string, subject: string, plain
   return `<!doctype html><html><body style="margin:0;padding:8px;background:#fff;font-family:-apple-system,sans-serif;color:#1f2328;"><div style="border:1px solid #d0d7de;border-radius:10px;overflow:hidden;"><div style="display:flex;align-items:center;justify-content:space-between;padding:9px 12px;background:#f6f8fa;border-bottom:1px solid #d0d7de;"><span style="font-size:12px;font-weight:600;">${escapeHtml(repo)}</span><span style="font-size:10px;font-weight:600;padding:2px 7px;border-radius:999px;background:${badgeBg};color:${badgeFg};">${isFailed ? "✕ Run failed" : "✓ Succeeded"}</span></div><div style="padding:10px 12px;"><div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">${escapeHtml(titleText)}</div><div style="font-size:11.5px;color:#57606a;">Workflow: <strong style="color:#1f2328;">${escapeHtml(workflow)}</strong> · ${escapeHtml(duration)}</div></div></div></body></html>`;
 }
 
+function extractSenderDomain(email: string): string | null {
+  const m = (email || "").trim().toLowerCase().match(/@([a-z0-9.-]+\.[a-z]{2,})$/i);
+  if (!m) return null;
+  const host = m[1]!;
+  // Strip common mail subdomains like mail., notifications., noreply., mg., em.
+  const parts = host.split(".");
+  if (parts.length >= 3 && /^(mail|email|notify|notifications|noreply|news|updates|bounce|mg|em|e|m|id|accounts?)$/.test(parts[0]!)) {
+    return parts.slice(1).join(".");
+  }
+  return host;
+}
+
 function SenderAvatar({ email, name, size = 40 }: { email: string; name: string; size?: number }) {
-  const isGithub = email.toLowerCase().includes("github");
+  const [imgFailed, setImgFailed] = useState(false);
+  const lower = (email || "").toLowerCase();
+  const isGithub = lower.includes("github");
+  const domain = extractSenderDomain(email);
+
   if (isGithub) {
     return (
       <span
@@ -208,6 +224,41 @@ function SenderAvatar({ email, name, size = 40 }: { email: string; name: string;
       </span>
     );
   }
+
+  const isGenericWebmail = domain ? /^(gmail\.com|icloud\.com|qq\.com|163\.com|126\.com|outlook\.com|hotmail\.com|yahoo\.com|privaterelay\.appleid\.com)$/.test(domain) : true;
+
+  if (domain && !isGenericWebmail && !imgFailed) {
+    const iconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=128`;
+    return (
+      <span
+        style={{
+          width: size,
+          height: size,
+          borderRadius: 999,
+          background: "#FFFFFF",
+          border: "0.5px solid rgba(15,23,42,0.1)",
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+          flexShrink: 0,
+        }}
+      >
+        <img
+          src={iconUrl}
+          alt={name || domain}
+          onError={() => setImgFailed(true)}
+          style={{
+            width: Math.round(size * 0.62),
+            height: Math.round(size * 0.62),
+            objectFit: "contain",
+            display: "block",
+          }}
+        />
+      </span>
+    );
+  }
+
   const tone = AVATAR_TONES[hashSeed(email || name) % AVATAR_TONES.length]!;
   return (
     <span
@@ -1251,71 +1302,93 @@ export function InboxSheet({
         </div>
       )}
 
-      {/* Scrollable Mail Stream matching ChatsTab structure: Pinned 3pace Hero Card + Filter Pills + Sender List */}
+      {/* Scrollable Mail Stream matching ChatsTab & ChatThreadRow pixel-for-pixel */}
       <div
         style={{
           flex: 1,
           overflowY: "auto",
-          padding: embeddedTab
-            ? "8px 16px calc(var(--m-tabbar-h, 88px) + 18px)"
-            : "10px 16px 24px",
+          paddingBottom: embeddedTab
+            ? "calc(var(--m-tabbar-h, 88px) + 18px)"
+            : "24px",
           display: "flex",
           flexDirection: "column",
-          gap: 10,
         }}
       >
-        {/* Pinned Top Hero Card: 3pace System Notifications (Mirrors Celine Card in ChatsTab!) */}
-        <button
-          type="button"
-          onClick={() => setActiveKey("3pace-system")}
-          className="tp-tap"
-          style={{
-            width: "100%",
-            flexShrink: 0,
-            padding: "16px 16px 14px",
-            borderRadius: 20,
-            border: "0.5px solid var(--edge-hairline, rgba(15,23,42,0.08))",
-            background: "var(--bg-elevated, #ffffff)",
-            boxShadow: "0 4px 20px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.02)",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            textAlign: "center",
-            gap: 8,
-          }}
-        >
-          <ThreePaceMark size={46} />
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <span style={{ fontSize: 15, fontWeight: 650, color: "var(--m-ink)" }}>3pace</span>
-            <span
-              style={{
-                fontSize: 10.5,
-                fontWeight: 550,
-                padding: "2px 7px",
-                borderRadius: 999,
-                background: "var(--m-subtle, #f4f4f5)",
-                color: "var(--m-ink-3)",
-              }}
-            >
-              系统通知 · {systemItems.length}
-            </span>
-          </div>
-          <div
+        {/* Pinned Top Hero Card: 3pace System Notifications (Matches Celine Card in ChatsTab 1:1) */}
+        <div className="tp-hairline-b" style={{ padding: "10px 16px 14px", background: "var(--m-canvas)" }}>
+          <button
+            type="button"
+            onClick={() => setActiveKey("3pace-system")}
+            className="tp-tap"
             style={{
               width: "100%",
-              fontSize: 12,
-              color: "var(--m-ink-3)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
+              border: "0.5px solid var(--edge-hairline)",
+              borderRadius: 22,
+              background: "var(--bg-elevated)",
+              boxShadow: "0 2px 10px rgba(0, 0, 0, 0.04)",
+              padding: "16px 18px 14px",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 6,
+              textAlign: "center",
             }}
           >
-            {systemItems[systemItems.length - 1]?.title || "暂无新系统通知"}
-          </div>
-        </button>
+            <ThreePaceMark size={52} />
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
+              <span
+                style={{
+                  fontSize: 15.5,
+                  fontWeight: 500,
+                  letterSpacing: "-0.015em",
+                  color: "var(--m-ink)",
+                }}
+              >
+                3pace
+              </span>
+              <span
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 500,
+                  padding: "1.5px 7px",
+                  borderRadius: 999,
+                  background: "var(--m-surface)",
+                  color: "var(--m-ink-3)",
+                  border: "0.5px solid var(--m-hairline)",
+                }}
+              >
+                系统通知 · {systemItems.length}
+              </span>
+            </div>
+            <div
+              style={{
+                maxWidth: "90%",
+                fontSize: 12.5,
+                color: "var(--m-ink-3)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                lineHeight: 1.35,
+              }}
+            >
+              {systemItems[systemItems.length - 1]?.title || "暂无新系统通知"}
+            </div>
+          </button>
+        </div>
 
         {/* Account Filter Pills + Search */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 2 }}>
+        <div
+          className="tp-hairline-b"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "9px 16px",
+            background: "var(--m-canvas)",
+          }}
+        >
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             {(
               [
@@ -1329,7 +1402,7 @@ export function InboxSheet({
                 onClick={() => setAccountFilter(acc.id)}
                 style={{
                   height: 28,
-                  padding: "0 12px",
+                  padding: "0 11px",
                   borderRadius: 999,
                   border: "none",
                   background: accountFilter === acc.id ? "#18181b" : "var(--m-subtle, #f4f4f5)",
@@ -1379,20 +1452,18 @@ export function InboxSheet({
           </div>
         </div>
 
-        {/* Grouped Sender Mail Conversations */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+        {/* Grouped Sender Mail Conversations (Matches ChatThreadRow 1:1) */}
+        <div style={{ display: "flex", flexDirection: "column" }}>
           {filteredConversations.map((conv) => (
             <button
               key={conv.senderEmail}
               type="button"
               onClick={() => setActiveKey(conv.senderEmail.toLowerCase())}
-              className="tp-tap"
+              className="tp-tap tp-hairline-b"
               style={{
                 width: "100%",
-                padding: "10px 4px",
-                borderRadius: 12,
+                padding: "11px 16px",
                 border: "none",
-                borderBottom: "0.5px solid var(--edge-hairline, rgba(15,23,42,0.06))",
                 background: "transparent",
                 display: "flex",
                 alignItems: "center",
@@ -1400,42 +1471,63 @@ export function InboxSheet({
                 textAlign: "left",
               }}
             >
-              <div style={{ position: "relative" }}>
-                <SenderAvatar email={conv.senderEmail} name={conv.senderName} size={42} />
-                {conv.unreadCount > 0 && (
+              <SenderAvatar email={conv.senderEmail} name={conv.senderName} size={44} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <span
                     style={{
-                      position: "absolute",
-                      top: -2,
-                      right: -2,
-                      minWidth: 16,
-                      height: 16,
-                      borderRadius: 999,
-                      padding: "0 4px",
-                      background: "#18181b",
-                      color: "#ffffff",
-                      fontSize: 10,
-                      fontWeight: 700,
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
+                      fontSize: 15,
+                      fontWeight: 500,
+                      color: "var(--m-ink)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
                     }}
                   >
-                    {conv.unreadCount}
-                  </span>
-                )}
-              </div>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: 14, fontWeight: 600, color: "var(--m-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {conv.senderEmail}
                   </span>
-                  <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                  <span
+                    className="tp-tabular"
+                    style={{ marginLeft: "auto", fontSize: 11.5, color: "var(--m-ink-3)", flexShrink: 0 }}
+                  >
                     {formatShortTime(conv.latestItem.createdAt)}
                   </span>
                 </div>
-                <div style={{ fontSize: 12.5, color: "var(--m-ink-3)", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {conv.previewText}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 3 }}>
+                  <span
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      fontSize: 13,
+                      color: "var(--m-ink-3)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {conv.previewText}
+                  </span>
+                  {conv.unreadCount > 0 && (
+                    <span
+                      className="tp-tabular"
+                      style={{
+                        minWidth: 18,
+                        height: 18,
+                        padding: "0 5.5px",
+                        borderRadius: 999,
+                        background: "var(--m-capsule-bg, #18181b)",
+                        color: "var(--m-capsule-ink, #ffffff)",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {conv.unreadCount}
+                    </span>
+                  )}
                 </div>
               </div>
             </button>

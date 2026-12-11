@@ -59,16 +59,29 @@ const RINGS: OrbitRingConfig[] = [
 
 export interface ArenaLabAppProps {
   initialSnapshot?: ArenaInitialSnapshot;
+  isActive?: boolean;
 }
 
-export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
+export function App({ initialSnapshot, isActive = true }: ArenaLabAppProps = {}) {
   const [data, setData] = useState<ArenaHubData>(() => buildInitialArenaHubData(initialSnapshot));
+  const [docHidden, setDocHidden] = useState(
+    () => typeof document !== "undefined" && document.hidden,
+  );
   const [awake, setAwake] = useState<Record<string, MausState>>({});
   const [view, setView] = useState<"lobby" | "battle">("lobby");
   const [resumedSession, setResumedSession] = useState<ArenaV2Session | null>(null);
   const [rankingsOpen, setRankingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedSession, setSelectedSession] = useState<ArenaSession | null>(null);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => setDocHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  const animationsActive = isActive && !docHidden;
 
   const handleDomainPrefsChange = (next: ModelDomainPrefs) => {
     setData((prev) => ({ ...prev, domainPrefs: next }));
@@ -160,7 +173,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
   const judgingSessions = useMemo(() => sessions.filter((s) => s.phase === "judging"), [sessions]);
 
   useEffect(() => {
-    if (view !== "lobby" || (runningSessions.length === 0 && judgingSessions.length === 0)) return;
+    if (!animationsActive || view !== "lobby" || (runningSessions.length === 0 && judgingSessions.length === 0)) return;
     const t = window.setInterval(async () => {
       for (const s of runningSessions) {
         const fresh = await fetchArenaSession(s.id);
@@ -168,7 +181,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
       }
     }, 4000);
     return () => window.clearInterval(t);
-  }, [view, runningSessions, judgingSessions]);
+  }, [animationsActive, view, runningSessions, judgingSessions]);
 
   const handleResumeFromAny = async (s: ArenaSession) => {
     const fresh = await fetchArenaSession(s.id);
@@ -212,7 +225,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
 
   const isBattle = view === "battle";
   const isSubSurface = isBattle || rankingsOpen || historyOpen;
-  const orbitPlayState = "running";
+  const orbitPlayState = animationsActive ? "running" : "paused";
 
   return (
     <div className="arena-lab-root pure-white-bg" style={{ display: "flex", flexDirection: "column" }}>
@@ -285,6 +298,7 @@ export function App({ initialSnapshot }: ArenaLabAppProps = {}) {
                           bot={bot}
                           size={ring.avatarSize}
                           state={state ?? "idle"}
+                          playing={animationsActive}
                         />
                       </div>
                     </div>

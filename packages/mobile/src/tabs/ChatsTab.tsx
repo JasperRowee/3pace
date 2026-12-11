@@ -277,24 +277,17 @@ export function ChatsTab({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, background: "var(--m-canvas)" }}>
-      {/* Pinned Single-Line 52px Header */}
+      {/* Pinned Unified Top Bar (Matches MobileRootHeader pixel-for-pixel) */}
       <div className="tp-safe-top" style={{ background: "var(--m-canvas)", position: "relative", zIndex: 25 }}>
-        <div
-          className="tp-mobile-topbar"
-          style={{
-            height: 52,
-            minHeight: 52,
-            padding: "0 12px 0 16px",
-          }}
-        >
+        <div className="tp-mobile-topbar">
           {/* Left: 3pace SVG logo + live P2P dot */}
           <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-            <h1 className="tp-mobile-title" aria-label="3pace" style={{ display: "inline-flex", alignItems: "center" }}>
+            <h1 className="tp-mobile-title" aria-label="3pace" style={{ display: "inline-flex", alignItems: "center", margin: 0 }}>
               <svg
                 xmlns="http://www.w3.org/2000/svg"
                 viewBox="192.5 169 95 22"
-                width={82}
-                height={19}
+                width={84}
+                height={19.5}
                 fill="currentColor"
                 aria-hidden="true"
                 style={{ display: "block" }}

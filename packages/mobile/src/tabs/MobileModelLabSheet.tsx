@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
+import type { AppBootstrapSnapshot } from "@3pace/shared";
 import {
-  ArrowDown,
   ArrowLeft,
-  ArrowUp,
   Check,
   FlaskConical,
+  GripVertical,
   Loader2,
   Plus,
   RotateCcw,
@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { BrandLogoIcon, resolveModelBrand } from "../lib/brandModels.tsx";
+import { getAuthHeaders } from "../api.ts";
 
 type ScoreboardDomainId = "overall" | "frontend" | "backend" | "mobile" | "debug" | "docs";
 type TierRoutingDomainId = "default" | "frontend" | "backend" | "mobile" | "debug" | "docs";
@@ -93,18 +94,62 @@ function cleanModelName(raw: string): string {
     .trim();
 }
 
+const TIER_ROUTING_CACHE_KEY = "3pace-mobile-tier-routing-v1";
+
+function parseRawModels(rawModels: Array<Record<string, unknown>>): ModelEntry[] {
+  return rawModels.map((m, idx) => {
+    const rawDisplay = String(m.displayName ?? m.label ?? m.name ?? m.model ?? m.id ?? `Model ${idx + 1}`);
+    return {
+      id: String(m.id ?? `m_${idx}`),
+      model: String(m.model ?? m.id ?? `m_${idx}`),
+      displayName: rawDisplay,
+      cleanName: cleanModelName(rawDisplay),
+      engine: String(m.engine ?? "3pace"),
+      vendor: String(m.vendor ?? m.provider ?? "3pace"),
+      connected: Boolean(m.connected),
+      effortTier: typeof m.effortTier === "string" ? m.effortTier : undefined,
+      aaIntelligence: typeof m.aaIntelligence === "number" ? m.aaIntelligence : undefined,
+      aaCoding: typeof m.aaCoding === "number" ? m.aaCoding : undefined,
+    };
+  });
+}
+
 export function MobileModelLabSheet({
   apiBase,
+  snapshot,
   onClose,
 }: {
   apiBase: string;
+  snapshot?: AppBootstrapSnapshot;
   onClose: () => void;
 }) {
+  const initialModels = useMemo(() => {
+    const raw = (snapshot?.models ?? []) as unknown as Array<Record<string, unknown>>;
+    return raw.length > 0 ? parseRawModels(raw) : [];
+  }, [snapshot?.models]);
+
+  const initialPrefs = useMemo<ModelDomainPrefs>(() => {
+    const prefs = (snapshot as (AppBootstrapSnapshot & { modelDomainPrefs?: ModelDomainPrefs }) | undefined)?.modelDomainPrefs;
+    return prefs && typeof prefs === "object" ? { customOrder: { ...(prefs.customOrder ?? {}) } } : { customOrder: {} };
+  }, [snapshot]);
+
   const [tab, setTab] = useState<"ranking" | "routing">("ranking");
-  const [loading, setLoading] = useState(true);
-  const [models, setModels] = useState<ModelEntry[]>([]);
-  const [domainPrefs, setDomainPrefs] = useState<ModelDomainPrefs>({ customOrder: {} });
-  const [tierRouting, setTierRouting] = useState<TierRoutingConfig>({ domains: {} });
+  const [loading, setLoading] = useState(initialModels.length === 0);
+  const [models, setModels] = useState<ModelEntry[]>(initialModels);
+  const [domainPrefs, setDomainPrefs] = useState<ModelDomainPrefs>(initialPrefs);
+  const [tierRouting, setTierRouting] = useState<TierRoutingConfig>(() => {
+    if (typeof window === "undefined") return { domains: {} };
+    try {
+      const cached = window.localStorage.getItem(TIER_ROUTING_CACHE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached) as TierRoutingConfig;
+        if (parsed && typeof parsed === "object" && parsed.domains) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return { domains: {} };
+  });
 
   const [rankDomain, setRankDomain] = useState<ScoreboardDomainId>("overall");
   const [onlyConnected, setOnlyConnected] = useState(false);
@@ -113,6 +158,13 @@ export function MobileModelLabSheet({
   const [addingTierId, setAddingTierId] = useState<TierId | null>(null);
   const [pickerQuery, setPickerQuery] = useState("");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [dragState, setDragState] = useState<{
+    tierId: TierId;
+    fromIdx: number;
+    toIdx: number;
+    startY: number;
+    offsetY: number;
+  } | null>(null);
 
   const flashNotice = (msg: string) => {
     setSavedNotice(msg);
@@ -123,43 +175,38 @@ export function MobileModelLabSheet({
 
   useEffect(() => {
     let cancelled = false;
+    const headers = getAuthHeaders();
     (async () => {
-      setLoading(true);
       try {
+        // Only fetch bootstrap if snapshot didn't already supply models!
+        const needBoot = initialModels.length === 0;
         const [bootRes, routingRes] = await Promise.all([
-          fetch(`${apiBase}/api/bootstrap?slim=1`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-          fetch(`${apiBase}/api/model-lab/tier-routing`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+          needBoot
+            ? fetch(`${apiBase}/api/bootstrap?slim=1`, { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+            : Promise.resolve(null),
+          fetch(`${apiBase}/api/model-lab/tier-routing`, { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
         ]);
         if (cancelled) return;
 
-        const rawModels = (bootRes?.models ?? bootRes?.snapshot?.models ?? []) as Array<Record<string, unknown>>;
-        if (Array.isArray(rawModels) && rawModels.length > 0) {
-          const parsed: ModelEntry[] = rawModels.map((m, idx) => {
-            const rawDisplay = String(m.displayName ?? m.label ?? m.name ?? m.model ?? m.id ?? `Model ${idx + 1}`);
-            return {
-              id: String(m.id ?? `m_${idx}`),
-              model: String(m.model ?? m.id ?? `m_${idx}`),
-              displayName: rawDisplay,
-              cleanName: cleanModelName(rawDisplay),
-              engine: String(m.engine ?? "3pace"),
-              vendor: String(m.vendor ?? m.provider ?? "3pace"),
-              connected: Boolean(m.connected),
-              effortTier: typeof m.effortTier === "string" ? m.effortTier : undefined,
-              aaIntelligence: typeof m.aaIntelligence === "number" ? m.aaIntelligence : undefined,
-              aaCoding: typeof m.aaCoding === "number" ? m.aaCoding : undefined,
-            };
-          });
-          setModels(parsed);
-        }
-
-        const prefs = (bootRes?.modelDomainPrefs ?? bootRes?.snapshot?.modelDomainPrefs) as ModelDomainPrefs | undefined;
-        if (prefs && typeof prefs === "object") {
-          setDomainPrefs({ customOrder: { ...(prefs.customOrder ?? {}) } });
+        if (bootRes) {
+          const rawModels = (bootRes?.models ?? bootRes?.snapshot?.models ?? []) as Array<Record<string, unknown>>;
+          if (Array.isArray(rawModels) && rawModels.length > 0) {
+            setModels(parseRawModels(rawModels));
+          }
+          const prefs = (bootRes?.modelDomainPrefs ?? bootRes?.snapshot?.modelDomainPrefs) as ModelDomainPrefs | undefined;
+          if (prefs && typeof prefs === "object") {
+            setDomainPrefs({ customOrder: { ...(prefs.customOrder ?? {}) } });
+          }
         }
 
         const cfg = (routingRes?.config ?? null) as TierRoutingConfig | null;
         if (cfg && typeof cfg === "object" && cfg.domains) {
           setTierRouting(cfg);
+          try {
+            window.localStorage.setItem(TIER_ROUTING_CACHE_KEY, JSON.stringify(cfg));
+          } catch {
+            // ignore
+          }
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -168,7 +215,7 @@ export function MobileModelLabSheet({
     return () => {
       cancelled = true;
     };
-  }, [apiBase]);
+  }, [apiBase, initialModels.length]);
 
   // Sorted models for current ranking domain (matches desktop sortModelsForDomain)
   const sortedModels = useMemo(() => {
@@ -213,7 +260,7 @@ export function MobileModelLabSheet({
     try {
       await fetch(`${apiBase}/api/model-lab/domain-prefs`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ modelDomainPrefs: nextPrefs }),
       });
     } catch {
@@ -238,7 +285,7 @@ export function MobileModelLabSheet({
     try {
       const res = await fetch(`${apiBase}/api/model-lab/tier-routing`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify(nextConfig),
       });
       if (res.ok) {
@@ -264,13 +311,13 @@ export function MobileModelLabSheet({
     void persistTierRouting(nextConfig, notice);
   };
 
-  const handleMoveSlot = (tierId: TierId, index: number, delta: -1 | 1) => {
+  const handleReorderSlot = (tierId: TierId, fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx) return;
     const { slots } = getSlotsForTier(tierId);
-    const nextIdx = index + delta;
-    if (nextIdx < 0 || nextIdx >= slots.length) return;
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= slots.length || toIdx >= slots.length) return;
     const copy = [...slots];
-    const [picked] = copy.splice(index, 1);
-    copy.splice(nextIdx, 0, picked!);
+    const [picked] = copy.splice(fromIdx, 1);
+    copy.splice(toIdx, 0, picked!);
     updateTierSlots(tierId, copy, "已调整备选优先级");
   };
 
@@ -307,7 +354,7 @@ export function MobileModelLabSheet({
     try {
       const res = await fetch(`${apiBase}/api/model-lab/tier-routing/reset`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: "{}",
       });
       if (res.ok) {
@@ -347,20 +394,23 @@ export function MobileModelLabSheet({
           color: "#18181B",
         }}
       >
-        {/* Top Bar */}
+        {/* Top Bar with Authentic iOS Safe Area */}
         <div
+          className="tp-safe-top"
           style={{
-            paddingTop: "var(--safe-top, 10px)",
-            paddingLeft: 12,
-            paddingRight: 16,
-            paddingBottom: 10,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
             borderBottom: "0.5px solid #F0F0F2",
             background: "#FFFFFF",
           }}
         >
+          <div
+            style={{
+              height: 48,
+              padding: "0 16px 0 12px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
           <button
             type="button"
             onClick={onClose}
@@ -422,6 +472,7 @@ export function MobileModelLabSheet({
                 <RotateCcw size={13.5} />
               </button>
             ) : null}
+          </div>
           </div>
         </div>
 
@@ -541,7 +592,7 @@ export function MobileModelLabSheet({
                 }}
               >
                 <span style={{ fontSize: 11.5, color: "#71717A" }}>
-                  共 {sortedModels.length} 个模型 · 按当前分类优先级排序
+                  共 {sortedModels.length} 个模型 · 优先级请在「档位路由」中配置
                 </span>
                 <button
                   type="button"
@@ -644,46 +695,16 @@ export function MobileModelLabSheet({
                       </div>
                     </div>
 
-                    <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        disabled={idx === 0}
-                        onClick={() => void moveRank(m.model, -1)}
-                        style={{
-                          width: 26,
-                          height: 26,
-                          borderRadius: 8,
-                          border: "none",
-                          background: "#F4F4F5",
-                          color: idx === 0 ? "#D4D4D8" : "#3F3F46",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          cursor: idx === 0 ? "default" : "pointer",
-                        }}
-                      >
-                        <ArrowUp size={12.5} />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={idx === sortedModels.length - 1}
-                        onClick={() => void moveRank(m.model, 1)}
-                        style={{
-                          width: 26,
-                          height: 26,
-                          borderRadius: 8,
-                          border: "none",
-                          background: "#F4F4F5",
-                          color: idx === sortedModels.length - 1 ? "#D4D4D8" : "#3F3F46",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          cursor: idx === sortedModels.length - 1 ? "default" : "pointer",
-                        }}
-                      >
-                        <ArrowDown size={12.5} />
-                      </button>
-                    </div>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 550,
+                        color: m.connected ? "#059669" : "#A1A1AA",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {m.connected ? "已连接" : "未连接"}
+                    </span>
                   </div>
                 );
               })}
@@ -694,7 +715,7 @@ export function MobileModelLabSheet({
             /* ============================================================ */
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ fontSize: 11.5, color: "#71717A", padding: "0 2px" }}>
-                按顺序自动降级：配额低于 {tierRouting.defaultThresholds?.fiveHourMinPct ?? 15}% 时切换至下一备选模型
+                按住左侧手柄拖动排序 · 配额低于 {tierRouting.defaultThresholds?.fiveHourMinPct ?? 15}% 时自动降级至下一模型
               </div>
 
               {ROUTING_TIERS.map((tier) => {
@@ -790,11 +811,21 @@ export function MobileModelLabSheet({
                         暂无备选模型，点击右上角添加
                       </div>
                     ) : (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, position: "relative" }}>
                         {slots.map((slot, sIdx) => {
                           const matched = models.find((m) => m.model === slot.model);
                           const label = slot.label || matched?.cleanName || slot.model;
                           const brand = resolveModelBrand(slot.model, slot.engine, matched?.vendor);
+                          const isThisDragging = dragState?.tierId === tier.id && dragState.fromIdx === sIdx;
+                          const isSameTierDragging = dragState?.tierId === tier.id;
+                          let shiftY = 0;
+                          if (isSameTierDragging && dragState && !isThisDragging) {
+                            if (dragState.fromIdx < dragState.toIdx && sIdx > dragState.fromIdx && sIdx <= dragState.toIdx) {
+                              shiftY = -48;
+                            } else if (dragState.fromIdx > dragState.toIdx && sIdx >= dragState.toIdx && sIdx < dragState.fromIdx) {
+                              shiftY = 48;
+                            }
+                          }
                           return (
                             <div
                               key={slot.id}
@@ -802,11 +833,67 @@ export function MobileModelLabSheet({
                                 display: "flex",
                                 alignItems: "center",
                                 gap: 8,
-                                padding: "8px 10px",
+                                height: 42,
+                                padding: "0 10px",
                                 borderRadius: 11,
-                                background: "#FAFAFB",
+                                background: isThisDragging ? "#FFFFFF" : "#FAFAFB",
+                                boxShadow: isThisDragging ? "0 8px 24px rgba(15,23,42,0.14), inset 0 0 0 1px #18181B" : "none",
+                                position: "relative",
+                                zIndex: isThisDragging ? 20 : 1,
+                                transform: isThisDragging
+                                  ? `translate3d(0, ${dragState.offsetY}px, 0) scale(1.02)`
+                                  : `translate3d(0, ${shiftY}px, 0)`,
+                                transition: isThisDragging ? "box-shadow 140ms ease" : "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)",
+                                userSelect: "none",
                               }}
                             >
+                              {/* Drag Handle (Touch & Pointer Reorder) */}
+                              <div
+                                onPointerDown={(e) => {
+                                  e.preventDefault();
+                                  e.currentTarget.setPointerCapture(e.pointerId);
+                                  setDragState({
+                                    tierId: tier.id,
+                                    fromIdx: sIdx,
+                                    toIdx: sIdx,
+                                    startY: e.clientY,
+                                    offsetY: 0,
+                                  });
+                                }}
+                                onPointerMove={(e) => {
+                                  if (!dragState || dragState.tierId !== tier.id || dragState.fromIdx !== sIdx) return;
+                                  const dy = e.clientY - dragState.startY;
+                                  const nextIdx = Math.max(0, Math.min(slots.length - 1, sIdx + Math.round(dy / 48)));
+                                  setDragState({ ...dragState, offsetY: dy, toIdx: nextIdx });
+                                }}
+                                onPointerUp={(e) => {
+                                  if (!dragState || dragState.tierId !== tier.id || dragState.fromIdx !== sIdx) return;
+                                  try {
+                                    e.currentTarget.releasePointerCapture(e.pointerId);
+                                  } catch {
+                                    // ignore
+                                  }
+                                  const { fromIdx, toIdx } = dragState;
+                                  setDragState(null);
+                                  handleReorderSlot(tier.id, fromIdx, toIdx);
+                                }}
+                                onPointerCancel={() => setDragState(null)}
+                                style={{
+                                  width: 24,
+                                  height: 36,
+                                  marginLeft: -4,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  color: isThisDragging ? "#18181B" : "#A1A1AA",
+                                  touchAction: "none",
+                                  cursor: "grab",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <GripVertical size={14} />
+                              </div>
+
                               <span
                                 className="tp-tabular"
                                 style={{
@@ -844,64 +931,26 @@ export function MobileModelLabSheet({
                                 <div style={{ fontSize: 10, color: "#A1A1AA" }}>{slot.engine}</div>
                               </div>
 
-                              <div style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
-                                <button
-                                  type="button"
-                                  disabled={sIdx === 0}
-                                  onClick={() => handleMoveSlot(tier.id, sIdx, -1)}
-                                  style={{
-                                    width: 24,
-                                    height: 24,
-                                    borderRadius: 7,
-                                    border: "none",
-                                    background: "#FFFFFF",
-                                    color: sIdx === 0 ? "#D4D4D8" : "#52525B",
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    justifyContent: "center",
-                                    cursor: sIdx === 0 ? "default" : "pointer",
-                                  }}
-                                >
-                                  <ArrowUp size={11.5} />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={sIdx === slots.length - 1}
-                                  onClick={() => handleMoveSlot(tier.id, sIdx, 1)}
-                                  style={{
-                                    width: 24,
-                                    height: 24,
-                                    borderRadius: 7,
-                                    border: "none",
-                                    background: "#FFFFFF",
-                                    color: sIdx === slots.length - 1 ? "#D4D4D8" : "#52525B",
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    justifyContent: "center",
-                                    cursor: sIdx === slots.length - 1 ? "default" : "pointer",
-                                  }}
-                                >
-                                  <ArrowDown size={11.5} />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveSlot(tier.id, slot.id)}
-                                  style={{
-                                    width: 24,
-                                    height: 24,
-                                    borderRadius: 7,
-                                    border: "none",
-                                    background: "#FFFFFF",
-                                    color: "#A1A1AA",
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    justifyContent: "center",
-                                    cursor: "pointer",
-                                  }}
-                                >
-                                  <X size={11.5} />
-                                </button>
-                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveSlot(tier.id, slot.id)}
+                                aria-label="移除模型"
+                                style={{
+                                  width: 24,
+                                  height: 24,
+                                  borderRadius: 7,
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "#A1A1AA",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  cursor: "pointer",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <X size={13} />
+                              </button>
                             </div>
                           );
                         })}

@@ -100,6 +100,7 @@ export function isLocalOwnedBotMessage(
 const REMOTE_CONTROL_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const REMOTE_BOT_BUSY_TTL_MS = 5 * 60 * 1000;
 const REMOTE_BOT_WATCHDOG_INTERVAL_MS = 60_000;
+const STALE_RUNNING_CARD_TIMEOUT_MS = 45 * 60 * 1000;
 const ALLOWED_P2P_REMOTE_CONTROL_ACTIONS = new Set([
   "click",
   "double_click",
@@ -196,6 +197,168 @@ function mergeLiveTaskCardPayloads(
           ? incoming.workers
           : existing.workers,
   };
+}
+
+function syncRemoteBotActivityToLeadWorkflowCards(
+  snap: {
+    bots: Bot[];
+    messagesByThread: Record<string, Message[]>;
+    taskLines?: Array<{
+      id: string;
+      cardMessageId?: string | null;
+      status?: string;
+      updatedAt?: number;
+      steps?: Array<{
+        id: string;
+        title?: string;
+        status: "pending" | "running" | "done" | "blocked";
+        assigneeName?: string;
+        botName?: string;
+        detail?: string;
+      }>;
+    }>;
+  },
+  helpers: { emitMessage: (msg: Message) => void },
+  threadId: string,
+  opts: {
+    botId?: string | null;
+    botName?: string | null;
+    state: "running" | "done" | "failed";
+    activityText?: string | null;
+    now?: number;
+  },
+): void {
+  const threadMsgs = snap.messagesByThread[threadId];
+  if (!Array.isArray(threadMsgs) || threadMsgs.length === 0) return;
+
+  const rawBotId = opts.botId?.trim() || "";
+  const matchedBot =
+    (rawBotId ? snap.bots.find((b) => b.id === rawBotId) : undefined) ??
+    (opts.botName?.trim()
+      ? snap.bots.find((b) => b.name.toLowerCase() === opts.botName!.trim().toLowerCase())
+      : undefined) ??
+    null;
+  const botId = matchedBot?.id || rawBotId;
+  const botName = (matchedBot?.name || opts.botName || "").trim();
+  const botNameLower = botName.toLowerCase();
+  if (!botId && !botNameLower) return;
+
+  const now = opts.now ?? Date.now();
+  const cleanSnippet = (opts.activityText || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 100);
+  const label =
+    opts.state === "running"
+      ? `已接单（执行中）· @${botName || "远端成员"}${cleanSnippet ? `：${cleanSnippet}` : ""}`
+      : opts.state === "done"
+        ? `已完成 · @${botName || "远端成员"}${cleanSnippet ? `：${cleanSnippet}` : ""}`
+        : `远端执行失败 · @${botName || "远端成员"}${cleanSnippet ? `：${cleanSnippet}` : ""}`;
+
+  for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+    const wfCardMsg = threadMsgs[i]!;
+    if (!wfCardMsg.id.startsWith("msg_wfcard_") || !wfCardMsg.liveTaskCard) continue;
+    const card = wfCardMsg.liveTaskCard;
+    if (card.phase === "cancelled" || (card.phase as string) === "failed") continue;
+    const cardAgeMs = now - (card.updatedAt || card.startedAt || wfCardMsg.createdAt || 0);
+    if (cardAgeMs > 4 * 60 * 60 * 1000) continue;
+
+    const linkedTaskLine = (snap.taskLines ?? []).find(
+      (tl) => tl.cardMessageId === wfCardMsg.id || (card.taskLineId && tl.id === card.taskLineId),
+    );
+    const tlStepById = new Map((linkedTaskLine?.steps ?? []).map((st) => [st.id, st]));
+
+    let matchedAny = false;
+    const matchedStepIds = new Set<string>();
+    const steps = card.steps ?? [];
+    for (const st of steps) {
+      const metaStep = st as typeof st & {
+        remoteBotId?: string;
+        remoteBotName?: string;
+        remoteState?: string;
+      };
+      const tlStep = tlStepById.get(st.id);
+      const promptLower = (st.prompt || "").toLowerCase();
+      const titleLower = (st.title || "").toLowerCase();
+      const refsBot =
+        (Boolean(botId) && metaStep.remoteBotId === botId) ||
+        (Boolean(botNameLower) &&
+          (metaStep.remoteBotName?.toLowerCase() === botNameLower ||
+            promptLower.includes(`@${botNameLower}`) ||
+            titleLower.includes(botNameLower) ||
+            tlStep?.assigneeName?.toLowerCase() === botNameLower ||
+            tlStep?.botName?.toLowerCase() === botNameLower));
+      if (!refsBot) continue;
+
+      const isAwaitingRemote = /已派单|等待对方接单|派发节点|已接单/.test(st.prompt || "") || metaStep.remoteState === "dispatched" || metaStep.remoteState === "accepted";
+      // Avoid overwriting a genuinely completed step with a stray running ping unless it was awaiting remote execution
+      if (opts.state === "running" && st.status === "done" && !isAwaitingRemote) continue;
+
+      matchedAny = true;
+      matchedStepIds.add(st.id);
+      if (opts.state === "running") {
+        st.status = "running";
+        st.startedAt = st.startedAt ?? now;
+        st.completedAt = undefined;
+        st.prompt = label;
+        metaStep.remoteState = "accepted";
+      } else if (opts.state === "done") {
+        st.status = "done";
+        st.completedAt = now;
+        st.prompt = label;
+        metaStep.remoteState = "completed";
+      } else {
+        st.status = "failed";
+        st.completedAt = now;
+        st.prompt = label;
+        metaStep.remoteState = "failed";
+      }
+      if (botId && !metaStep.remoteBotId) metaStep.remoteBotId = botId;
+      if (botName && !metaStep.remoteBotName) metaStep.remoteBotName = botName;
+
+      if (tlStep) {
+        tlStep.status = opts.state === "running" ? "running" : opts.state === "done" ? "done" : "blocked";
+        tlStep.detail = label;
+        if (botName && !tlStep.assigneeName) tlStep.assigneeName = botName;
+      }
+    }
+
+    if (Array.isArray(card.workers)) {
+      for (const w of card.workers) {
+        const wMatches =
+          matchedStepIds.has(w.id) ||
+          (Boolean(botNameLower) &&
+            ((w.summary || "").toLowerCase().includes(`@${botNameLower}`) ||
+              (w.role || "").toLowerCase().includes(botNameLower)));
+        if (!wMatches) continue;
+        const isAwaitingRemote = /已派单|等待对方接单|派发节点|已接单/.test(w.summary || "");
+        if (opts.state === "running" && w.status === "done" && !isAwaitingRemote) continue;
+        matchedAny = true;
+        w.status = opts.state === "running" ? "running" : opts.state === "done" ? "done" : "failed";
+        w.summary = label;
+        if (opts.state === "running") {
+          w.startedAt = w.startedAt ?? now;
+          w.completedAt = undefined;
+        } else {
+          w.completedAt = now;
+        }
+      }
+    }
+
+    if (!matchedAny) continue;
+
+    if (opts.state === "running") {
+      card.phase = "running";
+    } else if (opts.state === "done" && steps.length > 0 && steps.every((s) => s.status === "done")) {
+      card.phase = "completed";
+    }
+    card.updatedAt = now;
+    if (linkedTaskLine) {
+      linkedTaskLine.updatedAt = now;
+    }
+    helpers.emitMessage(wfCardMsg);
+    break;
+  }
 }
 
 let cachedLocalAppVersion: string | null | undefined;
@@ -6793,6 +6956,90 @@ export class P2pSyncCoordinator {
         }
       });
     }
+
+    // Timeout sweep: settle any running liveTaskCard older than 45 minutes with no heartbeat update
+    const snapTimeoutCheck = this.store.getSnapshot();
+    const hasTimeoutZombieCard = Object.values(snapTimeoutCheck.messagesByThread).some((list) =>
+      list.some((m) => {
+        if (m.liveTaskCard?.phase !== "running") return false;
+        const lastHeartbeatAt = m.liveTaskCard.updatedAt || m.liveTaskCard.startedAt || m.createdAt || 0;
+        return lastHeartbeatAt > 0 && nowMs - lastHeartbeatAt > STALE_RUNNING_CARD_TIMEOUT_MS;
+      }),
+    );
+    if (hasTimeoutZombieCard) {
+      this.store.mutate("stale_running_live_task_card_timeout", (s, helpers) => {
+        for (const list of Object.values(s.messagesByThread)) {
+          for (const raw of list) {
+            const m = raw as Message & { streaming?: boolean };
+            if (m.liveTaskCard?.phase !== "running") continue;
+            const lastHeartbeatAt = m.liveTaskCard.updatedAt || m.liveTaskCard.startedAt || m.createdAt || 0;
+            if (lastHeartbeatAt <= 0 || nowMs - lastHeartbeatAt <= STALE_RUNNING_CARD_TIMEOUT_MS) continue;
+            const trimmedText = (m.text ?? "").trim();
+            const cardTitle = (m.liveTaskCard.title ?? "").trim();
+            const hasSubstantiveText =
+              trimmedText.length > 0 &&
+              trimmedText !== cardTitle &&
+              !trimmedText.includes("远端执行超时未回传");
+            if (hasSubstantiveText) {
+              m.liveTaskCard = {
+                ...m.liveTaskCard,
+                phase: "completed",
+                updatedAt: nowMs,
+                steps: (m.liveTaskCard.steps ?? []).map((st) =>
+                  st.status === "running"
+                    ? { ...st, status: "done", completedAt: st.completedAt ?? nowMs }
+                    : st,
+                ),
+                ...(m.liveTaskCard.workers
+                  ? {
+                      workers: m.liveTaskCard.workers.map((w) =>
+                        w.status === "running"
+                          ? { ...w, status: "done", completedAt: w.completedAt ?? nowMs }
+                          : w,
+                      ),
+                    }
+                  : {}),
+              };
+            } else {
+              m.liveTaskCard = {
+                ...m.liveTaskCard,
+                phase: "failed" as LiveTaskCardPayload["phase"],
+                updatedAt: nowMs,
+                steps: (m.liveTaskCard.steps ?? []).map((st) =>
+                  st.status === "running"
+                    ? {
+                        ...st,
+                        status: "failed",
+                        completedAt: st.completedAt ?? nowMs,
+                        prompt: st.prompt || "远端执行超时未回传",
+                      }
+                    : st,
+                ),
+                ...(m.liveTaskCard.workers
+                  ? {
+                      workers: m.liveTaskCard.workers.map((w) =>
+                        w.status === "running"
+                          ? {
+                              ...w,
+                              status: "failed",
+                              completedAt: w.completedAt ?? nowMs,
+                              summary: w.summary || "远端执行超时未回传",
+                            }
+                          : w,
+                      ),
+                    }
+                  : {}),
+              };
+              if (!trimmedText) {
+                m.text = "远端执行超时未回传";
+              }
+            }
+            m.streaming = false;
+            helpers.emitMessage(m);
+          }
+        }
+      });
+    }
     return staleIds;
   }
 
@@ -7142,6 +7389,15 @@ export class P2pSyncCoordinator {
           }
           helpers.emitMessage(target);
           upsertedMessageId = target.id;
+        }
+        if (resolvedThread) {
+          syncRemoteBotActivityToLeadWorkflowCards(snap, helpers, resolvedThread.id, {
+            botId: matchedBot?.id || incomingBotId,
+            botName: matchedBot?.name || incomingBotName,
+            state: "running",
+            activityText: currentActivity || matchedBot?.currentActivity || null,
+            now: at,
+          });
         }
       } else if (rawPhase === "idle" || !busy) {
         const threadIdsToClean = new Set<string>(Object.keys(snap.messagesByThread));
@@ -9107,6 +9363,26 @@ export class P2pSyncCoordinator {
             }
 
             helpers.emitMessage(target);
+            if (!isLocalOwnedBot && target.role === "bot" && !target.isRemoteFriend && !target.id.startsWith("msg_wfcard_")) {
+              const cardPhase = target.liveTaskCard?.phase as string | undefined;
+              const nextState: "running" | "done" | "failed" | null = cardPhase
+                ? cardPhase === "completed"
+                  ? "done"
+                  : cardPhase === "cancelled" || cardPhase === "failed"
+                    ? "failed"
+                    : "running"
+                : (target.text || "").trim()
+                  ? "done"
+                  : null;
+              if (nextState) {
+                syncRemoteBotActivityToLeadWorkflowCards(snap, helpers, targetThreadId, {
+                  botId: target.senderBotId,
+                  botName: target.senderName,
+                  state: nextState,
+                  activityText: target.text,
+                });
+              }
+            }
             return structuredClone(target);
           });
 
@@ -9453,6 +9729,25 @@ export class P2pSyncCoordinator {
             );
           }
           helpers.emitMessage(existingByTaskLine);
+          if (
+            existingByTaskLine.role === "bot" &&
+            !existingByTaskLine.isRemoteFriend &&
+            !existingByTaskLine.id.startsWith("msg_wfcard_")
+          ) {
+            const cardPhase = existingByTaskLine.liveTaskCard?.phase as string | undefined;
+            const nextState: "running" | "done" | "failed" =
+              cardPhase === "completed"
+                ? "done"
+                : cardPhase === "cancelled" || cardPhase === "failed"
+                  ? "failed"
+                  : "running";
+            syncRemoteBotActivityToLeadWorkflowCards(snap, helpers, resolvedThread.id, {
+              botId: existingByTaskLine.senderBotId,
+              botName: existingByTaskLine.senderName,
+              state: nextState,
+              activityText: existingByTaskLine.text,
+            });
+          }
           return { ok: true, deduplicated: false, threadId: resolvedThread.id, message: existingByTaskLine };
         }
       }
@@ -9482,16 +9777,19 @@ export class P2pSyncCoordinator {
       threadMsgs.push(normalized);
       threadMsgs.sort((a, b) => a.createdAt - b.createdAt);
 
+      const isHiddenDispatchMsg = (normalized as Message & { hiddenDispatch?: boolean }).hiddenDispatch === true;
       resolvedThread.hidden = false;
-      if (!isOriginatedByMe) {
+      if (!isOriginatedByMe && !isHiddenDispatchMsg) {
         resolvedThread.unreadCount += 1;
       }
-      const taskCardPreview = formatTaskCardPreview(normalized);
-      resolvedThread.lastMessagePreview =
-        taskCardPreview ||
-        normalized.text ||
-        (normalized.attachments?.length ? `[附件] ${normalized.attachments[0]!.name}` : resolvedThread.lastMessagePreview);
-      resolvedThread.lastMessageAt = Math.max(resolvedThread.lastMessageAt, normalized.createdAt);
+      if (!isHiddenDispatchMsg) {
+        const taskCardPreview = formatTaskCardPreview(normalized);
+        resolvedThread.lastMessagePreview =
+          taskCardPreview ||
+          normalized.text ||
+          (normalized.attachments?.length ? `[附件] ${normalized.attachments[0]!.name}` : resolvedThread.lastMessagePreview);
+        resolvedThread.lastMessageAt = Math.max(resolvedThread.lastMessageAt, normalized.createdAt);
+      }
 
       if (friend && !friend.removedByPeer && friend.status !== "pending_in" && friend.status !== "pending_out") {
         friend.status = "online";
@@ -9500,6 +9798,33 @@ export class P2pSyncCoordinator {
       }
 
       helpers.emitMessage(normalized);
+      if (
+        !isHiddenDispatchMsg &&
+        normalized.role === "bot" &&
+        !normalized.isRemoteFriend &&
+        !normalized.id.startsWith("msg_wfcard_")
+      ) {
+        const cardPhase = normalized.liveTaskCard?.phase as string | undefined;
+        const nextState: "running" | "done" | "failed" | null = cardPhase
+          ? cardPhase === "completed"
+            ? "done"
+            : cardPhase === "cancelled" || cardPhase === "failed"
+              ? "failed"
+              : "running"
+          : (normalized as Message & { streaming?: boolean }).streaming === true
+            ? "running"
+            : (normalized.text || "").trim()
+              ? "done"
+              : null;
+        if (nextState) {
+          syncRemoteBotActivityToLeadWorkflowCards(snap, helpers, resolvedThread.id, {
+            botId: normalized.senderBotId,
+            botName: normalized.senderName,
+            state: nextState,
+            activityText: normalized.text,
+          });
+        }
+      }
       return { ok: true, deduplicated: false, threadId: resolvedThread.id, message: normalized };
     });
 
@@ -9533,13 +9858,23 @@ export class P2pSyncCoordinator {
         const incomingThreadId = result.threadId;
         const incomingMessage = result.message;
         const incomingPeerRunContext = envelope.peerRunContext ?? null;
+        const isHiddenWorkflowDispatch =
+          (incomingMessage as Message & { hiddenDispatch?: boolean }).hiddenDispatch === true;
         if (!incomingMessage.isNotifier) {
+          const dispatchMsg: Message = isHiddenWorkflowDispatch
+            ? {
+                ...incomingMessage,
+                senderBotId: undefined,
+                isRemoteFriend: true,
+                senderFriendId: incomingMessage.senderFriendId || fromRawId,
+              }
+            : incomingMessage;
           void Promise.resolve()
             .then(() => {
               dispatchIncomingPeerMessageToLocalBots(
                 this.store,
                 incomingThreadId,
-                incomingMessage,
+                dispatchMsg,
                 undefined,
                 incomingPeerRunContext,
               );
@@ -9552,7 +9887,9 @@ export class P2pSyncCoordinator {
       const pushThread = snapForPush.threads.find((t) => t.id === result.threadId);
       const isStaleMessage =
         !result.message?.createdAt || Date.now() - (result.message.createdAt || 0) > 3 * 60 * 1000;
-      if (!isStaleMessage && result.message) {
+      const isHiddenDispatchPushSkip =
+        (result.message as (Message & { hiddenDispatch?: boolean }) | undefined)?.hiddenDispatch === true;
+      if (!isStaleMessage && !isHiddenDispatchPushSkip && result.message) {
         if (result.message.kind === "task_card" || result.message.liveTaskCard) {
           const senderBot = result.message.senderBotId
             ? snapForPush.bots.find((b) => b.id === result.message!.senderBotId)

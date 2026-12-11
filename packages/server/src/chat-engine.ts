@@ -51,6 +51,7 @@ import {
   getActiveWorkerSnapshot,
   isThreadAiRunActive,
   isWorkflowOrchestratedTurn,
+  recordSkillUsage,
   resolveEffectiveWorkflowTopMode,
   resolveThreadExecutionWorkspace,
   resolveTurnWorkflowSnapshot,
@@ -1603,6 +1604,72 @@ function buildCoreRhythmDirective(
   return `[Core Workflow Rhythm · 工作流节奏：${rhythm.name}]\n${directives.map((d) => `- ${d}`).join("\n")}`;
 }
 
+/**
+ * Formats active Thinking Modules strictly as thinking discipline / style buffs
+ * (e.g., inspect before editing, align before coding, verify before claiming done).
+ * Thinking Modules NEVER filter out or hide installed skills — all enabled workspace skills remain open.
+ */
+function buildThinkingDisciplineDirective(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  workflowSnapshot?: TurnWorkflowSnapshot,
+): string {
+  const thread = snap.threads.find((t) => t.id === threadId);
+  const group = snap.groups.find(
+    (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
+  );
+  const rawPresetId =
+    workflowSnapshot?.thinkingPresetId !== undefined
+      ? workflowSnapshot.thinkingPresetId
+      : group && group.thinkingPresetId !== undefined
+        ? group.thinkingPresetId
+        : snap.activeThinkingPresetId;
+  const explicitDisabled =
+    typeof rawPresetId === "string" &&
+    (rawPresetId.trim() === "none" || rawPresetId.trim() === "preset_none");
+  if (explicitDisabled) return "";
+
+  const effectivePresetId =
+    typeof rawPresetId === "string" && rawPresetId.trim()
+      ? rawPresetId.trim()
+      : (snap.thinkingPresets ?? []).some((p) => p.id === "preset_all_in")
+        ? "preset_all_in"
+        : null;
+  const preset =
+    workflowSnapshot?.thinkingPreset !== undefined
+      ? workflowSnapshot.thinkingPreset
+      : effectivePresetId
+        ? (snap.thinkingPresets ?? []).find((p) => p.id === effectivePresetId)
+        : undefined;
+  if (!preset?.slotSkillMap) return "";
+
+  const activeSlots = Object.entries(preset.slotSkillMap).filter(([, sid]) => Boolean(sid));
+  if (activeSlots.length === 0) return "";
+
+  const buffs: string[] = [];
+  const slotText = activeSlots.map(([slot, sid]) => `${slot} ${sid ?? ""}`).join(" ").toLowerCase();
+  if (/规划|架构|plan|design|brainstorm|构思|需求/.test(slotText)) {
+    buffs.push("先对齐再动手：复杂改动先理清目标、边界与方案再落代码");
+  }
+  if (/排查|调试|debug/.test(slotText)) {
+    buffs.push("先查证再修改：定位根因与证据后再动手修复，不盲猜补丁");
+  }
+  if (/测试|tdd|验证|验收|verif/.test(slotText)) {
+    buffs.push("先验证再宣称完成：交付前用真实类型检查/测试/运行结果核验");
+  }
+  if (/审查|review|安全|audit/.test(slotText)) {
+    buffs.push("交付前自审边界、回归风险与代码整洁度");
+  }
+  if (buffs.length === 0) {
+    buffs.push("先查证再修改、先对齐再动手、先验证再宣称完成");
+  }
+  return [
+    `[Thinking Discipline Buffs · 思考模块：${preset.name}]`,
+    ...buffs.map((b) => `- ${b}`),
+    "- 开放技能箱原则：思考模块仅强化思考深度与行事纪律，绝不限制或屏蔽任何已启用技能；工作区内所有已启用技能均对你开放按需调用。",
+  ].join("\n");
+}
+
 function makeFallbackCardBot(snap: AppBootstrapSnapshot, card: ActionCardPayload): Bot {
   return {
     id: card.botId || "bot_system",
@@ -2100,6 +2167,10 @@ export function dispatchIncomingPeerMessageToLocalBots(
         activeSkillIds: safePeerRunContext.activeSkillIds,
       })
     : undefined;
+  const thinkingDisciplineDirective = buildThinkingDisciplineDirective(snap, threadId, turnWorkflowSnapshot);
+  if (invokedSkills.skills.length > 0) {
+    recordSkillUsage(store, invokedSkills.skills.map((s) => s.id));
+  }
   const useRealAsyncRun = Boolean(execOpts?.customRunner) || process.env.THREE_PACE_TEST_MODE !== "1";
 
   const dispatchedBotIds = availableBots.map((b) => b.id);
@@ -2129,7 +2200,7 @@ export function dispatchIncomingPeerMessageToLocalBots(
       const matchedSlash = slashInv && slashInv.bot?.id === bot.id ? slashInv.matchedCommand : null;
       let effectivePrompt = matchedSlash && slashInv ? slashInv.expandedPrompt : rawText;
       const skillPrefix = invokedSkills.skills.length > 0 ? buildInvokedSkillsPromptPrefix(invokedSkills.skills, bot) : "";
-      const prefixParts = [discussionDirective, rhythmDirective, skillPrefix].filter(Boolean);
+      const prefixParts = [discussionDirective, rhythmDirective, thinkingDisciplineDirective, skillPrefix].filter(Boolean);
       if (prefixParts.length > 0) {
         effectivePrompt = `${prefixParts.join("\n\n")}\n\n${effectivePrompt}`;
       }
@@ -4192,6 +4263,9 @@ export function postThreadMessage(
 
     const invokedSkillsResult = extractInvokedSkills(snap, body.text);
     const invokedSkills = invokedSkillsResult.skills;
+    if (invokedSkills.length > 0) {
+      recordSkillUsage(store, invokedSkills.map((s) => s.id));
+    }
 
     // Capture per-turn workflow snapshot at message dispatch time so later room mode switches never corrupt in-flight turns
     const turnWorkflowSnapshot: TurnWorkflowSnapshot = resolveTurnWorkflowSnapshot(snap, threadId, {
@@ -4250,6 +4324,12 @@ export function postThreadMessage(
             ].join("\n"),
           );
         }
+      }
+    }
+    if (!isWorkflowNone) {
+      const thinkingDiscipline = buildThinkingDisciplineDirective(snap, threadId, turnWorkflowSnapshot);
+      if (thinkingDiscipline) {
+        promptPrefixes.push(thinkingDiscipline);
       }
     }
     if (promptPrefixes.length > 0) {

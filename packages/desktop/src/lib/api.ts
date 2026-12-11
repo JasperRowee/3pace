@@ -219,6 +219,16 @@ export interface VoiceTranscribeResponse {
   error?: string;
 }
 
+export interface VoicePolishResponse {
+  ok: boolean;
+  text: string;
+  rawText: string;
+  polished: boolean;
+  modelUsed: string | null;
+  durationMs: number;
+  error?: string;
+}
+
 export interface ReleaseManifest {
   version: string;
   downloadUrl: string;
@@ -1775,6 +1785,23 @@ export const desktopApi = {
       engine: "none",
       durationMs: 0,
       error: res.status === 404 ? "语音听写接口尚未挂载" : `语音转文字请求失败 (HTTP ${res.status})`,
+    };
+  },
+
+  async polishVoiceTranscript(payload: { text: string; model?: string }): Promise<VoicePolishResponse> {
+    const res = await reqJson<VoicePolishResponse>("/api/voice/polish", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (res.data) return res.data;
+    return {
+      ok: false,
+      text: payload.text,
+      rawText: payload.text,
+      polished: false,
+      modelUsed: null,
+      durationMs: 0,
+      error: res.status ? `语音润色请求失败 (HTTP ${res.status})` : "连不上本机语音润色服务",
     };
   },
 
@@ -4559,6 +4586,8 @@ export interface UserSettingsClient {
     ttsRate: number;
     ttsVoice: string;
     whisperPythonPath: string;
+    polishEnabled?: boolean;
+    polishModel?: string;
   };
   security: { readDefaultAllow: boolean; writeConfirmCard: boolean; shieldPrivateMem: boolean };
   ai: {

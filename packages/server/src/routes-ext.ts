@@ -5920,6 +5920,15 @@ export function buildWorkflowNodeSystemContext(
   return parts.join("\n\n");
 }
 
+function sanitizeLocalPathsForRemoteDispatch(raw: string): string {
+  if (!raw) return raw;
+  return raw
+    .replace(/\/Users\/[^/\s"'`<>|]+\/Code\/([^/\s"'`<>|]+)/g, "<本地工作区>/$1")
+    .replace(/[A-Za-z]:[/\\]Users[/\\][^/\\\s"'`<>|]+[/\\]Code[/\\]([^/\\\s"'`<>|]+)/g, "<本地工作区>/$1")
+    .replace(/\/Users\/[^/\s"'`<>|]+/g, "<本地主目录>")
+    .replace(/[A-Za-z]:[/\\]Users[/\\][^/\\\s"'`<>|]+/g, "<本地主目录>");
+}
+
 export function buildRealWorkflowAgentExecutorForStore(
   store: ThreePaceStore,
   dryRun?: boolean,
@@ -5940,26 +5949,93 @@ export function buildRealWorkflowAgentExecutorForStore(
     const explicitRemoteTarget = Boolean((ctx.botId || ctx.botName) && pinnedBot?.isRemoteFriendBot === true);
 
     if (explicitRemoteTarget && pinnedBot) {
-      const dispatchText = `@${pinnedBot.name} [工作流「${ctx.run.netName}」· ${ctx.node.label}]\n${ctx.prompt}`;
+      const sanitizedPrompt = sanitizeLocalPathsForRemoteDispatch(ctx.prompt);
+      const dispatchText = `@${pinnedBot.name} [工作流「${ctx.run.netName}」· ${ctx.node.label}]\n${sanitizedPrompt}`;
+      const dispatchSummary = `已派单给 @${pinnedBot.name}，等待对方接单执行`;
       const now = Date.now();
       let dispatchedMsg: Message | null = null;
       if (ctx.threadId) {
         store.mutate("workflow_net_remote_dispatch", (draft, helpers) => {
-          const msg: Message = {
+          const threadMsgs = (draft.messagesByThread[ctx.threadId!] ??= []);
+          const wfCardId = `msg_wfcard_${ctx.run.id}`;
+          const wfCardMsg = threadMsgs.find((m) => m.id === wfCardId);
+          const leadBotId = wfCardMsg?.liveTaskCard?.leadBotId || wfCardMsg?.senderBotId || null;
+          const leadBot =
+            (leadBotId ? draft.bots.find((b) => b.id === leadBotId) : undefined) ??
+            draft.bots.find((b) => b.isRemoteFriendBot !== true) ??
+            null;
+
+          const msg: Message & { hiddenDispatch?: boolean } = {
             id: makeId("msg"),
             threadId: ctx.threadId!,
-            role: "user",
+            role: "bot",
             kind: "text",
-            senderName: draft.me.name,
-            senderUserId: draft.me.id,
-            senderAvatarUrl: draft.me.avatarUrl ?? null,
+            senderName: leadBot?.name || "3pace 工作流",
+            ...(leadBot?.id ? { senderBotId: leadBot.id } : {}),
+            senderAvatarUrl: leadBot?.avatarUrl ?? null,
             text: dispatchText,
             createdAt: now,
+            hiddenDispatch: true,
           };
-          (draft.messagesByThread[ctx.threadId!] ??= []).push(msg);
+          threadMsgs.push(msg);
+
+          // Mark the matching step on the lead bot's workflow card as remotely dispatched
+          const targetStepId = ctx.branch ? `${ctx.node.id}:${ctx.branch.id}` : ctx.node.id;
+          if (wfCardMsg?.liveTaskCard) {
+            const card = wfCardMsg.liveTaskCard;
+            let cardUpdated = false;
+            if (Array.isArray(card.steps)) {
+              for (const st of card.steps) {
+                if (st.id === targetStepId || st.id === ctx.node.id) {
+                  st.status = "running";
+                  st.startedAt = st.startedAt ?? now;
+                  st.prompt = dispatchSummary;
+                  const metaStep = st as typeof st & {
+                    remoteBotId?: string;
+                    remoteBotName?: string;
+                    remoteState?: string;
+                  };
+                  metaStep.remoteBotId = pinnedBot.id;
+                  metaStep.remoteBotName = pinnedBot.name;
+                  metaStep.remoteState = "dispatched";
+                  cardUpdated = true;
+                }
+              }
+            }
+            if (Array.isArray(card.workers)) {
+              for (const w of card.workers) {
+                if (w.id === targetStepId || w.id === ctx.node.id) {
+                  w.status = "running";
+                  w.startedAt = w.startedAt ?? now;
+                  w.summary = dispatchSummary;
+                  cardUpdated = true;
+                }
+              }
+            }
+            if (cardUpdated) {
+              card.updatedAt = now;
+              helpers.emitMessage(wfCardMsg);
+            }
+          }
+
+          const linkedTaskLine = (draft.taskLines ?? []).find(
+            (tl) => tl.id === `tl_wf_${ctx.run.id}` || tl.cardMessageId === wfCardId,
+          );
+          if (linkedTaskLine && Array.isArray(linkedTaskLine.steps)) {
+            for (const st of linkedTaskLine.steps) {
+              if (st.id === targetStepId || st.id === ctx.node.id) {
+                st.status = "running";
+                st.assigneeName = pinnedBot.name;
+                (st as typeof st & { detail?: string; botName?: string }).detail = dispatchSummary;
+                (st as typeof st & { detail?: string; botName?: string }).botName = pinnedBot.name;
+              }
+            }
+            linkedTaskLine.updatedAt = now;
+          }
+
           const t = draft.threads.find((th) => th.id === ctx.threadId);
           if (t) {
-            t.lastMessagePreview = dispatchText.slice(0, 120);
+            t.lastMessagePreview = dispatchSummary;
             t.lastMessageAt = now;
           }
           helpers.emitMessage(msg);
@@ -5969,11 +6045,12 @@ export function buildRealWorkflowAgentExecutorForStore(
           pushMessageToP2pIfRegistered(store, ctx.threadId, dispatchedMsg);
         }
       }
-      const ownerHint = pinnedBot.ownerName ? `（${pinnedBot.ownerName} 的 Mac）` : "（队友的 Mac）";
-      return {
-        output: `已通过 P2P 向远程成员 @${pinnedBot.name}${ownerHint} 派发节点「${ctx.node.label}」，请等待对方执行并回传结果。`,
+      const dispatchResult = {
+        output: dispatchSummary,
         botName: pinnedBot.name,
+        remoteDispatched: true,
       };
+      return dispatchResult;
     }
 
     const requestedModel = typeof ctx.model === "string" && ctx.model.trim() ? ctx.model.trim() : null;

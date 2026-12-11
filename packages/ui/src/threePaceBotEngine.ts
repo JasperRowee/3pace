@@ -989,12 +989,11 @@ export interface StaticBotSvgOptions {
 
 const STATIC_SVG_CACHE = new Map<string, string>();
 const MAX_STATIC_CACHE = 260;
-let svgUidSeq = 1;
+const CLIP_ID_PLACEHOLDER = "__TP_BOT_CLIP_ID__";
+let globalClipPathSeq = 0;
 
-function nextClipId(prefix: string, customId?: string): string {
-  if (customId) return `${prefix}_${customId}`;
-  svgUidSeq = (svgUidSeq + 1) % 1_000_000;
-  return `${prefix}_${svgUidSeq}`;
+function nextClipId(prefix = "tp-bot-clip"): string {
+  return `${prefix}-${++globalClipPathSeq}`;
 }
 
 export function renderThreePaceBotSvg(opts: StaticBotSvgOptions): string {
@@ -1008,29 +1007,28 @@ export function renderThreePaceBotSvg(opts: StaticBotSvgOptions): string {
   const size = opts.size ?? 32;
 
   const accKey = accessories.join("+");
-  const cacheKey = `${shape}|${pattern}|${palette.id}|${accKey}|${state}|${size}|${opts.id ?? ""}`;
-  if (opts.id) {
-    const cached = STATIC_SVG_CACHE.get(cacheKey);
-    if (cached) {
-      STATIC_SVG_CACHE.delete(cacheKey);
-      STATIC_SVG_CACHE.set(cacheKey, cached);
-      return cached;
-    }
+  const cacheKey = `${shape}|${pattern}|${palette.id}|${accKey}|${state}|${size}`;
+  const clipId = nextClipId("tp-bot-clip");
+
+  const cached = STATIC_SVG_CACHE.get(cacheKey);
+  if (cached) {
+    STATIC_SVG_CACHE.delete(cacheKey);
+    STATIC_SVG_CACHE.set(cacheKey, cached);
+    return cached.split(CLIP_ID_PLACEHOLDER).join(clipId);
   }
 
-  const clipId = nextClipId("tp_ls_clip", opts.id);
   const d = radiiToPath(getShapeRadii(shape));
   const bodyTransform = getBodyTransformForAccessory(accessories);
   const auraSvg = renderLivingAuraSvg(palette, accessories);
   const neckSvg = renderLivingNeckSvg(palette, accessories);
   const hatSvg = renderLivingHatSvg(palette, accessories);
   const bodyOpen = bodyTransform ? `<g class="body-scale-g" transform="${bodyTransform}">` : `<g class="body-scale-g">`;
-  const svg =
+  const template =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 100 100" shape-rendering="geometricPrecision" style="display:block;overflow:visible;">` +
-    `<defs><clipPath id="${clipId}"><path class="morph-clip-path" d="${d}"/></clipPath></defs>` +
+    `<defs><clipPath id="${CLIP_ID_PLACEHOLDER}"><path class="morph-clip-path" d="${d}"/></clipPath></defs>` +
     `<g class="aura-g">${auraSvg}</g>` +
     bodyOpen +
-    `<g clip-path="url(#${clipId})">` +
+    `<g clip-path="url(#${CLIP_ID_PLACEHOLDER})">` +
     `<g class="bg-g">${renderLivingBgSvg(pattern, palette)}</g>` +
     `<g class="neck-g">${neckSvg}</g>` +
     `<g class="face-g">${renderLivingFaceSvg(palette, state, accessories)}</g>` +
@@ -1039,14 +1037,12 @@ export function renderThreePaceBotSvg(opts: StaticBotSvgOptions): string {
     `<g class="hat-g">${hatSvg}</g>` +
     `</svg>`;
 
-  if (opts.id) {
-    if (STATIC_SVG_CACHE.size >= MAX_STATIC_CACHE) {
-      const oldest = STATIC_SVG_CACHE.keys().next().value;
-      if (oldest !== undefined) STATIC_SVG_CACHE.delete(oldest);
-    }
-    STATIC_SVG_CACHE.set(cacheKey, svg);
+  if (STATIC_SVG_CACHE.size >= MAX_STATIC_CACHE) {
+    const oldest = STATIC_SVG_CACHE.keys().next().value;
+    if (oldest !== undefined) STATIC_SVG_CACHE.delete(oldest);
   }
-  return svg;
+  STATIC_SVG_CACHE.set(cacheKey, template);
+  return template.split(CLIP_ID_PLACEHOLDER).join(clipId);
 }
 
 /** Returns just the solid silhouette SVG (kept for backwards compatibility). */
@@ -1111,6 +1107,9 @@ function handleGlobalPointerMove(e: PointerEvent) {
   if (typeof window === "undefined" || window.innerWidth <= 0 || window.innerHeight <= 0) return;
   pointerNx = (e.clientX / window.innerWidth - 0.5) * 6.5;
   pointerNy = (e.clientY / window.innerHeight - 0.5) * 5.0;
+  if (rafId === null && hasAnimatingController()) {
+    scheduleSharedLoop();
+  }
 }
 
 function syncPointerListener() {
@@ -1133,7 +1132,6 @@ function syncPointerListener() {
 
 const activeControllers = new Set<LiveLivingBotActor>();
 let rafId: number | null = null;
-let idleTimerId: number | null = null;
 let lastRafMs = 0;
 
 function stopScheduledLoop() {
@@ -1141,17 +1139,22 @@ function stopScheduledLoop() {
     cancelAnimationFrame(rafId);
     rafId = null;
   }
-  if (idleTimerId !== null && typeof clearTimeout !== "undefined") {
-    clearTimeout(idleTimerId);
-    idleTimerId = null;
+}
+
+function hasAnimatingController(): boolean {
+  if (typeof document !== "undefined" && document.hidden) return false;
+  const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+  for (const actor of activeControllers) {
+    if (actor.shouldRunLoop(nowMs)) return true;
   }
+  return false;
 }
 
 function handleVisibilityChange() {
   if (typeof document === "undefined") return;
   if (document.hidden) {
     stopScheduledLoop();
-  } else if (activeControllers.size > 0) {
+  } else if (hasAnimatingController()) {
     wakeSharedLoop();
   }
 }
@@ -1168,8 +1171,6 @@ function releaseVisibilityListenerIfIdle() {
   document.removeEventListener("visibilitychange", handleVisibilityChange);
 }
 
-const IDLE_THROTTLE_MS = 100; // ~10fps via timer when all visible avatars are settled in idle
-
 function tickAllControllers(nowMs: number) {
   rafId = null;
   if (activeControllers.size === 0) return;
@@ -1178,32 +1179,22 @@ function tickAllControllers(nowMs: number) {
   const dt = lastRafMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - lastRafMs) * 0.001)) : 1 / 60;
   lastRafMs = nowMs;
 
-  let anyHighFps = false;
-  let anyQuietVisible = false;
+  let anyActive = false;
 
   for (const actor of activeControllers) {
-    const mode = actor.tick(nowMs, dt);
-    if (mode === "high") {
-      anyHighFps = true;
-    } else if (mode === "quiet") {
-      anyQuietVisible = true;
+    if (actor.tick(nowMs, dt)) {
+      anyActive = true;
     }
   }
 
-  if (activeControllers.size === 0) return;
+  if (activeControllers.size === 0 || !anyActive) return;
+  if (typeof document !== "undefined" && document.hidden) return;
 
-  if (anyHighFps) {
-    rafId = requestAnimationFrame(tickAllControllers);
-  } else if (anyQuietVisible && typeof setTimeout !== "undefined") {
-    idleTimerId = window.setTimeout(() => {
-      idleTimerId = null;
-      scheduleSharedLoop();
-    }, IDLE_THROTTLE_MS);
-  }
+  rafId = requestAnimationFrame(tickAllControllers);
 }
 
 function scheduleSharedLoop() {
-  if (rafId !== null || idleTimerId !== null || activeControllers.size === 0) return;
+  if (rafId !== null || activeControllers.size === 0) return;
   if (typeof requestAnimationFrame === "undefined") return;
   if (typeof document !== "undefined" && document.hidden) return;
   lastRafMs = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -1211,10 +1202,6 @@ function scheduleSharedLoop() {
 }
 
 function wakeSharedLoop() {
-  if (idleTimerId !== null && typeof clearTimeout !== "undefined") {
-    clearTimeout(idleTimerId);
-    idleTimerId = null;
-  }
   scheduleSharedLoop();
 }
 
@@ -1274,7 +1261,7 @@ class LiveLivingBotActor implements ThreePaceBotController {
     this.curr = new Float32Array(baseRadii);
     this.vel = new Float32Array(LIVING_POLAR_POINTS);
 
-    const clipId = nextClipId("tp_live_clip");
+    const clipId = nextClipId("tp-bot-clip");
     const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("viewBox", "0 0 100 100");
     svg.setAttribute("width", String(opts.size));
@@ -1360,7 +1347,7 @@ class LiveLivingBotActor implements ThreePaceBotController {
           for (const entry of entries) {
             const wasVisible = this.visible;
             this.visible = entry.isIntersecting;
-            if (!wasVisible && this.visible && !this.destroyed) {
+            if (!wasVisible && this.visible && !this.destroyed && this.shouldRunLoop()) {
               wakeSharedLoop();
             }
           }
@@ -1374,7 +1361,58 @@ class LiveLivingBotActor implements ThreePaceBotController {
       activeControllers.add(this);
       ensureVisibilityListener();
       syncPointerListener();
-      scheduleSharedLoop();
+      if (this.shouldRunLoop()) {
+        scheduleSharedLoop();
+      }
+    }
+  }
+
+  private isDomVisible(): boolean {
+    if (this.destroyed || !this.visible) return false;
+    if (typeof document !== "undefined" && document.hidden) return false;
+    if (!this.container.isConnected) return false;
+    // Immediately pause/skip when inside a display: none Keep-Alive tab or hidden subtree.
+    // Guard against visible position: fixed elements (whose offsetParent is also null) via getClientRects().
+    if (this.container.offsetParent === null && this.svgEl.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  shouldRunLoop(nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()): boolean {
+    if (!this.isDomVisible()) return false;
+    if (nowMs < this.pokeUntilMs) return true;
+    if (this.hovered || this.followPointer) return true;
+    if (!this.settled) return true;
+    const isQuietState = this.state === "idle" || this.state === "listening" || this.state === "sleeping";
+    return !isQuietState;
+  }
+
+  private resetToNeutralPose() {
+    if (this.rigGroupEl.hasAttribute("transform")) {
+      this.rigGroupEl.removeAttribute("transform");
+    }
+    if (this.faceGroupEl.hasAttribute("transform")) {
+      this.faceGroupEl.removeAttribute("transform");
+    }
+    if (this.hatGroupEl.hasAttribute("transform")) {
+      this.hatGroupEl.removeAttribute("transform");
+    }
+    if (this.auraGroupEl.hasAttribute("transform")) {
+      this.auraGroupEl.removeAttribute("transform");
+    }
+    if (this.neckGroupEl.hasAttribute("transform")) {
+      this.neckGroupEl.removeAttribute("transform");
+    }
+    if (this.pupilsGroupEl?.hasAttribute("transform")) {
+      this.pupilsGroupEl.removeAttribute("transform");
+    }
+    if (this.faceAccGroupEl?.hasAttribute("transform")) {
+      this.faceAccGroupEl.removeAttribute("transform");
+    }
+    if (this.eyesGroupEl && this.lastBlinkVal !== 1.0) {
+      this.lastBlinkVal = 1.0;
+      this.eyesGroupEl.removeAttribute("transform");
     }
   }
 
@@ -1408,7 +1446,9 @@ class LiveLivingBotActor implements ThreePaceBotController {
     const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
     const isPoking = nowMs < this.pokeUntilMs;
     this.syncFaceDom(isPoking ? "poke" : this.state);
-    wakeSharedLoop();
+    if (this.shouldRunLoop(nowMs)) {
+      wakeSharedLoop();
+    }
   }
 
   setState(next: ThreePaceCoreState) {
@@ -1462,10 +1502,8 @@ class LiveLivingBotActor implements ThreePaceBotController {
     if (this.hovered === hovered) return;
     this.hovered = hovered;
     syncPointerListener();
-    if (hovered) {
-      this.settled = false;
-      wakeSharedLoop();
-    }
+    this.settled = false;
+    wakeSharedLoop();
   }
 
   poke(_kind?: "spin" | "nod" | "bounce") {
@@ -1483,8 +1521,8 @@ class LiveLivingBotActor implements ThreePaceBotController {
     wakeSharedLoop();
   }
 
-  tick(nowMs: number, dt: number): "skip" | "quiet" | "high" {
-    if (this.destroyed || !this.visible) return "skip";
+  tick(nowMs: number, dt: number): boolean {
+    if (!this.isDomVisible()) return false;
 
     const isPoking = nowMs < this.pokeUntilMs;
     const mode: ThreePaceCoreState | "poke" = isPoking ? "poke" : this.state;
@@ -1493,11 +1531,13 @@ class LiveLivingBotActor implements ThreePaceBotController {
     this.syncFaceDom(mode);
 
     const isQuietState = mode === "idle" || mode === "listening" || mode === "sleeping";
-    const needsHighFps = !isQuietState || isPoking || this.hovered || this.followPointer || !this.settled;
+    const needsActiveLoop = !isQuietState || isPoking || this.hovered || this.followPointer || !this.settled;
 
-    if (!needsHighFps && nowMs - this.lastTickMs < IDLE_THROTTLE_MS - 4) {
-      return "quiet";
+    if (!needsActiveLoop) {
+      this.resetToNeutralPose();
+      return false;
     }
+
     const effectiveDt =
       this.lastTickMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - this.lastTickMs) * 0.001)) : dt;
     this.lastTickMs = nowMs;
@@ -1566,6 +1606,12 @@ class LiveLivingBotActor implements ThreePaceBotController {
       const pathD = radiiToPath(this.curr, rot, 1, 1);
       this.clipPathEl.setAttribute("d", pathD);
       this.clipPathDirty = false;
+    }
+
+    // If settled into a quiet state (not hovered/poked/following pointer), reset to neutral static pose & stop rAF!
+    if (isQuietState && !isPoking && !this.hovered && !this.followPointer && this.settled) {
+      this.resetToNeutralPose();
+      return false;
     }
 
     // Unified body rig motion (bob, bounce, tilt, squash & stretch) inherited by body + ALL accessories
@@ -1710,7 +1756,7 @@ class LiveLivingBotActor implements ThreePaceBotController {
       }
     }
 
-    return needsHighFps ? "high" : "quiet";
+    return true;
   }
 
   destroy() {

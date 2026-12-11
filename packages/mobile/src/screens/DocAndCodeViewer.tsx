@@ -1121,6 +1121,10 @@ export function DocAndCodeViewer({
           <MobileBoardViewer doc={doc} api={api} readOnly={readOnly} />
         ) : doc?.kind === "design" ? (
           (() => {
+            const isJsonlDesign = /^\s*\{"v":\d+,"kind":"3pace-design"/i.test(draft);
+            if (isJsonlDesign) {
+              return <MobileBoardViewer doc={doc} api={api} readOnly={readOnly} />;
+            }
             const hasHtml = /<[a-z][\s\S]*>/i.test(draft);
             return (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>

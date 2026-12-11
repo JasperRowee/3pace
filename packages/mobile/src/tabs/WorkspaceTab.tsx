@@ -10,18 +10,24 @@ import {
   ExternalLink,
   FileCheck2,
   FileText,
+  FolderCode,
   FolderPlus,
   GitBranch,
   Globe,
+  Layers,
+  Link2,
   Pencil,
   Plus,
   Search,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
-import type { MobileApiClient } from "../api.ts";
+import { getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
+import { MobileFileThumb } from "../components/MobileFileThumb.tsx";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
@@ -47,7 +53,8 @@ export interface WorkspaceTabProps {
   onOpenMe?: () => void;
 }
 
-type ActiveSubView = null | "docs" | "model_lab" | "workflows" | "skills" | "mcp" | "miniapps";
+type ActiveSubView = null | "docs" | "model_lab" | "workflows" | "skills" | "mcp" | "miniapps" | "project";
+type FileScopeFilter = "all" | "folder" | "pdf" | "doc" | "sheet" | "canvas" | "image";
 
 type ExtendedDoc = DocItem & {
   fileUrl?: string;
@@ -106,14 +113,16 @@ export function WorkspaceTab({
   connectionState,
   onOpenDoc,
   onOpenMiniApp,
+  onOpenThread,
   onOpenMe,
 }: WorkspaceTabProps) {
   const snapExt = snapshot as SnapshotExt;
   const [subView, setSubView] = useState<ActiveSubView>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
 
-  // New Mobile Files Center state (100% aligned with approved Desktop FilesHubShell!)
+  // New Mobile Files Center state
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
-  const [fileScope, setFileScope] = useState<"all" | "folder" | "file">("all");
+  const [fileScope, setFileScope] = useState<FileScopeFilter>("all");
   const [fileSearch, setFileSearch] = useState("");
   const [fileAddOpen, setFileAddOpen] = useState(false);
 
@@ -134,7 +143,15 @@ export function WorkspaceTab({
   const [draftPresetDesc, setDraftPresetDesc] = useState("");
   const [draftSlotMap, setDraftSlotMap] = useState<Record<string, string>>({});
   const [newSlotName, setNewSlotName] = useState("");
+  const [slotPickerKey, setSlotPickerKey] = useState<string | null>(null);
+  const [slotPickerQuery, setSlotPickerQuery] = useState("");
   const [skillNotice, setSkillNotice] = useState<string | null>(null);
+
+  // GitHub URL + NVIDIA Security Scan state
+  const [githubSkillUrl, setGithubSkillUrl] = useState("");
+  const [importingSkill, setImportingSkill] = useState(false);
+  const [scanResultMap, setScanResultMap] = useState<Record<string, { status: "scanning" | "safe" | "warn" | "error"; label: string }>>({});
+  const [importFeedback, setImportFeedback] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
 
   const flashSkillNotice = (msg: string) => {
     setSkillNotice(msg);
@@ -193,7 +210,7 @@ export function WorkspaceTab({
     try {
       await fetch(`${apiBase}/api/thinking-presets`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ thinkingPresets: nextPresets, activeThinkingPresetId: nextActiveId }),
       });
     } catch {
@@ -258,7 +275,7 @@ export function WorkspaceTab({
     try {
       await fetch(`${apiBase}/api/skills/${encodeURIComponent(skillId)}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
         body: JSON.stringify({ name, description }),
       });
     } catch {
@@ -273,11 +290,113 @@ export function WorkspaceTab({
     try {
       await fetch(`${apiBase}/api/skills/${encodeURIComponent(skillId)}`, {
         method: "DELETE",
+        headers: getAuthHeaders(),
       });
     } catch {
       // keep optimistic
     }
   };
+
+  const handleScanSkillNvidia = async (skillId: string) => {
+    setScanResultMap((prev) => ({ ...prev, [skillId]: { status: "scanning", label: "NVIDIA 扫描中…" } }));
+    try {
+      const res = await fetch(`${apiBase}/api/skills/${encodeURIComponent(skillId)}/scan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: "{}",
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        scan?: { safe?: boolean; verdict?: string; riskLevel?: string; summary?: string };
+        verdict?: string;
+        safe?: boolean;
+        riskLevel?: string;
+        summary?: string;
+      } | null;
+      const scan: { safe?: boolean; verdict?: string; riskLevel?: string; summary?: string } | null = json?.scan ?? json;
+      const isSafe = scan?.safe === true || scan?.verdict === "safe" || scan?.riskLevel === "low" || scan?.riskLevel === "none";
+      setScanResultMap((prev) => ({
+        ...prev,
+        [skillId]: isSafe
+          ? { status: "safe", label: "NVIDIA 安全" }
+          : { status: "warn", label: scan?.summary ? `注意：${scan.summary.slice(0, 14)}` : "存在风险项" },
+      }));
+    } catch {
+      setScanResultMap((prev) => ({ ...prev, [skillId]: { status: "error", label: "扫描失败" } }));
+    }
+  };
+
+  const handleImportGithubSkill = async () => {
+    const raw = githubSkillUrl.trim();
+    if (!raw || importingSkill) return;
+    setImportingSkill(true);
+    setImportFeedback(null);
+    try {
+      const isUrl = /^https?:\/\//i.test(raw);
+      const res = await fetch(`${apiBase}/api/skills/install`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify(isUrl ? { url: raw } : { name: raw, description: "通过手机工作台快速添加" }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        skill?: { id: string; name: string; description?: string };
+      } | null;
+      if (!res.ok || !json?.ok) {
+        setImportFeedback({ kind: "err", text: json?.error || `导入失败 (${res.status})` });
+        return;
+      }
+      const created = json.skill;
+      if (created?.id) {
+        setLocalAddedSkills((prev) => [
+          { id: created.id, name: created.name, description: created.description || "GitHub 导入技能" },
+          ...prev.filter((s) => s.id !== created.id),
+        ]);
+        setGithubSkillUrl("");
+        setImportFeedback({ kind: "ok", text: `已导入「${created.name}」，正在触发 NVIDIA 安全扫描…` });
+        void handleScanSkillNvidia(created.id);
+      } else {
+        setGithubSkillUrl("");
+        setImportFeedback({ kind: "ok", text: "技能已导入" });
+      }
+    } catch {
+      setImportFeedback({ kind: "err", text: "网络异常，导入失败" });
+    } finally {
+      setImportingSkill(false);
+    }
+  };
+
+  // Real Top 3 models from snapshot.models + modelDomainPrefs (NO hardcoded Opus 4.6!)
+  const topThreeModels = useMemo(() => {
+    const rawModels = (snapshot.models ?? []) as Array<{
+      id?: string;
+      model?: string;
+      displayName?: string;
+      connected?: boolean;
+      aaIntelligence?: number;
+    }>;
+    const prefs = (snapshot as AppBootstrapSnapshot & { modelDomainPrefs?: { customOrder?: Record<string, string[]> } })
+      .modelDomainPrefs;
+    const customOrder = prefs?.customOrder?.overall ?? [];
+    const orderIdx = new Map<string, number>();
+    customOrder.forEach((k, i) => orderIdx.set(k, i));
+
+    const sorted = [...rawModels].sort((a, b) => {
+      const ia = a.model && orderIdx.has(a.model) ? orderIdx.get(a.model)! : Number.MAX_SAFE_INTEGER;
+      const ib = b.model && orderIdx.has(b.model) ? orderIdx.get(b.model)! : Number.MAX_SAFE_INTEGER;
+      if (ia !== ib) return ia - ib;
+      if (Boolean(a.connected) !== Boolean(b.connected)) return a.connected ? -1 : 1;
+      return (b.aaIntelligence ?? 0) - (a.aaIntelligence ?? 0);
+    });
+
+    const tierLabels = ["T1", "T1", "T2"];
+    return sorted.slice(0, 3).map((m, idx) => ({
+      rank: String(idx + 1),
+      name: (m.displayName || m.model || "模型").replace(/\s*\((?:Max|Xhigh|High|Medium|Low)\)\s*$/i, ""),
+      tier: tierLabels[idx] ?? "T2",
+    }));
+  }, [snapshot]);
   const mcpServers = snapExt.mcpServers ?? [];
   const miniApps = snapshot.miniApps ?? [];
 
@@ -308,13 +427,22 @@ export function WorkspaceTab({
 
   const visibleFiles = useMemo(() => {
     const q = fileSearch.trim().toLowerCase();
-    let pool = q
-      ? allDocs.filter((d) => `${d.title} ${d.fileName || ""}`.toLowerCase().includes(q))
+    // When filtering by specific file type at root (PDF / 文档 / 表格 / 画布 / 图片), search across all docs so nested PDFs are immediately surfaced!
+    const useFlatPool = Boolean(q) || (!currentFolderId && fileScope !== "all" && fileScope !== "folder");
+    let pool = useFlatPool
+      ? allDocs
       : currentFolderId
         ? childrenByParent.get(currentFolderId) ?? []
         : childrenByParent.get("__root__") ?? [];
+    if (q) {
+      pool = pool.filter((d) => `${d.title} ${d.fileName || ""}`.toLowerCase().includes(q));
+    }
     if (fileScope === "folder") pool = pool.filter((d) => d.kind === "folder");
-    else if (fileScope === "file") pool = pool.filter((d) => d.kind !== "folder");
+    else if (fileScope === "pdf") pool = pool.filter((d) => d.kind === "pdf" || /\.pdf$/i.test(d.fileName || d.title || ""));
+    else if (fileScope === "doc") pool = pool.filter((d) => d.kind === "doc" || d.kind === "code" || d.kind === "slide");
+    else if (fileScope === "sheet") pool = pool.filter((d) => d.kind === "sheet");
+    else if (fileScope === "canvas") pool = pool.filter((d) => d.kind === "design" || d.kind === "board");
+    else if (fileScope === "image") pool = pool.filter((d) => isImageDoc(d));
     return pool;
   }, [allDocs, childrenByParent, currentFolderId, fileScope, fileSearch]);
 
@@ -370,41 +498,50 @@ export function WorkspaceTab({
         }}
       >
         <div
+          className="tp-safe-top"
           style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "10px 14px",
+            background: "#FFFFFF",
             borderBottom: "0.5px solid rgba(15,23,42,0.08)",
+            flexShrink: 0,
           }}
         >
-          <button
-            type="button"
-            onClick={() => setSubView(null)}
-            className="tp-tap"
+          <div
             style={{
-              height: 30,
-              padding: "0 10px",
-              borderRadius: 999,
-              border: "none",
-              background: "#F4F4F5",
-              color: "#18181B",
-              fontSize: 12,
-              fontWeight: 550,
-              display: "inline-flex",
+              height: 48,
+              display: "flex",
               alignItems: "center",
-              gap: 4,
+              justifyContent: "space-between",
+              padding: "0 14px",
             }}
           >
-            <ArrowLeft size={13.5} />
-            <span>工作台</span>
-          </button>
-          <span style={{ fontSize: 14.5, fontWeight: 650 }}>{title}</span>
-          <div style={{ minWidth: 64, display: "flex", justifyContent: "flex-end" }}>
-            {rightSlot ?? null}
+            <button
+              type="button"
+              onClick={() => setSubView(null)}
+              className="tp-tap"
+              style={{
+                height: 30,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "none",
+                background: "#F4F4F5",
+                color: "#18181B",
+                fontSize: 12,
+                fontWeight: 550,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <ArrowLeft size={13.5} />
+              <span>工作台</span>
+            </button>
+            <span style={{ fontSize: 14.5, fontWeight: 650 }}>{title}</span>
+            <div style={{ minWidth: 64, display: "flex", justifyContent: "flex-end" }}>
+              {rightSlot ?? null}
+            </div>
           </div>
         </div>
-        <div style={{ flex: 1, overflowY: "auto", padding: "14px 16px 32px" }}>
+        <div style={{ flex: 1, overflowY: "auto", padding: "14px 16px calc(32px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))" }}>
           {body}
         </div>
       </div>
@@ -434,62 +571,8 @@ export function WorkspaceTab({
           gap: 18,
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {/* ROW 1: Obsidian Hero — 文件中心 */}
-          <button
-            type="button"
-            onClick={() => {
-              setCurrentFolderId(null);
-              setSubView("docs");
-            }}
-            className="tp-tap"
-            style={{
-              position: "relative",
-              overflow: "hidden",
-              width: "100%",
-              height: 132,
-              borderRadius: 22,
-              border: "none",
-              padding: "18px 18px 16px",
-              background: "linear-gradient(145deg, #1E1F24 0%, #111216 100%)",
-              color: "#FAFAFA",
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "stretch",
-              justifyContent: "space-between",
-              textAlign: "left",
-              boxShadow: "0 12px 28px -12px rgba(15,23,42,0.34)",
-            }}
-          >
-            <div style={{ pointerEvents: "none", position: "absolute", top: 14, right: -10, width: 148, height: 112 }}>
-              <div style={{ position: "absolute", top: 12, right: 36, width: 72, height: 86, borderRadius: 12, background: "rgba(255,255,255,0.08)", border: "0.5px solid rgba(255,255,255,0.12)", transform: "rotate(-10deg)" }} />
-              <div style={{ position: "absolute", top: 4, right: 16, width: 76, height: 92, borderRadius: 12, background: "rgba(255,255,255,0.14)", border: "0.5px solid rgba(255,255,255,0.18)", backdropFilter: "blur(8px)", padding: 10, transform: "rotate(4deg)", display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ height: 4, width: 32, borderRadius: 99, background: "rgba(255,255,255,0.8)" }} />
-                <div style={{ height: 3, width: "100%", borderRadius: 99, background: "rgba(255,255,255,0.28)" }} />
-                <div style={{ height: 3, width: "78%", borderRadius: 99, background: "rgba(255,255,255,0.2)" }} />
-                <div style={{ marginTop: "auto", display: "flex", gap: 4 }}>
-                  <span style={{ height: 12, flex: 1, borderRadius: 4, background: "rgba(255,255,255,0.16)" }} />
-                  <span style={{ height: 12, flex: 1, borderRadius: 4, background: "rgba(255,255,255,0.1)" }} />
-                </div>
-              </div>
-            </div>
-
-            <span style={{ position: "relative", zIndex: 2, fontSize: 10, fontWeight: 650, letterSpacing: "0.14em", color: "rgba(255,255,255,0.45)" }}>
-              FILES
-            </span>
-
-            <div style={{ position: "relative", zIndex: 2 }}>
-              <div style={{ fontSize: 21, fontWeight: 650, letterSpacing: "-0.025em", color: "#FFFFFF" }}>
-                文件中心
-              </div>
-              <div style={{ marginTop: 4, fontSize: 12, color: "rgba(255,255,255,0.58)", display: "inline-flex", alignItems: "center", gap: 4 }}>
-                <span>{allDocs.length} 份文档与文件夹</span>
-                <ChevronRight size={13} style={{ opacity: 0.7 }} />
-              </div>
-            </div>
-          </button>
-
-          {/* ROW 2: Asymmetric Duo (Model Lab + Real Workflow Networks) */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+          {/* ROW 1: Compact Asymmetric Duo (Model Lab + Workflows) */}
           <div style={{ display: "grid", gridTemplateColumns: "1.24fr 1fr", gap: 11 }}>
             <button
               type="button"
@@ -517,17 +600,20 @@ export function WorkspaceTab({
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
-                {[
-                  { rank: "1", name: "Opus 4.6", tier: "T4" },
-                  { rank: "2", name: "GPT-5.4", tier: "T3" },
-                  { rank: "3", name: "Sonnet 4.6", tier: "T2" },
-                ].map((m) => (
-                  <div key={m.name} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11 }}>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#3F3F46", fontWeight: 550 }}>
-                      <span style={{ color: "#A1A1AA", fontWeight: 700 }}>{m.rank}</span>
-                      <span>{m.name}</span>
+                {(topThreeModels.length > 0
+                  ? topThreeModels
+                  : [
+                      { rank: "1", name: "Claude Fable 5.2", tier: "T1" },
+                      { rank: "2", name: "GPT-6.2 Astra", tier: "T1" },
+                      { rank: "3", name: "Gemini 4 Neon", tier: "T2" },
+                    ]
+                ).map((m) => (
+                  <div key={`${m.rank}_${m.name}`} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#3F3F46", fontWeight: 550, minWidth: 0 }}>
+                      <span style={{ color: "#A1A1AA", fontWeight: 700, flexShrink: 0 }}>{m.rank}</span>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.name}</span>
                     </span>
-                    <span style={{ fontSize: 9.5, fontWeight: 700, padding: "1px 5px", borderRadius: 5, background: "#E4E4E7", color: "#3F3F46" }}>
+                    <span style={{ fontSize: 9.5, fontWeight: 700, padding: "1px 5px", borderRadius: 5, background: "#E4E4E7", color: "#3F3F46", flexShrink: 0 }}>
                       {m.tier}
                     </span>
                   </div>
@@ -618,59 +704,174 @@ export function WorkspaceTab({
           </div>
         </div>
 
-        {/* Recent Files */}
-        {recentDocs.length > 0 && (
-          <div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10, padding: "0 2px" }}>
-              <span style={{ fontSize: 13, fontWeight: 650, color: "#18181B" }}>最近文件</span>
-              <button
-                type="button"
-                onClick={() => setSubView("docs")}
-                style={{ border: "none", background: "transparent", color: "#71717A", fontSize: 12, display: "inline-flex", alignItems: "center", gap: 2, cursor: "pointer" }}
-              >
-                <span>全部</span>
-                <ChevronRight size={13} />
-              </button>
+        {/* PLAN A: INLINE FILES HUB DIRECTLY ON WORKSPACE HOME (Real PDF/Doc/Canvas Previews!) */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+          {/* Files Header + Search + Upload */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ display: "inline-flex", alignItems: "baseline", gap: 6 }}>
+              <span style={{ fontSize: 16, fontWeight: 700, color: "#18181B", letterSpacing: "-0.02em" }}>文件</span>
+              <span className="tp-tabular" style={{ fontSize: 11.5, color: "#A1A1AA" }}>
+                {visibleFiles.length} 项
+              </span>
             </div>
-            <div style={{ borderRadius: 18, background: "#FFFFFF", boxShadow: "0 2px 12px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.05)", overflow: "hidden" }}>
-              {recentDocs.map((doc, idx) => (
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 5, height: 28, width: 132, padding: "0 9px", borderRadius: 999, background: "#F4F4F5" }}>
+                <Search size={11.5} color="#A1A1AA" />
+                <input
+                  value={fileSearch}
+                  onChange={(e) => setFileSearch(e.target.value)}
+                  placeholder="搜索文件…"
+                  style={{ flex: 1, minWidth: 0, border: "none", background: "transparent", fontSize: 11.5, outline: "none" }}
+                />
+                {fileSearch && (
+                  <button type="button" onClick={() => setFileSearch("")} style={{ border: "none", background: "transparent", color: "#A1A1AA", padding: 0 }}>
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+              <div style={{ position: "relative" }}>
                 <button
-                  key={doc.id}
                   type="button"
-                  onClick={() => onOpenDoc(doc.id)}
-                  className="tp-tap"
-                  style={{
-                    width: "100%",
-                    padding: "11px 14px",
-                    border: "none",
-                    borderTop: idx > 0 ? "0.5px solid rgba(15,23,42,0.06)" : "none",
-                    background: "transparent",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    textAlign: "left",
-                  }}
+                  onClick={() => setFileAddOpen((v) => !v)}
+                  style={{ height: 28, padding: "0 10px", borderRadius: 999, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 11.5, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3 }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                    <span style={{ width: 30, height: 30, borderRadius: 9, background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                      <FileText size={14} />
-                    </span>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 13.5, fontWeight: 550, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {doc.title}
-                      </div>
-                      <div style={{ fontSize: 11, color: "#A1A1AA", marginTop: 1 }}>
-                        {formatShortTime(doc.updatedAt)}
-                      </div>
-                    </div>
-                  </div>
-                  <ChevronRight size={14} style={{ color: "#A1A1AA", flexShrink: 0 }} />
+                  <Plus size={12} /> 上传
                 </button>
-              ))}
+                {fileAddOpen && (
+                  <div style={{ position: "absolute", top: "100%", right: 0, marginTop: 6, width: 168, borderRadius: 14, background: "#FFFFFF", padding: 6, boxShadow: "0 12px 32px rgba(15,23,42,0.14)", border: "0.5px solid rgba(15,23,42,0.08)", zIndex: 90 }}>
+                    {[
+                      { Icon: Upload, label: "上传本地文件" },
+                      { Icon: FolderPlus, label: "新建文件夹" },
+                      { Icon: FileText, label: "新建文档 / 表格" },
+                    ].map((act) => (
+                      <button
+                        key={act.label}
+                        type="button"
+                        onClick={() => setFileAddOpen(false)}
+                        style={{ width: "100%", padding: "8px 10px", borderRadius: 9, border: "none", background: "transparent", display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "#18181B" }}
+                      >
+                        <act.Icon size={13.5} color="#71717A" />
+                        <span>{act.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        )}
+
+          {/* Folder Navigation Bar (when inside a folder) */}
+          {currentFolderId && (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto" }}>
+              <button
+                type="button"
+                onClick={() => setCurrentFolderId(docById.get(currentFolderId)?.parentId ?? null)}
+                style={{ height: 26, padding: "0 9px", borderRadius: 999, border: "none", background: "#F4F4F5", color: "#18181B", fontSize: 11.5, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}
+              >
+                <ArrowLeft size={12} /> 上一级
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrentFolderId(null)}
+                style={{ height: 26, padding: "0 8px", borderRadius: 999, border: "none", background: "transparent", color: "#71717A", fontSize: 11.5, flexShrink: 0 }}
+              >
+                直接退出
+              </button>
+              <span style={{ fontSize: 12, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {fileBreadcrumbs[fileBreadcrumbs.length - 1]?.title}
+              </span>
+            </div>
+          )}
+
+          {/* Type Filter Pills: 全部 / 文件夹 / PDF / 文档 / 表格 / 画布 / 图片 */}
+          <div style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto", scrollbarWidth: "none" }}>
+            {(
+              [
+                { id: "all" as const, label: "全部" },
+                { id: "folder" as const, label: "文件夹" },
+                { id: "pdf" as const, label: "PDF" },
+                { id: "doc" as const, label: "文档" },
+                { id: "sheet" as const, label: "表格" },
+                { id: "canvas" as const, label: "画布" },
+                { id: "image" as const, label: "图片" },
+              ] as const
+            ).map((t) => {
+              const active = fileScope === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setFileScope(t.id)}
+                  style={{
+                    height: 27,
+                    padding: "0 11px",
+                    borderRadius: 999,
+                    border: active ? "none" : "0.5px solid #E4E4E7",
+                    background: active ? "#18181B" : "#FFFFFF",
+                    color: active ? "#FFFFFF" : "#52525B",
+                    fontSize: 11.5,
+                    fontWeight: active ? 600 : 500,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                    cursor: "pointer",
+                  }}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 3-Column Files Grid with Real PDF Page-1 / Image / Doc / Sheet / Canvas Thumbnails! */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
+            {visibleFiles.map((item) => {
+              const isFolder = item.kind === "folder";
+              const kids = isFolder ? childrenByParent.get(item.id) ?? [] : [];
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    if (isFolder) setCurrentFolderId(item.id);
+                    else onOpenDoc(item.id);
+                  }}
+                  className="tp-tap"
+                  style={{ border: "none", background: "transparent", padding: 0, textAlign: "left", display: "flex", flexDirection: "column", alignItems: "stretch", minWidth: 0 }}
+                >
+                  {isFolder ? (
+                    <div style={{ position: "relative", height: 84, paddingTop: 8 }}>
+                      <div style={{ position: "absolute", top: 0, left: 0, width: "46%", height: 14, borderRadius: "6px 6px 0 0", background: "#E8E9EE" }} />
+                      <div style={{ position: "absolute", inset: "8px 0 0 0", borderRadius: "4px 11px 11px 11px", background: "#ECEEF2" }} />
+                      {kids.length > 0 && (
+                        <div style={{ position: "absolute", top: 12, left: 7, right: 7, height: 30, borderRadius: 6, background: "#FFFFFF", boxShadow: "0 2px 5px rgba(15,23,42,0.05)" }} />
+                      )}
+                      <div style={{ position: "absolute", inset: "22px 0 0 0", borderRadius: 10, background: "linear-gradient(180deg, #FBFBFD 0%, #F3F4F7 100%)", boxShadow: "inset 0 1px 0 #FFFFFF, 0 1px 2px rgba(15,23,42,0.05)", padding: "7px 8px", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                          <div style={{ display: "flex", gap: 2.5 }}>
+                            {kids.some((c) => c.kind === "pdf") && <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#DC2626" }} />}
+                            {kids.some((c) => isImageDoc(c)) && <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#7C3AED" }} />}
+                          </div>
+                          <span className="tp-tabular" style={{ fontSize: 9.5, color: "#71717A", fontWeight: 550 }}>{kids.length} 项</span>
+                        </div>
+                        <span style={{ fontSize: 9.5, color: "#A1A1AA", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {kids.length === 0 ? "空目录" : `${kids.length} 份`}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <MobileFileThumb item={item} apiBase={apiBase} height={84} />
+                  )}
+                  <div style={{ marginTop: 5, fontSize: 11.5, fontWeight: 550, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {item.title}
+                  </div>
+                  <div style={{ fontSize: 9.5, color: "#A1A1AA", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {isFolder ? formatShortTime(item.updatedAt) : `${formatBytes(item.pdfSizeBytes || item.fileSizeBytes) || formatShortTime(item.updatedAt)}`}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </div>
 
       {/* ================================================================== */}
@@ -751,7 +952,7 @@ export function WorkspaceTab({
                   type="button"
                   onClick={() => {
                     setCurrentFolderId(null);
-                    setFileScope("file");
+                    setFileScope("pdf");
                   }}
                   className="tp-tap"
                   style={{
@@ -779,71 +980,94 @@ export function WorkspaceTab({
               </div>
             </div>
 
-            {/* In-Place Toolbar: Root Tabs OR Folder Back + Direct Exit */}
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingBottom: 8, borderBottom: "0.5px solid rgba(15,23,42,0.08)" }}>
-              {currentFolderId ? (
-                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflowX: "auto" }}>
-                  <button
-                    type="button"
-                    onClick={() => setCurrentFolderId(docById.get(currentFolderId)?.parentId ?? null)}
-                    style={{ height: 26, padding: "0 9px", borderRadius: 999, border: "none", background: "#F4F4F5", color: "#18181B", fontSize: 11.5, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}
-                  >
-                    <ArrowLeft size={12} /> 上一级
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCurrentFolderId(null)}
-                    style={{ height: 26, padding: "0 8px", borderRadius: 999, border: "none", background: "transparent", color: "#71717A", fontSize: 11.5, flexShrink: 0 }}
-                  >
-                    直接退出
-                  </button>
-                  <span style={{ fontSize: 12, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {fileBreadcrumbs[fileBreadcrumbs.length - 1]?.title}
+            {/* In-Place Toolbar: Rich Type Filter Strip OR Folder Back + Search */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingBottom: 8, borderBottom: "0.5px solid rgba(15,23,42,0.08)" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                {currentFolderId ? (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflowX: "auto" }}>
+                    <button
+                      type="button"
+                      onClick={() => setCurrentFolderId(docById.get(currentFolderId)?.parentId ?? null)}
+                      style={{ height: 26, padding: "0 9px", borderRadius: 999, border: "none", background: "#F4F4F5", color: "#18181B", fontSize: 11.5, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}
+                    >
+                      <ArrowLeft size={12} /> 上一级
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCurrentFolderId(null)}
+                      style={{ height: 26, padding: "0 8px", borderRadius: 999, border: "none", background: "transparent", color: "#71717A", fontSize: 11.5, flexShrink: 0 }}
+                    >
+                      直接退出
+                    </button>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {fileBreadcrumbs[fileBreadcrumbs.length - 1]?.title}
+                    </span>
+                  </div>
+                ) : (
+                  <span className="tp-tabular" style={{ fontSize: 12, fontWeight: 600, color: "#71717A" }}>
+                    共 {visibleFiles.length} 项
                   </span>
+                )}
+
+                <div style={{ display: "flex", alignItems: "center", gap: 6, height: 28, width: 146, padding: "0 9px", borderRadius: 999, background: "#F4F4F5", flexShrink: 0 }}>
+                  <Search size={11.5} color="#A1A1AA" />
+                  <input
+                    value={fileSearch}
+                    onChange={(e) => setFileSearch(e.target.value)}
+                    placeholder="搜索文件名…"
+                    style={{ flex: 1, minWidth: 0, border: "none", background: "transparent", fontSize: 11.5, outline: "none" }}
+                  />
+                  {fileSearch && (
+                    <button type="button" onClick={() => setFileSearch("")} style={{ border: "none", background: "transparent", color: "#A1A1AA", padding: 0 }}>
+                      <X size={11} />
+                    </button>
+                  )}
                 </div>
-              ) : (
-                <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-                  {(
-                    [
-                      { id: "all" as const, label: "全部" },
-                      { id: "folder" as const, label: "文件夹" },
-                      { id: "file" as const, label: "文件" },
-                    ] as const
-                  ).map((t) => (
+              </div>
+
+              {/* Scrollable Type Filter Pills: 全部 / 文件夹 / PDF / 文档 / 表格 / 画布 / 图片 */}
+              <div style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto", scrollbarWidth: "none" }}>
+                {(
+                  [
+                    { id: "all" as const, label: "全部" },
+                    { id: "folder" as const, label: "文件夹" },
+                    { id: "pdf" as const, label: "PDF" },
+                    { id: "doc" as const, label: "文档" },
+                    { id: "sheet" as const, label: "表格" },
+                    { id: "canvas" as const, label: "画布" },
+                    { id: "image" as const, label: "图片" },
+                  ] as const
+                ).map((t) => {
+                  const active = fileScope === t.id;
+                  return (
                     <button
                       key={t.id}
                       type="button"
                       onClick={() => setFileScope(t.id)}
                       style={{
-                        border: "none",
-                        background: "transparent",
-                        padding: "2px 0",
-                        fontSize: 13,
-                        fontWeight: fileScope === t.id ? 650 : 450,
-                        color: fileScope === t.id ? "#18181B" : "#8E8E93",
-                        borderBottom: fileScope === t.id ? "1.5px solid #18181B" : "1.5px solid transparent",
+                        height: 26,
+                        padding: "0 10px",
+                        borderRadius: 999,
+                        border: active ? "none" : "0.5px solid #E4E4E7",
+                        background: active ? "#18181B" : "#FFFFFF",
+                        color: active ? "#FFFFFF" : "#52525B",
+                        fontSize: 11.5,
+                        fontWeight: active ? 600 : 500,
+                        whiteSpace: "nowrap",
+                        flexShrink: 0,
+                        cursor: "pointer",
                       }}
                     >
                       {t.label}
                     </button>
-                  ))}
-                </div>
-              )}
-
-              <div style={{ display: "flex", alignItems: "center", gap: 6, height: 28, width: 120, padding: "0 9px", borderRadius: 999, background: "#F4F4F5", flexShrink: 0 }}>
-                <Search size={11.5} color="#A1A1AA" />
-                <input
-                  value={fileSearch}
-                  onChange={(e) => setFileSearch(e.target.value)}
-                  placeholder="搜索…"
-                  style={{ flex: 1, minWidth: 0, border: "none", background: "transparent", fontSize: 11.5, outline: "none" }}
-                />
+                  );
+                })}
               </div>
             </div>
 
-            {/* 3-Column Sculptural Neutral Folders & Clean File Previews */}
+            {/* 3-Column Sculptural Neutral Folders & Clean File Previews (NO 48-item truncation!) */}
             <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
-              {visibleFiles.slice(0, 48).map((item) => {
+              {visibleFiles.map((item) => {
                 const isFolder = item.kind === "folder";
                 const kids = isFolder ? childrenByParent.get(item.id) ?? [] : [];
                 return (
@@ -879,18 +1103,52 @@ export function WorkspaceTab({
                       </div>
                     ) : isImageDoc(item) && item.fileUrl ? (
                       <div style={{ height: 78, borderRadius: 10, overflow: "hidden", background: "#F4F4F5" }}>
-                        <img src={item.fileUrl} alt={item.title} loading="lazy" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                        <img
+                          src={resolveAuthedMediaUrl(item.fileUrl, apiBase) || item.fileUrl}
+                          alt={item.title}
+                          loading="lazy"
+                          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                        />
+                      </div>
+                    ) : item.kind === "design" || item.kind === "board" ? (
+                      <div style={{ height: 78, borderRadius: 10, background: "#FAFAFB", border: "0.5px solid #EAEAEF", padding: 8, display: "flex", flexDirection: "column", justifyContent: "space-between", position: "relative", overflow: "hidden" }}>
+                        <span style={{ fontSize: 8.5, fontWeight: 700, color: "#52525B", letterSpacing: "0.04em" }}>
+                          {item.kind === "design" ? "UI 画布" : "白板"}
+                        </span>
+                        <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr", gap: 4, alignItems: "end" }}>
+                          <div style={{ height: 34, borderRadius: 5, background: "#FFFFFF", border: "0.5px solid #E4E4E7", padding: 4, display: "flex", flexDirection: "column", gap: 3 }}>
+                            <div style={{ height: 5, width: "70%", borderRadius: 2, background: "#18181B" }} />
+                            <div style={{ height: 3, width: "90%", borderRadius: 2, background: "#E4E4E7" }} />
+                            <div style={{ height: 8, width: "100%", borderRadius: 3, background: "#F4F4F5", marginTop: "auto" }} />
+                          </div>
+                          <div style={{ height: 26, borderRadius: 5, background: "#FFFFFF", border: "0.5px solid #E4E4E7" }} />
+                        </div>
+                      </div>
+                    ) : item.kind === "sheet" ? (
+                      <div style={{ height: 78, borderRadius: 10, background: "#F5F5F7", padding: 7, display: "flex", flexDirection: "column", gap: 3 }}>
+                        <span style={{ fontSize: 8.5, fontWeight: 700, color: "#059669" }}>表格</span>
+                        <div style={{ flex: 1, display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 2 }}>
+                          {Array.from({ length: 9 }).map((_, cIdx) => (
+                            <div key={cIdx} style={{ borderRadius: 2, background: cIdx < 3 ? "#E4E4E7" : "#FFFFFF" }} />
+                          ))}
+                        </div>
                       </div>
                     ) : (
-                      <div style={{ height: 78, borderRadius: 10, background: "#F5F5F7", padding: "9px 9px 0", display: "flex" }}>
-                        <div style={{ flex: 1, borderRadius: "6px 6px 0 0", background: "#FFFFFF", padding: 7, boxShadow: "0 2px 8px rgba(15,23,42,0.05)", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
-                          <span style={{ fontSize: 9, fontWeight: 700, color: item.kind === "pdf" ? "#DC2626" : "#71717A" }}>
-                            {item.kind === "pdf" ? "PDF" : "文件"}
+                      <div style={{ height: 78, borderRadius: 10, background: "#F5F5F7", padding: "8px 8px 0", display: "flex" }}>
+                        <div style={{ flex: 1, borderRadius: "6px 6px 0 0", background: "#FFFFFF", padding: 7, boxShadow: "0 2px 8px rgba(15,23,42,0.05)", display: "flex", flexDirection: "column", justifyContent: "space-between", overflow: "hidden" }}>
+                          <span style={{ fontSize: 8.5, fontWeight: 700, color: item.kind === "pdf" ? "#DC2626" : "#71717A" }}>
+                            {item.kind === "pdf" ? "PDF" : "文档"}
                           </span>
-                          <div style={{ display: "flex", flexDirection: "column", gap: 3, paddingBottom: 4 }}>
-                            <div style={{ height: 2.5, width: "80%", borderRadius: 99, background: "#ECECEF" }} />
-                            <div style={{ height: 2.5, width: "58%", borderRadius: 99, background: "#F4F4F5" }} />
-                          </div>
+                          {item.content && item.content.trim() && !item.content.trim().startsWith("{") ? (
+                            <div style={{ fontSize: 7.5, lineHeight: 1.35, color: "#52525B", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                              {item.content.replace(/[#*_`>\[\]]/g, "").trim().slice(0, 70)}
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 3, paddingBottom: 4 }}>
+                              <div style={{ height: 2.5, width: "80%", borderRadius: 99, background: "#ECECEF" }} />
+                              <div style={{ height: 2.5, width: "58%", borderRadius: 99, background: "#F4F4F5" }} />
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
@@ -936,14 +1194,125 @@ export function WorkspaceTab({
         )}
 
       {/* ================================================================== */}
-      {/* SUB-VIEW 2: MODEL LAB (Score-Free Rank + Real Tier Routing)        */}
+      {/* SUB-VIEW 7: REAL PROJECT COLLABORATION HUB (Not a File Clone!)     */}
+      {/* ================================================================== */}
+      {subView === "project" && (() => {
+        const proj = (snapshot.projects ?? []).find((p) => p.id === activeProjectId);
+        if (!proj) return null;
+        const projBots = (snapshot.bots ?? []).filter((b) => (proj.botIds ?? []).includes(b.id));
+        const projGroups = (snapshot.groups ?? []).filter((g) => g.projectId === proj.id);
+        const projDocs = allDocs.filter((d) => d.projectId === proj.id && d.kind !== "folder");
+        return renderDedicatedSubView(
+          proj.name,
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            {/* Project Overview & Shared Markdown */}
+            <div style={{ padding: "14px 15px", borderRadius: 16, background: "#FAFAFB", border: "0.5px solid #EAEAEF" }}>
+              <div style={{ fontSize: 15, fontWeight: 700, color: "#18181B" }}>{proj.name}</div>
+              {proj.description && (
+                <div style={{ fontSize: 12.5, color: "#52525B", marginTop: 4, lineHeight: 1.5 }}>{proj.description}</div>
+              )}
+              {proj.sharedMarkdown && proj.sharedMarkdown.trim() && (
+                <div style={{ marginTop: 10, paddingTop: 10, borderTop: "0.5px solid #EAEAEF", fontSize: 12, color: "#3F3F46", lineHeight: 1.55, whiteSpace: "pre-wrap", maxHeight: 120, overflow: "hidden" }}>
+                  {proj.sharedMarkdown.trim().slice(0, 260)}
+                </div>
+              )}
+            </div>
+
+            {/* Project Groups & Collaborating Bots */}
+            {(projGroups.length > 0 || projBots.length > 0) && (
+              <div>
+                <div style={{ fontSize: 12, fontWeight: 650, color: "#71717A", marginBottom: 8 }}>
+                  项目群聊与协作 Bot ({projGroups.length + projBots.length})
+                </div>
+                <div style={{ borderRadius: 16, background: "#FFFFFF", border: "0.5px solid #EAEAEF", overflow: "hidden" }}>
+                  {projGroups.map((g, idx) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => {
+                        setSubView(null);
+                        onOpenThread(g.threadId);
+                      }}
+                      className="tp-tap"
+                      style={{ width: "100%", padding: "11px 14px", border: "none", borderTop: idx > 0 ? "0.5px solid #F0F0F2" : "none", background: "transparent", display: "flex", alignItems: "center", justifyContent: "space-between", textAlign: "left" }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 13.5, fontWeight: 600, color: "#18181B" }}># {g.name}</div>
+                        <div style={{ fontSize: 11, color: "#A1A1AA", marginTop: 1 }}>项目群聊 · 点击进入对话</div>
+                      </div>
+                      <ChevronRight size={14} color="#A1A1AA" />
+                    </button>
+                  ))}
+                  {projBots.map((bot, idx) => (
+                    <button
+                      key={bot.id}
+                      type="button"
+                      onClick={() => {
+                        setSubView(null);
+                        onOpenThread(bot.dmThreadId);
+                      }}
+                      className="tp-tap"
+                      style={{ width: "100%", padding: "10px 14px", border: "none", borderTop: projGroups.length > 0 || idx > 0 ? "0.5px solid #F0F0F2" : "none", background: "transparent", display: "flex", alignItems: "center", justifyContent: "space-between", textAlign: "left" }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <BotAvatar bot={bot} size={32} showBusyDot />
+                        <div>
+                          <div style={{ fontSize: 13.5, fontWeight: 600, color: "#18181B" }}>{bot.name}</div>
+                          <div style={{ fontSize: 11, color: "#A1A1AA" }}>{bot.title || "项目协作助理"}</div>
+                        </div>
+                      </div>
+                      <ChevronRight size={14} color="#A1A1AA" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Project Linked Documents */}
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 650, color: "#71717A", marginBottom: 8 }}>
+                项目关联资料 ({projDocs.length})
+              </div>
+              {projDocs.length === 0 ? (
+                <div style={{ padding: "20px 0", textAlign: "center", fontSize: 12.5, color: "#A1A1AA", borderRadius: 14, background: "#FAFAFB" }}>
+                  该项目暂无关联文档
+                </div>
+              ) : (
+                <div style={{ borderRadius: 16, background: "#FFFFFF", border: "0.5px solid #EAEAEF", overflow: "hidden" }}>
+                  {projDocs.slice(0, 20).map((doc, idx) => (
+                    <button
+                      key={doc.id}
+                      type="button"
+                      onClick={() => {
+                        setSubView(null);
+                        onOpenDoc(doc.id);
+                      }}
+                      className="tp-tap"
+                      style={{ width: "100%", padding: "11px 14px", border: "none", borderTop: idx > 0 ? "0.5px solid #F0F0F2" : "none", background: "transparent", display: "flex", alignItems: "center", justifyContent: "space-between", textAlign: "left" }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 550, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{doc.title}</div>
+                        <div style={{ fontSize: 11, color: "#A1A1AA", marginTop: 1 }}>{formatShortTime(doc.updatedAt)}</div>
+                      </div>
+                      <ChevronRight size={14} color="#A1A1AA" style={{ flexShrink: 0 }} />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>,
+        );
+      })()}
+
+      {/* ================================================================== */}
+      {/* SUB-VIEW 2: MODEL LAB (Instant Open from Snapshot + Tier Routing)  */}
       {/* ================================================================== */}
       {subView === "model_lab" && (
-        <MobileModelLabSheet apiBase={apiBase} onClose={() => setSubView(null)} />
+        <MobileModelLabSheet apiBase={apiBase} snapshot={snapshot} onClose={() => setSubView(null)} />
       )}
 
       {/* ================================================================== */}
-      {/* SUB-VIEW 3: REAL WORKFLOW NETWORKS (snapshot.workflowNets)         */}
+      {/* SUB-VIEW 3: ULTRA-MINIMAL WORKFLOW NETWORKS                        */}
       {/* ================================================================== */}
       {subView === "workflows" &&
         renderDedicatedSubView(
@@ -953,51 +1322,50 @@ export function WorkspaceTab({
               暂无工作流网络
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {workflowNets.map((net) => (
+            <div style={{ borderRadius: 18, background: "#FFFFFF", border: "0.5px solid #EAEAEF", overflow: "hidden" }}>
+              {workflowNets.map((net, idx) => (
                 <div
                   key={net.id}
                   style={{
-                    padding: "14px 15px",
-                    borderRadius: 18,
-                    background: "#FFFFFF",
-                    boxShadow: "0 2px 10px rgba(15,23,42,0.05), inset 0 0 0 0.5px rgba(15,23,42,0.05)",
+                    padding: "13px 15px",
+                    borderTop: idx > 0 ? "0.5px solid #F0F0F2" : "none",
                     display: "flex",
                     flexDirection: "column",
-                    gap: 10,
+                    gap: 7,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 14, fontWeight: 650, color: "#18181B" }}>{net.name}</div>
-                      {net.description && (
-                        <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.5 }}>
-                          {net.description}
-                        </div>
-                      )}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <span
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 99,
+                          background: net.enabled !== false ? "#18181B" : "#D4D4D8",
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span style={{ fontSize: 14, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {net.name}
+                      </span>
                     </div>
-                    <span
-                      style={{
-                        fontSize: 10.5,
-                        fontWeight: 600,
-                        padding: "2px 8px",
-                        borderRadius: 999,
-                        background: net.enabled !== false ? "#ECFDF5" : "#F4F4F5",
-                        color: net.enabled !== false ? "#059669" : "#71717A",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {net.enabled !== false ? "运行中" : "已暂停"}
+                    <span style={{ fontSize: 11, color: net.enabled !== false ? "#52525B" : "#A1A1AA", flexShrink: 0 }}>
+                      {net.enabled !== false ? "启用" : "停用"}
                     </span>
                   </div>
 
-                  {/* Mini Visual Node Flow Chain */}
+                  {net.description && (
+                    <div style={{ fontSize: 12, color: "#71717A", lineHeight: 1.45, paddingLeft: 15 }}>
+                      {net.description}
+                    </div>
+                  )}
+
                   {Array.isArray(net.nodes) && net.nodes.length > 0 && (
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto", padding: "6px 8px", borderRadius: 11, background: "#F7F8FA" }}>
-                      {net.nodes.slice(0, 4).map((node, idx) => (
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", paddingLeft: 15 }}>
+                      {net.nodes.slice(0, 4).map((node, nIdx) => (
                         <React.Fragment key={node.id}>
-                          {idx > 0 && <ArrowRight size={11} color="#A1A1AA" style={{ flexShrink: 0 }} />}
-                          <span style={{ fontSize: 11, fontWeight: 550, color: "#3F3F46", background: "#FFFFFF", padding: "3px 8px", borderRadius: 7, boxShadow: "0 1px 2px rgba(15,23,42,0.05)", whiteSpace: "nowrap" }}>
+                          {nIdx > 0 && <span style={{ fontSize: 10, color: "#D4D4D8" }}>→</span>}
+                          <span style={{ fontSize: 11, color: "#52525B", background: "#F4F4F5", padding: "2px 7px", borderRadius: 6 }}>
                             {node.label || node.type || "节点"}
                           </span>
                         </React.Fragment>
@@ -1017,35 +1385,50 @@ export function WorkspaceTab({
         renderDedicatedSubView(
           "思考模块与技能",
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            {/* Quick Add Skill Bar */}
-            <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 10px 8px 14px", borderRadius: 14, background: "#F5F6F8" }}>
-              <Sparkles size={14} color="#059669" style={{ flexShrink: 0 }} />
-              <input
-                value={quickSkillName}
-                onChange={(e) => setQuickSkillName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleQuickAddSkill();
-                }}
-                placeholder="快速添加新技能名称…"
-                style={{ flex: 1, minWidth: 0, border: "none", background: "transparent", fontSize: 13, outline: "none" }}
-              />
-              <button
-                type="button"
-                disabled={!quickSkillName.trim()}
-                onClick={() => void handleQuickAddSkill()}
-                style={{
-                  height: 28,
-                  padding: "0 12px",
-                  borderRadius: 999,
-                  border: "none",
-                  background: quickSkillName.trim() ? "#18181B" : "#D4D4D8",
-                  color: "#FFFFFF",
-                  fontSize: 11.5,
-                  fontWeight: 600,
-                }}
-              >
-                添加
-              </button>
+            {/* GitHub Skill Import + NVIDIA Security Scan (Matches Desktop!) */}
+            <div style={{ padding: "12px 13px", borderRadius: 16, background: "#FAFAFB", border: "0.5px solid #EAEAEF", display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span style={{ fontSize: 12, fontWeight: 650, color: "#18181B", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <Link2 size={13} /> 从 GitHub 导入技能
+                </span>
+                <span style={{ fontSize: 10, fontWeight: 600, color: "#059669", background: "#ECFDF5", padding: "2px 7px", borderRadius: 999, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                  <ShieldCheck size={10.5} /> NVIDIA 安全扫描
+                </span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <input
+                  value={githubSkillUrl}
+                  onChange={(e) => setGithubSkillUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleImportGithubSkill();
+                  }}
+                  placeholder="粘贴 GitHub SKILL.md 链接…"
+                  style={{ flex: 1, minWidth: 0, height: 34, padding: "0 11px", borderRadius: 10, border: "0.5px solid #E4E4E7", background: "#FFFFFF", fontSize: 12.5, outline: "none" }}
+                />
+                <button
+                  type="button"
+                  disabled={!githubSkillUrl.trim() || importingSkill}
+                  onClick={() => void handleImportGithubSkill()}
+                  style={{
+                    height: 34,
+                    padding: "0 13px",
+                    borderRadius: 10,
+                    border: "none",
+                    background: githubSkillUrl.trim() && !importingSkill ? "#18181B" : "#D4D4D8",
+                    color: "#FFFFFF",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    flexShrink: 0,
+                  }}
+                >
+                  {importingSkill ? "拉取中…" : "导入"}
+                </button>
+              </div>
+              {importFeedback && (
+                <div style={{ fontSize: 11.5, color: importFeedback.kind === "err" ? "#DC2626" : "#059669" }}>
+                  {importFeedback.text}
+                </div>
+              )}
             </div>
 
             {/* Thinking Module Presets (Full Edit + Switch + Slot Mapping) */}
@@ -1141,43 +1524,63 @@ export function WorkspaceTab({
                             style={{ height: 32, padding: "0 10px", borderRadius: 9, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 12, outline: "none" }}
                           />
 
-                          {/* Slot -> Skill Bindings */}
+                          {/* Slot -> Skill Bindings (Custom 3pace Picker Trigger, ZERO native <select>!) */}
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             <span style={{ fontSize: 11, fontWeight: 600, color: "#71717A" }}>
                               槽位技能挂载 ({Object.keys(draftSlotMap).length})
                             </span>
-                            {Object.entries(draftSlotMap).map(([slotKey, skillId]) => (
-                              <div key={slotKey} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                <span style={{ width: 68, fontSize: 11.5, fontWeight: 600, color: "#3F3F46", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 0 }}>
-                                  {slotKey}
-                                </span>
-                                <select
-                                  value={skillId}
-                                  onChange={(e) => setDraftSlotMap((prev) => ({ ...prev, [slotKey]: e.target.value }))}
-                                  style={{ flex: 1, minWidth: 0, height: 30, borderRadius: 8, border: "0.5px solid #E4E4E7", background: "#FFFFFF", fontSize: 11.5, padding: "0 6px", color: "#18181B" }}
-                                >
-                                  <option value="">未挂载</option>
-                                  {allSkills.map((sk) => (
-                                    <option key={sk.id} value={sk.id}>
-                                      {sk.name}
-                                    </option>
-                                  ))}
-                                </select>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setDraftSlotMap((prev) => {
-                                      const copy = { ...prev };
-                                      delete copy[slotKey];
-                                      return copy;
-                                    })
-                                  }
-                                  style={{ width: 24, height: 24, borderRadius: 7, border: "none", background: "#F4F4F5", color: "#71717A", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
-                                >
-                                  <X size={11.5} />
-                                </button>
-                              </div>
-                            ))}
+                            {Object.entries(draftSlotMap).map(([slotKey, skillId]) => {
+                              const boundSkill = allSkills.find((sk) => sk.id === skillId);
+                              return (
+                                <div key={slotKey} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <span style={{ width: 68, fontSize: 11.5, fontWeight: 600, color: "#3F3F46", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 0 }}>
+                                    {slotKey}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSlotPickerQuery("");
+                                      setSlotPickerKey(slotKey);
+                                    }}
+                                    style={{
+                                      flex: 1,
+                                      minWidth: 0,
+                                      height: 32,
+                                      padding: "0 10px",
+                                      borderRadius: 9,
+                                      border: "0.5px solid #E4E4E7",
+                                      background: "#FFFFFF",
+                                      color: boundSkill ? "#18181B" : "#A1A1AA",
+                                      fontSize: 12,
+                                      fontWeight: boundSkill ? 550 : 400,
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 6,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                      {boundSkill ? boundSkill.name : "点击选择挂载技能…"}
+                                    </span>
+                                    <ChevronRight size={12.5} style={{ color: "#A1A1AA", flexShrink: 0 }} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDraftSlotMap((prev) => {
+                                        const copy = { ...prev };
+                                        delete copy[slotKey];
+                                        return copy;
+                                      })
+                                    }
+                                    style={{ width: 26, height: 26, borderRadius: 8, border: "none", background: "#F4F4F5", color: "#71717A", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
+                                  >
+                                    <X size={11.5} />
+                                  </button>
+                                </div>
+                              );
+                            })}
 
                             {/* Add New Slot */}
                             <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
@@ -1327,25 +1730,174 @@ export function WorkspaceTab({
                                 </div>
                               )}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingSkillId(s.id);
-                                setEditSkillName(s.name);
-                                setEditSkillDesc(s.description ?? "");
-                              }}
-                              title="编辑技能"
-                              style={{ width: 26, height: 26, borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
-                            >
-                              <Pencil size={12} />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleScanSkillNvidia(s.id)}
+                                  title="NVIDIA 安全扫描"
+                                  style={{
+                                    height: 26,
+                                    padding: "0 7px",
+                                    borderRadius: 8,
+                                    border: "none",
+                                    background:
+                                      scanResultMap[s.id]?.status === "safe"
+                                        ? "#ECFDF5"
+                                        : scanResultMap[s.id]?.status === "warn"
+                                          ? "#FEF3C7"
+                                          : "#F4F4F5",
+                                    color:
+                                      scanResultMap[s.id]?.status === "safe"
+                                        ? "#059669"
+                                        : scanResultMap[s.id]?.status === "warn"
+                                          ? "#B45309"
+                                          : "#52525B",
+                                    fontSize: 10.5,
+                                    fontWeight: 600,
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 3,
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  {scanResultMap[s.id]?.status === "warn" ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
+                                  <span>{scanResultMap[s.id]?.label || "扫描"}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingSkillId(s.id);
+                                    setEditSkillName(s.name);
+                                    setEditSkillDesc(s.description ?? "");
+                                  }}
+                                  title="编辑技能"
+                                  style={{ width: 26, height: 26, borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
+                                >
+                                  <Pencil size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
               </div>
             </div>
+
+            {/* Custom 3pace Bottom Sheet Skill Picker (Zero Native Select!) */}
+            {slotPickerKey && (
+              <div
+                onClick={() => setSlotPickerKey(null)}
+                style={{
+                  position: "fixed",
+                  inset: 0,
+                  zIndex: 95,
+                  background: "rgba(15, 23, 42, 0.34)",
+                  display: "flex",
+                  alignItems: "flex-end",
+                }}
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    width: "100%",
+                    maxHeight: "72%",
+                    borderTopLeftRadius: 22,
+                    borderTopRightRadius: 22,
+                    background: "#FFFFFF",
+                    display: "flex",
+                    flexDirection: "column",
+                    overflow: "hidden",
+                    paddingBottom: "max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 16px)",
+                  }}
+                >
+                  <div style={{ padding: "14px 16px 10px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "0.5px solid #F0F0F2" }}>
+                    <span style={{ fontSize: 14.5, fontWeight: 700, color: "#18181B" }}>
+                      为「{slotPickerKey}」选择技能
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSlotPickerKey(null)}
+                      style={{ width: 28, height: 28, borderRadius: 999, border: "none", background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center" }}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div style={{ padding: "10px 16px 8px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, height: 36, padding: "0 11px", borderRadius: 10, background: "#F4F4F5" }}>
+                      <Search size={14} color="#A1A1AA" />
+                      <input
+                        value={slotPickerQuery}
+                        onChange={(e) => setSlotPickerQuery(e.target.value)}
+                        placeholder="搜索技能…"
+                        style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 13 }}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ flex: 1, overflowY: "auto", padding: "0 16px 12px" }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftSlotMap((prev) => ({ ...prev, [slotPickerKey]: "" }));
+                        setSlotPickerKey(null);
+                      }}
+                      style={{
+                        width: "100%",
+                        padding: "11px 8px",
+                        border: "none",
+                        borderBottom: "0.5px solid #F4F4F5",
+                        background: "transparent",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        fontSize: 13,
+                        color: "#71717A",
+                      }}
+                    >
+                      <span>不挂载（留空）</span>
+                      {!draftSlotMap[slotPickerKey] && <Check size={14} color="#18181B" />}
+                    </button>
+                    {allSkills
+                      .filter((sk) => !slotPickerQuery.trim() || `${sk.name} ${sk.description || ""}`.toLowerCase().includes(slotPickerQuery.toLowerCase()))
+                      .map((sk) => {
+                        const selected = draftSlotMap[slotPickerKey] === sk.id;
+                        return (
+                          <button
+                            key={sk.id}
+                            type="button"
+                            onClick={() => {
+                              setDraftSlotMap((prev) => ({ ...prev, [slotPickerKey]: sk.id }));
+                              setSlotPickerKey(null);
+                            }}
+                            style={{
+                              width: "100%",
+                              padding: "11px 8px",
+                              border: "none",
+                              borderBottom: "0.5px solid #F4F4F5",
+                              background: "transparent",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              textAlign: "left",
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 13.5, fontWeight: selected ? 650 : 500, color: "#18181B" }}>{sk.name}</div>
+                              {sk.description && (
+                                <div style={{ fontSize: 11, color: "#A1A1AA", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {sk.description}
+                                </div>
+                              )}
+                            </div>
+                            {selected && <Check size={14} color="#18181B" style={{ flexShrink: 0 }} />}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>,
         )}
 

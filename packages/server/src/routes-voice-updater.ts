@@ -13,7 +13,7 @@ import {
   startInstallerDownload,
 } from "./runtime/updater.ts";
 import { computeUsageHeatmap } from "./runtime/usage-heatmap.ts";
-import { getVoiceStatus, transcribeAudio } from "./runtime/voice.ts";
+import { getVoiceStatus, polishVoiceTranscript, transcribeAudio } from "./runtime/voice.ts";
 
 export interface VoiceUpdaterRouteContext {
   store?: ThreePaceStore;
@@ -109,6 +109,16 @@ export async function handleVoiceAndUpdaterMutationRoute(
       language: typeof body.language === "string" ? body.language : undefined,
     });
     return { handled: true, status: result.ok ? 200 : 400, payload: result };
+  }
+
+  if (method === "POST" && pathname === "/api/voice/polish") {
+    const text = typeof body.text === "string" ? body.text : "";
+    const model = typeof body.model === "string" ? body.model : undefined;
+    const result = await polishVoiceTranscript(text, {
+      store: ctx?.store,
+      preferredModel: model,
+    });
+    return { handled: true, status: 200, payload: result };
   }
 
   if (method === "POST" && pathname === "/api/voice/tts") {

@@ -32,6 +32,7 @@ import {
   type RhythmVerification,
   SERVER_PORT,
   type ScoreboardDomainId,
+  type SkillItem,
   type SubagentRun,
   type TaskLineItem,
   type TeamCustomPermission,
@@ -3154,6 +3155,79 @@ export interface SplitPromptContext {
   dynamicContext: string;
   /** Lightweight volatile turn context for CLI --resume turns (omits history already in session). */
   resumeDynamicContext: string;
+  /** Skill IDs auto-matched for this turn's user prompt (for usage tracking). */
+  autoMatchedSkillIds?: string[];
+}
+
+interface PendingSkillUsageState {
+  pending: Map<string, { delta: number; lastUsedAt: number }>;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const pendingSkillUsageByStore = new WeakMap<ThreePaceStore, PendingSkillUsageState>();
+const SKILL_USAGE_FLUSH_DEBOUNCE_MS = 800;
+
+/**
+ * Lightweight, debounced skill usage counter. Coalesces rapid auto-match and `read_skill`
+ * invocations into a single `store.mutate` write so disk I/O is never spammed.
+ */
+export function recordSkillUsage(
+  store: ThreePaceStore | null | undefined,
+  skillIdsOrSlugs: string[],
+  at = Date.now(),
+): void {
+  if (!store || !Array.isArray(skillIdsOrSlugs) || skillIdsOrSlugs.length === 0) return;
+  const normalizedKeys = Array.from(
+    new Set(
+      skillIdsOrSlugs
+        .map((k) => (typeof k === "string" ? k.trim() : ""))
+        .filter(Boolean),
+    ),
+  );
+  if (normalizedKeys.length === 0) return;
+  let state = pendingSkillUsageByStore.get(store);
+  if (!state) {
+    state = { pending: new Map(), timer: null };
+    pendingSkillUsageByStore.set(store, state);
+  }
+  for (const key of normalizedKeys) {
+    const prev = state.pending.get(key);
+    if (prev) {
+      prev.delta += 1;
+      prev.lastUsedAt = Math.max(prev.lastUsedAt, at);
+    } else {
+      state.pending.set(key, { delta: 1, lastUsedAt: at });
+    }
+  }
+  if (state.timer) return;
+  state.timer = setTimeout(() => {
+    const current = pendingSkillUsageByStore.get(store);
+    if (!current) return;
+    current.timer = null;
+    if (current.pending.size === 0) return;
+    const batch = Array.from(current.pending.entries());
+    current.pending.clear();
+    try {
+      store.mutate("skill_usage_track", (snap) => {
+        const skills = snap.skills ?? [];
+        if (skills.length === 0) return;
+        for (const [key, entry] of batch) {
+          const keyLower = key.toLowerCase();
+          const matched = skills.find(
+            (s) => s.id === key || s.slug === key || s.slug.toLowerCase() === keyLower,
+          );
+          if (!matched) continue;
+          matched.usageCount = (typeof matched.usageCount === "number" ? matched.usageCount : 0) + entry.delta;
+          matched.lastUsedAt = Math.max(matched.lastUsedAt ?? 0, entry.lastUsedAt);
+        }
+      });
+    } catch {
+      // Best-effort lightweight telemetry; never disrupt active turns.
+    }
+  }, SKILL_USAGE_FLUSH_DEBOUNCE_MS);
+  if (typeof state.timer === "object" && state.timer && "unref" in state.timer && typeof state.timer.unref === "function") {
+    state.timer.unref();
+  }
 }
 
 /**
@@ -3196,6 +3270,8 @@ export function buildDynamicTurnContext(
     steeringQueuedForWorker?: boolean;
     /** who sent the message carrying `contextCapsule` (authorises the capsule read) */
     requesterUserId?: string | null;
+    /** Pre-computed auto-matched installed skills for this turn */
+    autoMatchedSkills?: SkillItem[];
   },
 ): string {
   const includeHistory = options?.includeHistory !== false;
@@ -3379,15 +3455,226 @@ export function buildDynamicTurnContext(
     );
   }
 
-  // 8. Superpowers Active Guidance (strictly at the tail of dynamicContext so static KV-cache prefix stays 100% byte-identical)
+  // 8. Auto-Matched Open-Toolbox Skills & Superpowers Guidance
+  // (strictly at the tail of dynamicContext so static KV-cache prefix stays 100% byte-identical)
   if (options?.userPrompt && options?.sessionRole !== "front") {
-    const spGuidance = buildSuperpowersActiveGuidance(options.userPrompt);
-    if (spGuidance) {
-      parts.push(spGuidance);
+    const matchedSkills =
+      options.autoMatchedSkills ??
+      autoMatchRelevantSkills(
+        options.userPrompt,
+        (snap.skills ?? []).filter((s) => s.installed),
+        2,
+      );
+    if (matchedSkills.length > 0) {
+      const blocks: string[] = [];
+      for (const skill of matchedSkills) {
+        const compiled =
+          compileSkillForModel(skill, bot.model, bot.engine).trim() ||
+          (typeof skill.contentMd === "string" ? skill.contentMd.trim() : "") ||
+          (typeof skill.description === "string" ? skill.description.trim() : "");
+        if (!compiled) continue;
+        const concise = compiled.length > 1200 ? `${compiled.slice(0, 1197).trimEnd()}...` : compiled;
+        blocks.push(`### ${skill.name} (${skill.id} / /${skill.slug})\n${concise}`);
+      }
+      if (blocks.length > 0) {
+        parts.push(
+          [
+            "[Auto-Matched Skills — Apply These Mandatory Checklists Before Acting]",
+            "The following installed skills automatically matched this turn's task. Apply their key rules directly (and call `read_skill({ skillId })` if you need the full playbook or any other skill from the Open Skill Toolbox):",
+            ...blocks,
+          ].join("\n\n"),
+        );
+      }
+    } else {
+      const spGuidance = buildSuperpowersActiveGuidance(options.userPrompt);
+      if (spGuidance) {
+        parts.push(spGuidance);
+      }
     }
   }
 
   return parts.filter(Boolean).join("\n\n");
+}
+
+const AUTO_MATCH_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "your", "when", "before", "after",
+  "about", "using", "used", "use", "make", "code", "skill", "skills", "task", "tasks", "help",
+  "work", "mode", "tool", "tools", "auto", "best", "all", "any", "are", "was", "were", "will",
+  "can", "should", "must", "have", "has", "not", "but", "you", "our", "out", "new", "run",
+]);
+
+const BUILTIN_SKILL_SEMANTIC_HINTS: Array<{ ids: string[]; pattern: RegExp; weight: number }> = [
+  {
+    ids: ["sk_sp_debugging", "systematic-debugging"],
+    pattern: /(?:debug|bug|fix|error|crash|stuck|hang|timeout|404|500|exception|traceback|排查|调试|报错|修复|卡住|异常|崩溃)/i,
+    weight: 8,
+  },
+  {
+    ids: ["sk_sp_planning", "writing-plans"],
+    pattern: /(?:plan|architect|design doc|roadmap|refactor|migrate|split|schema|架构|规划|方案|重构|迁移|拆解)/i,
+    weight: 8,
+  },
+  {
+    ids: ["sk_sp_tdd", "test-driven-development"],
+    pattern: /(?:tdd|unit test|vitest|jest|pytest|test case|regression test|单测|测试驱动|测试用例|回归测试)/i,
+    weight: 8,
+  },
+  {
+    ids: ["sk_sp_verification", "verification-before-completion"],
+    pattern: /(?:verify|verification|typecheck|smoke check|acceptance|pre-release|验证|验收|自测|检查通过)/i,
+    weight: 8,
+  },
+  {
+    ids: ["sk_sp_brainstorming", "brainstorming"],
+    pattern: /(?:brainstorm|ideate|explore idea|product idea|requirements|头脑风暴|构思|需求梳理|创意)/i,
+    weight: 8,
+  },
+  {
+    ids: ["sk_sp_code_review", "requesting-code-review"],
+    pattern: /(?:code review|review pr|pr review|audit|diff review|代码审查|代码评审|审查代码)/i,
+    weight: 8,
+  },
+];
+
+const TRIVIAL_PROMPT_RE =
+  /^(?:hi|hello|hey|ok|okay|yes|no|thanks|thank you|thx|好的|好|谢谢|感谢|收到|你好|您好|嗯|哦|行|可以|明白)[!！。.？?\s]*$/i;
+
+function extractSkillKeywords(raw: string): { enTokens: string[]; cjkTerms: string[] } {
+  const text = raw.toLowerCase();
+  const enTokens = Array.from(
+    new Set(
+      (text.match(/[a-z][a-z0-9]{2,}/g) ?? []).filter((t) => !AUTO_MATCH_STOPWORDS.has(t)),
+    ),
+  );
+  const cjkRaw = raw.match(/[\u4e00-\u9fff]{2,8}/g) ?? [];
+  const cjkTerms: string[] = [];
+  const seenCjk = new Set<string>();
+  for (const seg of cjkRaw) {
+    if (seg.length <= 4) {
+      if (!seenCjk.has(seg)) {
+        seenCjk.add(seg);
+        cjkTerms.push(seg);
+      }
+    } else {
+      // Split longer Chinese phrases into overlapping 2-char bigrams for lightweight recall
+      for (let i = 0; i <= seg.length - 2; i += 2) {
+        const sub = seg.slice(i, i + 2);
+        if (!seenCjk.has(sub)) {
+          seenCjk.add(sub);
+          cjkTerms.push(sub);
+        }
+      }
+    }
+  }
+  return { enTokens, cjkTerms };
+}
+
+/**
+ * Fast, lightweight keyword matcher that selects up to `maxCount` relevant installed skills
+ * from the Open Skill Toolbox based on `name`, `slug`, `category`, and `description`.
+ */
+export function autoMatchRelevantSkills(
+  userPrompt: string,
+  allInstalledSkills: SkillItem[],
+  maxCount = 2,
+): SkillItem[] {
+  const promptTrimmed = (userPrompt ?? "").trim();
+  if (!promptTrimmed || promptTrimmed.length < 4 || TRIVIAL_PROMPT_RE.test(promptTrimmed)) {
+    return [];
+  }
+  if (!Array.isArray(allInstalledSkills) || allInstalledSkills.length === 0 || maxCount <= 0) {
+    return [];
+  }
+  const promptLower = promptTrimmed.toLowerCase();
+  const scored: Array<{ skill: SkillItem; score: number }> = [];
+
+  for (const skill of allInstalledSkills) {
+    if (!skill || !skill.installed) continue;
+    let score = 0;
+
+    const slugLower = (skill.slug ?? "").trim().toLowerCase();
+    const idLower = (skill.id ?? "").trim().toLowerCase();
+    const nameTrimmed = (skill.name ?? "").trim();
+    const nameLower = nameTrimmed.toLowerCase();
+    const categoryTrimmed = (skill.category ?? "").trim();
+    const categoryLower = categoryTrimmed.toLowerCase();
+    const descTrimmed = (skill.description ?? "").trim();
+
+    // 1. Direct slug or skill name match
+    if (slugLower && slugLower.length >= 2) {
+      const escapedSlug = slugLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`(?:^|[\\s/.,:;()\\[\\]])${escapedSlug}(?:$|[\\s/.,:;()\\[\\]])`, "i").test(promptLower)) {
+        score += 12;
+      }
+    }
+    if (nameLower && nameLower.length >= 2 && promptLower.includes(nameLower)) {
+      score += 9;
+    }
+
+    // 2. Built-in semantic bilingual hints
+    for (const hint of BUILTIN_SKILL_SEMANTIC_HINTS) {
+      if ((hint.ids.includes(idLower) || hint.ids.includes(slugLower)) && hint.pattern.test(promptTrimmed)) {
+        score += hint.weight;
+      }
+    }
+
+    // 3. Tokenized keyword matching across slug, name, category, description
+    const titleKw = extractSkillKeywords(`${nameTrimmed} ${slugLower.replace(/[-_]+/g, " ")}`);
+    let titleHits = 0;
+    for (const tok of titleKw.enTokens) {
+      if (promptLower.includes(tok)) {
+        titleHits += 1;
+        if (titleHits >= 3) break;
+      }
+    }
+    for (const term of titleKw.cjkTerms) {
+      if (promptTrimmed.includes(term)) {
+        titleHits += 1;
+        if (titleHits >= 3) break;
+      }
+    }
+    score += titleHits * 4;
+
+    if (categoryTrimmed) {
+      if (categoryLower.length >= 2 && promptLower.includes(categoryLower)) {
+        score += 4;
+      } else {
+        const catKw = extractSkillKeywords(categoryTrimmed);
+        if (
+          catKw.enTokens.some((t) => promptLower.includes(t)) ||
+          catKw.cjkTerms.some((t) => promptTrimmed.includes(t))
+        ) {
+          score += 3;
+        }
+      }
+    }
+
+    if (descTrimmed) {
+      const descKw = extractSkillKeywords(descTrimmed);
+      let descHits = 0;
+      for (const tok of descKw.enTokens) {
+        if (promptLower.includes(tok)) {
+          descHits += 1;
+          if (descHits >= 3) break;
+        }
+      }
+      for (const term of descKw.cjkTerms) {
+        if (promptTrimmed.includes(term)) {
+          descHits += 1;
+          if (descHits >= 3) break;
+        }
+      }
+      score += descHits * 2;
+    }
+
+    if (score >= 4) {
+      scored.push({ skill, score });
+    }
+  }
+
+  if (scored.length === 0) return [];
+  scored.sort((a, b) => b.score - a.score || a.skill.id.localeCompare(b.skill.id));
+  return scored.slice(0, maxCount).map((item) => item.skill);
 }
 
 function buildSuperpowersActiveGuidance(userPrompt: string): string | null {
@@ -3943,11 +4230,42 @@ export function buildSplitPromptContext(
           [
             "[Active Thinking Modules Index — Progressive Disclosure]",
             ...indexLines,
+            "Thinking Modules reinforce thinking depth & engineering discipline (e.g. inspect before editing, align before coding, verify before claiming done); they NEVER restrict which installed skills you may call.",
             'When a task matches a thinking module above, proactively call `read_skill({ skillId })` to load its full playbook before acting.',
           ].join("\n"),
         );
       }
     }
+  }
+
+  // Open Skill Toolbox: ALL installed/enabled skills in the workspace are unconditionally open to every bot,
+  // regardless of Thinking Modules. Sorted deterministically by skill.id to keep the static KV prefix cache 100% byte-identical.
+  const allInstalledSkills = (snap.skills ?? [])
+    .filter((s) => s.installed)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (allInstalledSkills.length > 0) {
+    const toolboxLines: string[] = [];
+    for (const skill of allInstalledSkills) {
+      const loc = localizeSkillMeta(skill);
+      const fallbackLine =
+        (skill.contentMd ?? "")
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^#+\s*/, "").trim())
+          .find((l) => l.length > 0) ?? "";
+      const rawSummary = (loc.description || fallbackLine || loc.name || skill.slug || skill.id)
+        .replace(/\s+/g, " ")
+        .trim();
+      const oneLineDesc = rawSummary.length > 100 ? `${rawSummary.slice(0, 97)}...` : rawSummary;
+      const catTag = skill.category?.trim() ? ` {${skill.category.trim()}}` : "";
+      toolboxLines.push(`- ${loc.name} (${skill.id} / /${skill.slug})${catTag}: ${oneLineDesc}`);
+    }
+    parts.push(
+      [
+        "[Open Skill Toolbox — All Installed Skills Available On-Demand]",
+        ...toolboxLines,
+        'All installed skills above are open to every bot on-demand regardless of Thinking Modules. Proactively call `read_skill({ skillId })` whenever a task benefits from any skill above.',
+      ].join("\n"),
+    );
   }
 
   if (Array.isArray(bot.skillIds) && bot.skillIds.length > 0) {
@@ -4085,6 +4403,11 @@ export function buildSplitPromptContext(
     parts.push(CODEX_EXECUTION_IRON_RULE);
   }
 
+  const autoMatchedSkills =
+    userPrompt && options?.sessionRole !== "front"
+      ? autoMatchRelevantSkills(userPrompt, allInstalledSkills, 2)
+      : [];
+
   const now = new Date();
   const systemPrompt = parts.filter(Boolean).join("\n\n");
   const dynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
@@ -4095,6 +4418,7 @@ export function buildSplitPromptContext(
     sessionRole: options?.sessionRole,
     workerSnapshot: options?.workerSnapshot,
     steeringQueuedForWorker: options?.steeringQueuedForWorker,
+    autoMatchedSkills,
   });
   const resumeDynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: false,
@@ -4104,9 +4428,15 @@ export function buildSplitPromptContext(
     sessionRole: options?.sessionRole,
     workerSnapshot: options?.workerSnapshot,
     steeringQueuedForWorker: options?.steeringQueuedForWorker,
+    autoMatchedSkills,
   });
 
-  return { systemPrompt, dynamicContext, resumeDynamicContext };
+  return {
+    systemPrompt,
+    dynamicContext,
+    resumeDynamicContext,
+    autoMatchedSkillIds: autoMatchedSkills.map((s) => s.id),
+  };
 }
 
 export function buildSystemContext(
@@ -6801,6 +7131,9 @@ export function startThreadAiRun(
     },
   );
   let systemContext = splitCtx.systemPrompt;
+  if (splitCtx.autoMatchedSkillIds && splitCtx.autoMatchedSkillIds.length > 0) {
+    recordSkillUsage(store, splitCtx.autoMatchedSkillIds);
+  }
   if (params.permissionMode === "review_each") {
     systemContext = `${systemContext}\n\n[SECURITY POLICY · STRICT STEP-BY-STEP APPROVAL (review_each)]\nYou are running in strict step-by-step approval mode (review_each). Before EVERY non-readonly execution, file write, shell command, or worker/tool dispatch, you MUST present the exact planned action and obtain explicit user approval first. Never auto-execute mutating steps without approval.`;
   }
@@ -7078,9 +7411,28 @@ export function startThreadAiRun(
     lastPushedPartialLen = 0;
   };
 
+  const countedReadSkillToolUseIds = new Set<string>();
   const onToolEvent = (tool: CliToolEvent) => {
     resetIdleWatchdog();
     if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
+    if (normalizeSyncedToolName(tool.name) === "read_skill" && tool.state !== "error") {
+      const toolKey = typeof tool.toolUseId === "string" && tool.toolUseId.trim() ? tool.toolUseId.trim() : "";
+      const shouldCount = toolKey
+        ? !countedReadSkillToolUseIds.has(toolKey)
+        : tool.state === "running";
+      if (shouldCount) {
+        const inputObj = (tool.input ?? {}) as Record<string, unknown>;
+        const rawSkillKey =
+          (typeof inputObj.skillId === "string" && inputObj.skillId.trim()) ||
+          (typeof inputObj.slug === "string" && inputObj.slug.trim()) ||
+          (typeof inputObj.id === "string" && inputObj.id.trim()) ||
+          "";
+        if (rawSkillKey) {
+          if (toolKey) countedReadSkillToolUseIds.add(toolKey);
+          recordSkillUsage(store, [rawSkillKey]);
+        }
+      }
+    }
     appendBotDebugLog(
       params.bot.id,
       `[tool:${tool.state ?? "running"}] ${tool.name}${tool.summary ? ` — ${tool.summary}` : ""}`,

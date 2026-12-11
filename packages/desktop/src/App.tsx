@@ -441,6 +441,7 @@ function AppShell() {
             style={{ display: activeSection === "modellab" ? "flex" : "none" }}
           >
             <ModelLabView
+              isActive={activeSection === "modellab"}
               pendingRun={pendingModelLabRun}
               onConsumePendingRun={() => setPendingModelLabRun(null)}
             />

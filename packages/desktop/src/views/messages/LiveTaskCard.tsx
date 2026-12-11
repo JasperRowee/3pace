@@ -388,7 +388,10 @@ function computeProgressRatio(card: LiveTaskCardPayload): {
   pct: number;
   label: string;
 } {
-  const isTerminal = card.phase === "completed" || card.phase === "cancelled";
+  const isTerminal =
+    card.phase === "completed" ||
+    card.phase === "cancelled" ||
+    (card.phase as string) === "failed";
 
   if (card.mode === "solo") {
     const steps = card.steps ?? [];
@@ -1121,6 +1124,7 @@ export interface LiveTaskCardProps {
   onRefresh: () => Promise<void>;
   canApprove?: boolean;
   approverOwnerName?: string;
+  createdAt?: number;
 }
 
 type SoloStepDraft = NonNullable<LiveTaskCardPayload["steps"]>[number];
@@ -1147,15 +1151,22 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   onRefresh,
   canApprove = true,
   approverOwnerName,
+  createdAt,
 }: LiveTaskCardProps) {
+  const isFailedPhase = (rawCard.phase as string) === "failed";
+  const lastActivityTs = rawCard.updatedAt || rawCard.startedAt || createdAt || 0;
   const isStaleZombie =
     rawCard.phase !== "completed" &&
     rawCard.phase !== "cancelled" &&
+    !isFailedPhase &&
     rawCard.phase !== "awaiting_approval" &&
-    Date.now() - (rawCard.updatedAt || rawCard.startedAt || 0) > 30 * 60_000;
-  const card: LiveTaskCardPayload = isStaleZombie ? { ...rawCard, phase: "completed" } : rawCard;
+    lastActivityTs > 0 &&
+    Date.now() - lastActivityTs > 30 * 60 * 1000;
+  const card: LiveTaskCardPayload = rawCard;
   const isApproval = card.phase === "awaiting_approval";
-  const isActiveExecution = card.phase !== "completed" && card.phase !== "cancelled" && card.phase !== "awaiting_approval";
+  const isTerminalPhase =
+    card.phase === "completed" || card.phase === "cancelled" || isFailedPhase || isStaleZombie;
+  const isActiveExecution = !isTerminalPhase && !isApproval;
   const { snapshot } = useAppState();
   const [addTaskOpen, setAddTaskOpen] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState("");
@@ -1164,9 +1175,9 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   const [addingTask, setAddingTask] = useState(false);
   const [addTaskError, setAddTaskError] = useState<string | null>(null);
 
-  // ALL hooks declared unconditionally at top — auto-collapse on completed/cancelled
+  // ALL hooks declared unconditionally at top — auto-collapse on completed/cancelled/stale
   const [expanded, setExpanded] = useState<boolean>(
-    isApproval || card.phase === "running" || card.phase === "summarizing",
+    isApproval || (!isTerminalPhase && (card.phase === "running" || card.phase === "summarizing")),
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
@@ -1203,14 +1214,14 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
     return () => window.clearInterval(timer);
   }, [isActiveExecution]);
 
-  // Expand on awaiting_approval; auto-collapse cleanly when completed or cancelled
+  // Expand on awaiting_approval; auto-collapse cleanly when completed, cancelled, failed, or stale
   useEffect(() => {
     if (card.phase === "awaiting_approval") {
       setExpanded(true);
-    } else if (card.phase === "completed" || card.phase === "cancelled") {
+    } else if (isTerminalPhase) {
       setExpanded(false);
     }
-  }, [card.phase]);
+  }, [card.phase, isTerminalPhase]);
 
   // Sync draft state when card identity/version updates in approval mode
   useEffect(() => {
@@ -1238,12 +1249,9 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   }, [card.toolCallCount, card.steps, card.workers]);
 
   const elapsedMs = useMemo(() => {
-    const end =
-      card.phase === "completed" || card.phase === "cancelled"
-        ? (card.updatedAt || nowMs)
-        : nowMs;
+    const end = isTerminalPhase ? (card.updatedAt || nowMs) : nowMs;
     return Math.max(0, end - (card.startedAt || end));
-  }, [card.phase, card.startedAt, card.updatedAt, nowMs]);
+  }, [isTerminalPhase, card.startedAt, card.updatedAt, nowMs]);
 
   const groupedClaimTasks = useMemo(() => {
     const tasks = card.claimPool?.tasks ?? [];
@@ -1408,15 +1416,19 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   const stageLabel =
     card.phase === "awaiting_approval"
       ? "待你审批"
-      : isInterrupted
-        ? "已中断"
-        : card.phase === "completed"
-          ? card.mode === "blind" && card.blindResult
-            ? "盲选对比"
-            : "已完成"
-          : card.phase === "summarizing"
-            ? "汇总中"
-            : "执行中";
+      : isStaleZombie
+        ? "已超时收口"
+        : isFailedPhase
+          ? "已超时"
+          : isInterrupted
+            ? "已中断"
+            : card.phase === "completed"
+              ? card.mode === "blind" && card.blindResult
+                ? "盲选对比"
+                : "已完成"
+              : card.phase === "summarizing"
+                ? "汇总中"
+                : "执行中";
 
   /* ======================================================================== */
   /* APPROVAL EDITOR MODE (phase === "awaiting_approval")                     */
@@ -2268,7 +2280,6 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   /* ======================================================================== */
   /* EXECUTION & COMPLETED MODE                                               */
   /* ======================================================================== */
-  const isTerminalPhase = card.phase === "completed" || card.phase === "cancelled";
   const terminalStepCount =
     progress.total > 0
       ? progress.total
@@ -2278,7 +2289,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
           ? (card.claimPool?.tasks?.length ?? 0)
           : (card.workers?.length ?? 0);
   const terminalSummaryLabel = [
-    isInterrupted ? "已中断" : "已完成",
+    isStaleZombie ? "已超时收口" : isFailedPhase ? "已超时" : isInterrupted ? "已中断" : "已完成",
     terminalStepCount > 0 ? `${terminalStepCount} 步` : null,
     `耗时 ${formatElapsed(elapsedMs)}`,
   ]
@@ -2303,7 +2314,15 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
             className="flex min-w-0 flex-1 items-center gap-2 border-0 bg-transparent p-0 text-left cursor-pointer"
           >
             <StatusDot
-              tone={isInterrupted ? "muted" : card.phase === "completed" ? "done" : "active"}
+              tone={
+                isStaleZombie || isInterrupted
+                  ? "muted"
+                  : isFailedPhase
+                    ? "danger"
+                    : card.phase === "completed"
+                      ? "done"
+                      : "active"
+              }
               pulse={isActiveExecution}
             />
             {isTerminalPhase && !expanded ? (
@@ -2318,6 +2337,17 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
           </button>
 
           <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+            {isStaleZombie && expanded ? (
+              <span
+                className="inline-flex items-center rounded-full px-2 py-[1px] text-[10.5px] text-[var(--ink-tertiary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                已超时收口
+              </span>
+            ) : null}
             {!(isTerminalPhase && !expanded) ? (
               <span className="tp-tabular text-[var(--ink-tertiary)]">
                 {progress.label ? `${progress.label} · ${formatElapsed(elapsedMs)}` : formatElapsed(elapsedMs)}
@@ -2520,8 +2550,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                             <div className="flex min-w-0 flex-1 items-center gap-2">
                               <StatusGlyph
                                 status={
-                                  (card.phase === "cancelled" || card.phase === "completed") &&
-                                  st.status === "running"
+                                  isTerminalPhase && st.status === "running"
                                     ? "blocked"
                                     : st.status
                                 }
@@ -2529,7 +2558,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                               <span
                                 className={cn(
                                   "truncate text-[12.5px]",
-                                  st.status === "running"
+                                  !isTerminalPhase && st.status === "running"
                                     ? "font-medium text-[var(--ink-primary)]"
                                     : st.status === "done"
                                       ? "text-[var(--ink-secondary)]"
@@ -2538,6 +2567,50 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                               >
                                 {parsed.cleanTitle}
                               </span>
+                              {(() => {
+                                const p = st.prompt || "";
+                                if (/已接单/.test(p)) {
+                                  return (
+                                    <span
+                                      className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px] font-medium text-[var(--ink-primary)]"
+                                      style={{
+                                        background: "var(--bg-subtle)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                      }}
+                                    >
+                                      已接单（执行中）
+                                    </span>
+                                  );
+                                }
+                                if (/已派单|等待对方接单/.test(p)) {
+                                  return (
+                                    <span
+                                      className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px] text-[var(--ink-tertiary)]"
+                                      style={{
+                                        background: "var(--bg-subtle)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                      }}
+                                    >
+                                      已派单
+                                    </span>
+                                  );
+                                }
+                                if (/^已完成\s*·\s*@/.test(p)) {
+                                  return (
+                                    <span
+                                      className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px]"
+                                      style={{
+                                        background: "var(--bg-subtle)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                        color: "var(--status-online)",
+                                      }}
+                                    >
+                                      已完成
+                                    </span>
+                                  );
+                                }
+                                return null;
+                              })()}
                             </div>
                             <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
                               {tools.length > 0 ? (
@@ -2599,7 +2672,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                 {(card.workers ?? []).map((w) => {
                   const isOpen = Boolean(expandedOutputIds[w.id]);
                   const effectiveStatus =
-                    (card.phase === "cancelled" || isInterrupted) &&
+                    (card.phase === "cancelled" || isInterrupted || isStaleZombie || isFailedPhase) &&
                     (w.status === "running" || w.status === "pending")
                       ? w.status === "running"
                         ? "failed"

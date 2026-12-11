@@ -30,6 +30,16 @@ import type { ThemeMode } from "../../state/AppStateContext.tsx";
 import { useI18n } from "../../state/I18nContext.tsx";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
+const VOICE_POLISH_ENABLED_KEY = "3pace:voice-polish-enabled";
+const VOICE_POLISH_MODEL_KEY = "3pace:voice-polish-model";
+
+const VOICE_POLISH_MODEL_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "auto_cheapest", label: "自动选择最便宜快模型 · 最低思考强度（推荐）" },
+  { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen ($0.75/1M)" },
+  { value: "claude-haiku-5-5", label: "Claude Haiku 5.5 ($0.80/1M)" },
+  { value: "gpt-6.1-terra", label: "GPT-6.1 Terra ($1.00/1M)" },
+];
+
 const CATEGORIES: Array<{
   id: AboutMeCategory;
   label: string;
@@ -145,6 +155,46 @@ export function GeneralSettingsTab({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
   const [savedToast, setSavedToast] = useState(false);
+
+  // Voice Input Polish settings (default ON, persisted to localStorage + synced to user settings)
+  const [voicePolishEnabled, setVoicePolishEnabled] = useState<boolean>(() => {
+    try {
+      const stored = window.localStorage.getItem(VOICE_POLISH_ENABLED_KEY);
+      if (stored !== null) return stored !== "false";
+    } catch {
+      // ignore storage errors
+    }
+    return settings.voice?.polishEnabled ?? true;
+  });
+  const [voicePolishModel, setVoicePolishModel] = useState<string>(() => {
+    try {
+      const stored = window.localStorage.getItem(VOICE_POLISH_MODEL_KEY);
+      if (stored && stored.trim()) return stored.trim();
+    } catch {
+      // ignore storage errors
+    }
+    return settings.voice?.polishModel?.trim() || "auto_cheapest";
+  });
+
+  const handleToggleVoicePolish = (next: boolean) => {
+    setVoicePolishEnabled(next);
+    try {
+      window.localStorage.setItem(VOICE_POLISH_ENABLED_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+    void onPatch({ voice: { polishEnabled: next } });
+  };
+
+  const handleChangeVoicePolishModel = (next: string) => {
+    setVoicePolishModel(next);
+    try {
+      window.localStorage.setItem(VOICE_POLISH_MODEL_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    void onPatch({ voice: { polishModel: next } });
+  };
 
   // Language Packs state
   const { locale, packs, switchLocale, importPack, deletePack } = useI18n();
@@ -945,6 +995,46 @@ export function GeneralSettingsTab({
                 void onPatch({ profile: { launchAtLogin: v } });
               }}
             />
+          }
+        />
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="语音输入"
+        hint="说话时实时显示草稿；停止录音后可自动去除口语填充词、修正错别字并整理标点"
+      >
+        <SettingsRow
+          title="语音转写后自动梳理润色"
+          description="默认开启，100% 保留原意并支持一键还原为原始口语草稿"
+          control={
+            <Switch
+              checked={voicePolishEnabled}
+              onChange={handleToggleVoicePolish}
+            />
+          }
+        />
+        <SettingsRow
+          title="润色模型"
+          description="优先选用已连接的最便宜快速模型并以最低思考强度执行"
+          control={
+            <select
+              value={voicePolishModel}
+              disabled={!voicePolishEnabled}
+              onChange={(e) => handleChangeVoicePolishModel(e.target.value)}
+              className="tp-input"
+              style={{
+                width: 280,
+                height: 32,
+                fontSize: 12.5,
+                opacity: voicePolishEnabled ? 1 : 0.55,
+              }}
+            >
+              {VOICE_POLISH_MODEL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           }
         />
       </SettingsGroup>

@@ -2686,6 +2686,39 @@ export function ChatStream({
     await voiceDraft.toggleRecording();
   };
 
+  const handleRetryFailedMessage = useCallback(
+    async (failedMsg: Message) => {
+      const targetThreadId = failedMsg.threadId || currentThreadIdRef.current;
+      if (!targetThreadId || retryingMsgIds.has(failedMsg.id)) return;
+      setRetryingMsgIds((prev) => {
+        const next = new Set(prev);
+        next.add(failedMsg.id);
+        return next;
+      });
+      try {
+        await sendMessage(targetThreadId, failedMsg.text ?? "", {
+          clientMsgId: failedMsg.id,
+          replyToId: failedMsg.replyToId ?? null,
+          attachments: failedMsg.attachments,
+          contextCapsule: failedMsg.contextCapsule ?? null,
+          ...(failedMsg.contextCapsules?.length ? { contextCapsules: failedMsg.contextCapsules } : {}),
+        });
+      } catch {
+        // Error state remains visible on the message bubble via AppStateContext
+      } finally {
+        if (!isUnmountedRef.current) {
+          setRetryingMsgIds((prev) => {
+            if (!prev.has(failedMsg.id)) return prev;
+            const next = new Set(prev);
+            next.delete(failedMsg.id);
+            return next;
+          });
+        }
+      }
+    },
+    [retryingMsgIds, sendMessage],
+  );
+
   if (!thread) {
     return (
       <div className="flex flex-1 items-center justify-center" style={{ color: "var(--ink-tertiary)", fontSize: 13.5 }}>
@@ -2977,39 +3010,6 @@ export function ChatStream({
       }
     }
   };
-
-  const handleRetryFailedMessage = useCallback(
-    async (failedMsg: Message) => {
-      const targetThreadId = failedMsg.threadId || currentThreadIdRef.current;
-      if (!targetThreadId || retryingMsgIds.has(failedMsg.id)) return;
-      setRetryingMsgIds((prev) => {
-        const next = new Set(prev);
-        next.add(failedMsg.id);
-        return next;
-      });
-      try {
-        await sendMessage(targetThreadId, failedMsg.text ?? "", {
-          clientMsgId: failedMsg.id,
-          replyToId: failedMsg.replyToId ?? null,
-          attachments: failedMsg.attachments,
-          contextCapsule: failedMsg.contextCapsule ?? null,
-          ...(failedMsg.contextCapsules?.length ? { contextCapsules: failedMsg.contextCapsules } : {}),
-        });
-      } catch {
-        // Error state remains visible on the message bubble via AppStateContext
-      } finally {
-        if (!isUnmountedRef.current) {
-          setRetryingMsgIds((prev) => {
-            if (!prev.has(failedMsg.id)) return prev;
-            const next = new Set(prev);
-            next.delete(failedMsg.id);
-            return next;
-          });
-        }
-      }
-    },
-    [retryingMsgIds, sendMessage],
-  );
 
   const handleSendQueuedNow = async (item: QueuedChatItem) => {
     setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));

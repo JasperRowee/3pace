@@ -54,6 +54,11 @@ import {
 } from "./runtime/plans.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
 import { MINI_APP_PROXY_COOKIE_NAME } from "./runtime/remote-access.ts";
+import {
+  type MobileCredentialVaultUpdateInput,
+  mergeMobileCredentialVaultUpdate,
+  readMobileCredentialVault,
+} from "./runtime/mobile-vault-sync.ts";
 
 const MINI_APP_STATIC_ASSET_RE = /\.(?:js|mjs|css|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|otf|webmanifest)$/i;
 const MINI_APP_STATIC_CACHE_TTL_MS = 5 * 60_000;
@@ -111,6 +116,7 @@ export interface P2pMiniAppRouteContext {
 export interface RouteRegistrarLike {
   get?: (pattern: string, handler: (req: RouteCallInput) => Promise<ExtRouteResult> | ExtRouteResult) => void;
   post?: (pattern: string, handler: (req: RouteCallInput) => Promise<ExtRouteResult> | ExtRouteResult) => void;
+  put?: (pattern: string, handler: (req: RouteCallInput) => Promise<ExtRouteResult> | ExtRouteResult) => void;
   patch?: (pattern: string, handler: (req: RouteCallInput) => Promise<ExtRouteResult> | ExtRouteResult) => void;
   delete?: (pattern: string, handler: (req: RouteCallInput) => Promise<ExtRouteResult> | ExtRouteResult) => void;
 }
@@ -4200,8 +4206,38 @@ export function registerP2pAndMiniAppRoutes(
     return { handled: true, status: resolveRcHttpStatus(result, 400), payload: result };
   };
 
+  const onGetMobileCredentialVault = (): ExtRouteResult => {
+    try {
+      const payload = readMobileCredentialVault(ctx.store.dataDir);
+      return { handled: true, status: 200, payload };
+    } catch (err) {
+      return {
+        handled: true,
+        status: 500,
+        payload: { ok: false, error: err instanceof Error ? err.message : String(err) },
+      };
+    }
+  };
+
+  const onPutMobileCredentialVault = (body: Record<string, unknown>): ExtRouteResult => {
+    try {
+      const result = mergeMobileCredentialVaultUpdate(
+        ctx.store.dataDir,
+        body as unknown as MobileCredentialVaultUpdateInput,
+      );
+      return { handled: true, status: 200, payload: result };
+    } catch (err) {
+      return {
+        handled: true,
+        status: 400,
+        payload: { ok: false, error: err instanceof Error ? err.message : String(err) },
+      };
+    }
+  };
+
   // Optional router registration when mounted onto a registrar-style app object
   if (app?.get) {
+    app.get("/api/mobile/credential-vault", () => onGetMobileCredentialVault());
     app.get("/api/p2p/sync/status", () => onSyncStatus());
     app.get("/api/p2p/my-card", () => onMyCard());
     app.get("/api/p2p/card", () => onMyCard());
@@ -4280,6 +4316,9 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/plans", (req) => onCreatePlan(req.body ?? {}));
     app.post("/api/plans/:id/dispatch", (req) => onDispatchPlan(req.params?.id ?? "", req.body ?? {}));
   }
+  if (app?.put) {
+    app.put("/api/mobile/credential-vault", (req) => onPutMobileCredentialVault(req.body ?? {}));
+  }
   if (app?.patch) {
     app.patch("/api/friends/:friendId/remote-control-policy", (req) =>
       onPatchFriendRemoteControlPolicy(req.params?.friendId ?? "", req.body ?? {}),
@@ -4310,6 +4349,7 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/remote-control/incoming") return onRemoteControlIncomingList();
     if (pathname === "/api/files/preview-meta") return onFilePreviewMeta(searchParams);
     if (pathname === "/api/plans") return onListPlans();
+    if (pathname === "/api/mobile/credential-vault") return onGetMobileCredentialVault();
     const avatarParams = defaultMatchPath(pathname, "/api/p2p/avatar/:botId");
     if (avatarParams?.botId) return onAvatarGet(avatarParams.botId, searchParams);
     const friendRcPermParams = defaultMatchPath(pathname, "/api/friends/:friendId/remote-control-permission");
@@ -4397,6 +4437,13 @@ export function registerP2pAndMiniAppRoutes(
       if (delPlanParams?.id) return onDeletePlan(delPlanParams.id);
       const delRoutineParams = matchPathFn(pathname, "/api/routines/:id");
       if (delRoutineParams?.id) return onDeleteRoutine(delRoutineParams.id);
+      return { handled: false };
+    }
+
+    if (upper === "PUT") {
+      if (pathname === "/api/mobile/credential-vault") {
+        return onPutMobileCredentialVault(body);
+      }
       return { handled: false };
     }
 

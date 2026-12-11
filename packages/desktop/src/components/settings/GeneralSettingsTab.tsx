@@ -47,6 +47,15 @@ const TURN_TIMEOUT_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 600, label: "10 分钟" },
 ];
 
+type WorkerDefaultTier = "T1" | "T2" | "T3" | "T4";
+
+const WORKER_DEFAULT_TIER_OPTIONS: Array<{ value: WorkerDefaultTier; label: string }> = [
+  { value: "T1", label: "T1 旗舰" },
+  { value: "T2", label: "T2 次旗舰" },
+  { value: "T3", label: "T3 主力（推荐）" },
+  { value: "T4", label: "T4 轻量" },
+];
+
 const CATEGORIES: Array<{
   id: AboutMeCategory;
   label: string;
@@ -225,6 +234,29 @@ export function GeneralSettingsTab({
   const handleChangeTurnTimeout = (next: number) => {
     setTurnTimeoutSec(next);
     void onPatch({ ai: { turnTimeoutSec: next } });
+  };
+
+  const configuredWorkerTier = settings.ai?.workerDefaultTier;
+  const [workerDefaultTier, setWorkerDefaultTier] = useState<WorkerDefaultTier>(() =>
+    configuredWorkerTier && WORKER_DEFAULT_TIER_OPTIONS.some((opt) => opt.value === configuredWorkerTier)
+      ? configuredWorkerTier
+      : "T3",
+  );
+
+  useEffect(() => {
+    if (
+      configuredWorkerTier &&
+      WORKER_DEFAULT_TIER_OPTIONS.some((opt) => opt.value === configuredWorkerTier)
+    ) {
+      setWorkerDefaultTier(configuredWorkerTier);
+    } else if (configuredWorkerTier === undefined) {
+      setWorkerDefaultTier("T3");
+    }
+  }, [configuredWorkerTier]);
+
+  const handleChangeWorkerDefaultTier = (next: WorkerDefaultTier) => {
+    setWorkerDefaultTier(next);
+    void onPatch({ ai: { workerDefaultTier: next } });
   };
 
   // Language Packs state
@@ -1044,6 +1076,28 @@ export function GeneralSettingsTab({
             >
               {TURN_TIMEOUT_OPTIONS.map((opt) => (
                 <option key={opt.value} value={String(opt.value)}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          }
+        />
+        <SettingsRow
+          title="临时工默认模型等级"
+          description="作为并行子任务的基准下限，简单任务可按需微调降档但不会低于基准过多"
+          control={
+            <select
+              value={workerDefaultTier}
+              onChange={(e) => handleChangeWorkerDefaultTier(e.target.value as WorkerDefaultTier)}
+              className="tp-input"
+              style={{
+                width: 220,
+                height: 32,
+                fontSize: 12.5,
+              }}
+            >
+              {WORKER_DEFAULT_TIER_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
                   {opt.label}
                 </option>
               ))}

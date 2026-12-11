@@ -9,11 +9,14 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
+  Crosshair,
   ExternalLink,
   Globe,
   KeyRound,
   Loader2,
   LogIn,
+  Maximize2,
+  Minimize2,
   PictureInPicture2,
   Play,
   Plus,
@@ -118,11 +121,207 @@ function createWebviewTab(url: string): WebviewTabState {
   };
 }
 
+export const BROWSER_SPLIT_WIDTH_STORAGE_KEY = "3pace:browser-split-width";
+export const BROWSER_PICK_ELEMENT_EVENT = "3pace:browser-pick-element";
+export const BROWSER_AI_NAVIGATE_EVENT = "3pace:browser-ai-navigate";
+
+export interface PickedBrowserElement {
+  selector: string;
+  tag: string;
+  text: string;
+  rect: { x: number; y: number; width: number; height: number };
+  styles: {
+    fontSize: string;
+    color: string;
+    backgroundColor: string;
+    borderRadius: string;
+    padding: string;
+  };
+  url: string;
+}
+
+export interface LiveBrowserContextSnapshot {
+  open: boolean;
+  roomId: string;
+  url: string;
+  title: string;
+}
+
+const activeLiveBrowserContexts = new Map<string, LiveBrowserContextSnapshot>();
+
+export function getActiveLiveBrowserContext(roomId?: string): LiveBrowserContextSnapshot | null {
+  const key = (roomId || "").trim() || "default";
+  const exact = activeLiveBrowserContexts.get(key);
+  if (exact && exact.open) return exact;
+  if (key === "default") {
+    for (const ctx of activeLiveBrowserContexts.values()) {
+      if (ctx.open) return ctx;
+    }
+  }
+  return null;
+}
+
+function clampBrowserSplitWidth(rawWidth: number): number {
+  const maxW =
+    typeof window !== "undefined"
+      ? Math.max(420, Math.min(Math.floor(window.innerWidth * 0.55), window.innerWidth - 76 - 460))
+      : 720;
+  return Math.max(380, Math.min(maxW, Math.round(rawWidth)));
+}
+
+function readSavedBrowserSplitWidth(): number {
+  if (typeof window === "undefined") return 560;
+  const saved = Number(window.localStorage.getItem(BROWSER_SPLIT_WIDTH_STORAGE_KEY));
+  if (Number.isFinite(saved) && saved >= 380) {
+    return clampBrowserSplitWidth(saved);
+  }
+  return clampBrowserSplitWidth(Math.min(Math.round(window.innerWidth * 0.46), 680));
+}
+
+function formatPickedElementReference(el: PickedBrowserElement): string {
+  const textSnippet = el.text ? ` "${el.text.slice(0, 80)}${el.text.length > 80 ? "…" : ""}"` : "";
+  return [
+    `[指给 AI 的页面元素] <${el.tag}> \`${el.selector}\`${textSnippet}`,
+    `页面: ${el.url}`,
+    `尺寸位置: ${el.rect.width}×${el.rect.height} @ (${el.rect.x}, ${el.rect.y}) | 样式: fontSize=${el.styles.fontSize}, color=${el.styles.color}, bg=${el.styles.backgroundColor}, radius=${el.styles.borderRadius}, padding=${el.styles.padding}`,
+    "",
+  ].join("\n");
+}
+
+const ELEMENT_PICKER_INJECT_SCRIPT = `(() => {
+  if (typeof window.__3pacePickerCleanup === "function") {
+    try { window.__3pacePickerCleanup(); } catch {}
+  }
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.id = "__3pace_picker_overlay";
+    overlay.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #2563eb;background:rgba(37,99,235,0.12);border-radius:4px;box-sizing:border-box;transition:all 40ms ease;display:none;";
+    const badge = document.createElement("div");
+    badge.style.cssText = "position:absolute;top:-22px;left:0;background:#111318;color:#fff;font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;padding:2px 6px;border-radius:4px;white-space:nowrap;max-width:320px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 6px rgba(0,0,0,0.25);";
+    overlay.appendChild(badge);
+    document.documentElement.appendChild(overlay);
+
+    const buildSelector = (el) => {
+      if (!el || el.nodeType !== 1) return "";
+      if (el.id && /^[A-Za-z_][\\w:-]*$/.test(el.id)) return "#" + el.id;
+      const parts = [];
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth < 4) {
+        let part = cur.tagName.toLowerCase();
+        if (cur.id && /^[A-Za-z_][\\w:-]*$/.test(cur.id)) {
+          parts.unshift("#" + cur.id);
+          break;
+        }
+        const cls = typeof cur.className === "string"
+          ? cur.className.trim().split(/\\s+/).filter((c) => c && !c.includes(":") && c.length < 32).slice(0, 2)
+          : [];
+        if (cls.length) part += "." + cls.join(".");
+        const parent = cur.parentElement;
+        if (parent) {
+          const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+          if (sameTag.length > 1) {
+            part += ":nth-of-type(" + (sameTag.indexOf(cur) + 1) + ")";
+          }
+        }
+        parts.unshift(part);
+        cur = parent;
+        depth++;
+      }
+      return parts.join(" > ");
+    };
+
+    let finished = false;
+    const prevCursor = document.documentElement.style.cursor;
+    document.documentElement.style.cursor = "crosshair";
+
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      document.documentElement.style.cursor = prevCursor;
+      document.removeEventListener("mousemove", onMove, true);
+      document.removeEventListener("click", onClick, true);
+      document.removeEventListener("keydown", onKey, true);
+      try { overlay.remove(); } catch {}
+      delete window.__3pacePickerCleanup;
+    };
+
+    window.__3pacePickerCleanup = () => {
+      cleanup();
+      resolve(null);
+    };
+
+    const onMove = (e) => {
+      const target = document.elementFromPoint(e.clientX, e.clientY);
+      if (!target || target === overlay || overlay.contains(target)) {
+        overlay.style.display = "none";
+        return;
+      }
+      const r = target.getBoundingClientRect();
+      overlay.style.display = "block";
+      overlay.style.left = r.left + "px";
+      overlay.style.top = r.top + "px";
+      overlay.style.width = r.width + "px";
+      overlay.style.height = r.height + "px";
+      badge.textContent = target.tagName.toLowerCase() + " · " + buildSelector(target);
+      badge.style.top = r.top < 26 ? (r.height + 4) + "px" : "-22px";
+    };
+
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanup();
+        resolve(null);
+      }
+    };
+
+    const onClick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      const target = document.elementFromPoint(e.clientX, e.clientY);
+      cleanup();
+      if (!target) {
+        resolve(null);
+        return;
+      }
+      const r = target.getBoundingClientRect();
+      const cs = window.getComputedStyle(target);
+      resolve({
+        selector: buildSelector(target),
+        tag: target.tagName.toLowerCase(),
+        text: (target.innerText || target.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 120),
+        rect: {
+          x: Math.round(r.left),
+          y: Math.round(r.top),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        },
+        styles: {
+          fontSize: cs.fontSize || "",
+          color: cs.color || "",
+          backgroundColor: cs.backgroundColor || "",
+          borderRadius: cs.borderRadius || "",
+          padding: cs.padding || "",
+        },
+        url: location.href,
+      });
+    };
+
+    document.addEventListener("mousemove", onMove, true);
+    document.addEventListener("click", onClick, true);
+    document.addEventListener("keydown", onKey, true);
+  });
+})()`;
+
 interface WebviewTabFrameProps {
   tab: WebviewTabState;
   partition: string;
   active: boolean;
+  isResizing?: boolean;
   onRegisterRef: (tabId: string, el: ExtendedWebviewElement | null) => void;
+  onDomReady?: (tabId: string, el: ExtendedWebviewElement) => void;
   onUpdateTab: (tabId: string, patch: Partial<WebviewTabState>) => void;
   onFailLoad: (tabId: string, message: string) => void;
   onOpenNewTab: (url: string) => void;
@@ -132,7 +331,9 @@ function WebviewTabFrame({
   tab,
   partition,
   active,
+  isResizing = false,
   onRegisterRef,
+  onDomReady,
   onUpdateTab,
   onFailLoad,
   onOpenNewTab,
@@ -192,9 +393,10 @@ function WebviewTabFrame({
       return patch;
     };
 
-    const onDomReady = () => {
+    const handleDomReady = () => {
       readyRef.current = true;
       onUpdateTab(tab.id, readNavState());
+      onDomReady?.(tab.id, el);
     };
 
     const onDidNavigate = (event: Event) => {
@@ -241,7 +443,7 @@ function WebviewTabFrame({
       }
     };
 
-    el.addEventListener("dom-ready", onDomReady);
+    el.addEventListener("dom-ready", handleDomReady);
     el.addEventListener("did-navigate", onDidNavigate);
     el.addEventListener("did-navigate-in-page", onDidNavigateInPage);
     el.addEventListener("did-start-loading", onDidStartLoading);
@@ -251,7 +453,7 @@ function WebviewTabFrame({
     el.addEventListener("new-window", onNewWindow);
 
     return () => {
-      el.removeEventListener("dom-ready", onDomReady);
+      el.removeEventListener("dom-ready", handleDomReady);
       el.removeEventListener("did-navigate", onDidNavigate);
       el.removeEventListener("did-navigate-in-page", onDidNavigateInPage);
       el.removeEventListener("did-start-loading", onDidStartLoading);
@@ -260,7 +462,7 @@ function WebviewTabFrame({
       el.removeEventListener("did-fail-load", onDidFailLoad);
       el.removeEventListener("new-window", onNewWindow);
     };
-  }, [tab.id, partition, onUpdateTab, onFailLoad, onOpenNewTab]);
+  }, [tab.id, partition, onDomReady, onUpdateTab, onFailLoad, onOpenNewTab]);
 
   // Do NOT pass `useragent` attribute — keep Electron's pure Chromium UA consistent with Sec-CH-UA.
   return (
@@ -274,6 +476,7 @@ function WebviewTabFrame({
         height: "100%",
         display: active ? "flex" : "none",
         background: "#ffffff",
+        pointerEvents: isResizing ? "none" : "auto",
       }}
     />
   );
@@ -283,9 +486,28 @@ export interface BrowserSplitPaneProps {
   roomId?: string;
   initialUrl?: string | null;
   onClose: () => void;
+  /** Callback invoked when user picks a DOM element with 🎯 指给 AI */
+  onPickElement?: (element: PickedBrowserElement, formattedRef: string) => void;
+  /** Optional external width callback when user drags the left-edge resize handle */
+  onWidthChange?: (widthPx: number) => void;
+  /** Whether the browser pane is expanded to fill the full Messages content area */
+  fullscreen?: boolean;
+  /** Toggle fullscreen mode */
+  onToggleFullscreen?: () => void;
+  /** Exit fullscreen mode (e.g. via Escape key) */
+  onExitFullscreen?: () => void;
 }
 
-export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPaneProps) {
+export function BrowserSplitPane({
+  roomId,
+  initialUrl,
+  onClose,
+  onPickElement,
+  onWidthChange,
+  fullscreen = false,
+  onToggleFullscreen,
+  onExitFullscreen,
+}: BrowserSplitPaneProps) {
   const isElectronWebview =
     typeof window !== "undefined" &&
     (typeof window.threePace !== "undefined" ||
@@ -330,8 +552,14 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   const [newProfileName, setNewProfileName] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [paneWidth, setPaneWidth] = useState<number>(() => readSavedBrowserSplitWidth());
+  const [isResizing, setIsResizing] = useState(false);
+  const [pickMode, setPickMode] = useState(false);
 
   const webviewRefs = useRef<Map<string, ExtendedWebviewElement>>(new Map());
+  const readyTabIdsRef = useRef<Set<string>>(new Set());
+  const registeredWcIdRef = useRef<number | null>(null);
+  const paneRootRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const profileAreaRef = useRef<HTMLDivElement | null>(null);
   const urlFocusedRef = useRef(false);
@@ -398,8 +626,223 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       webviewRefs.current.set(tabId, el);
     } else {
       webviewRefs.current.delete(tabId);
+      readyTabIdsRef.current.delete(tabId);
     }
   }, []);
+
+  const syncActiveWebviewWithMain = useCallback(
+    (el: ExtendedWebviewElement | null) => {
+      if (!isElectronWebview || !el) return;
+      const registerFn =
+        window.threePace?.registerBrowserWebview ?? window.threePaceDesktop?.registerBrowserWebview;
+      if (typeof registerFn !== "function") return;
+      try {
+        const wcId = el.getWebContentsId?.();
+        if (typeof wcId === "number" && Number.isFinite(wcId) && wcId > 0) {
+          registeredWcIdRef.current = wcId;
+          void registerFn(roomId || "default", wcId);
+        }
+      } catch {
+        // webview may not be attached yet
+      }
+    },
+    [isElectronWebview, roomId],
+  );
+
+  const handleWebviewDomReady = useCallback(
+    (tabId: string, el: ExtendedWebviewElement) => {
+      readyTabIdsRef.current.add(tabId);
+      if (tabId === activeWebviewTabIdRef.current) {
+        syncActiveWebviewWithMain(el);
+      }
+    },
+    [syncActiveWebviewWithMain],
+  );
+
+  // Re-register active tab's webContentsId whenever active tab or roomId changes, and unregister on unmount
+  useEffect(() => {
+    if (!isElectronWebview) return;
+    const activeId = activeWebviewTabId;
+    if (activeId && readyTabIdsRef.current.has(activeId)) {
+      const el = webviewRefs.current.get(activeId) ?? null;
+      syncActiveWebviewWithMain(el);
+    }
+  }, [isElectronWebview, activeWebviewTabId, roomId, syncActiveWebviewWithMain]);
+
+  useEffect(() => {
+    if (!isElectronWebview) return;
+    const boundRoom = roomId || "default";
+    return () => {
+      const unregisterFn =
+        window.threePace?.unregisterBrowserWebview ?? window.threePaceDesktop?.unregisterBrowserWebview;
+      if (typeof unregisterFn === "function") {
+        void unregisterFn(boundRoom, registeredWcIdRef.current ?? undefined);
+      }
+      registeredWcIdRef.current = null;
+    };
+  }, [isElectronWebview, roomId]);
+
+  // Publish live sidebar context so ChatStream can attach active URL & title when user sends a message
+  useEffect(() => {
+    const key = (roomId || "").trim() || "default";
+    activeLiveBrowserContexts.set(key, {
+      open: true,
+      roomId: key,
+      url: currentUrl || "",
+      title: currentTitle || "",
+    });
+    return () => {
+      activeLiveBrowserContexts.delete(key);
+    };
+  }, [roomId, currentUrl, currentTitle]);
+
+  // Exit fullscreen on Escape (when not picking an element or typing in an input)
+  useEffect(() => {
+    if (!fullscreen || !onExitFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (pickMode || profileMenuOpen) return;
+      if (document.querySelector(".tp-modal-backdrop")) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      onExitFullscreen();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [fullscreen, onExitFullscreen, pickMode, profileMenuOpen]);
+
+  // Keep paneWidth within [380px, clamped max] on window resize
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => {
+      setPaneWidth((prev) => {
+        const next = clampBrowserSplitWidth(prev);
+        onWidthChange?.(next);
+        return next;
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [onWidthChange]);
+
+  const handleResizePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (fullscreen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setIsResizing(true);
+
+      const rightEdge =
+        paneRootRef.current?.getBoundingClientRect().right ?? window.innerWidth;
+      let latestWidth = clampBrowserSplitWidth(rightEdge - e.clientX);
+      let rafId: number | null = null;
+
+      const applyWidthFrame = () => {
+        rafId = null;
+        if (paneRootRef.current) {
+          paneRootRef.current.style.width = `${latestWidth}px`;
+        }
+      };
+
+      const onPointerMove = (moveEvt: PointerEvent) => {
+        latestWidth = clampBrowserSplitWidth(rightEdge - moveEvt.clientX);
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(applyWidthFrame);
+        }
+      };
+
+      const finishResize = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", finishResize);
+        window.removeEventListener("pointercancel", finishResize);
+        setIsResizing(false);
+        setPaneWidth(latestWidth);
+        onWidthChange?.(latestWidth);
+        try {
+          window.localStorage.setItem(BROWSER_SPLIT_WIDTH_STORAGE_KEY, String(latestWidth));
+        } catch {
+          // ignore storage errors
+        }
+      };
+
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", finishResize);
+      window.addEventListener("pointercancel", finishResize);
+    },
+    [fullscreen, onWidthChange],
+  );
+
+  // 🎯 指给 AI (Element Picker)
+  const stopElementPicker = useCallback(() => {
+    setPickMode(false);
+    const id = activeWebviewTabIdRef.current;
+    const wv = id ? webviewRefs.current.get(id) : null;
+    if (wv) {
+      void wv.executeJavaScript("window.__3pacePickerCleanup?.()", false).catch(() => {});
+    }
+  }, []);
+
+  const handleTogglePickMode = useCallback(async () => {
+    if (!isElectronWebview) {
+      setError("「指给 AI」元素拾取仅在桌面端实时浏览器中可用");
+      return;
+    }
+    if (pickMode) {
+      stopElementPicker();
+      return;
+    }
+    const id = activeWebviewTabIdRef.current;
+    const wv = id ? webviewRefs.current.get(id) : null;
+    if (!wv) {
+      setError("请先打开网页再使用「指给 AI」");
+      return;
+    }
+    setError(null);
+    setPickMode(true);
+    try {
+      const picked = await wv.executeJavaScript<PickedBrowserElement | null>(
+        ELEMENT_PICKER_INJECT_SCRIPT,
+        true,
+      );
+      setPickMode(false);
+      if (!picked || !picked.selector) return;
+      const formattedRef = formatPickedElementReference(picked);
+      if (onPickElement) {
+        onPickElement(picked, formattedRef);
+      } else {
+        window.dispatchEvent(
+          new CustomEvent(BROWSER_PICK_ELEMENT_EVENT, {
+            detail: { roomId, element: picked, formattedRef },
+          }),
+        );
+      }
+    } catch (err) {
+      setPickMode(false);
+      setError(err instanceof Error ? err.message : "元素拾取失败，请等待页面加载完成");
+    }
+  }, [isElectronWebview, pickMode, stopElementPicker, onPickElement, roomId]);
+
+  useEffect(() => {
+    return () => {
+      const id = activeWebviewTabIdRef.current;
+      const wv = id ? webviewRefs.current.get(id) : null;
+      if (wv) {
+        void wv.executeJavaScript("window.__3pacePickerCleanup?.()", false).catch(() => {});
+      }
+    };
+  }, [activeWebviewTabId, roomId]);
 
   const handleUpdateWebviewTab = useCallback(
     (tabId: string, patch: Partial<WebviewTabState>) => {
@@ -580,16 +1023,21 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     };
 
     void init();
-    const statusTimer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void desktopApi.browserStatus(roomId).then((statusRes) => {
-        if (!cancelled) applyStatusResponse(statusRes);
-      });
-    }, 3000);
+    // Skip periodic 3s status polling in native Electron <webview> mode to keep idle CPU near zero
+    const statusTimer = isElectronWebview
+      ? null
+      : window.setInterval(() => {
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+          void desktopApi.browserStatus(roomId).then((statusRes) => {
+            if (!cancelled) applyStatusResponse(statusRes);
+          });
+        }, 3000);
 
     return () => {
       cancelled = true;
-      window.clearInterval(statusTimer);
+      if (statusTimer !== null) {
+        window.clearInterval(statusTimer);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomId, isElectronWebview]);
@@ -1070,12 +1518,39 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
 
   return (
     <div
-      className="flex h-full w-full flex-col overflow-hidden"
-      style={{
-        background: "var(--bg-canvas)",
-        borderLeft: "0.5px solid var(--edge-hairline)",
-      }}
+      ref={paneRootRef}
+      className={cn(
+        "relative flex h-full flex-col overflow-hidden",
+        fullscreen ? "w-full flex-1" : "shrink-0",
+      )}
+      style={
+        fullscreen
+          ? {
+              background: "var(--bg-canvas)",
+            }
+          : {
+              width: paneWidth,
+              minWidth: 380,
+              background: "var(--bg-canvas)",
+              borderLeft: "0.5px solid var(--edge-hairline)",
+            }
+      }
     >
+      {/* Sleek Left-Edge Vertical Resize Handle (hidden in fullscreen) */}
+      {!fullscreen ? (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽调整右侧浏览器宽度"
+          onPointerDown={handleResizePointerDown}
+          className={cn(
+            "group absolute top-0 bottom-0 left-0 z-40 w-[5px] cursor-col-resize select-none transition-colors",
+            isResizing
+              ? "bg-[var(--ink-primary)]/30"
+              : "bg-transparent hover:bg-[var(--ink-primary)]/18",
+          )}
+        />
+      ) : null}
       {/* Row 1: Compact Tab Strip + Close */}
       <div
         className="flex h-[36px] shrink-0 items-center gap-1 px-2"
@@ -1159,6 +1634,28 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
           </button>
         </div>
 
+        {onToggleFullscreen ? (
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            title={fullscreen ? "退出全屏 (Esc)" : "全屏浏览器"}
+            aria-label={fullscreen ? "退出全屏" : "全屏浏览器"}
+            className={cn(
+              "tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 px-1.5 text-[11px] font-medium transition-colors",
+              fullscreen
+                ? "bg-[var(--bg-subtle)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                : "bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+            )}
+          >
+            {fullscreen ? (
+              <Minimize2 size={12} strokeWidth={1.85} />
+            ) : (
+              <Maximize2 size={12} strokeWidth={1.85} />
+            )}
+            <span>{fullscreen ? "退出全屏" : "全屏"}</span>
+          </button>
+        ) : null}
+
         <button
           type="button"
           onClick={handleCloseSplit}
@@ -1233,6 +1730,27 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
           className="font-mono-code h-[26px] min-w-0 flex-1 rounded-[7px] bg-transparent px-2.5 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-subtle)]"
           style={{ border: "0.5px solid var(--edge-hairline)" }}
         />
+
+        {/* 🎯 指给 AI (Element Picker) */}
+        <button
+          type="button"
+          onClick={() => void handleTogglePickMode()}
+          title={pickMode ? "正在拾取页面元素（按 Esc 取消）" : "指给 AI：点击网页任意元素，将选择器与样式插入对话"}
+          aria-label="指给 AI"
+          aria-pressed={pickMode}
+          className={cn(
+            "tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[7px] px-2 text-[11px] font-medium transition-colors",
+            pickMode
+              ? "bg-[#2563eb] text-white"
+              : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+          )}
+          style={{
+            border: pickMode ? "0.5px solid #2563eb" : "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <Crosshair size={11.5} strokeWidth={1.9} className={pickMode ? "animate-pulse" : undefined} />
+          <span>{pickMode ? "点选元素…" : "指给 AI"}</span>
+        </button>
 
         {/* Shared Profile Switcher */}
         <div ref={profileAreaRef} className="relative shrink-0">
@@ -1516,12 +2034,17 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
                   tab={tab}
                   partition={browserPartition}
                   active={tab.id === (activeWebviewTab?.id ?? null)}
+                  isResizing={isResizing}
                   onRegisterRef={registerWebviewRef}
+                  onDomReady={handleWebviewDomReady}
                   onUpdateTab={handleUpdateWebviewTab}
                   onFailLoad={handleWebviewFailLoad}
                   onOpenNewTab={handleOpenNewWebviewTab}
                 />
               ))}
+              {isResizing ? (
+                <div className="pointer-events-auto absolute inset-0 z-30 cursor-col-resize bg-transparent" />
+              ) : null}
             </div>
           ) : (
             <div className="flex flex-col items-center gap-2.5 text-center">

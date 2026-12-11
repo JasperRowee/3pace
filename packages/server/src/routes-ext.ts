@@ -210,6 +210,11 @@ import {
 } from "./runtime/media-director.ts";
 import type { P2pSyncCoordinator } from "./p2p/sync.ts";
 import {
+  materializeDocFilePath,
+  scheduleFilesMirrorSync,
+  syncFilesMirror,
+} from "./runtime/files-mirror.ts";
+import {
   type SpawnClaimTaskInput,
   type SpawnWorkerSpec,
   type SpawnWorkersInput,
@@ -1348,12 +1353,21 @@ export function buildFilePreviewMeta(
   };
 }
 
+const startupFilesMirrorScheduled = new WeakSet<ThreePaceStore>();
+
+function ensureStartupFilesMirrorScheduled(store: ThreePaceStore): void {
+  if (startupFilesMirrorScheduled.has(store)) return;
+  startupFilesMirrorScheduled.add(store);
+  scheduleFilesMirrorSync(store, 1500);
+}
+
 export async function handleExtendedGetRoute(
   store: ThreePaceStore,
   p2p: IrohP2pEngine | undefined,
   pathname: string,
   searchParams?: URLSearchParams,
 ): Promise<ExtRouteResult> {
+  ensureStartupFilesMirrorScheduled(store);
   const [cleanPath, inlineQuery] = pathname.split("?", 2);
   const query = searchParams ?? (inlineQuery ? new URLSearchParams(inlineQuery) : undefined);
 
@@ -2105,6 +2119,7 @@ export async function handleExtendedMutationRoute(
   }
 
   if (method === "POST" && pathname === "/api/docs/previews") {
+    ensureStartupFilesMirrorScheduled(store);
     const rawIds = Array.isArray(body.docIds) ? body.docIds : [];
     const docIds = rawIds
       .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
@@ -2120,6 +2135,32 @@ export async function handleExtendedMutationRoute(
       }
     }
     return { handled: true, status: 200, payload: { ok: true, previews } };
+  }
+
+  const materializeDocMatch =
+    method === "POST" ? matchPath(pathname, "/api/docs/:docId/materialize-path") : null;
+  if (materializeDocMatch?.docId) {
+    let decodedDocId = materializeDocMatch.docId;
+    try {
+      decodedDocId = decodeURIComponent(decodedDocId);
+    } catch {
+      // keep raw
+    }
+    const result = materializeDocFilePath(store, decodedDocId);
+    return { handled: true, status: result.ok ? 200 : 404, payload: result };
+  }
+
+  if (method === "POST" && pathname === "/api/files/sync-mirror") {
+    try {
+      const result = syncFilesMirror(store);
+      return { handled: true, status: 200, payload: result };
+    } catch (err) {
+      return {
+        handled: true,
+        status: 500,
+        payload: { ok: false, error: err instanceof Error ? err.message : String(err) },
+      };
+    }
   }
 
   if (pathname.startsWith("/_mail-lab/") || pathname.startsWith("/api/mail-hub/")) {
@@ -2547,10 +2588,23 @@ export async function handleExtendedMutationRoute(
     const threadId = decodeURIComponent(continueParams.threadId);
     const messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
     const botId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : undefined;
+    const reuseMessageId =
+      typeof body.reuseMessageId === "string" && body.reuseMessageId.trim()
+        ? body.reuseMessageId.trim()
+        : undefined;
+    const resumeMode =
+      body.resumeMode === "foreground" || body.resumeMode === "background"
+        ? body.resumeMode
+        : undefined;
     if (!messageId) {
       return { handled: true, status: 400, payload: { ok: false, error: "messageId is required" } };
     }
-    const res = continueStoppedBotMessage(store, threadId, { messageId, botId });
+    const res = continueStoppedBotMessage(store, threadId, {
+      messageId,
+      botId,
+      ...(reuseMessageId ? { reuseMessageId } : {}),
+      ...(resumeMode ? { resumeMode } : {}),
+    });
     if (!res.ok) {
       return { handled: true, status: res.status ?? 404, payload: { ok: false, error: res.error } };
     }

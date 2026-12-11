@@ -48,8 +48,37 @@ import type {
   WorkflowNetRun,
   WorkflowTopMode,
 } from "@3pace/shared";
+import {
+  type MobileCredentialVaultSyncResult,
+  type OfflineDirectChatInput,
+  type OfflineDirectChatResult,
+  type OfflineVaultSummary,
+  getOfflineVaultSummary,
+  hydrateOfflineVaultFromNativeStorage,
+  isOfflineBackupEnabled,
+  saveLocalApiKey,
+  sendOfflineDirectChat,
+  setOfflineBackupEnabled,
+  syncCredentialVaultFromMac,
+} from "./lib/offline-api.ts";
 
-export type { FileAccessLevel, RhythmDesignFirst };
+export type {
+  FileAccessLevel,
+  MobileCredentialVaultSyncResult,
+  OfflineDirectChatInput,
+  OfflineDirectChatResult,
+  OfflineVaultSummary,
+  RhythmDesignFirst,
+};
+export {
+  getOfflineVaultSummary,
+  hydrateOfflineVaultFromNativeStorage,
+  isOfflineBackupEnabled,
+  saveLocalApiKey,
+  sendOfflineDirectChat,
+  setOfflineBackupEnabled,
+  syncCredentialVaultFromMac,
+};
 
 export type MobilePermissionMode = "discuss" | "review_each" | "default" | "full_auto";
 
@@ -805,10 +834,45 @@ export interface MobileApiClient {
     threadId: string,
     options?: { autoTrigger?: boolean; prompt?: string },
   ) => Promise<{ ok: boolean; discussionState?: DiscussionChannelState; prompt?: string }>;
+  syncCredentialVault: () => Promise<MobileCredentialVaultSyncResult>;
+  saveApiKeyWithMacSync: (
+    provider: string,
+    apiKey: string,
+    baseUrl?: string,
+    options?: { defaultModel?: string; label?: string },
+  ) => Promise<{ ok: boolean; syncedToMac: boolean; error?: string }>;
+  sendOfflineDirectChat: (input: OfflineDirectChatInput) => Promise<OfflineDirectChatResult>;
 }
 
 const PAIR_TOKEN_STORAGE_KEY = "3pace-pair-token";
 const ALT_API_URLS_STORAGE_KEY = "3pace-mobile-alt-api-urls-v1";
+const CREDENTIAL_VAULT_SYNC_MIN_INTERVAL_MS = 60_000;
+
+let lastCredentialVaultAutoSyncAt = 0;
+let lastCredentialVaultAutoSyncBase = "";
+let credentialVaultAutoSyncInflight: Promise<MobileCredentialVaultSyncResult> | null = null;
+
+export function scheduleCredentialVaultSyncFromMac(apiBase: string): void {
+  if (typeof window === "undefined") return;
+  if (isDemoModeActive() || !isOfflineBackupEnabled()) return;
+  const cleanBase = normalizeBaseUrl(apiBase);
+  const now = Date.now();
+  if (
+    credentialVaultAutoSyncInflight ||
+    (cleanBase === lastCredentialVaultAutoSyncBase &&
+      now - lastCredentialVaultAutoSyncAt < CREDENTIAL_VAULT_SYNC_MIN_INTERVAL_MS)
+  ) {
+    return;
+  }
+  lastCredentialVaultAutoSyncAt = now;
+  lastCredentialVaultAutoSyncBase = cleanBase;
+  credentialVaultAutoSyncInflight = hydrateOfflineVaultFromNativeStorage()
+    .then(() => syncCredentialVaultFromMac(cleanBase, getAuthHeaders()))
+    .catch(() => ({ ok: false, error: "auto sync failed" }))
+    .finally(() => {
+      credentialVaultAutoSyncInflight = null;
+    });
+}
 
 export interface StoredAlternateApiUrls {
   lanUrl?: string;
@@ -979,6 +1043,7 @@ export async function probeAndFailoverApiBase(
     if (switched) {
       recordAlternateApiUrls({ activeUrl: winner });
     }
+    scheduleCredentialVaultSyncFromMac(winner);
     return { ok: true, baseUrl: winner, switched };
   } catch {
     return { ok: false, baseUrl: normCurrent || candidates[0]!, switched: false };
@@ -1111,6 +1176,9 @@ export function normalizeSnapshotMediaUrls(
   baseUrl?: string,
 ): AppBootstrapSnapshot {
   const cleanBase = (baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (cleanBase && snap?.me?.id) {
+    scheduleCredentialVaultSyncFromMac(cleanBase);
+  }
 
   const resolvedMeAvatar = resolveAuthedMediaUrl(snap.me?.avatarUrl, cleanBase);
   const nextMe =
@@ -3975,6 +4043,25 @@ export function createMobileApi(
         appId: installedApp?.id ?? res.data.appId ?? res.data.id,
         alreadyInstalled: Boolean(res.data.alreadyInstalled),
       };
+    },
+
+    async syncCredentialVault() {
+      if (isDemoModeActive()) {
+        return { ok: true, skipped: true };
+      }
+      return syncCredentialVaultFromMac(base, getAuthHeaders());
+    },
+
+    async saveApiKeyWithMacSync(provider, apiKey, baseUrl, options) {
+      return saveLocalApiKey(provider, apiKey, baseUrl, {
+        ...options,
+        apiBase: base,
+        headers: getAuthHeaders(),
+      });
+    },
+
+    async sendOfflineDirectChat(input) {
+      return sendOfflineDirectChat(input);
     },
   };
 }

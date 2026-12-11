@@ -1164,9 +1164,48 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   };
 
   const updateBot = async (botId: string, patch: Partial<Bot>) => {
-    setSnapshot((prev) => ({ ...prev, bots: prev.bots.map((b) => (b.id === botId ? { ...b, ...patch } : b)) }));
-    await desktopApi.patchBot(botId, patch);
-    await refreshSnapshot();
+    setSnapshot((prev) => {
+      let nextBot: Bot | undefined;
+      const nextBots = prev.bots.map((b) => {
+        if (b.id !== botId) return b;
+        nextBot = { ...b, ...patch };
+        return nextBot;
+      });
+      if (!nextBot) return prev;
+      const shouldUpdateThread =
+        patch.name !== undefined || patch.title !== undefined || patch.model !== undefined;
+      const targetDmThreadId = nextBot.dmThreadId;
+      const nextTitle = nextBot.name;
+      const nextSubtitle = `${nextBot.title} · ${nextBot.model}`;
+      const nextThreads = shouldUpdateThread
+        ? prev.threads.map((t) =>
+            t.id === targetDmThreadId || (t.kind === "bot_dm" && t.targetId === botId)
+              ? { ...t, title: nextTitle, subtitle: nextSubtitle }
+              : t,
+          )
+        : prev.threads;
+      return { ...prev, bots: nextBots, threads: nextThreads };
+    });
+    try {
+      const res = await desktopApi.patchBot(botId, patch);
+      if (!res.ok) {
+        throw new Error(res.error || "更新机器人失败");
+      }
+      if (res.bot) {
+        const mergedBot = res.bot;
+        setSnapshot((prev) => ({
+          ...prev,
+          bots: prev.bots.map((b) => (b.id === botId ? { ...b, ...mergedBot } : b)),
+          threads: prev.threads.map((t) =>
+            t.id === mergedBot.dmThreadId || (t.kind === "bot_dm" && t.targetId === botId)
+              ? { ...t, title: mergedBot.name, subtitle: `${mergedBot.title} · ${mergedBot.model}` }
+              : t,
+          ),
+        }));
+      }
+    } catch {
+      await refreshSnapshot();
+    }
   };
 
   const updateDocOptimistic = useCallback(async (docId: string, patch: Partial<DocItem>) => {

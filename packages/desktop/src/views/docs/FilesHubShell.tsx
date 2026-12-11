@@ -3,8 +3,10 @@ import { BotAvatar } from "@3pace/ui";
 import {
   ArrowLeft,
   ArrowUpRight,
+  Check,
   ChevronRight,
   Clapperboard,
+  ClipboardCopy,
   Code2,
   Copy,
   ExternalLink,
@@ -14,6 +16,7 @@ import {
   FileText,
   FolderGit2,
   FolderInput,
+  FolderOpen,
   FolderPlus,
   Loader2,
   MoreHorizontal,
@@ -27,6 +30,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Star,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -402,6 +406,7 @@ export function FilesHubShell({
   const { snapshot, updateDocOptimistic, refreshSnapshot } = useAppState();
 
   const [kindScope, setKindScope] = useState<KindScope>("all");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [typeFilter, setTypeFilter] = useState<FileTypeFilter>("all");
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [sharedOnly, setSharedOnly] = useState<boolean>(false);
@@ -412,14 +417,18 @@ export function FilesHubShell({
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<ExtendedDoc | null>(null);
+  const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
   const [previewsById, setPreviewsById] = useState<Record<string, DocCardPreviewData>>({});
   const fetchedPreviewRevRef = useRef<Map<string, number>>(new Map());
 
   // Action states
   const [uploading, setUploading] = useState(false);
+  const [syncingMirror, setSyncingMirror] = useState(false);
   const [draggingFile, setDraggingFile] = useState(false);
   const [notice, setNotice] = useState<{ tone: "info" | "err"; text: string } | null>(null);
   const [cardMenuId, setCardMenuId] = useState<string | null>(null);
+  const [categoryMenuDocId, setCategoryMenuDocId] = useState<string | null>(null);
+  const [customCategoryDraft, setCustomCategoryDraft] = useState("");
   const [renamingDocId, setRenamingDocId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [moveDoc, setMoveDoc] = useState<ExtendedDoc | null>(null);
@@ -433,12 +442,47 @@ export function FilesHubShell({
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
+  const materializedPathCacheRef = useRef<Map<string, string>>(new Map());
+  const materializingInflightRef = useRef<Map<string, Promise<string | null>>>(new Map());
 
   const showNotice = useCallback((tone: "info" | "err", text: string) => {
     setNotice({ tone, text });
     window.setTimeout(() => {
       setNotice((curr) => (curr?.text === text ? null : curr));
     }, 3400);
+  }, []);
+
+  const prewarmDocPath = useCallback(async (docId: string): Promise<string | null> => {
+    const cached = materializedPathCacheRef.current.get(docId);
+    if (cached) return cached;
+    const inflight = materializingInflightRef.current.get(docId);
+    if (inflight) return inflight;
+
+    const req = (async () => {
+      try {
+        const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(docId)}/materialize-path`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          filePath?: string;
+        } | null;
+        if (res.ok && data?.ok && data.filePath) {
+          materializedPathCacheRef.current.set(docId, data.filePath);
+          return data.filePath;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        materializingInflightRef.current.delete(docId);
+      }
+    })();
+
+    materializingInflightRef.current.set(docId, req);
+    return req;
   }, []);
 
   // Sync requested folder navigation from parent (e.g. returning from an editor or clicking a folder link)
@@ -468,6 +512,7 @@ export function FilesHubShell({
         const el = e.target as HTMLElement | null;
         if (!el?.closest("[data-card-menu-root]")) {
           setCardMenuId(null);
+          setCategoryMenuDocId(null);
         }
       }
     };
@@ -476,6 +521,7 @@ export function FilesHubShell({
         setAddMenuOpen(false);
         setFilterPopoverOpen(false);
         setCardMenuId(null);
+        setCategoryMenuDocId(null);
       }
     };
     window.addEventListener("mousedown", onPointerDown);
@@ -535,6 +581,38 @@ export function FilesHubShell({
       .sort((a, b) => b.count - a.count);
   }, [allDocs, snapshot.projects]);
 
+  const categoryStats = useMemo(() => {
+    const counts = new Map<string, number>();
+    let uncategorizedCount = 0;
+    let totalFiles = 0;
+    for (const d of allDocs) {
+      if (d.kind === "folder") continue;
+      totalFiles += 1;
+      const cat = (d.category ?? "").trim();
+      if (cat) {
+        counts.set(cat, (counts.get(cat) ?? 0) + 1);
+      } else {
+        uncategorizedCount += 1;
+      }
+    }
+    const items = Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "zh-CN"));
+
+    const allKnownNames = new Set<string>(items.map((i) => i.name));
+    for (const saved of snapshot.docCategories ?? []) {
+      const trimmed = saved.trim();
+      if (trimmed) allKnownNames.add(trimmed);
+    }
+
+    return {
+      items,
+      uncategorizedCount,
+      totalFiles,
+      allCategoryNames: Array.from(allKnownNames),
+    };
+  }, [allDocs, snapshot.docCategories]);
+
   const breadcrumbs = useMemo(() => {
     const trail: ExtendedDoc[] = [];
     let cur = currentFolderId ? docById.get(currentFolderId) : undefined;
@@ -592,7 +670,14 @@ export function FilesHubShell({
   }, [allDocs, childrenByParent, snapshot.bots, snapshot.me.assistantBotId, snapshot.mountedFolders]);
 
   const visibleMountedFolders = useMemo<MountedFolder[]>(() => {
-    if (currentFolderId || kindScope === "file" || sharedOnly || pinnedOnly || typeFilter !== "all") {
+    if (
+      currentFolderId ||
+      kindScope === "file" ||
+      categoryFilter !== "all" ||
+      sharedOnly ||
+      pinnedOnly ||
+      typeFilter !== "all"
+    ) {
       return [];
     }
     const q = search.trim().toLowerCase();
@@ -601,7 +686,17 @@ export function FilesHubShell({
       if (!q) return true;
       return f.name.toLowerCase().includes(q) || f.rootPath.toLowerCase().includes(q);
     });
-  }, [snapshot.mountedFolders, currentFolderId, kindScope, sharedOnly, pinnedOnly, typeFilter, projectFilter, search]);
+  }, [
+    snapshot.mountedFolders,
+    currentFolderId,
+    kindScope,
+    categoryFilter,
+    sharedOnly,
+    pinnedOnly,
+    typeFilter,
+    projectFilter,
+    search,
+  ]);
 
   const visibleItems = useMemo<ExtendedDoc[]>(() => {
     const q = search.trim().toLowerCase();
@@ -610,11 +705,11 @@ export function FilesHubShell({
     if (q) {
       pool = allDocs.filter((d) => {
         const proj = d.projectId ? projectNameById.get(d.projectId) || "" : "";
-        return `${d.title} ${d.fileName || ""} ${d.pdfFileName || ""} ${proj}`
+        return `${d.title} ${d.fileName || ""} ${d.pdfFileName || ""} ${d.category || ""} ${proj}`
           .toLowerCase()
           .includes(q);
       });
-    } else if (typeFilter !== "all" && !currentFolderId) {
+    } else if ((typeFilter !== "all" || categoryFilter !== "all") && !currentFolderId) {
       pool = allDocs.filter((d) => d.kind !== "folder" && matchesTypeFilter(d, typeFilter));
     } else if (currentFolderId) {
       pool = childrenByParent.get(currentFolderId) ?? [];
@@ -623,6 +718,12 @@ export function FilesHubShell({
       }
     } else {
       pool = childrenByParent.get("__root__") ?? [];
+    }
+
+    if (categoryFilter === "__uncategorized__") {
+      pool = pool.filter((d) => d.kind !== "folder" && !(d.category ?? "").trim());
+    } else if (categoryFilter !== "all") {
+      pool = pool.filter((d) => d.kind !== "folder" && (d.category ?? "").trim() === categoryFilter);
     }
 
     if (kindScope === "folder") {
@@ -664,6 +765,7 @@ export function FilesHubShell({
     childrenByParent,
     currentFolderId,
     typeFilter,
+    categoryFilter,
     kindScope,
     projectFilter,
     sharedOnly,
@@ -757,6 +859,7 @@ export function FilesHubShell({
 
   const exitToRoot = () => {
     setCurrentFolderId(null);
+    setCategoryFilter("all");
     setTypeFilter("all");
     setKindScope("all");
     setProjectFilter("all");
@@ -1016,6 +1119,132 @@ export function FilesHubShell({
     await refreshSnapshot();
     showNotice("info", `已取消挂载「${folder.name}」`);
   };
+
+  const handleChangeCategory = async (doc: ExtendedDoc, rawCategory: string | null) => {
+    const nextCategory = rawCategory && rawCategory.trim() ? rawCategory.trim() : null;
+    setCardMenuId(null);
+    setCategoryMenuDocId(null);
+    setCustomCategoryDraft("");
+    const ok = await desktopApi.patchDoc(doc.id, { category: nextCategory });
+    if (!ok) {
+      showNotice("err", "修改分类失败，请稍后重试");
+      return;
+    }
+    await updateDocOptimistic(doc.id, { category: nextCategory ?? undefined });
+    void refreshSnapshot();
+    showNotice("info", `已将「${doc.title}」归入「${nextCategory || "未分类"}」`);
+  };
+
+  const handleCopyFileToClipboard = useCallback(
+    async (doc: ExtendedDoc) => {
+      setCardMenuId(null);
+      setCategoryMenuDocId(null);
+      if (isFolderDoc(doc)) return;
+      try {
+        const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(doc.id)}/materialize-path`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          filePath?: string;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.ok || !data.filePath) {
+          showNotice("err", data?.error || "无法准备本地文件路径");
+          return;
+        }
+        materializedPathCacheRef.current.set(doc.id, data.filePath);
+
+        let copied = false;
+        if (typeof window.threePace?.copyFileToClipboard === "function") {
+          copied = await window.threePace.copyFileToClipboard(data.filePath);
+        } else if (typeof window.threePace?.copyFilesToClipboard === "function") {
+          const multi = await window.threePace.copyFilesToClipboard([data.filePath]);
+          copied = Boolean(multi?.ok);
+        }
+
+        if (copied) {
+          showNotice("info", "已复制文件，可直接粘贴到 Telegram / 微信 / 访达");
+        } else {
+          showNotice("err", "复制文件到系统剪贴板失败（仅支持桌面端）");
+        }
+      } catch {
+        showNotice("err", "复制文件失败，请稍后重试");
+      }
+    },
+    [showNotice],
+  );
+
+  const handleOpenFinderMirror = async () => {
+    if (syncingMirror) return;
+    setSyncingMirror(true);
+    try {
+      const res = await fetch(`${API_ORIGIN}/api/files/sync-mirror`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        mirrorDir?: string;
+        syncedCount?: number;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok || !data.mirrorDir) {
+        showNotice("err", data?.error || "同步 ~/3pace Files 目录失败");
+        return;
+      }
+      const bridge = window.threePace as
+        | (NonNullable<Window["threePace"]> & {
+            pinToFinderSidebar?: (dirPath?: string) => Promise<{ ok: boolean; dirPath?: string }>;
+          })
+        | undefined;
+      if (typeof bridge?.pinToFinderSidebar === "function") {
+        void bridge.pinToFinderSidebar(data.mirrorDir).catch(() => {});
+      }
+      if (typeof bridge?.revealInFinder === "function") {
+        await bridge.revealInFinder(data.mirrorDir);
+        showNotice("info", `已同步 ${data.syncedCount ?? 0} 份文件，并在访达中打开 ~/3pace Files`);
+      } else {
+        showNotice("info", `已同步 ${data.syncedCount ?? 0} 份文件到 ${data.mirrorDir}`);
+      }
+    } catch {
+      showNotice("err", "同步访达目录失败，请检查本机服务连接");
+    } finally {
+      setSyncingMirror(false);
+    }
+  };
+
+  // Wire Cmd+C / Ctrl+C to copy selected (or previewed) file to native OS pasteboard
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== "c") return;
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      const selectionText = window.getSelection?.()?.toString();
+      if (selectionText && selectionText.trim().length > 0) return;
+
+      const targetDoc =
+        previewDoc ?? (selectedDocId ? docById.get(selectedDocId) ?? null : null);
+      if (!targetDoc || isFolderDoc(targetDoc)) return;
+
+      e.preventDefault();
+      void handleCopyFileToClipboard(targetDoc);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewDoc, selectedDocId, docById, handleCopyFileToClipboard]);
 
   /* ------------------------------------------------------------------------ */
   /* Drag & Drop External File Upload                                         */
@@ -1327,7 +1556,7 @@ export function FilesHubShell({
 
       {/* Editorial Toolbar Row */}
       <div
-        className="mt-6 mb-6 flex items-center justify-between gap-4 pb-2.5"
+        className="mt-6 mb-4 flex items-center justify-between gap-4 pb-2.5"
         style={{ borderBottom: "0.5px solid rgba(15, 23, 42, 0.08)" }}
       >
         {currentFolderId ? (
@@ -1419,8 +1648,23 @@ export function FilesHubShell({
           </div>
         )}
 
-        {/* Right: Minimal Search + Single Clean Filter Popover */}
+        {/* Right: Minimal Search + Single Clean Filter Popover + Finder Mirror */}
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={syncingMirror}
+            onClick={() => void handleOpenFinderMirror()}
+            title="在访达中打开 ~/3pace Files（可拖入边栏，供 Telegram / 微信直接选文件）"
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#F5F5F7] px-3 text-[12px] font-medium text-[#3F3F46] transition-colors hover:bg-[#ECEEF2] hover:text-[#18181B] disabled:opacity-60"
+          >
+            {syncingMirror ? (
+              <Loader2 size={12.5} className="animate-spin" />
+            ) : (
+              <FolderOpen size={12.5} />
+            )}
+            <span>访达目录</span>
+          </button>
+
           <div className="flex h-8 w-[196px] items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 transition-colors focus-within:bg-[#ECEEF2]">
             <Search size={12.5} className="shrink-0 text-[#A1A1AA]" />
             <input
@@ -1600,6 +1844,62 @@ export function FilesHubShell({
         </div>
       </div>
 
+      {/* Horizontal Category Filter Bar */}
+      {(categoryStats.items.length > 0 || categoryStats.uncategorizedCount > 0) && (
+        <div className="mb-5 flex items-center gap-1.5 overflow-x-auto pb-1 select-none">
+          <button
+            type="button"
+            onClick={() => setCategoryFilter("all")}
+            className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
+            style={{
+              background: categoryFilter === "all" ? "#18181B" : "#F5F5F7",
+              color: categoryFilter === "all" ? "#FFFFFF" : "#52525B",
+            }}
+          >
+            <span>全部</span>
+            <span className="tp-tabular text-[11px] opacity-70">{categoryStats.totalFiles}</span>
+          </button>
+          {categoryStats.items.map((cat) => {
+            const active = categoryFilter === cat.name;
+            return (
+              <button
+                key={cat.name}
+                type="button"
+                onClick={() => setCategoryFilter(active ? "all" : cat.name)}
+                className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
+                style={{
+                  background: active ? "#18181B" : "#F5F5F7",
+                  color: active ? "#FFFFFF" : "#52525B",
+                }}
+              >
+                <span>{cat.name}</span>
+                <span className="tp-tabular text-[11px] opacity-70">{cat.count}</span>
+              </button>
+            );
+          })}
+          {categoryStats.uncategorizedCount > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setCategoryFilter(
+                  categoryFilter === "__uncategorized__" ? "all" : "__uncategorized__",
+                )
+              }
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
+              style={{
+                background: categoryFilter === "__uncategorized__" ? "#18181B" : "#F5F5F7",
+                color: categoryFilter === "__uncategorized__" ? "#FFFFFF" : "#71717A",
+              }}
+            >
+              <span>未分类</span>
+              <span className="tp-tabular text-[11px] opacity-70">
+                {categoryStats.uncategorizedCount}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Sculptural Neutral Folders & Clean Editorial Files Grid */}
       {totalDisplayedCount === 0 ? (
         <div className="py-20 text-center text-[13px] text-[#A1A1AA]">暂无匹配的文件</div>
@@ -1697,25 +1997,62 @@ export function FilesHubShell({
             const meta = item.kind !== "folder" ? getKindMeta(item) : null;
             const sizeStr = item.kind !== "folder" ? formatBytes(getFileSize(item)) : "";
             const menuOpen = cardMenuId === item.id;
+            const categorySubmenuOpen = categoryMenuDocId === item.id;
+            const isSelected = selectedDocId === item.id;
             const isRenaming = renamingDocId === item.id;
             const isRemote = isDocSharedWithMe(item, localNodeId);
 
             return (
               <div
                 key={item.id}
-                className="group relative flex min-w-0 flex-col text-left"
+                draggable={item.kind !== "folder" && !isRenaming}
+                className={`group relative flex min-w-0 flex-col rounded-[16px] text-left transition-shadow ${
+                  isSelected && item.kind !== "folder" ? "ring-2 ring-[#18181B]/20 ring-offset-2" : ""
+                }`}
+                onPointerEnter={() => {
+                  if (item.kind !== "folder") void prewarmDocPath(item.id);
+                }}
+                onMouseDown={() => {
+                  if (item.kind !== "folder") {
+                    setSelectedDocId(item.id);
+                    void prewarmDocPath(item.id);
+                  }
+                }}
+                onDragStart={(e) => {
+                  if (item.kind === "folder" || isRenaming) return;
+                  const bridge = window.threePace as
+                    | (NonNullable<Window["threePace"]> & {
+                        startFileDrag?: (filePath: string) => void;
+                      })
+                    | undefined;
+                  if (typeof bridge?.startFileDrag !== "function") return;
+                  const cachedPath = materializedPathCacheRef.current.get(item.id);
+                  e.preventDefault();
+                  if (cachedPath) {
+                    bridge.startFileDrag(cachedPath);
+                  } else {
+                    void prewarmDocPath(item.id);
+                    showNotice("info", "正在准备文件，请稍候再拖出");
+                  }
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  if (item.kind !== "folder") setSelectedDocId(item.id);
+                  setCategoryMenuDocId(null);
                   setCardMenuId(item.id);
                 }}
               >
                 <button
                   type="button"
+                  onFocus={() => {
+                    if (item.kind !== "folder") setSelectedDocId(item.id);
+                  }}
                   onClick={() => {
                     if (isRenaming) return;
                     if (item.kind === "folder") {
                       setCurrentFolderId(item.id);
                     } else {
+                      setSelectedDocId(item.id);
                       onOpenDoc(item);
                     }
                   }}
@@ -1741,25 +2078,44 @@ export function FilesHubShell({
                 {/* Card Hover Action Menu */}
                 <div data-card-menu-root className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1">
                   {item.kind !== "folder" && (
-                    <button
-                      type="button"
-                      title="快速预览"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPreviewDoc(item);
-                      }}
-                      className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-white/90 text-[#52525B] shadow-sm transition-opacity hover:bg-white hover:text-[#18181B] ${
-                        menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"
-                      }`}
-                    >
-                      <Eye size={12} />
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        title="复制文件 (⌘C)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedDocId(item.id);
+                          void handleCopyFileToClipboard(item);
+                        }}
+                        className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-white/90 text-[#52525B] shadow-sm transition-opacity hover:bg-white hover:text-[#18181B] ${
+                          menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                        }`}
+                      >
+                        <ClipboardCopy size={11.5} />
+                      </button>
+                      <button
+                        type="button"
+                        title="快速预览"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedDocId(item.id);
+                          setPreviewDoc(item);
+                        }}
+                        className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-white/90 text-[#52525B] shadow-sm transition-opacity hover:bg-white hover:text-[#18181B] ${
+                          menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                        }`}
+                      >
+                        <Eye size={12} />
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
                     aria-label="更多操作"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (item.kind !== "folder") setSelectedDocId(item.id);
+                      setCategoryMenuDocId(null);
                       setCardMenuId(menuOpen ? null : item.id);
                     }}
                     className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-white/90 text-[#52525B] shadow-sm transition-opacity hover:bg-white hover:text-[#18181B] ${
@@ -1771,7 +2127,7 @@ export function FilesHubShell({
 
                   {menuOpen && (
                     <div
-                      className="absolute top-7 right-0 z-30 w-[156px] rounded-[12px] bg-white p-1 shadow-[0_12px_32px_rgba(15,23,42,0.14)]"
+                      className="absolute top-7 right-0 z-30 w-[184px] rounded-[12px] bg-white p-1 shadow-[0_12px_32px_rgba(15,23,42,0.14)]"
                       style={{ border: "0.5px solid rgba(15, 23, 42, 0.08)" }}
                     >
                       {item.kind !== "folder" && (
@@ -1798,7 +2154,98 @@ export function FilesHubShell({
                             <Eye size={12.5} />
                             <span>快速预览</span>
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyFileToClipboard(item)}
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                          >
+                            <span className="flex items-center gap-2">
+                              <ClipboardCopy size={12.5} />
+                              <span>复制文件</span>
+                            </span>
+                            <span className="text-[10.5px] text-[#A1A1AA]">⌘C</span>
+                          </button>
                         </>
+                      )}
+                      {!isRemote && item.kind !== "folder" && (
+                        <div className="relative">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCategoryMenuDocId(categorySubmenuOpen ? null : item.id);
+                              setCustomCategoryDraft("");
+                            }}
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                          >
+                            <span className="flex items-center gap-2">
+                              <Tag size={12.5} />
+                              <span>修改分类</span>
+                            </span>
+                            <ChevronRight
+                              size={12}
+                              className={`text-[#A1A1AA] transition-transform ${categorySubmenuOpen ? "rotate-90" : ""}`}
+                            />
+                          </button>
+                          {categorySubmenuOpen && (
+                            <div
+                              className="mt-1 mb-1 rounded-[10px] bg-[#FAFAFA] p-1.5"
+                              style={{ border: "0.5px solid rgba(15, 23, 42, 0.08)" }}
+                            >
+                              <div className="max-h-[140px] space-y-0.5 overflow-y-auto">
+                                {categoryStats.allCategoryNames.map((catName) => {
+                                  const isCurr = (item.category ?? "").trim() === catName;
+                                  return (
+                                    <button
+                                      key={catName}
+                                      type="button"
+                                      onClick={() => void handleChangeCategory(item, catName)}
+                                      className="flex w-full cursor-pointer items-center justify-between gap-1.5 rounded-[7px] border-0 bg-transparent px-2 py-1 text-left text-[11.5px] text-[#18181B] hover:bg-[#ECEEF2]"
+                                    >
+                                      <span className="truncate">{catName}</span>
+                                      {isCurr && <Check size={11.5} className="shrink-0 text-[#18181B]" />}
+                                    </button>
+                                  );
+                                })}
+                                {(item.category ?? "").trim() && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleChangeCategory(item, null)}
+                                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2 py-1 text-left text-[11.5px] text-[#71717A] hover:bg-[#ECEEF2] hover:text-[#18181B]"
+                                  >
+                                    <span>移至未分类</span>
+                                  </button>
+                                )}
+                              </div>
+                              <div className="mt-1.5 flex items-center gap-1 border-t border-[#E4E4E7] pt-1.5">
+                                <input
+                                  value={customCategoryDraft}
+                                  onChange={(e) => setCustomCategoryDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    e.stopPropagation();
+                                    if (e.key === "Enter" && customCategoryDraft.trim()) {
+                                      e.preventDefault();
+                                      void handleChangeCategory(item, customCategoryDraft.trim());
+                                    }
+                                  }}
+                                  placeholder="新分类名称…"
+                                  className="min-w-0 flex-1 rounded-[6px] border border-[#E4E4E7] bg-white px-2 py-1 text-[11px] text-[#18181B] outline-none focus:border-[#18181B]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={!customCategoryDraft.trim()}
+                                  onClick={() => {
+                                    if (customCategoryDraft.trim()) {
+                                      void handleChangeCategory(item, customCategoryDraft.trim());
+                                    }
+                                  }}
+                                  className="shrink-0 cursor-pointer rounded-[6px] border-0 bg-[#18181B] px-2 py-1 text-[10.5px] font-medium text-white disabled:opacity-40"
+                                >
+                                  确定
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       )}
                       <button
                         type="button"
@@ -1952,6 +2399,14 @@ export function FilesHubShell({
                 )}
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFileToClipboard(previewDoc)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#F4F4F5] px-3 py-1.5 text-[12px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
+                >
+                  <ClipboardCopy size={12} />
+                  复制文件
+                </button>
                 <button
                   type="button"
                   onClick={() => {

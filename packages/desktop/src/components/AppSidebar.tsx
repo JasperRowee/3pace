@@ -1,7 +1,8 @@
 import type { AppBootstrapSnapshot, Group, Message, ThreadSummary } from "@3pace/shared";
 import { BotAvatar, Button, ContextMenu, Modal, cn, type ContextMenuItem } from "@3pace/ui";
-import { BellOff, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { BellOff, Eye, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "./QuickCreateModal.tsx";
@@ -123,6 +124,8 @@ export function AppSidebar() {
   } = useAppState();
 
   const [plusMenu, setPlusMenu] = useState<{ x: number; y: number } | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const [creatingEphemeral, setCreatingEphemeral] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; thread: ThreadSummary } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -151,6 +154,9 @@ export function AppSidebar() {
           const preview = computeThreadLatestPreview(t, snapshot).toLowerCase();
           return t.title.toLowerCase().includes(q) || preview.includes(q);
         }
+        if ((t as ThreadSummary & { ephemeral?: boolean }).ephemeral) {
+          return true;
+        }
         if (t.kind === "bot_dm" && groupMemberBotIds.has(t.targetId)) {
           if (t.pinned || t.id === activeThreadId) return true;
           const msgs = snapshot.messagesByThread[t.id] ?? [];
@@ -167,6 +173,44 @@ export function AppSidebar() {
   const openCtx = (e: React.MouseEvent, thread: ThreadSummary) => {
     e.preventDefault();
     setCtxMenu({ x: e.clientX, y: e.clientY, thread });
+  };
+
+  useEffect(() => {
+    if (!plusMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (plusMenuRef.current?.contains(e.target as Node | null)) return;
+      setPlusMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPlusMenu(null);
+      }
+    };
+    const onDismiss = () => setPlusMenu(null);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onDismiss);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onDismiss);
+    };
+  }, [plusMenu]);
+
+  const handleCreateEphemeralThread = async () => {
+    if (creatingEphemeral) return;
+    setCreatingEphemeral(true);
+    setPlusMenu(null);
+    try {
+      const res = await desktopApi.createEphemeralThread(assistant?.id);
+      if (res.ok && res.threadId) {
+        await refreshSnapshot();
+        openThread(res.threadId);
+      }
+    } finally {
+      setCreatingEphemeral(false);
+    }
   };
 
   const handleConfirmDelete = async () => {
@@ -393,18 +437,62 @@ export function AppSidebar() {
         </div>
       </div>
 
-      <ContextMenu
-        open={Boolean(plusMenu)}
-        x={plusMenu?.x ?? 0}
-        y={plusMenu?.y ?? 0}
-        onClose={() => setPlusMenu(null)}
-        items={[
-          { id: "new-group", label: "新建群聊", onSelect: () => setCreateMode("group") },
-          { id: "new-project", label: "新建项目", onSelect: () => setCreateMode("project") },
-          { id: "new-bot", label: "新建机器人", onSelect: () => setCreateMode("bot") },
-          { id: "add-friend", label: "添加好友", onSelect: () => setCreateMode("friend") },
-        ]}
-      />
+      {plusMenu && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={plusMenuRef}
+              role="menu"
+              onContextMenu={(e) => e.preventDefault()}
+              className="tp-popover"
+              style={{
+                position: "fixed",
+                left: Math.min(Math.max(8, plusMenu.x), Math.max(8, window.innerWidth - 236)),
+                top: Math.min(Math.max(8, plusMenu.y), Math.max(8, window.innerHeight - 210)),
+                minWidth: 224,
+                maxWidth: 268,
+                zIndex: 9600,
+              }}
+            >
+              {[
+                { id: "new-group", label: "新建群聊", onSelect: () => setCreateMode("group") },
+                { id: "new-project", label: "新建项目", onSelect: () => setCreateMode("project") },
+                { id: "new-bot", label: "新建机器人", onSelect: () => setCreateMode("bot") },
+                { id: "add-friend", label: "添加好友", onSelect: () => setCreateMode("friend") },
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    item.onSelect();
+                    setPlusMenu(null);
+                  }}
+                  className="tp-menu-item"
+                >
+                  <span>{item.label}</span>
+                </button>
+              ))}
+              <div style={{ height: 0.5, background: "var(--edge-hairline)", margin: "4px 4px" }} />
+              <button
+                type="button"
+                role="menuitem"
+                disabled={creatingEphemeral}
+                onClick={() => void handleCreateEphemeralThread()}
+                className="tp-menu-item flex-col items-start gap-0.5 py-1.5"
+                style={{ height: "auto" }}
+              >
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
+                  <Eye size={13} strokeWidth={1.85} className="shrink-0 opacity-75" />
+                  <span>{creatingEphemeral ? "创建中…" : "临时只读会话"}</span>
+                </span>
+                <span style={{ fontSize: 11, color: "var(--ink-muted)", lineHeight: 1.35 }}>
+                  只读权限 · 不留记忆 · 用完销毁
+                </span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
 
       <ContextMenu
         open={Boolean(ctxMenu)}

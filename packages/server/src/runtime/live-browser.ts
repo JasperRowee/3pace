@@ -865,6 +865,25 @@ export async function getLiveBrowserStatus(
 ): Promise<LiveBrowserStatus> {
   const normRoom = normalizeRoomId(opts?.roomId);
   const qs = `?roomId=${encodeURIComponent(normRoom)}`;
+  // 1. Prefer the user's live visible <webview> if attached in Electron
+  const liveWebview = await callElectronBrowserBridge<LiveBrowserStatus & { attached?: boolean }>(
+    "GET",
+    `/browser-webview/status${qs}`,
+  );
+  if (liveWebview && liveWebview.attached !== false && liveWebview.ok && liveWebview.running) {
+    const reg = loadBrowserProfilesRegistry();
+    return {
+      ...liveWebview,
+      roomId: liveWebview.roomId ?? normRoom,
+      profileId: liveWebview.profileId ?? getRoomProfileId(normRoom),
+      profiles: liveWebview.profiles ?? reg.profiles,
+      activeBotName: liveWebview.activeBotName ?? roomBotName.get(normRoom) ?? null,
+      lastAiAction: liveWebview.lastAiAction ?? roomLastAiAction.get(normRoom) ?? null,
+      backend: "electron",
+    };
+  }
+
+  // 2. Fallback to Electron BrowserHost / Chrome CDP
   const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("GET", `/browser/status${qs}`);
   if (bridged) {
     return {
@@ -1107,6 +1126,32 @@ export async function navigateLiveBrowser(
     });
   }
 
+  // 1. Try the user's live visible <webview> first (also auto-opens BrowserSplitPane in desktop)
+  const liveWebviewNav = await callElectronBrowserBridge<LiveBrowserStatus & { attached?: boolean }>(
+    "POST",
+    "/browser-webview/navigate",
+    {
+      roomId: normRoom,
+      url: check.url,
+      ...(opts?.tabId?.trim() ? { tabId: opts.tabId.trim() } : {}),
+      ...(opts?.botName ? { botName: opts.botName } : {}),
+    },
+  );
+  if (liveWebviewNav && liveWebviewNav.attached === true && liveWebviewNav.ok) {
+    const reg = loadBrowserProfilesRegistry();
+    const liveStatus: LiveBrowserStatus = {
+      ...liveWebviewNav,
+      roomId: liveWebviewNav.roomId ?? normRoom,
+      profileId: liveWebviewNav.profileId ?? getRoomProfileId(normRoom),
+      profiles: liveWebviewNav.profiles ?? reg.profiles,
+      activeBotName: liveWebviewNav.activeBotName ?? roomBotName.get(normRoom) ?? null,
+      lastAiAction: liveWebviewNav.lastAiAction ?? roomLastAiAction.get(normRoom) ?? null,
+      backend: "electron",
+    };
+    return withHeadedLoginHintIfNeeded(liveStatus, check.url, false);
+  }
+
+  // 2. Fallback to Electron BrowserHost / Chrome CDP
   const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("POST", "/browser/navigate", {
     roomId: normRoom,
     url: check.url,
@@ -1203,6 +1248,26 @@ export async function captureLiveBrowserScreenshot(opts?: {
   qs.set("format", format);
   qs.set("quality", String(quality));
   qs.set("roomId", normRoom);
+
+  // 1. Prefer capturing the user's live visible <webview> when attached
+  const liveShot = await callElectronBrowserBridge<LiveBrowserScreenshotResult & { attached?: boolean }>(
+    "GET",
+    `/browser-webview/screenshot?${qs.toString()}`,
+  );
+  if (liveShot && liveShot.attached === true && liveShot.ok && liveShot.dataUrl) {
+    if (typeof liveShot.width === "number" && liveShot.width > 0 && typeof liveShot.height === "number" && liveShot.height > 0) {
+      roomViewportSize.set(normRoom, { width: liveShot.width, height: liveShot.height });
+    }
+    return {
+      ...liveShot,
+      roomId: liveShot.roomId ?? normRoom,
+      profileId: liveShot.profileId ?? getRoomProfileId(normRoom),
+      activeBotName: liveShot.activeBotName ?? roomBotName.get(normRoom) ?? null,
+      lastAiAction: liveShot.lastAiAction ?? roomLastAiAction.get(normRoom) ?? null,
+    };
+  }
+
+  // 2. Fallback to Electron BrowserHost / Chrome CDP
   const bridged = await callElectronBrowserBridge<LiveBrowserScreenshotResult>(
     "GET",
     `/browser/screenshot?${qs.toString()}`,
@@ -1314,8 +1379,9 @@ export interface LiveBrowserConsoleLogEntry {
 }
 
 export type ExtendedLiveBrowserActionPayload = Omit<LiveBrowserActionPayload, "action"> & {
-  action: LiveBrowserActionPayload["action"] | "eval" | "console";
+  action: LiveBrowserActionPayload["action"] | "eval" | "console" | "read_dom" | "scroll" | "press";
   button?: "left" | "right" | "middle";
+  selector?: string;
   script?: string;
   expression?: string;
 };
@@ -1356,6 +1422,33 @@ export async function dispatchLiveBrowserAction(
     });
   }
 
+  // 1. Prefer executing directly on the user's live visible <webview> when attached
+  const liveAction = await callElectronBrowserBridge<LiveBrowserActionResult & { attached?: boolean }>(
+    "POST",
+    "/browser-webview/action",
+    {
+      ...payload,
+      roomId: normRoom,
+      action: normalizedAction,
+    },
+  );
+  if (liveAction && liveAction.attached === true) {
+    const reg = loadBrowserProfilesRegistry();
+    return {
+      ...liveAction,
+      roomId: liveAction.roomId ?? normRoom,
+      profileId: liveAction.profileId ?? getRoomProfileId(normRoom),
+      profiles: liveAction.profiles ?? reg.profiles,
+      activeBotName: liveAction.activeBotName ?? roomBotName.get(normRoom) ?? null,
+      lastAiAction: liveAction.lastAiAction ?? roomLastAiAction.get(normRoom) ?? null,
+      backend: "electron",
+      ...(typeof liveAction.focusedEditable === "boolean" ? { focusedEditable: liveAction.focusedEditable } : {}),
+      ...("evalResult" in liveAction ? { evalResult: liveAction.evalResult } : {}),
+      ...(Array.isArray(liveAction.consoleLogs) ? { consoleLogs: liveAction.consoleLogs } : {}),
+    };
+  }
+
+  // 2. Fallback to Electron BrowserHost / Chrome CDP
   const bridged = await callElectronBrowserBridge<LiveBrowserActionResult>("POST", "/browser/action", {
     ...payload,
     roomId: normRoom,

@@ -224,6 +224,16 @@ interface McpServerListItem {
   toolsCount?: number;
 }
 
+interface MiniAppAutomationItem {
+  id: string;
+  name: string;
+  trigger?: "manual" | "schedule";
+  schedule?: string;
+  prompt?: string;
+  enabled?: boolean;
+  lastStatus?: string;
+}
+
 interface MiniAppListItem {
   id: string;
   name: string;
@@ -232,7 +242,46 @@ interface MiniAppListItem {
   url?: string;
   cachedIconDataUrl?: string;
   sessionSignedIn?: boolean;
-  automations?: unknown[];
+  automations?: MiniAppAutomationItem[];
+}
+
+interface MobileComposioAppItem {
+  slug: string;
+  name: string;
+  category: string;
+  description: string;
+  monogram: string;
+  connected: boolean;
+  pending: boolean;
+  accountCount: number;
+}
+
+const CURATED_OAUTH_APPS: ReadonlyArray<Pick<MobileComposioAppItem, "slug" | "name" | "category" | "description" | "monogram">> = [
+  { slug: "github", name: "GitHub", category: "研发", description: "仓库、Issue 与 PR", monogram: "GH" },
+  { slug: "notion", name: "Notion", category: "协作", description: "知识库与数据库", monogram: "N" },
+  { slug: "linear", name: "Linear", category: "研发", description: "需求单与迭代周期", monogram: "LN" },
+  { slug: "slack", name: "Slack", category: "消息", description: "频道讨论与通知", monogram: "SL" },
+  { slug: "figma", name: "Figma", category: "设计", description: "设计稿与评审评论", monogram: "FG" },
+  { slug: "googlecalendar", name: "Google Calendar", category: "日程", description: "日程安排与会议邀请", monogram: "GC" },
+  { slug: "googledrive", name: "Google Drive", category: "云盘", description: "云盘目录与文件归档", monogram: "GD" },
+  { slug: "lark", name: "飞书", category: "协作", description: "飞书文档与多维表格", monogram: "飞" },
+];
+
+function extractMiniAppHost(rawUrl?: string): string {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    return u.host.replace(/^www\./i, "");
+  } catch {
+    return rawUrl.replace(/^https?:\/\//i, "").split("/")[0] || rawUrl;
+  }
+}
+
+function getMiniAppMonogram(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "A";
+  const first = trimmed[0]!;
+  return /[a-z0-9]/i.test(first) ? trimmed.slice(0, 2).toUpperCase() : first;
 }
 
 type SnapshotExt = AppBootstrapSnapshot & {
@@ -282,6 +331,89 @@ export function WorkspaceTab({
   const [mailSubmitting, setMailSubmitting] = useState(false);
   const [mailFeedback, setMailFeedback] = useState<string | null>(null);
 
+  // Composio / Third-Party OAuth Direct-Connect state
+  const [composioApps, setComposioApps] = useState<MobileComposioAppItem[]>(() =>
+    CURATED_OAUTH_APPS.map((a) => ({ ...a, connected: false, pending: false, accountCount: 0 })),
+  );
+  const [composioConfigured, setComposioConfigured] = useState<boolean>(true);
+  const [composioLoading, setComposioLoading] = useState(false);
+  const [composioBusySlug, setComposioBusySlug] = useState<string | null>(null);
+  const [composioAuthorizingUrls, setComposioAuthorizingUrls] = useState<Record<string, string>>({});
+  const [composioFeedback, setComposioFeedback] = useState<string | null>(null);
+
+  const loadComposioStatus = async (silent = false) => {
+    if (!silent) setComposioLoading(true);
+    try {
+      const res = await fetch(`${apiBase}/api/composio/status`, { headers: getAuthHeaders() });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        configured?: boolean;
+        apps?: Array<{
+          slug: string;
+          name: string;
+          category?: string;
+          description?: string;
+          connected?: boolean;
+          pending?: boolean;
+          accounts?: unknown[];
+        }>;
+      } | null;
+      if (!data) return;
+      if (typeof data.configured === "boolean") {
+        setComposioConfigured(data.configured);
+      }
+      if (Array.isArray(data.apps)) {
+        const bySlug = new Map(data.apps.map((a) => [String(a.slug).toLowerCase(), a]));
+        const curatedSlugs = new Set(CURATED_OAUTH_APPS.map((c) => c.slug));
+        const merged: MobileComposioAppItem[] = CURATED_OAUTH_APPS.map((seed) => {
+          const live = bySlug.get(seed.slug);
+          return {
+            ...seed,
+            connected: Boolean(live?.connected),
+            pending: Boolean(live?.pending),
+            accountCount: Array.isArray(live?.accounts) ? live!.accounts.length : live?.connected ? 1 : 0,
+          };
+        });
+        // Also surface any extra connected apps from Mac server
+        for (const live of data.apps) {
+          const slug = String(live.slug || "").toLowerCase();
+          if (!slug || curatedSlugs.has(slug) || !live.connected) continue;
+          merged.push({
+            slug,
+            name: live.name || slug,
+            category: live.category || "应用",
+            description: live.description || "第三方应用连接",
+            monogram: getMiniAppMonogram(live.name || slug),
+            connected: true,
+            pending: Boolean(live.pending),
+            accountCount: Array.isArray(live.accounts) ? live.accounts.length : 1,
+          });
+        }
+        setComposioApps(merged);
+        setComposioAuthorizingUrls((prev) => {
+          const keys = Object.keys(prev);
+          if (keys.length === 0) return prev;
+          let changed = false;
+          const next: Record<string, string> = {};
+          for (const k of keys) {
+            const matched = merged.find((m) => m.slug === k);
+            if (matched?.connected) {
+              changed = true;
+            } else if (prev[k]) {
+              next[k] = prev[k]!;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+    } catch {
+      // keep curated fallback
+    } finally {
+      if (!silent) setComposioLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (subView !== "mcp") return;
     let cancelled = false;
@@ -293,10 +425,104 @@ export function WorkspaceTab({
         }
       })
       .catch(() => {});
+    void loadComposioStatus(false);
     return () => {
       cancelled = true;
     };
   }, [subView, apiBase]);
+
+  // Poll Composio status while any OAuth authorization is in flight
+  const hasComposioAuthorizing =
+    Object.keys(composioAuthorizingUrls).length > 0 || composioApps.some((a) => a.pending);
+
+  useEffect(() => {
+    if (subView !== "mcp" || !hasComposioAuthorizing) return;
+    const timer = window.setInterval(() => {
+      void loadComposioStatus(true);
+    }, 3000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== "hidden") {
+        void loadComposioStatus(true);
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [subView, hasComposioAuthorizing, apiBase]);
+
+  const handleConnectComposioApp = async (app: MobileComposioAppItem) => {
+    if (composioBusySlug) return;
+    // If already authorizing and we have a redirectUrl, reopen it directly
+    const existingUrl = composioAuthorizingUrls[app.slug];
+    if (existingUrl && !app.connected) {
+      window.open(existingUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    setComposioBusySlug(app.slug);
+    setComposioFeedback(null);
+    try {
+      const res = await fetch(`${apiBase}/api/composio/connect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ appSlug: app.slug }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        redirectUrl?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !data?.ok) {
+        setComposioFeedback(
+          data?.error ||
+            (!composioConfigured
+              ? `请先在 Mac 端配置 Composio API Key，再连接 ${app.name}`
+              : `发起 ${app.name} 授权失败`),
+        );
+        return;
+      }
+      if (data.redirectUrl) {
+        setComposioAuthorizingUrls((prev) => ({ ...prev, [app.slug]: data.redirectUrl! }));
+        window.open(data.redirectUrl, "_blank", "noopener,noreferrer");
+      }
+      await loadComposioStatus(true);
+    } catch {
+      setComposioFeedback(`无法连接 Mac 服务，发起 ${app.name} 授权失败`);
+    } finally {
+      setComposioBusySlug(null);
+    }
+  };
+
+  const handleDisconnectComposioApp = async (app: MobileComposioAppItem) => {
+    if (composioBusySlug) return;
+    setComposioBusySlug(app.slug);
+    setComposioFeedback(null);
+    try {
+      const res = await fetch(`${apiBase}/api/composio/disconnect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ slug: app.slug }),
+      });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || !data?.ok) {
+        setComposioFeedback(data?.error || `断开 ${app.name} 失败`);
+        return;
+      }
+      setComposioApps((prev) =>
+        prev.map((item) =>
+          item.slug === app.slug ? { ...item, connected: false, pending: false, accountCount: 0 } : item,
+        ),
+      );
+      await loadComposioStatus(true);
+    } catch {
+      setComposioFeedback(`网络异常，断开 ${app.name} 失败`);
+    } finally {
+      setComposioBusySlug(null);
+    }
+  };
 
   const openMailPresetModal = (preset: NativeMailPreset) => {
     setMailModalPreset(preset);
@@ -410,13 +636,16 @@ export function WorkspaceTab({
   const [mcpSubmitting, setMcpSubmitting] = useState(false);
   const [mcpFeedback, setMcpFeedback] = useState<string | null>(null);
 
-  // MiniApps CRUD state
+  // MiniApps CRUD & Editor state
   const [localAddedMiniApps, setLocalAddedMiniApps] = useState<MiniAppListItem[]>([]);
+  const [miniAppEdits, setMiniAppEdits] = useState<Record<string, Partial<MiniAppListItem>>>({});
   const [deletedMiniAppIds, setDeletedMiniAppIds] = useState<Record<string, boolean>>({});
   const [miniAppModalOpen, setMiniAppModalOpen] = useState(false);
+  const [editingMiniAppId, setEditingMiniAppId] = useState<string | null>(null);
   const [miniAppDraftName, setMiniAppDraftName] = useState("");
   const [miniAppDraftUrl, setMiniAppDraftUrl] = useState("");
   const [miniAppDraftDesc, setMiniAppDraftDesc] = useState("");
+  const [miniAppDraftAutomations, setMiniAppDraftAutomations] = useState<MiniAppAutomationItem[]>([]);
   const [miniAppSubmitting, setMiniAppSubmitting] = useState(false);
   const [miniAppFeedback, setMiniAppFeedback] = useState<string | null>(null);
 
@@ -650,10 +879,10 @@ export function WorkspaceTab({
     for (const a of [...localAddedMiniApps, ...((snapshot.miniApps ?? []) as MiniAppListItem[])]) {
       if (seen.has(a.id) || deletedMiniAppIds[a.id]) continue;
       seen.add(a.id);
-      merged.push(a);
+      merged.push(miniAppEdits[a.id] ? { ...a, ...miniAppEdits[a.id]! } : a);
     }
     return merged;
-  }, [localAddedMiniApps, snapshot.miniApps, deletedMiniAppIds]);
+  }, [localAddedMiniApps, snapshot.miniApps, miniAppEdits, deletedMiniAppIds]);
 
   const recentDocs = useMemo(() => {
     return allDocs
@@ -1012,44 +1241,102 @@ export function WorkspaceTab({
     }
   };
 
-  // --- MiniApps CRUD Handlers ---
-  const handleCreateMiniApp = async () => {
+  // --- MiniApps CRUD & Editor Handlers ---
+  const openCreateMiniAppSheet = () => {
+    setEditingMiniAppId(null);
+    setMiniAppDraftName("");
+    setMiniAppDraftUrl("");
+    setMiniAppDraftDesc("");
+    setMiniAppDraftAutomations([]);
+    setMiniAppFeedback(null);
+    setMiniAppModalOpen(true);
+  };
+
+  const openEditMiniAppSheet = (app: MiniAppListItem) => {
+    setEditingMiniAppId(app.id);
+    setMiniAppDraftName(app.name || "");
+    setMiniAppDraftUrl(app.url || "");
+    setMiniAppDraftDesc(app.description || "");
+    setMiniAppDraftAutomations(Array.isArray(app.automations) ? app.automations.map((au) => ({ ...au })) : []);
+    setMiniAppFeedback(null);
+    setMiniAppModalOpen(true);
+  };
+
+  const handleSaveMiniApp = async () => {
     if (miniAppSubmitting) return;
     const name = miniAppDraftName.trim();
     const rawUrl = miniAppDraftUrl.trim();
-    if (!name || !rawUrl) {
-      setMiniAppFeedback("请填写小程序名称与访问地址");
+    if (!name) {
+      setMiniAppFeedback("请填写小程序名称");
       return;
     }
-    const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+    if (!editingMiniAppId && !rawUrl) {
+      setMiniAppFeedback("请填写小程序访问地址");
+      return;
+    }
+    const url = rawUrl ? (/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith("/") ? rawUrl : `https://${rawUrl}`) : undefined;
+    const description = miniAppDraftDesc.trim();
     setMiniAppSubmitting(true);
     setMiniAppFeedback(null);
+
     try {
-      const res = await fetch(`${apiBase}/api/mini-apps`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-        body: JSON.stringify({ name, kind: "url", url, description: miniAppDraftDesc.trim() }),
-      });
-      const json = (await res.json().catch(() => null)) as { ok?: boolean; miniApp?: MiniAppListItem; error?: string } | null;
-      if (res.ok && json?.ok !== false) {
-        const created: MiniAppListItem = json?.miniApp ?? {
-          id: `app_local_${Date.now()}`,
+      if (editingMiniAppId) {
+        const patchPayload: Record<string, unknown> = {
           name,
-          kind: "url",
-          url,
-          description: miniAppDraftDesc.trim(),
-          sessionSignedIn: true,
+          description,
+          ...(url !== undefined ? { url } : {}),
+          ...(miniAppDraftAutomations.length > 0 ? { automations: miniAppDraftAutomations } : {}),
         };
-        setLocalAddedMiniApps((prev) => [created, ...prev.filter((a) => a.id !== created.id)]);
-        setMiniAppModalOpen(false);
-        setMiniAppDraftName("");
-        setMiniAppDraftUrl("");
-        setMiniAppDraftDesc("");
+        const res = await fetch(`${apiBase}/api/mini-apps/${encodeURIComponent(editingMiniAppId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify(patchPayload),
+        });
+        const json = (await res.json().catch(() => null)) as { ok?: boolean; miniApp?: MiniAppListItem; error?: string } | null;
+        if (res.ok && json?.ok !== false) {
+          setMiniAppEdits((prev) => ({
+            ...prev,
+            [editingMiniAppId]: {
+              ...prev[editingMiniAppId],
+              name,
+              description,
+              ...(url !== undefined ? { url } : {}),
+              ...(miniAppDraftAutomations.length > 0 ? { automations: miniAppDraftAutomations } : {}),
+              ...(json?.miniApp ?? {}),
+            },
+          }));
+          setMiniAppModalOpen(false);
+          setEditingMiniAppId(null);
+        } else {
+          setMiniAppFeedback(json?.error || "保存小程序失败");
+        }
       } else {
-        setMiniAppFeedback(json?.error || "添加小程序失败");
+        const res = await fetch(`${apiBase}/api/mini-apps`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({ name, kind: "url", url, description }),
+        });
+        const json = (await res.json().catch(() => null)) as { ok?: boolean; miniApp?: MiniAppListItem; error?: string } | null;
+        if (res.ok && json?.ok !== false) {
+          const created: MiniAppListItem = json?.miniApp ?? {
+            id: `app_local_${Date.now()}`,
+            name,
+            kind: "url",
+            url,
+            description,
+            sessionSignedIn: true,
+          };
+          setLocalAddedMiniApps((prev) => [created, ...prev.filter((a) => a.id !== created.id)]);
+          setMiniAppModalOpen(false);
+          setMiniAppDraftName("");
+          setMiniAppDraftUrl("");
+          setMiniAppDraftDesc("");
+        } else {
+          setMiniAppFeedback(json?.error || "添加小程序失败");
+        }
       }
     } catch {
-      setMiniAppFeedback("网络异常，添加失败");
+      setMiniAppFeedback("网络异常，操作失败");
     } finally {
       setMiniAppSubmitting(false);
     }
@@ -1057,6 +1344,10 @@ export function WorkspaceTab({
 
   const handleDeleteMiniApp = async (appId: string) => {
     setDeletedMiniAppIds((prev) => ({ ...prev, [appId]: true }));
+    if (editingMiniAppId === appId) {
+      setMiniAppModalOpen(false);
+      setEditingMiniAppId(null);
+    }
     try {
       await fetch(`${apiBase}/api/mini-apps/${encodeURIComponent(appId)}`, {
         method: "DELETE",
@@ -1364,7 +1655,7 @@ export function WorkspaceTab({
             </button>
           </div>
 
-          {/* ROW 2: Three Crafted Editorial Mist Cards (104px tall, low-saturation mist gradients + micro-graphics) */}
+          {/* ROW 2: Three Refined Porcelain / Monochrome Editorial Cards */}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
             {/* Card 3: Skills */}
             <button
@@ -1374,12 +1665,12 @@ export function WorkspaceTab({
               style={{
                 position: "relative",
                 overflow: "hidden",
-                height: 104,
-                padding: "12px 11px 11px",
+                height: 106,
+                padding: "13px 12px 12px",
                 borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #F3FAF6 0%, #E5F3EB 100%)",
-                boxShadow: "0 4px 14px -8px rgba(20,83,45,0.14), inset 0 0 0 0.5px rgba(20,83,45,0.12)",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F5F6F8 100%)",
+                boxShadow: "0 4px 16px -10px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
@@ -1388,18 +1679,18 @@ export function WorkspaceTab({
                 cursor: "pointer",
               }}
             >
-              {/* Layered stacked SKILL.md deck micro-graphic */}
-              <div style={{ pointerEvents: "none", position: "absolute", top: 7, right: 6, width: 42, height: 42 }}>
-                <div style={{ position: "absolute", top: 6, right: 12, width: 24, height: 28, borderRadius: 7, background: "rgba(22,101,52,0.08)", border: "0.5px solid rgba(22,101,52,0.14)", transform: "rotate(-12deg)" }} />
-                <div style={{ position: "absolute", top: 3, right: 6, width: 24, height: 28, borderRadius: 7, background: "rgba(255,255,255,0.82)", border: "0.5px solid rgba(22,101,52,0.14)", transform: "rotate(-3deg)" }} />
-                <div style={{ position: "absolute", top: 1, right: 1, width: 25, height: 29, borderRadius: 7, background: "#FFFFFF", border: "0.5px solid rgba(22,101,52,0.18)", boxShadow: "0 3px 8px rgba(20,83,45,0.08)", transform: "rotate(6deg)", padding: "5px 4.5px", display: "flex", flexDirection: "column", gap: 3 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 2.5 }}>
-                    <span style={{ width: 4, height: 4, borderRadius: 99, background: "#166534" }} />
-                    <span style={{ height: 2.2, width: 10, borderRadius: 99, background: "#166534" }} />
+              {/* Layered stacked SKILL.md architectural micro-graphic */}
+              <div style={{ pointerEvents: "none", position: "absolute", top: 9, right: 8, width: 38, height: 38 }}>
+                <div style={{ position: "absolute", top: 6, right: 11, width: 22, height: 26, borderRadius: 6, background: "#F4F4F5", border: "0.5px solid #D4D4D8", transform: "rotate(-10deg)" }} />
+                <div style={{ position: "absolute", top: 3, right: 5, width: 22, height: 26, borderRadius: 6, background: "#FAFAFA", border: "0.5px solid #D4D4D8", transform: "rotate(-2deg)" }} />
+                <div style={{ position: "absolute", top: 1, right: 0, width: 23, height: 27, borderRadius: 6, background: "#FFFFFF", border: "0.5px solid #D4D4D8", boxShadow: "0 2px 6px rgba(15,23,42,0.06)", transform: "rotate(5deg)", padding: "5px 4px", display: "flex", flexDirection: "column", gap: 2.5 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                    <span style={{ width: 3.5, height: 3.5, borderRadius: 99, background: "#18181B" }} />
+                    <span style={{ height: 2, width: 9, borderRadius: 99, background: "#18181B" }} />
                   </div>
-                  <span style={{ height: 2, width: 14, borderRadius: 99, background: "rgba(22,101,52,0.28)" }} />
-                  <span style={{ height: 2, width: 11, borderRadius: 99, background: "rgba(22,101,52,0.16)" }} />
-                  <span style={{ height: 5, width: "100%", borderRadius: 3, background: "rgba(22,101,52,0.10)", marginTop: "auto" }} />
+                  <span style={{ height: 1.8, width: 13, borderRadius: 99, background: "#D4D4D8" }} />
+                  <span style={{ height: 1.8, width: 9, borderRadius: 99, background: "#E4E4E7" }} />
+                  <span style={{ height: 4, width: "100%", borderRadius: 2.5, background: "#F4F4F5", marginTop: "auto" }} />
                 </div>
               </div>
               <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
@@ -1410,22 +1701,23 @@ export function WorkspaceTab({
                     alignItems: "center",
                     gap: 4,
                     fontSize: 9.5,
-                    fontWeight: 650,
-                    color: "#166534",
-                    background: "rgba(22,101,52,0.14)",
+                    fontWeight: 600,
+                    color: "#71717A",
+                    background: "#F4F4F5",
+                    border: "0.5px solid rgba(15,23,42,0.06)",
                     padding: "2px 6.5px",
                     borderRadius: 999,
                   }}
                 >
-                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#166534" }} />
+                  <span style={{ width: 4, height: 4, borderRadius: 99, background: "#18181B" }} />
                   {allSkills.filter((s) => s.installed !== false).length} 启用
                 </span>
               </div>
               <div style={{ position: "relative", zIndex: 2 }}>
-                <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
+                <div style={{ fontSize: 14.5, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
                   技能
                 </div>
-                <div style={{ fontSize: 10, color: "#52525B", marginTop: 3, letterSpacing: "-0.01em" }}>
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
                   技能工具箱
                 </div>
               </div>
@@ -1439,12 +1731,12 @@ export function WorkspaceTab({
               style={{
                 position: "relative",
                 overflow: "hidden",
-                height: 104,
-                padding: "12px 11px 11px",
+                height: 106,
+                padding: "13px 12px 12px",
                 borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #FEF9F2 0%, #F7EBDC 100%)",
-                boxShadow: "0 4px 14px -8px rgba(120,53,15,0.14), inset 0 0 0 0.5px rgba(120,53,15,0.12)",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F5F6F8 100%)",
+                boxShadow: "0 4px 16px -10px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
@@ -1453,15 +1745,15 @@ export function WorkspaceTab({
                 cursor: "pointer",
               }}
             >
-              {/* Layered protocol hub SVG micro-graphic */}
+              {/* Layered protocol hub architectural SVG micro-graphic */}
               <svg
                 viewBox="0 0 46 38"
-                style={{ pointerEvents: "none", position: "absolute", top: 7, right: 6, width: 42, height: 35 }}
+                style={{ pointerEvents: "none", position: "absolute", top: 9, right: 7, width: 40, height: 34 }}
               >
-                <line x1="12" y1="19" x2="34" y2="19" stroke="#92400E" strokeOpacity="0.22" strokeWidth="1.2" strokeDasharray="2 2" />
-                <circle cx="13" cy="19" r="9" fill="#FFFFFF" stroke="#92400E" strokeOpacity="0.24" strokeWidth="1.1" />
-                <circle cx="31" cy="19" r="9" fill="rgba(146,64,14,0.14)" stroke="#92400E" strokeOpacity="0.3" strokeWidth="1.1" />
-                <rect x="18" y="13.5" width="8" height="11" rx="3" fill="#92400E" />
+                <line x1="12" y1="19" x2="34" y2="19" stroke="#D4D4D8" strokeWidth="1.2" strokeDasharray="2 2" />
+                <circle cx="13" cy="19" r="8.5" fill="#FFFFFF" stroke="#D4D4D8" strokeWidth="1.1" />
+                <circle cx="31" cy="19" r="8.5" fill="#F4F4F5" stroke="#D4D4D8" strokeWidth="1.1" />
+                <rect x="18" y="13.5" width="8" height="11" rx="3" fill="#18181B" />
                 <circle cx="22" cy="19" r="1.8" fill="#FFFFFF" />
               </svg>
               <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
@@ -1472,23 +1764,24 @@ export function WorkspaceTab({
                     alignItems: "center",
                     gap: 4,
                     fontSize: 9.5,
-                    fontWeight: 650,
-                    color: "#92400E",
-                    background: "rgba(146,64,14,0.14)",
+                    fontWeight: 600,
+                    color: "#71717A",
+                    background: "#F4F4F5",
+                    border: "0.5px solid rgba(15,23,42,0.06)",
                     padding: "2px 6.5px",
                     borderRadius: 999,
                   }}
                 >
-                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#92400E" }} />
+                  <span style={{ width: 4, height: 4, borderRadius: 99, background: "#18181B" }} />
                   {mcpServers.filter((m) => m.enabled !== false).length || mcpServers.length || 2} 在线
                 </span>
               </div>
               <div style={{ position: "relative", zIndex: 2 }}>
-                <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
+                <div style={{ fontSize: 14.5, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
                   MCP
                 </div>
-                <div style={{ fontSize: 10, color: "#52525B", marginTop: 3, letterSpacing: "-0.01em" }}>
-                  工具与邮箱直连
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
+                  应用与工具直连
                 </div>
               </div>
             </button>
@@ -1501,12 +1794,12 @@ export function WorkspaceTab({
               style={{
                 position: "relative",
                 overflow: "hidden",
-                height: 104,
-                padding: "12px 11px 11px",
+                height: 106,
+                padding: "13px 12px 12px",
                 borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #F3F7FD 0%, #E4EEFA 100%)",
-                boxShadow: "0 4px 14px -8px rgba(30,58,138,0.14), inset 0 0 0 0.5px rgba(30,58,138,0.12)",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F5F6F8 100%)",
+                boxShadow: "0 4px 16px -10px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
@@ -1515,29 +1808,29 @@ export function WorkspaceTab({
                 cursor: "pointer",
               }}
             >
-              {/* Layered 2x2 Frosted App Dock micro-graphic */}
+              {/* Layered 2x2 Architectural App Dock micro-graphic */}
               <div
                 style={{
                   pointerEvents: "none",
                   position: "absolute",
-                  top: 8,
-                  right: 7,
-                  padding: 4,
-                  borderRadius: 9,
-                  background: "rgba(30,64,175,0.08)",
-                  border: "0.5px solid rgba(30,64,175,0.14)",
+                  top: 9,
+                  right: 8,
+                  padding: 3.5,
+                  borderRadius: 8.5,
+                  background: "#F4F4F5",
+                  border: "0.5px solid #D4D4D8",
                   display: "grid",
-                  gridTemplateColumns: "12px 12px",
-                  gap: 3.5,
-                  transform: "rotate(6deg)",
+                  gridTemplateColumns: "11px 11px",
+                  gap: 3,
+                  transform: "rotate(5deg)",
                 }}
               >
-                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#1E40AF", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                  <span style={{ width: 4, height: 4, borderRadius: 99, background: "#FFFFFF" }} />
+                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#18181B", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <span style={{ width: 3.5, height: 3.5, borderRadius: 99, background: "#FFFFFF" }} />
                 </span>
-                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#FFFFFF", border: "0.5px solid rgba(30,64,175,0.22)" }} />
-                <span style={{ width: 12, height: 12, borderRadius: 4, background: "rgba(30,64,175,0.22)" }} />
-                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#FFFFFF", border: "0.5px solid rgba(30,64,175,0.22)" }} />
+                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#FFFFFF", border: "0.5px solid #D4D4D8" }} />
+                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#D4D4D8" }} />
+                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#FFFFFF", border: "0.5px solid #D4D4D8" }} />
               </div>
               <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
                 <span
@@ -1547,22 +1840,23 @@ export function WorkspaceTab({
                     alignItems: "center",
                     gap: 4,
                     fontSize: 9.5,
-                    fontWeight: 650,
-                    color: "#1E40AF",
-                    background: "rgba(30,64,175,0.14)",
+                    fontWeight: 600,
+                    color: "#71717A",
+                    background: "#F4F4F5",
+                    border: "0.5px solid rgba(15,23,42,0.06)",
                     padding: "2px 6.5px",
                     borderRadius: 999,
                   }}
                 >
-                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: miniApps.length > 0 ? "#1E40AF" : "rgba(30,64,175,0.45)" }} />
+                  <span style={{ width: 4, height: 4, borderRadius: 99, background: miniApps.length > 0 ? "#18181B" : "#A1A1AA" }} />
                   {miniApps.length} 应用
                 </span>
               </div>
               <div style={{ position: "relative", zIndex: 2 }}>
-                <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
+                <div style={{ fontSize: 14.5, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
                   小程序
                 </div>
-                <div style={{ fontSize: 10, color: "#52525B", marginTop: 3, letterSpacing: "-0.01em" }}>
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
                   轻应用与巡检
                 </div>
               </div>
@@ -3374,6 +3668,155 @@ export function WorkspaceTab({
               )}
             </div>
 
+            {/* Third-Party App OAuth Direct-Connect (Composio / Mac Server OAuth) */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 2px" }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: "#71717A", letterSpacing: "0.02em" }}>
+                  第三方应用直连 (OAuth)
+                </span>
+                <span className="tp-tabular" style={{ fontSize: 11, color: "#A1A1AA" }}>
+                  {composioLoading
+                    ? "同步中…"
+                    : `已连 ${composioApps.filter((a) => a.connected).length} / ${composioApps.length}`}
+                </span>
+              </div>
+
+              {composioFeedback && (
+                <div
+                  style={{
+                    padding: "9px 12px",
+                    borderRadius: 12,
+                    background: "#FAFAFA",
+                    border: "0.5px solid #E4E4E7",
+                    fontSize: 11.5,
+                    color: "#52525B",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span>{composioFeedback}</span>
+                  <button
+                    type="button"
+                    onClick={() => setComposioFeedback(null)}
+                    style={{ border: "none", background: "transparent", color: "#A1A1AA", padding: 0, cursor: "pointer" }}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                {composioApps.map((app) => {
+                  const isBusy = composioBusySlug === app.slug;
+                  const isAuthorizing = Boolean(composioAuthorizingUrls[app.slug]) || app.pending;
+                  return (
+                    <div
+                      key={app.slug}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "12px 12px 11px",
+                        borderRadius: 15,
+                        background: "#FFFFFF",
+                        border: app.connected ? "1px solid #18181B" : "0.5px solid rgba(15,23,42,0.08)",
+                        boxShadow: "0 2px 8px rgba(15,23,42,0.04)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <span
+                          style={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: 8,
+                            background: app.connected ? "#18181B" : "#F4F4F5",
+                            color: app.connected ? "#FFFFFF" : "#18181B",
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            letterSpacing: "-0.02em",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {app.monogram}
+                        </span>
+                        {app.connected ? (
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                fontSize: 10,
+                                fontWeight: 650,
+                                color: "#18181B",
+                              }}
+                            >
+                              <span style={{ width: 6, height: 6, borderRadius: 99, background: "#10B981" }} />
+                              已连接
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDisconnectComposioApp(app)}
+                              style={{
+                                padding: "2px 6px",
+                                borderRadius: 6,
+                                border: "0.5px solid #E4E4E7",
+                                background: "#FAFAFA",
+                                color: "#71717A",
+                                fontSize: 9.5,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                                opacity: isBusy ? 0.5 : 1,
+                              }}
+                            >
+                              断开
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleConnectComposioApp(app)}
+                            className="tp-tap"
+                            style={{
+                              height: 24,
+                              padding: "0 9px",
+                              borderRadius: 999,
+                              border: isAuthorizing ? "0.5px solid #18181B" : "none",
+                              background: isAuthorizing ? "#FFFFFF" : "#18181B",
+                              color: isAuthorizing ? "#18181B" : "#FFFFFF",
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              cursor: "pointer",
+                              opacity: isBusy ? 0.55 : 1,
+                              flexShrink: 0,
+                            }}
+                          >
+                            {isBusy ? "连接中…" : isAuthorizing ? "授权中…" : "连接"}
+                          </button>
+                        )}
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {app.name}
+                        </div>
+                        <div style={{ fontSize: 10.5, color: "#71717A", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {app.description}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* MCP Servers (Real CRUD + Toggle + Expandable Details + Add Sheet) */}
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 2px" }}>
@@ -3912,7 +4355,7 @@ export function WorkspaceTab({
         )}
 
       {/* ================================================================== */}
-      {/* SUB-VIEW 6: MINIAPPS LAUNCHER + ADD / DELETE / 1-TAP LAUNCH        */}
+      {/* SUB-VIEW 6: MINIAPPS LAUNCHER + EDITOR + AUTOMATIONS + DELETE      */}
       {/* ================================================================== */}
       {subView === "miniapps" &&
         renderDedicatedSubView(
@@ -3936,13 +4379,7 @@ export function WorkspaceTab({
                 <div style={{ fontSize: 12, color: "#71717A" }}>添加常用 Web 工具或内部看板，一键启动与自动巡检</div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setMiniAppDraftName("");
-                    setMiniAppDraftUrl("");
-                    setMiniAppDraftDesc("");
-                    setMiniAppFeedback(null);
-                    setMiniAppModalOpen(true);
-                  }}
+                  onClick={openCreateMiniAppSheet}
                   className="tp-tap"
                   style={{
                     marginTop: 4,
@@ -3966,7 +4403,10 @@ export function WorkspaceTab({
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {miniApps.map((app) => {
-                  const autoCount = Array.isArray(app.automations) ? app.automations.length : 0;
+                  const automationsList = Array.isArray(app.automations) ? app.automations : [];
+                  const autoCount = automationsList.length;
+                  const hostText = extractMiniAppHost(app.url);
+                  const isSignedIn = Boolean(app.sessionSignedIn);
                   return (
                     <div
                       key={app.id}
@@ -3976,37 +4416,19 @@ export function WorkspaceTab({
                         background: "#FFFFFF",
                         boxShadow: "0 2px 12px rgba(15,23,42,0.05), inset 0 0 0 0.5px rgba(15,23,42,0.06)",
                         display: "flex",
-                        alignItems: "flex-start",
-                        gap: 12,
+                        flexDirection: "column",
+                        gap: 11,
                       }}
                     >
-                      {/* Real App Favicon or Clean Globe Badge */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSubView(null);
-                          onOpenMiniApp(app.id);
-                        }}
-                        className="tp-tap"
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          border: "none",
-                          background: "transparent",
-                          padding: 0,
-                          display: "flex",
-                          alignItems: "flex-start",
-                          gap: 12,
-                          textAlign: "left",
-                          cursor: "pointer",
-                        }}
-                      >
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+                        {/* Clean Favicon or Monochrome Monogram */}
                         <span
                           style={{
                             width: 44,
                             height: 44,
                             borderRadius: 12,
                             background: "#F4F4F5",
+                            border: "0.5px solid rgba(15,23,42,0.06)",
                             display: "inline-flex",
                             alignItems: "center",
                             justifyContent: "center",
@@ -4016,24 +4438,20 @@ export function WorkspaceTab({
                         >
                           {app.cachedIconDataUrl ? (
                             <img src={app.cachedIconDataUrl} alt={app.name} style={{ width: 28, height: 28, objectFit: "contain" }} />
+                          ) : app.name ? (
+                            <span style={{ fontSize: 14, fontWeight: 700, color: "#18181B", letterSpacing: "-0.02em" }}>
+                              {getMiniAppMonogram(app.name)}
+                            </span>
                           ) : (
-                            <Globe size={20} color="#52525B" />
+                            <Globe size={19} color="#52525B" />
                           )}
                         </span>
 
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                             <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {app.name}
                             </span>
-                            <ExternalLink size={12.5} color="#A1A1AA" style={{ flexShrink: 0 }} />
-                          </div>
-                          {(app.description || app.url) && (
-                            <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.45, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                              {app.description || app.url}
-                            </div>
-                          )}
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
                             <span
                               style={{
                                 display: "inline-flex",
@@ -4043,58 +4461,154 @@ export function WorkspaceTab({
                                 fontWeight: 600,
                                 padding: "2px 7.5px",
                                 borderRadius: 999,
-                                background: app.sessionSignedIn ? "#18181B" : "#F4F4F5",
-                                color: app.sessionSignedIn ? "#FFFFFF" : "#71717A",
+                                background: isSignedIn ? "#18181B" : "#F4F4F5",
+                                color: isSignedIn ? "#FFFFFF" : "#71717A",
+                                flexShrink: 0,
                               }}
                             >
-                              {app.sessionSignedIn ? "已登录" : "独立会话"}
-                            </span>
-                            <span
-                              className="tp-tabular"
-                              style={{
-                                fontSize: 10,
-                                fontWeight: 600,
-                                padding: "2px 7.5px",
-                                borderRadius: 999,
-                                background: "#F4F4F5",
-                                color: autoCount > 0 ? "#18181B" : "#A1A1AA",
-                              }}
-                            >
-                              {autoCount} 项自动化
+                              {isSignedIn ? "已登录" : "未登录"}
                             </span>
                           </div>
-                        </div>
-                      </button>
 
-                      {/* Delete MiniApp Button */}
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteMiniApp(app.id)}
-                        title="删除小程序"
-                        className="tp-tap"
+                          {hostText && (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: "#A1A1AA",
+                                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                                marginTop: 2,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {hostText}
+                            </div>
+                          )}
+
+                          {app.description && (
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: "#71717A",
+                                marginTop: 3,
+                                lineHeight: 1.45,
+                                display: "-webkit-box",
+                                WebkitLineClamp: 2,
+                                WebkitBoxOrient: "vertical",
+                                overflow: "hidden",
+                              }}
+                            >
+                              {app.description}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Footer Bar: Automations Count + Open / Edit / Delete */}
+                      <div
                         style={{
-                          width: 30,
-                          height: 30,
-                          borderRadius: 9,
-                          border: "0.5px solid #EAEAEF",
-                          background: "#FAFAFA",
-                          color: "#71717A",
-                          display: "inline-flex",
+                          display: "flex",
                           alignItems: "center",
-                          justifyContent: "center",
-                          cursor: "pointer",
-                          flexShrink: 0,
+                          justifyContent: "space-between",
+                          gap: 8,
+                          paddingTop: 9,
+                          borderTop: "0.5px solid #F4F4F5",
                         }}
                       >
-                        <Trash2 size={13} />
-                      </button>
+                        <span
+                          className="tp-tabular"
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            padding: "3px 8px",
+                            borderRadius: 999,
+                            background: "#F4F4F5",
+                            color: autoCount > 0 ? "#18181B" : "#A1A1AA",
+                          }}
+                        >
+                          {autoCount} 项自动化
+                        </span>
+
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() => openEditMiniAppSheet(app)}
+                            className="tp-tap"
+                            style={{
+                              height: 28,
+                              padding: "0 10px",
+                              borderRadius: 9,
+                              border: "0.5px solid #E4E4E7",
+                              background: "#FFFFFF",
+                              color: "#18181B",
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <Pencil size={11.5} /> 编辑
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteMiniApp(app.id)}
+                            title="删除小程序"
+                            className="tp-tap"
+                            style={{
+                              height: 28,
+                              padding: "0 9px",
+                              borderRadius: 9,
+                              border: "0.5px solid #EAEAEF",
+                              background: "#FAFAFA",
+                              color: "#71717A",
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 3,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <Trash2 size={11.5} /> 删除
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSubView(null);
+                              onOpenMiniApp(app.id);
+                            }}
+                            className="tp-tap"
+                            style={{
+                              height: 28,
+                              padding: "0 12px",
+                              borderRadius: 9,
+                              border: "none",
+                              background: "#18181B",
+                              color: "#FFFFFF",
+                              fontSize: 11.5,
+                              fontWeight: 650,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <ExternalLink size={11.5} /> 打开
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   );
                 })}
               </div>
             )}
 
-            {/* Custom Monochrome Add MiniApp Bottom Sheet */}
+            {/* Custom Monochrome Create / Edit MiniApp Bottom Sheet */}
             {miniAppModalOpen && (
               <div
                 onClick={() => !miniAppSubmitting && setMiniAppModalOpen(false)}
@@ -4113,6 +4627,8 @@ export function WorkspaceTab({
                   style={{
                     width: "100%",
                     maxWidth: 460,
+                    maxHeight: "86vh",
+                    overflowY: "auto",
                     background: "#FFFFFF",
                     borderTopLeftRadius: 22,
                     borderTopRightRadius: 22,
@@ -4125,9 +4641,13 @@ export function WorkspaceTab({
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <div>
-                      <div style={{ fontSize: 15.5, fontWeight: 700, color: "#18181B" }}>添加小程序</div>
+                      <div style={{ fontSize: 15.5, fontWeight: 700, color: "#18181B" }}>
+                        {editingMiniAppId ? "编辑小程序" : "添加小程序"}
+                      </div>
                       <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 2 }}>
-                        输入名称与 URL，即可在工作台一键打开
+                        {editingMiniAppId
+                          ? "修改名称、网址、描述与自动化开关"
+                          : "输入名称与 URL，即可在工作台一键打开"}
                       </div>
                     </div>
                     <button
@@ -4150,51 +4670,142 @@ export function WorkspaceTab({
                     </button>
                   </div>
 
-                  <input
-                    value={miniAppDraftName}
-                    onChange={(e) => setMiniAppDraftName(e.target.value)}
-                    placeholder="小程序名称（如：Linear 看板）"
-                    style={{
-                      height: 40,
-                      padding: "0 12px",
-                      borderRadius: 11,
-                      border: "0.5px solid #E4E4E7",
-                      background: "#FAFAFA",
-                      fontSize: 13.5,
-                      color: "#18181B",
-                      outline: "none",
-                    }}
-                  />
-                  <input
-                    value={miniAppDraftUrl}
-                    onChange={(e) => setMiniAppDraftUrl(e.target.value)}
-                    placeholder="https://linear.app"
-                    style={{
-                      height: 40,
-                      padding: "0 12px",
-                      borderRadius: 11,
-                      border: "0.5px solid #E4E4E7",
-                      background: "#FAFAFA",
-                      fontSize: 13,
-                      color: "#18181B",
-                      outline: "none",
-                    }}
-                  />
-                  <input
-                    value={miniAppDraftDesc}
-                    onChange={(e) => setMiniAppDraftDesc(e.target.value)}
-                    placeholder="简短描述（选填）"
-                    style={{
-                      height: 36,
-                      padding: "0 12px",
-                      borderRadius: 10,
-                      border: "0.5px solid #E4E4E7",
-                      background: "#FAFAFA",
-                      fontSize: 12.5,
-                      color: "#18181B",
-                      outline: "none",
-                    }}
-                  />
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: "#71717A", paddingLeft: 2 }}>名称</span>
+                    <input
+                      value={miniAppDraftName}
+                      onChange={(e) => setMiniAppDraftName(e.target.value)}
+                      placeholder="小程序名称（如：Linear 看板）"
+                      style={{
+                        height: 40,
+                        padding: "0 12px",
+                        borderRadius: 11,
+                        border: "0.5px solid #E4E4E7",
+                        background: "#FAFAFA",
+                        fontSize: 13.5,
+                        color: "#18181B",
+                        outline: "none",
+                      }}
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: "#71717A", paddingLeft: 2 }}>网址</span>
+                    <input
+                      value={miniAppDraftUrl}
+                      onChange={(e) => setMiniAppDraftUrl(e.target.value)}
+                      placeholder="https://linear.app"
+                      style={{
+                        height: 40,
+                        padding: "0 12px",
+                        borderRadius: 11,
+                        border: "0.5px solid #E4E4E7",
+                        background: "#FAFAFA",
+                        fontSize: 13,
+                        fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        color: "#18181B",
+                        outline: "none",
+                      }}
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: "#71717A", paddingLeft: 2 }}>描述</span>
+                    <input
+                      value={miniAppDraftDesc}
+                      onChange={(e) => setMiniAppDraftDesc(e.target.value)}
+                      placeholder="简短描述（选填）"
+                      style={{
+                        height: 38,
+                        padding: "0 12px",
+                        borderRadius: 11,
+                        border: "0.5px solid #E4E4E7",
+                        background: "#FAFAFA",
+                        fontSize: 12.5,
+                        color: "#18181B",
+                        outline: "none",
+                      }}
+                    />
+                  </div>
+
+                  {/* Associated Automations Toggle Section (when editing) */}
+                  {editingMiniAppId && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 2px" }}>
+                        <span style={{ fontSize: 11, fontWeight: 600, color: "#71717A" }}>
+                          关联自动化 ({miniAppDraftAutomations.length})
+                        </span>
+                      </div>
+                      {miniAppDraftAutomations.length === 0 ? (
+                        <div
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 11,
+                            background: "#FAFAFA",
+                            border: "0.5px solid #EAEAEF",
+                            fontSize: 11.5,
+                            color: "#A1A1AA",
+                          }}
+                        >
+                          暂未配置巡检或定时自动化任务
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {miniAppDraftAutomations.map((auto, idx) => {
+                            const enabled = auto.enabled !== false;
+                            return (
+                              <div
+                                key={auto.id || idx}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                  padding: "9px 11px",
+                                  borderRadius: 11,
+                                  background: "#FAFAFA",
+                                  border: "0.5px solid #EAEAEF",
+                                }}
+                              >
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {auto.name || `自动化 #${idx + 1}`}
+                                  </div>
+                                  <div style={{ fontSize: 10.5, color: "#71717A", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {auto.schedule || (auto.trigger === "schedule" ? "定时触发" : "手动触发")}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setMiniAppDraftAutomations((prev) =>
+                                      prev.map((item, i) => (i === idx ? { ...item, enabled: !enabled } : item)),
+                                    )
+                                  }
+                                  aria-label={enabled ? "停用自动化" : "启用自动化"}
+                                  style={{
+                                    width: 34,
+                                    height: 19,
+                                    borderRadius: 999,
+                                    border: "none",
+                                    padding: 2,
+                                    background: enabled ? "#18181B" : "#E4E4E7",
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    justifyContent: enabled ? "flex-end" : "flex-start",
+                                    cursor: "pointer",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <span style={{ width: 15, height: 15, borderRadius: 999, background: "#FFFFFF", boxShadow: "0 1px 2px rgba(0,0,0,0.16)" }} />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {miniAppFeedback && (
                     <div style={{ fontSize: 12, color: "#DC2626", padding: "0 2px" }}>{miniAppFeedback}</div>
@@ -4203,7 +4814,7 @@ export function WorkspaceTab({
                   <button
                     type="button"
                     disabled={miniAppSubmitting}
-                    onClick={() => void handleCreateMiniApp()}
+                    onClick={() => void handleSaveMiniApp()}
                     className="tp-tap"
                     style={{
                       height: 44,
@@ -4217,7 +4828,13 @@ export function WorkspaceTab({
                       opacity: miniAppSubmitting ? 0.6 : 1,
                     }}
                   >
-                    {miniAppSubmitting ? "正在添加…" : "确认添加"}
+                    {miniAppSubmitting
+                      ? editingMiniAppId
+                        ? "正在保存…"
+                        : "正在添加…"
+                      : editingMiniAppId
+                        ? "保存更改"
+                        : "确认添加"}
                   </button>
                 </div>
               </div>
@@ -4225,13 +4842,7 @@ export function WorkspaceTab({
           </div>,
           <button
             type="button"
-            onClick={() => {
-              setMiniAppDraftName("");
-              setMiniAppDraftUrl("");
-              setMiniAppDraftDesc("");
-              setMiniAppFeedback(null);
-              setMiniAppModalOpen(true);
-            }}
+            onClick={openCreateMiniAppSheet}
             className="tp-tap"
             style={{
               height: 28,

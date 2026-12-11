@@ -15,6 +15,7 @@ import type {
   TeamPermissionsConfig,
   TeamRole,
   ThreadReadReceipt,
+  ThreadSummary,
   UserProfile,
   WorkflowTopMode,
 } from "@3pace/shared";
@@ -153,7 +154,7 @@ function sanitizeTeamCustomPermissions(raw: unknown, now = Date.now()): TeamCust
   return out;
 }
 
-function isPersonalAssistantBot(snap: AppBootstrapSnapshot, bot: Bot): boolean {
+function isPersonalAssistantBot(snap: Readonly<AppBootstrapSnapshot>, bot: Bot): boolean {
   return (
     bot.id === "bot_assistant" ||
     Boolean(snap.me?.assistantBotId && snap.me.assistantBotId === bot.id) ||
@@ -198,16 +199,20 @@ const VALID_TEAM_DOMAINS = new Set<TeamPermissionDomain>([
   "sensitive_admin",
 ]);
 
+function enforceSingleBotExclusiveProjectInvariant(snap: Readonly<AppBootstrapSnapshot>, bot: Bot): void {
+  if (isPersonalAssistantBot(snap, bot)) {
+    bot.exclusiveProjectId = null;
+    return;
+  }
+  const rawExcl = typeof bot.exclusiveProjectId === "string" ? bot.exclusiveProjectId.trim() : "";
+  bot.exclusiveProjectId = rawExcl || null;
+}
+
 function enforceExclusiveBotProjectInvariant(snap: AppBootstrapSnapshot): void {
   // v0.2.6: exclusiveProjectId restrictions are deprecated — normalize legacy field values
   // without blocking or stripping bots from any project or group.
   for (const bot of snap.bots ?? []) {
-    if (isPersonalAssistantBot(snap, bot)) {
-      bot.exclusiveProjectId = null;
-      continue;
-    }
-    const rawExcl = typeof bot.exclusiveProjectId === "string" ? bot.exclusiveProjectId.trim() : "";
-    bot.exclusiveProjectId = rawExcl || null;
+    enforceSingleBotExclusiveProjectInvariant(snap, bot);
   }
 }
 
@@ -412,6 +417,45 @@ export function handleEntityMutations(store: ThreePaceStore) {
         }
         return { ok: true, thread };
       });
+    },
+
+    createEphemeralThread(body?: { botId?: string }) {
+      return store.mutate("ephemeral_thread_created", (snap) => {
+        const requestedBotId = typeof body?.botId === "string" && body.botId.trim() ? body.botId.trim() : null;
+        let bot: Bot | undefined;
+        if (requestedBotId) {
+          bot = snap.bots.find((b) => b.id === requestedBotId);
+          if (!bot) throw makeHttpError(404, `Bot not found: ${requestedBotId}`);
+        } else {
+          bot =
+            (snap.me?.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : undefined) ??
+            snap.bots.find((b) => !b.isRemoteFriendBot) ??
+            snap.bots[0];
+          if (!bot) throw makeHttpError(400, "No bot available for ephemeral thread");
+        }
+        const now = Date.now();
+        const thread: ThreadSummary = {
+          id: makeId("thr_eph"),
+          kind: "bot_dm",
+          targetId: bot.id,
+          title: "临时只读会话",
+          subtitle: `${bot.name} · 临时只读`,
+          pinned: false,
+          hidden: false,
+          unreadCount: 0,
+          lastMessagePreview: "临时只读会话：不保存记忆、不修改文件、关闭即销毁",
+          lastMessageAt: now,
+          ephemeral: true,
+          readOnly: true,
+        };
+        snap.threads.unshift(thread);
+        snap.messagesByThread[thread.id] = [];
+        return { ok: true, thread };
+      });
+    },
+
+    deleteEphemeralThread(threadId: string) {
+      return store.deleteEphemeralThreadFast(threadId);
     },
 
     markThreadRead(threadId: string, body?: { lastReadMessageId?: string | null; lastReadAt?: number }) {
@@ -1350,9 +1394,7 @@ export function handleEntityMutations(store: ThreePaceStore) {
     },
 
     patchBot(botId: string, body: Partial<Bot>) {
-      return store.mutate("bot_patched", (snap) => {
-        const bot = snap.bots.find((b) => b.id === botId);
-        if (!bot) throw new Error(`Bot not found: ${botId}`);
+      return store.patchBotEntityFast(botId, (bot, dmThread, snap) => {
         if (bot.isRemoteFriendBot === true) {
           const REMOTE_MODEL_OVERRIDE_KEYS = new Set(["engine", "model", "effortLevel"]);
           const providedKeys = Object.keys(body).filter(
@@ -1371,11 +1413,10 @@ export function handleEntityMutations(store: ThreePaceStore) {
           if (body.model !== undefined) bot.model = body.model;
           if (body.effortLevel !== undefined) bot.effortLevel = body.effortLevel;
           bot.localModelOverride = true;
-          const dmThread = snap.threads.find((t) => t.id === bot.dmThreadId);
           if (dmThread) {
             dmThread.subtitle = `${bot.title} · ${bot.model}`;
           }
-          return { ok: true, bot };
+          return { ok: true, bot: structuredClone(bot) };
         }
         const nextPolicy = body.callPolicy ? { ...bot.callPolicy, ...body.callPolicy } : { ...bot.callPolicy };
         const rawTopGuardrails = (body as Partial<Bot> & { customGuardrails?: BotGuardrailRule[] }).customGuardrails;
@@ -1426,13 +1467,12 @@ export function handleEntityMutations(store: ThreePaceStore) {
                 : null;
           }
         }
-        enforceExclusiveBotProjectInvariant(snap);
-        const dmThread = snap.threads.find((t) => t.id === bot.dmThreadId);
+        enforceSingleBotExclusiveProjectInvariant(snap, bot);
         if (dmThread) {
           dmThread.title = bot.name;
           dmThread.subtitle = `${bot.title} · ${bot.model}`;
         }
-        return { ok: true, bot };
+        return { ok: true, bot: structuredClone(bot) };
       });
     },
 

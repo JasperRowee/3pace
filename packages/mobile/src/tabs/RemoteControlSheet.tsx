@@ -5,7 +5,6 @@ import {
   AlertCircle,
   ArrowLeft,
   Coffee,
-  CornerDownLeft,
   Keyboard,
   Loader2,
   Lock,
@@ -14,7 +13,6 @@ import {
   Monitor,
   Power,
   RefreshCw,
-  Send,
   X,
 } from "lucide-react";
 import {
@@ -48,17 +46,12 @@ export interface RemoteControlSheetProps {
   onClose: () => void;
 }
 
-const KEYBOARD_HELPER_KEYS: ReadonlyArray<{ label: string; keys: string }> = [
-  { label: "Esc", keys: "escape" },
-  { label: "Tab", keys: "tab" },
-  { label: "⌘C", keys: "cmd+c" },
-  { label: "⌘V", keys: "cmd+v" },
-  { label: "⌘Z", keys: "cmd+z" },
-  { label: "⌘Tab", keys: "cmd+tab" },
-  { label: "←", keys: "left" },
-  { label: "→", keys: "right" },
-  { label: "↑", keys: "up" },
-  { label: "↓", keys: "down" },
+const MAC_FUNCTION_KEYS: ReadonlyArray<{ label: string; keys: string; ariaLabel: string }> = [
+  { label: "Esc", keys: "escape", ariaLabel: "Escape" },
+  { label: "Tab", keys: "tab", ariaLabel: "Tab" },
+  { label: "⌘C", keys: "cmd+c", ariaLabel: "复制" },
+  { label: "⌘V", keys: "cmd+v", ariaLabel: "粘贴" },
+  { label: "⌫", keys: "backspace", ariaLabel: "退格" },
 ];
 
 interface TrackpadTouchState {
@@ -212,13 +205,12 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   const clickRippleTimerRef = useRef<number | null>(null);
   const clickPulseTimerRef = useRef<number | null>(null);
 
-  // Keyboard & hotkeys bar
+  // Unified real-keyboard floating bar (shared by fullscreen and portrait modes)
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [keyboardMode, setKeyboardMode] = useState<"text" | "keys">("text");
   const [gestureHelpOpen, setGestureHelpOpen] = useState(false);
-  const [textDraft, setTextDraft] = useState("");
-  const [hiddenInputValue, setHiddenInputValue] = useState("");
-  const keyboardInputRef = useRef<HTMLInputElement | null>(null);
-  const fullscreenInputRef = useRef<HTMLInputElement | null>(null);
+  const [keyboardInputValue, setKeyboardInputValue] = useState("");
+  const realKeyboardInputRef = useRef<HTMLInputElement | null>(null);
   const isComposingRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
   const autoRefreshRef = useRef(autoRefresh);
@@ -1004,27 +996,23 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     }
   }, []);
 
-  const openKeyboard = useCallback(() => {
-    const next = !keyboardOpen;
-    setKeyboardOpen(next);
-    if (next) {
-      // iOS WKWebView requires synchronous .focus() directly inside the user gesture handler
-      const targetInput = isFullscreen
-        ? fullscreenInputRef.current
-        : keyboardInputRef.current;
-      targetInput?.focus();
-    } else {
-      fullscreenInputRef.current?.blur();
-      keyboardInputRef.current?.blur();
-    }
-  }, [keyboardOpen, isFullscreen]);
+  const dismissKeyboard = useCallback(() => {
+    setKeyboardOpen(false);
+    setKeyboardMode("text");
+    setKeyboardInputValue("");
+    realKeyboardInputRef.current?.blur();
+  }, []);
 
-  const sendDraftText = () => {
-    const val = textDraft;
-    if (!val) return;
-    setTextDraft("");
-    void runAction({ action: "type_text", text: val }, true);
-  };
+  const openKeyboard = useCallback(() => {
+    if (keyboardOpen) {
+      dismissKeyboard();
+    } else {
+      setKeyboardMode("text");
+      setKeyboardOpen(true);
+      // iOS WKWebView requires synchronous .focus() directly inside the user gesture handler
+      realKeyboardInputRef.current?.focus();
+    }
+  }, [keyboardOpen, dismissKeyboard]);
 
   const sendHotkey = useCallback(
     (keys: string) => {
@@ -1401,16 +1389,17 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     };
   }, [isControlReady]);
 
-  // Exit fullscreen automatically if remote control becomes unavailable
+  // Exit fullscreen & close keyboard automatically if remote control becomes unavailable
   useEffect(() => {
-    if (!isControlReady && isFullscreen) {
-      setIsFullscreen(false);
+    if (!isControlReady) {
+      if (isFullscreen) setIsFullscreen(false);
+      if (keyboardOpen) dismissKeyboard();
     }
-  }, [isControlReady, isFullscreen]);
+  }, [isControlReady, isFullscreen, keyboardOpen, dismissKeyboard]);
 
-  // Track iOS visualViewport keyboard height in fullscreen so helper strip sits cleanly above keyboard
+  // Track iOS visualViewport keyboard height so floating real-keyboard bar sits cleanly above keyboard
   useEffect(() => {
-    if (!isFullscreen || typeof window === "undefined" || !window.visualViewport) {
+    if ((!keyboardOpen && !isFullscreen) || typeof window === "undefined" || !window.visualViewport) {
       setViewportBottomInset(0);
       return;
     }
@@ -1426,7 +1415,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       vv.removeEventListener("resize", syncViewport);
       vv.removeEventListener("scroll", syncViewport);
     };
-  }, [isFullscreen]);
+  }, [keyboardOpen, isFullscreen]);
 
   const handleRefreshScreen = useCallback(() => {
     if (isPeerMode && peerSessionId) {
@@ -1683,35 +1672,85 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
           )}
         </div>
 
-        {/* Hidden Native Keyboard Bridge (fontSize: 16 prevents iOS zoom) */}
+      </div>,
+      document.body,
+    );
+  };
+
+  const renderFloatingKeyboardPortal = () => {
+    if (!isControlReady || typeof document === "undefined" || !document.body) {
+      return null;
+    }
+    const isTextMode = keyboardMode === "text";
+    return createPortal(
+      <div
+        onTouchStart={(e) => e.stopPropagation()}
+        onTouchMove={(e) => e.stopPropagation()}
+        onTouchEnd={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+        style={
+          keyboardOpen
+            ? {
+                position: "fixed",
+                left: "50%",
+                transform: "translateX(-50%)",
+                bottom: `calc(${viewportBottomInset}px + max(10px, env(safe-area-inset-bottom, 0px)))`,
+                zIndex: 10002,
+                width: "min(440px, calc(100vw - 20px))",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                padding: isTextMode ? "6px 8px 6px 14px" : "6px 8px",
+                borderRadius: 999,
+                background: "rgba(24,24,27,0.88)",
+                backdropFilter: "blur(18px)",
+                WebkitBackdropFilter: "blur(18px)",
+                border: "0.5px solid rgba(255,255,255,0.16)",
+                boxShadow: "0 10px 30px rgba(0,0,0,0.38)",
+                boxSizing: "border-box",
+              }
+            : {
+                position: "fixed",
+                left: 0,
+                bottom: 0,
+                width: 1,
+                height: 1,
+                opacity: 0,
+                pointerEvents: "none",
+                overflow: "hidden",
+              }
+        }
+      >
+        {/* Single Real Keyboard Input (always mounted so iOS synchronous .focus() works 100%) */}
         <input
-          ref={fullscreenInputRef}
-          value={hiddenInputValue}
+          ref={realKeyboardInputRef}
+          value={keyboardInputValue}
           autoComplete="off"
           autoCorrect="off"
           autoCapitalize="off"
           spellCheck={false}
           aria-label="远程键盘输入"
+          placeholder="直接输入文字或按回车发送给电脑…"
           onCompositionStart={() => {
             isComposingRef.current = true;
           }}
           onCompositionEnd={(e) => {
             isComposingRef.current = false;
             const committed = e.currentTarget.value;
-            setHiddenInputValue("");
+            setKeyboardInputValue("");
             if (committed) {
-              void runAction({ action: "type_text", text: committed }, true);
+              void runAction({ action: "type", text: committed }, true);
             }
           }}
           onChange={(e) => {
             const val = e.target.value;
             if (isComposingRef.current) {
-              setHiddenInputValue(val);
+              setKeyboardInputValue(val);
               return;
             }
-            setHiddenInputValue("");
+            setKeyboardInputValue("");
             if (val) {
-              void runAction({ action: "type_text", text: val }, true);
+              void runAction({ action: "type", text: val }, true);
             }
           }}
           onKeyDown={(e) => {
@@ -1719,7 +1758,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
             if (e.key === "Enter") {
               e.preventDefault();
               sendHotkey("return");
-            } else if (e.key === "Backspace" && !hiddenInputValue) {
+            } else if (e.key === "Backspace" && !keyboardInputValue) {
               e.preventDefault();
               sendHotkey("backspace");
             } else if (e.key === "Escape") {
@@ -1731,63 +1770,61 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
             }
           }}
           onBlur={() => {
-            setHiddenInputValue("");
+            setKeyboardInputValue("");
           }}
-          style={{
-            position: "fixed",
-            left: 0,
-            bottom: 0,
-            width: 1,
-            height: 1,
-            opacity: 0,
-            fontSize: 16,
-            border: "none",
-            outline: "none",
-            pointerEvents: "none",
-          }}
+          style={
+            keyboardOpen && isTextMode
+              ? {
+                  flex: 1,
+                  minWidth: 0,
+                  height: 32,
+                  background: "transparent",
+                  border: "none",
+                  outline: "none",
+                  color: "#FFFFFF",
+                  caretColor: "#FFFFFF",
+                  fontSize: 16,
+                  padding: 0,
+                }
+              : {
+                  position: "absolute",
+                  left: 0,
+                  top: 0,
+                  width: 1,
+                  height: 1,
+                  opacity: 0,
+                  fontSize: 16,
+                  border: "none",
+                  outline: "none",
+                  pointerEvents: "none",
+                }
+          }
         />
 
-        {/* Compact Translucent Helper Strip Above Keyboard */}
-        {keyboardOpen && (
+        {keyboardOpen && !isTextMode && (
           <div
-            onTouchStart={(e) => e.stopPropagation()}
-            onTouchMove={(e) => e.stopPropagation()}
-            onTouchEnd={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
             style={{
-              position: "fixed",
-              left: "50%",
-              transform: "translateX(-50%)",
-              bottom: `calc(${viewportBottomInset}px + max(10px, env(safe-area-inset-bottom, 0px)))`,
-              zIndex: 10002,
-              maxWidth: "calc(100vw - 24px)",
-              display: "inline-flex",
+              flex: 1,
+              minWidth: 0,
+              display: "flex",
               alignItems: "center",
-              gap: 6,
-              padding: "5px 8px",
-              borderRadius: 999,
-              background: "rgba(20,20,24,0.78)",
-              backdropFilter: "blur(12px)",
-              WebkitBackdropFilter: "blur(12px)",
-              border: "0.5px solid rgba(255,255,255,0.16)",
-              boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
-              overflowX: "auto",
+              gap: 5,
             }}
           >
-            {KEYBOARD_HELPER_KEYS.map((hk) => (
+            {MAC_FUNCTION_KEYS.map((hk) => (
               <button
                 key={hk.keys}
                 type="button"
+                aria-label={hk.ariaLabel}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  sendHotkey(hk.keys);
-                  fullscreenInputRef.current?.focus();
-                }}
+                onClick={() => sendHotkey(hk.keys)}
                 className="tp-tap"
                 style={{
-                  height: 28,
-                  minHeight: 28,
-                  padding: "0 10px",
+                  flex: 1,
+                  minWidth: 0,
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 6px",
                   borderRadius: 999,
                   border: "0.5px solid rgba(255,255,255,0.16)",
                   background: "rgba(255,255,255,0.10)",
@@ -1795,35 +1832,75 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                   fontSize: 12,
                   fontWeight: 550,
                   whiteSpace: "nowrap",
-                  flexShrink: 0,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
                 }}
               >
                 {hk.label}
               </button>
             ))}
+          </div>
+        )}
+
+        {keyboardOpen && (
+          <>
             <button
               type="button"
-              aria-label="收起键盘"
+              aria-label={isTextMode ? "切换到 Mac 功能键" : "切换到文字输入"}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
-                setKeyboardOpen(false);
-                fullscreenInputRef.current?.blur();
+                if (isTextMode) {
+                  setKeyboardMode("keys");
+                } else {
+                  setKeyboardMode("text");
+                  realKeyboardInputRef.current?.focus();
+                }
               }}
               className="tp-tap"
               style={{
-                width: 28,
-                minWidth: 28,
-                height: 28,
-                minHeight: 28,
+                height: 30,
+                minHeight: 30,
+                padding: "0 10px",
+                borderRadius: 999,
+                border: "0.5px solid rgba(255,255,255,0.18)",
+                background: isTextMode ? "rgba(255,255,255,0.12)" : "#FFFFFF",
+                color: isTextMode ? "#FFFFFF" : "#18181B",
+                fontSize: 12,
+                fontWeight: 600,
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {isTextMode ? "⌘" : "键盘"}
+            </button>
+            <button
+              type="button"
+              aria-label="完成并收起键盘"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={dismissKeyboard}
+              className="tp-tap"
+              style={{
+                width: 30,
+                minWidth: 30,
+                height: 30,
+                minHeight: 30,
                 borderRadius: 999,
                 border: "none",
                 background: "rgba(255,255,255,0.14)",
-                color: "rgba(255,255,255,0.9)",
+                color: "#FFFFFF",
                 flexShrink: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
               }}
             >
-              <X size={13} />
+              <X size={14} strokeWidth={2.2} />
             </button>
-          </div>
+          </>
         )}
       </div>,
       document.body,
@@ -2599,144 +2676,12 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                   </div>
                 )}
               </div>
-
-              {/* 4. Compact Helper Keys — ONLY visible when keyboard is open, docked cleanly above keyboard */}
-              {keyboardOpen && (
-                <div
-                  className="tp-no-scrollbar"
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    overflowX: "auto",
-                    flexShrink: 0,
-                  }}
-                >
-                  {KEYBOARD_HELPER_KEYS.map((hk) => (
-                    <button
-                      key={hk.keys}
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        sendHotkey(hk.keys);
-                        keyboardInputRef.current?.focus();
-                      }}
-                      className="tp-tap"
-                      style={{
-                        height: 28,
-                        minHeight: 28,
-                        padding: "0 10px",
-                        borderRadius: 999,
-                        border: "0.5px solid var(--m-border)",
-                        background: "var(--m-surface)",
-                        color: "var(--m-ink-2)",
-                        fontSize: 11.5,
-                        fontWeight: 500,
-                        whiteSpace: "nowrap",
-                        flexShrink: 0,
-                      }}
-                    >
-                      {hk.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* 5. Native Keyboard Input Row (always mounted so iOS synchronous .focus() works 100%) */}
-              <div
-                style={
-                  keyboardOpen
-                    ? { display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }
-                    : {
-                        position: "fixed",
-                        left: 0,
-                        bottom: 0,
-                        width: 1,
-                        height: 1,
-                        opacity: 0,
-                        pointerEvents: "none",
-                        overflow: "hidden",
-                      }
-                }
-              >
-                <input
-                  ref={keyboardInputRef}
-                  value={textDraft}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true;
-                  }}
-                  onCompositionEnd={() => {
-                    isComposingRef.current = false;
-                  }}
-                  onChange={(e) => setTextDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (isComposingRef.current) return;
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      if (textDraft) sendDraftText();
-                      else sendHotkey("return");
-                    }
-                  }}
-                  placeholder="输入内容直接发送到 Mac…"
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    height: 40,
-                    borderRadius: 12,
-                    border: "1px solid var(--m-border)",
-                    background: "var(--m-surface)",
-                    color: "var(--m-ink)",
-                    padding: "0 12px",
-                    fontSize: 16,
-                    outline: "none",
-                  }}
-                />
-                {keyboardOpen && (
-                  <>
-                    <button
-                      type="button"
-                      aria-label="发送回车"
-                      onClick={() => sendHotkey("return")}
-                      className="tp-tap"
-                      style={{
-                        width: 40,
-                        minWidth: 40,
-                        height: 40,
-                        minHeight: 40,
-                        borderRadius: 12,
-                        border: "none",
-                        background: "var(--m-subtle)",
-                        color: "var(--m-ink)",
-                      }}
-                    >
-                      <CornerDownLeft size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!textDraft}
-                      onClick={sendDraftText}
-                      className="tp-tap"
-                      style={{
-                        width: 40,
-                        minWidth: 40,
-                        height: 40,
-                        minHeight: 40,
-                        borderRadius: 12,
-                        border: "none",
-                        background: textDraft ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                        color: textDraft ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
-                      }}
-                    >
-                      <Send size={15} />
-                    </button>
-                  </>
-                )}
-              </div>
             </>
           )}
         </div>
       </div>
       {renderFullscreenPortal()}
+      {renderFloatingKeyboardPortal()}
     </SwipeBackScreen>
   );
 }

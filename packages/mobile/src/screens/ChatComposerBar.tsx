@@ -98,6 +98,8 @@ export interface ChatComposerBarProps {
   onSlashQueryChange?: (query: string | null) => void;
   /** Increment to clear the current draft (e.g. after executing a slash command) */
   clearDraftSignal?: number;
+  recipientBot?: { id: string; name: string; modelLabel: string } | null;
+  onPressRecipientModel?: () => void;
   onSend: (
     text: string,
     capsule: FileContextCapsule | null,
@@ -149,6 +151,8 @@ export function ChatComposerBar({
   topDrawer,
   onSlashQueryChange,
   clearDraftSignal,
+  recipientBot = null,
+  onPressRecipientModel,
   onSend,
 }: ChatComposerBarProps) {
   const [draft, setDraft] = useState("");
@@ -858,6 +862,91 @@ export function ChatComposerBar({
         {topDrawer && (
           <div className="tp-hairline-b" style={{ margin: "-2px -2px 4px", paddingBottom: 2 }}>
             {topDrawer}
+          </div>
+        )}
+        {recipientBot && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              margin: topDrawer ? "0 -11px 0 -14px" : "-10px -11px 0 -14px",
+              padding: "6px 12px 5px",
+              borderBottom: "0.5px solid rgba(15, 23, 42, 0.06)",
+            }}
+          >
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                minWidth: 0,
+                flex: 1,
+                overflow: "hidden",
+              }}
+            >
+              <span
+                style={{
+                  fontSize: 11,
+                  color: "#A1A1AA",
+                  lineHeight: 1.25,
+                  flexShrink: 0,
+                }}
+              >
+                发给
+              </span>
+              <span
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  color: "#18181B",
+                  lineHeight: 1.25,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {recipientBot.name}
+              </span>
+            </div>
+            <button
+              type="button"
+              aria-label={`切换 ${recipientBot.name} 模型`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onPressRecipientModel?.();
+              }}
+              className="tp-tap"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+                padding: "2px 8px",
+                minHeight: 20,
+                borderRadius: 999,
+                border: "none",
+                background: "#F4F4F5",
+                color: "#18181B",
+                fontSize: 11,
+                fontWeight: 500,
+                lineHeight: 1.25,
+                flexShrink: 0,
+                maxWidth: "56%",
+                cursor: "pointer",
+              }}
+            >
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {recipientBot.modelLabel}
+              </span>
+              <ChevronDown size={11} strokeWidth={2} style={{ color: "#71717A", flexShrink: 0 }} />
+            </button>
           </div>
         )}
         <input

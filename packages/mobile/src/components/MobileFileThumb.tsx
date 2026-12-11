@@ -21,23 +21,28 @@ type CachedPreview =
 
 interface ThumbIdbRecord {
   key: string;
-  blob: Blob;
+  blob?: Blob;
+  preview?: CachedPreview;
   savedAt: number;
 }
 
 const THUMB_IDB_NAME = "3pace-file-thumbs-idb";
 const THUMB_IDB_STORE = "thumbs";
 const THUMB_IDB_VERSION = 1;
+const PREVIEW_IDB_PREFIX = "preview::";
 const previewCache = new Map<string, CachedPreview>();
 const inflightMap = new Map<string, Promise<CachedPreview>>();
 
 // WeChat-style persistent local thumbnail cache:
 // Layer 1: Synchronous in-memory Map (0ms render on tab switches / re-renders)
-// Layer 2: IndexedDB persistent blob store ("3pace-file-thumbs-idb", works on iOS WKWebView threepace:// & file://)
+// Layer 2: IndexedDB persistent blob + parsed preview store ("3pace-file-thumbs-idb")
 const thumbObjectUrlCache = new Map<string, string>();
 const thumbInflightMap = new Map<string, Promise<string | null>>();
+const thumbBgCacheQueued = new Set<string>();
 const thumbFailedSet = new Set<string>();
 let thumbIdbPromise: Promise<IDBDatabase | null> | null = null;
+let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+let prefetchRunToken = 0;
 
 function openThumbIdb(): Promise<IDBDatabase | null> {
   if (thumbIdbPromise) return thumbIdbPromise;
@@ -102,6 +107,80 @@ function idbPutThumbBlob(db: IDBDatabase, key: string, blob: Blob): Promise<void
       resolve();
     }
   });
+}
+
+function idbGetCachedPreview(db: IDBDatabase, key: string): Promise<CachedPreview | null> {
+  return new Promise<CachedPreview | null>((resolve) => {
+    try {
+      const tx = db.transaction(THUMB_IDB_STORE, "readonly");
+      const store = tx.objectStore(THUMB_IDB_STORE);
+      const req = store.get(`${PREVIEW_IDB_PREFIX}${key}`);
+      req.onsuccess = () => {
+        const rec = req.result as ThumbIdbRecord | undefined;
+        if (rec && rec.preview && typeof rec.preview === "object" && "kind" in rec.preview) {
+          resolve(rec.preview);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function idbPutCachedPreview(db: IDBDatabase, key: string, preview: CachedPreview): Promise<void> {
+  return new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(THUMB_IDB_STORE, "readwrite");
+      const store = tx.objectStore(THUMB_IDB_STORE);
+      const record: ThumbIdbRecord = {
+        key: `${PREVIEW_IDB_PREFIX}${key}`,
+        preview,
+        savedAt: Date.now(),
+      };
+      const req = store.put(record);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function cacheThumbBlobInBackground(mediaUrl: string, updatedAt: number): void {
+  const memKey = makeThumbMemKey(mediaUrl, updatedAt);
+  if (thumbObjectUrlCache.has(memKey) || thumbBgCacheQueued.has(memKey) || thumbFailedSet.has(memKey)) {
+    return;
+  }
+  thumbBgCacheQueued.add(memKey);
+  void (async () => {
+    try {
+      const db = await openThumbIdb();
+      if (db) {
+        const existing = await idbGetThumbBlob(db, memKey);
+        if (existing) {
+          thumbObjectUrlCache.set(memKey, URL.createObjectURL(existing));
+          return;
+        }
+      }
+      const resp = await fetch(mediaUrl, { headers: getAuthHeaders() });
+      if (!resp.ok) return;
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) return;
+      if (db) {
+        await idbPutThumbBlob(db, memKey, blob);
+      }
+      if (!thumbObjectUrlCache.has(memKey)) {
+        thumbObjectUrlCache.set(memKey, URL.createObjectURL(blob));
+      }
+    } catch {
+      // ignore background caching failure
+    } finally {
+      thumbBgCacheQueued.delete(memKey);
+    }
+  })();
 }
 
 function normalizeThumbKeyUrl(rawUrl: string): string {
@@ -189,14 +268,30 @@ async function loadCachedThumbObjectUrl(
 }
 
 /**
- * Quietly pre-downloads QuickLook & image thumbnails for visible/root PDF & image files
- * with concurrency = 4 (skipping already-cached entries) so Workspace renders at 0ms.
+ * Quietly pre-downloads QuickLook & image thumbnails for root/first 36 PDF & image files
+ * after a 1500ms settle delay with gentle concurrency = 2 so visible viewport cards
+ * never experience connection starvation.
  */
 export async function prefetchWorkspaceThumbs(
   docs: ExtendedThumbDoc[],
   apiBase: string,
 ): Promise<void> {
   if (!Array.isArray(docs) || docs.length === 0 || !apiBase) return;
+
+  if (prefetchTimer) {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = null;
+  }
+  const runToken = ++prefetchRunToken;
+
+  await new Promise<void>((resolve) => {
+    prefetchTimer = setTimeout(() => {
+      prefetchTimer = null;
+      resolve();
+    }, 1500);
+  });
+
+  if (runToken !== prefetchRunToken) return;
 
   const candidates = docs
     .filter((d) => !d.deletedAt && d.kind !== "folder")
@@ -221,11 +316,12 @@ export async function prefetchWorkspaceThumbs(
       if (a.priority !== b.priority) return a.priority - b.priority;
       return b.updatedAt - a.updatedAt;
     })
-    .slice(0, 64);
+    .slice(0, 36);
 
-  if (candidates.length === 0) return;
+  if (candidates.length === 0 || runToken !== prefetchRunToken) return;
 
   const db = await openThumbIdb();
+  if (runToken !== prefetchRunToken) return;
   const queue: Array<{ mediaUrl: string; updatedAt: number }> = [];
 
   for (const item of candidates) {
@@ -242,12 +338,12 @@ export async function prefetchWorkspaceThumbs(
     queue.push({ mediaUrl: item.mediaUrl, updatedAt: item.updatedAt });
   }
 
-  if (queue.length === 0) return;
+  if (queue.length === 0 || runToken !== prefetchRunToken) return;
 
-  const CONCURRENCY = 4;
+  const CONCURRENCY = 2;
   let cursor = 0;
   const worker = async () => {
-    while (cursor < queue.length) {
+    while (cursor < queue.length && runToken === prefetchRunToken) {
       const idx = cursor++;
       const next = queue[idx];
       if (!next) break;
@@ -356,6 +452,13 @@ async function resolveDocContentPreview(doc: ExtendedThumbDoc, apiBase: string):
   if (inflight) return inflight;
 
   const task = (async (): Promise<CachedPreview> => {
+    // 1. Check persistent IndexedDB preview store first (0-network revisit!)
+    const db = await openThumbIdb();
+    if (db) {
+      const idbHit = await idbGetCachedPreview(db, key);
+      if (idbHit) return idbHit;
+    }
+
     const cleanBase = apiBase.replace(/\/+$/, "");
     let content = doc.content || "";
     let fullObj: Record<string, unknown> = doc as unknown as Record<string, unknown>;
@@ -380,27 +483,28 @@ async function resolveDocContentPreview(doc: ExtendedThumbDoc, apiBase: string):
       }
     }
 
+    let parsed: CachedPreview = { kind: "empty" };
     if (doc.kind === "design" || doc.kind === "board") {
       const shapes = parseCanvasShapes(content);
-      if (shapes.length > 0) return { kind: "canvas", shapes };
-      return { kind: "empty" };
-    }
-
-    if (doc.kind === "sheet") {
+      if (shapes.length > 0) parsed = { kind: "canvas", shapes };
+    } else if (doc.kind === "sheet") {
       const rows = parseSheetRows(fullObj);
-      if (rows.length > 0) return { kind: "sheet", rows };
-      return { kind: "empty" };
+      if (rows.length > 0) parsed = { kind: "sheet", rows };
+    } else {
+      const cleaned = content
+        .replace(/```[\s\S]*?```/g, " ")
+        .replace(/[#*_`>\[\]!()]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (cleaned && !cleaned.startsWith("{")) {
+        parsed = { kind: "text", snippet: cleaned.slice(0, 110) };
+      }
     }
 
-    const cleaned = content
-      .replace(/```[\s\S]*?```/g, " ")
-      .replace(/[#*_`>\[\]!()]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (cleaned && !cleaned.startsWith("{")) {
-      return { kind: "text", snippet: cleaned.slice(0, 110) };
+    if (db && parsed.kind !== "empty") {
+      void idbPutCachedPreview(db, key, parsed);
     }
-    return { kind: "empty" };
+    return parsed;
   })();
 
   inflightMap.set(key, task);
@@ -444,30 +548,40 @@ export function MobileFileThumb({
   const [cachedSrc, setCachedSrc] = useState<string | null>(() =>
     memKey ? thumbObjectUrlCache.get(memKey) ?? null : null,
   );
+  const [directFallback, setDirectFallback] = useState(false);
 
   useEffect(() => {
     if (!mediaUrl || !memKey) {
       setCachedSrc(null);
+      setDirectFallback(false);
       return;
     }
     const syncHit = thumbObjectUrlCache.get(memKey);
     if (syncHit) {
       setCachedSrc(syncHit);
+      setDirectFallback(false);
       setThumbFailed(false);
       return;
     }
     if (thumbFailedSet.has(memKey)) {
       setThumbFailed(true);
+      setDirectFallback(false);
       return;
     }
     let cancelled = false;
     setThumbFailed(false);
-    void loadCachedThumbObjectUrl(mediaUrl, updatedAt).then((objUrl) => {
+    // Check IndexedDB cache first (cacheOnly — zero network wait).
+    // On IDB miss, immediately fall back to direct <img src={mediaUrl} loading="eager" />
+    // so WKWebView's native C++ image decoder renders the thumbnail directly,
+    // and asynchronously persist the blob to IndexedDB on load for next app launch.
+    void loadCachedThumbObjectUrl(mediaUrl, updatedAt, { cacheOnly: true }).then((objUrl) => {
       if (cancelled) return;
       if (objUrl) {
         setCachedSrc(objUrl);
+        setDirectFallback(false);
       } else {
-        setThumbFailed(true);
+        setCachedSrc(mediaUrl);
+        setDirectFallback(true);
       }
     });
     return () => {
@@ -506,7 +620,7 @@ export function MobileFileThumb({
     };
   }, [visible, preview, item, apiBase, mediaUrl, thumbFailed]);
 
-  // 1. Direct Image Thumbnail (persistent Cache API + 0ms memory hit)
+  // 1. Direct Image Thumbnail (0ms memory hit -> IDB -> native WKWebView eager decode)
   if (directImgUrl && !thumbFailed) {
     return (
       <div ref={hostRef} style={{ height, borderRadius: 10, overflow: "hidden", background: "#F4F4F5" }}>
@@ -514,8 +628,17 @@ export function MobileFileThumb({
           <img
             src={cachedSrc}
             alt={item.title}
+            loading="eager"
             decoding="async"
-            onError={() => setThumbFailed(true)}
+            onLoad={() => {
+              if (directFallback && mediaUrl) {
+                cacheThumbBlobInBackground(mediaUrl, updatedAt);
+              }
+            }}
+            onError={() => {
+              if (memKey) thumbFailedSet.add(memKey);
+              setThumbFailed(true);
+            }}
             style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
           />
         ) : (
@@ -525,7 +648,7 @@ export function MobileFileThumb({
     );
   }
 
-  // 2. Mac Host Native Fast QuickLook Thumbnail (persistent Cache API + 0ms memory hit)
+  // 2. Mac Host Native Fast QuickLook Thumbnail (0ms memory hit -> IDB -> native WKWebView eager decode)
   if (serverThumbUrl && !thumbFailed) {
     return (
       <div
@@ -543,8 +666,17 @@ export function MobileFileThumb({
           <img
             src={cachedSrc}
             alt={item.title}
+            loading="eager"
             decoding="async"
-            onError={() => setThumbFailed(true)}
+            onLoad={() => {
+              if (directFallback && mediaUrl) {
+                cacheThumbBlobInBackground(mediaUrl, updatedAt);
+              }
+            }}
+            onError={() => {
+              if (memKey) thumbFailedSet.add(memKey);
+              setThumbFailed(true);
+            }}
             style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "top", display: "block" }}
           />
         ) : (

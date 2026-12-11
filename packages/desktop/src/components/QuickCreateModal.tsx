@@ -45,8 +45,10 @@ export function QuickCreateModal({ mode, onClose }: { mode: QuickCreateMode | nu
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    setCanSubmit(false);
-    setSubmitting(false);
+    if (!mode) {
+      setCanSubmit(false);
+      setSubmitting(false);
+    }
   }, [mode]);
 
   const handleValidityChange = useCallback((valid: boolean) => {

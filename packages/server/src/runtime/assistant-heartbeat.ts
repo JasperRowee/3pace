@@ -2246,11 +2246,11 @@ export async function runAssistantHeartbeatOnce(
         patrolTurnDispatched = true;
         wokeAssistantBot = true;
       } else {
-        const assistantBot = store.getSnapshot().bots.find((b) => b.id === runOutcome.assistantBotId);
+        const assistantBot = store.getSnapshotReadOnly().bots.find((b) => b.id === runOutcome.assistantBotId);
         if (assistantBot) {
           startThreadAiRun(store, {
             threadId: runOutcome.assistantDmThreadId,
-            bot: assistantBot,
+            bot: structuredClone(assistantBot),
             isGroup: false,
             userMsg: {
               id: "",
@@ -2347,12 +2347,12 @@ export async function runAssistantHeartbeatOnce(
       await opts.triggerBotTurn(wakeupPayload);
     } else if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
       try {
-        const assistantBot = store.getSnapshot().bots.find((b) => b.id === runOutcome.assistantBotId);
+        const assistantBot = store.getSnapshotReadOnly().bots.find((b) => b.id === runOutcome.assistantBotId);
         if (assistantBot) {
           wokeAssistantBot = true;
           startThreadAiRun(store, {
             threadId: runOutcome.assistantDmThreadId,
-            bot: assistantBot,
+            bot: structuredClone(assistantBot),
             isGroup: false,
             userMsg: {
               id: "",

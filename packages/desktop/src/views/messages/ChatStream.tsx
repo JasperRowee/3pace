@@ -41,6 +41,7 @@ import {
   ChevronUp,
   Clock3,
   Copy,
+  Eye,
   FolderOpen,
   Forward,
   Layers,
@@ -83,6 +84,10 @@ import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { BotScreenModal } from "./BotScreenModal.tsx";
 import {
+  BROWSER_AI_NAVIGATE_EVENT,
+  BROWSER_PICK_ELEMENT_EVENT,
+} from "./BrowserSplitPane.tsx";
+import {
   ComposerAttachmentBar,
   ComposerDropOverlay,
   uploadFilesToAttachments,
@@ -90,6 +95,7 @@ import {
 import {
   ComposerControls,
   buildGroupPatchForRhythm,
+  parseModelRoutingKey,
   readThreadPermissionMode,
   resolveEffectiveRhythms,
   writeThreadPermissionMode,
@@ -787,6 +793,57 @@ export function ChatStream({
     onConsumeInsert?.();
   }, [pendingInsert, onConsumeInsert, insertMentionAtCaret, setDraft]);
 
+  // Listen to Electron main browser:ai-navigate so AI browser_navigate automatically opens BrowserSplitPane
+  useEffect(() => {
+    const subscribe =
+      window.threePace?.onBrowserAiNavigate ?? window.threePaceDesktop?.onBrowserAiNavigate;
+    if (typeof subscribe !== "function") return;
+    return subscribe((payload) => {
+      if (!payload?.url) return;
+      const targetRoom = (payload.roomId || "").trim();
+      if (targetRoom && targetRoom !== "default" && currentThreadId && targetRoom !== currentThreadId) {
+        return;
+      }
+      window.dispatchEvent(
+        new CustomEvent(BROWSER_AI_NAVIGATE_EVENT, {
+          detail: {
+            roomId: targetRoom || currentThreadId || "default",
+            url: payload.url,
+            botName: payload.botName,
+          },
+        }),
+      );
+    });
+  }, [currentThreadId]);
+
+  // Listen to 🎯 指给 AI picked element fallback event when BrowserSplitPane is mounted without onPickElement
+  useEffect(() => {
+    const onPickedElement = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ roomId?: string; formattedRef?: string }>
+      ).detail;
+      const formattedRef = detail?.formattedRef?.trim();
+      if (!formattedRef) return;
+      if (detail?.roomId && currentThreadId && detail.roomId !== currentThreadId) return;
+      setDraft((prev) => {
+        const base = prev.trimEnd();
+        const next = base ? `${base}\n${formattedRef}` : formattedRef;
+        draftRef.current = next;
+        setCaretIndex(next.length);
+        return next;
+      });
+      window.requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    };
+    window.addEventListener(BROWSER_PICK_ELEMENT_EVENT, onPickedElement);
+    return () => window.removeEventListener(BROWSER_PICK_ELEMENT_EVENT, onPickedElement);
+  }, [currentThreadId, setDraft]);
+
   // Bind Cmd+F / Ctrl+F inside ChatStream for non-destructive search
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1471,15 +1528,46 @@ export function ChatStream({
     const isBotIdle = (b: Bot) => !isBotBusyForInput(b);
 
     if (effectiveGroupRouting.startsWith("model:")) {
-      const targetModel = effectiveGroupRouting.slice(6).trim().toLowerCase();
-      const matchingModelBots = memberBots.filter(
-        (b) =>
-          b.model.trim().toLowerCase() === targetModel ||
-          formatModelLabel(b.model).toLowerCase() === targetModel,
-      );
+      const parsed = parseModelRoutingKey(effectiveGroupRouting);
+      if (!parsed) return [];
+      const targetModel = parsed.modelId.trim().toLowerCase();
+      const matchesModel = (b: Bot) =>
+        b.model.trim().toLowerCase() === targetModel ||
+        formatModelLabel(b.model).toLowerCase() === targetModel;
+
+      let matchingModelBots: Bot[] = [];
+      if (parsed.scope === "me") {
+        matchingModelBots = memberBots.filter((b) => !b.isRemoteFriendBot && matchesModel(b));
+      } else if (parsed.scope === "owner") {
+        const targetOwner = (parsed.ownerId ?? "").trim().toLowerCase();
+        matchingModelBots = memberBots.filter((b) => {
+          if (!b.isRemoteFriendBot || !matchesModel(b)) return false;
+          const bOwnerId = (b.ownerId ?? "").trim().toLowerCase();
+          const bOwnerName = (b.ownerName ?? "").trim().toLowerCase();
+          return (
+            (bOwnerId !== "" && bOwnerId === targetOwner) ||
+            (bOwnerName !== "" && bOwnerName === targetOwner)
+          );
+        });
+      } else {
+        // Legacy `model:<modelId>`: prefer own bots first, never routing to the wrong person's machine
+        const ownMatches = memberBots.filter((b) => !b.isRemoteFriendBot && matchesModel(b));
+        matchingModelBots =
+          ownMatches.length > 0
+            ? ownMatches
+            : memberBots.filter((b) => b.isRemoteFriendBot && matchesModel(b));
+      }
+
       if (matchingModelBots.length === 0) return [];
       const idleModelBot = matchingModelBots.find(isBotIdle);
       return idleModelBot ? [idleModelBot] : [matchingModelBots[0]!];
+    }
+
+    const hasFriendsInGroup =
+      (group.memberFriendIds?.length ?? 0) > 0 ||
+      memberBots.some((b) => b.isRemoteFriendBot);
+    if (hasFriendsInGroup) {
+      return [];
     }
 
     if (effectiveGroupRouting === "auto") {
@@ -2705,6 +2793,38 @@ export function ChatStream({
     [retryingMsgIds, sendMessage],
   );
 
+  const [destroyingEphemeral, setDestroyingEphemeral] = useState(false);
+
+  const handleDestroyEphemeral = useCallback(async () => {
+    if (!thread || destroyingEphemeral) return;
+    const ephemeralId = thread.id;
+    setDestroyingEphemeral(true);
+    try {
+      await desktopApi.deleteEphemeralThread(ephemeralId);
+      const assistantBot = snapshot.bots.find((b) => b.id === snapshot.me.assistantBotId);
+      const fallbackThreadId =
+        assistantBot?.dmThreadId ||
+        snapshot.threads.find((t) => t.id !== ephemeralId && !t.hidden)?.id ||
+        "";
+      await refreshSnapshot();
+      if (fallbackThreadId) {
+        openThread(fallbackThreadId);
+      }
+    } finally {
+      if (!isUnmountedRef.current) {
+        setDestroyingEphemeral(false);
+      }
+    }
+  }, [
+    thread,
+    destroyingEphemeral,
+    snapshot.bots,
+    snapshot.me.assistantBotId,
+    snapshot.threads,
+    refreshSnapshot,
+    openThread,
+  ]);
+
   if (!thread) {
     return (
       <div className="flex flex-1 items-center justify-center" style={{ color: "var(--ink-tertiary)", fontSize: 13.5 }}>
@@ -3490,10 +3610,55 @@ export function ChatStream({
         </div>
       </header>
 
+      {/* Sleek Ephemeral Read-Only Session Banner */}
+      {Boolean((thread as typeof thread & { ephemeral?: boolean }).ephemeral) ? (
+        <div
+          className="pointer-events-none absolute inset-x-0 top-[58px] z-15 flex justify-center px-6 transition-[padding-right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={{ paddingRight: rightFloatingInset + 24 }}
+        >
+          <div
+            className="pointer-events-auto flex h-[32px] w-full max-w-[43rem] items-center justify-between gap-2 rounded-full px-3.5"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "var(--shadow-xs)",
+              fontSize: 12,
+              color: "var(--ink-secondary)",
+            }}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Eye size={12.5} strokeWidth={1.85} className="shrink-0 text-[var(--ink-tertiary)]" />
+              <span className="truncate font-medium text-[var(--ink-primary)]">
+                临时只读会话 · 仅可读查 · 关闭即销毁
+              </span>
+            </span>
+            <button
+              type="button"
+              disabled={destroyingEphemeral}
+              onClick={() => void handleDestroyEphemeral()}
+              className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 px-2.5 text-[11.5px] font-medium outline-none transition-colors hover:opacity-90 disabled:opacity-50"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-strong)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <Trash2 size={11} strokeWidth={1.85} className="shrink-0" />
+              <span>{destroyingEphemeral ? "销毁中…" : "结束并销毁"}</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Sleek 32px Pinned Message Banner below Top Bar */}
       {pinnedMessages.length > 0 && latestPinned ? (
         <div
-          className="pointer-events-none absolute inset-x-0 top-[58px] z-15 flex justify-center px-6 transition-[padding-right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+          className={cn(
+            "pointer-events-none absolute inset-x-0 z-15 flex justify-center px-6 transition-[padding-right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+            Boolean((thread as typeof thread & { ephemeral?: boolean }).ephemeral)
+              ? "top-[96px]"
+              : "top-[58px]",
+          )}
           style={{ paddingRight: rightFloatingInset + 24 }}
         >
           <button
@@ -4586,6 +4751,7 @@ export function ChatStream({
 
               <ComposerControls
                 threadId={thread.id}
+                meName={snapshot.me.name}
                 threadKind={thread.kind}
                 group={group}
                 dmBot={dmBot}

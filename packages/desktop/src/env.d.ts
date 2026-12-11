@@ -111,6 +111,17 @@ export interface ThreePaceElectronBridge {
     partition: string,
     cookies: BrowserSyncCookie[],
   ) => Promise<SyncBrowserCookiesResult>;
+  registerBrowserWebview?: (
+    roomId: string | undefined,
+    webContentsId: number,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  unregisterBrowserWebview?: (
+    roomId: string | undefined,
+    webContentsId?: number,
+  ) => Promise<{ ok: boolean }>;
+  onBrowserAiNavigate?: (
+    listener: (payload: { roomId?: string; url: string; botName?: string }) => void,
+  ) => () => void;
   onIncomingShare?: (listener: (payload: IncomingSharePayload) => void) => () => void;
   consumePendingShares?: () => Promise<IncomingSharePayload[]>;
 }
@@ -130,6 +141,17 @@ export interface ThreePaceDesktopBridge {
     partition: string,
     cookies: BrowserSyncCookie[],
   ) => Promise<SyncBrowserCookiesResult>;
+  registerBrowserWebview?: (
+    roomId: string | undefined,
+    webContentsId: number,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  unregisterBrowserWebview?: (
+    roomId: string | undefined,
+    webContentsId?: number,
+  ) => Promise<{ ok: boolean }>;
+  onBrowserAiNavigate?: (
+    listener: (payload: { roomId?: string; url: string; botName?: string }) => void,
+  ) => () => void;
 }
 
 export interface ElectronWebviewElement extends HTMLElement {

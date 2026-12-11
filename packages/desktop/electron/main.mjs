@@ -7,13 +7,16 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import zlib from "node:zlib";
 import {
   app,
   BrowserWindow,
   clipboard,
   desktopCapturer,
   dialog,
+  globalShortcut,
   ipcMain,
+  Menu,
   nativeImage,
   Notification,
   screen,
@@ -21,6 +24,7 @@ import {
   ShareMenu,
   shell,
   systemPreferences,
+  Tray,
   webContents,
 } from "electron";
 import { configureBrowserPartitionSession, createBrowserHost, isBrowserHostWindow } from "./browser-host.mjs";
@@ -44,6 +48,20 @@ let mainWindowReady = false;
 let creatingWindowPromise = null;
 let isQuitting = false;
 let cachedFoldersStatus = null;
+
+// macOS Menu Bar Tray & floating popover state
+const MENUBAR_SHORTCUT = "CommandOrControl+Shift+Space";
+const MENUBAR_WIDTH = 400;
+const MENUBAR_HEIGHT = 548;
+let menuBarTray = null;
+let menuBarWindow = null;
+let menuBarWindowReady = false;
+let creatingMenuBarWindowPromise = null;
+let isDraggingOut = false;
+let dragOutResetTimer = null;
+/** @type {string[]} */
+let pendingMenuBarDroppedFiles = [];
+let cachedTrayIcon = null;
 
 const MAX_PENDING_SHARES = 50;
 /** @type {Array<{ files: string[], filePaths: string[], url?: string, text?: string, receivedAt: number }>} */
@@ -1212,6 +1230,410 @@ function sendBridgeJson(res, status, payload) {
   res.end(body);
 }
 
+// ── Unified Live <webview> Bridge (shares the user's visible BrowserSplitPane / LiveBrowserPanel) ──
+/** @type {Map<string, { webContentsId: number, updatedAt: number }>} */
+const liveBrowserWebviews = new Map();
+/** @type {Map<number, Array<{ level: string, message: string, line?: number, sourceId?: string, at: number }>>} */
+const liveWebviewConsoleLogs = new Map();
+/** @type {Set<number>} */
+const attachedLiveWebviewConsoleIds = new Set();
+
+function normalizeLiveWebviewRoomId(roomId) {
+  const s = typeof roomId === "string" ? roomId.trim() : "";
+  return s || "default";
+}
+
+function attachLiveWebviewConsoleListener(wc) {
+  if (!wc || wc.isDestroyed() || attachedLiveWebviewConsoleIds.has(wc.id)) return;
+  attachedLiveWebviewConsoleIds.add(wc.id);
+  const id = wc.id;
+  const levels = ["verbose", "info", "warning", "error"];
+  const onConsole = (_event, level, message, line, sourceId) => {
+    let buf = liveWebviewConsoleLogs.get(id);
+    if (!buf) {
+      buf = [];
+      liveWebviewConsoleLogs.set(id, buf);
+    }
+    buf.push({
+      level: levels[level] || String(level),
+      message: String(message ?? "").slice(0, 2000),
+      ...(typeof line === "number" ? { line } : {}),
+      ...(typeof sourceId === "string" && sourceId ? { sourceId } : {}),
+      at: Date.now(),
+    });
+    if (buf.length > 120) {
+      buf.splice(0, buf.length - 120);
+    }
+  };
+  wc.on("console-message", onConsole);
+  wc.once("destroyed", () => {
+    attachedLiveWebviewConsoleIds.delete(id);
+    liveWebviewConsoleLogs.delete(id);
+    for (const [k, entry] of liveBrowserWebviews.entries()) {
+      if (entry.webContentsId === id) {
+        liveBrowserWebviews.delete(k);
+      }
+    }
+  });
+}
+
+function registerLiveBrowserWebview(roomId, webContentsId) {
+  const wcId = Number(webContentsId);
+  if (!Number.isFinite(wcId) || wcId <= 0) {
+    return { ok: false, error: "invalid_webcontents_id" };
+  }
+  const wc = webContents.fromId(wcId);
+  if (!wc || wc.isDestroyed()) {
+    return { ok: false, error: "webcontents_not_found" };
+  }
+  const normRoom = normalizeLiveWebviewRoomId(roomId);
+  liveBrowserWebviews.set(normRoom, { webContentsId: wcId, updatedAt: Date.now() });
+  attachLiveWebviewConsoleListener(wc);
+  return { ok: true, roomId: normRoom, webContentsId: wcId };
+}
+
+function unregisterLiveBrowserWebview(roomId, webContentsId) {
+  const normRoom = normalizeLiveWebviewRoomId(roomId);
+  const existing = liveBrowserWebviews.get(normRoom);
+  if (existing && (webContentsId === undefined || existing.webContentsId === Number(webContentsId))) {
+    liveBrowserWebviews.delete(normRoom);
+  }
+  return { ok: true };
+}
+
+function getLiveBrowserWebview(roomId) {
+  const normRoom = normalizeLiveWebviewRoomId(roomId);
+  const exact = liveBrowserWebviews.get(normRoom);
+  if (exact) {
+    const wc = webContents.fromId(exact.webContentsId);
+    if (wc && !wc.isDestroyed()) {
+      return wc;
+    }
+    liveBrowserWebviews.delete(normRoom);
+  }
+  if (normRoom === "default") {
+    let latest = null;
+    for (const [k, entry] of liveBrowserWebviews.entries()) {
+      const wc = webContents.fromId(entry.webContentsId);
+      if (!wc || wc.isDestroyed()) {
+        liveBrowserWebviews.delete(k);
+        continue;
+      }
+      if (!latest || entry.updatedAt > latest.updatedAt) {
+        latest = { wc, updatedAt: entry.updatedAt };
+      }
+    }
+    if (latest) return latest.wc;
+  }
+  return null;
+}
+
+function notifyRendererBrowserAiNavigate(payload) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send("browser:ai-navigate", payload);
+    }
+  } catch {
+    // ignore IPC send failures during shutdown
+  }
+}
+
+function buildLiveWebviewStatus(wc, normRoom) {
+  const url = wc.getURL() || "";
+  const title = wc.getTitle() || "";
+  return {
+    ok: true,
+    attached: true,
+    running: true,
+    url,
+    title,
+    roomId: normRoom,
+    backend: "electron",
+    liveWebview: true,
+    tabs: [
+      {
+        id: `wv-${wc.id}`,
+        url: url || "about:blank",
+        title: title || url || "Live Tab",
+        active: true,
+      },
+    ],
+  };
+}
+
+function getLiveWebviewStatusPayload(roomId) {
+  const normRoom = normalizeLiveWebviewRoomId(roomId);
+  const wc = getLiveBrowserWebview(normRoom);
+  if (!wc) {
+    return { ok: false, attached: false, running: false, roomId: normRoom };
+  }
+  return buildLiveWebviewStatus(wc, normRoom);
+}
+
+async function navigateLiveBrowserWebview(body) {
+  const normRoom = normalizeLiveWebviewRoomId(body?.roomId);
+  const url = typeof body?.url === "string" ? body.url.trim() : "";
+  const botName = typeof body?.botName === "string" ? body.botName.trim() : undefined;
+  if (!url) {
+    return { ok: false, attached: false, error: "missing_url" };
+  }
+  // Always notify renderer so BrowserSplitPane automatically opens & expands to this URL
+  notifyRendererBrowserAiNavigate({ roomId: normRoom, url, ...(botName ? { botName } : {}) });
+
+  let wc = getLiveBrowserWebview(normRoom);
+  if (!wc) {
+    // Wait briefly for newly-opened BrowserSplitPane <webview> to mount and register
+    const deadline = Date.now() + 1400;
+    while (!wc && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 120));
+      wc = getLiveBrowserWebview(normRoom);
+    }
+  }
+  if (!wc) {
+    return { ok: false, attached: false, roomId: normRoom, error: "no_live_webview" };
+  }
+
+  try {
+    const currentUrl = wc.getURL() || "";
+    if (currentUrl !== url) {
+      await wc.loadURL(url);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes("ERR_ABORTED")) {
+      return { ok: false, attached: true, running: true, roomId: normRoom, error: msg };
+    }
+  }
+
+  await new Promise((r) => setTimeout(r, 150));
+  return buildLiveWebviewStatus(wc, normRoom);
+}
+
+async function captureLiveWebviewScreenshot(roomId, opts = {}) {
+  const normRoom = normalizeLiveWebviewRoomId(roomId);
+  const wc = getLiveBrowserWebview(normRoom);
+  if (!wc) {
+    return { ok: false, attached: false, roomId: normRoom, error: "no_live_webview" };
+  }
+  try {
+    const img = await wc.capturePage();
+    const size = img.getSize();
+    const format = opts.format === "png" ? "png" : "jpeg";
+    const quality = Math.max(10, Math.min(100, Math.round(Number(opts.quality) || 80)));
+    const dataUrl =
+      format === "png"
+        ? `data:image/png;base64,${img.toPNG().toString("base64")}`
+        : `data:image/jpeg;base64,${img.toJPEG(quality).toString("base64")}`;
+    return {
+      ok: true,
+      attached: true,
+      dataUrl,
+      url: wc.getURL() || "",
+      title: wc.getTitle() || "",
+      width: size.width || 1280,
+      height: size.height || 840,
+      roomId: normRoom,
+      backend: "electron",
+      liveWebview: true,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      attached: true,
+      roomId: normRoom,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function executeLiveWebviewAction(body) {
+  const normRoom = normalizeLiveWebviewRoomId(body?.roomId);
+  const wc = getLiveBrowserWebview(normRoom);
+  if (!wc) {
+    return { ok: false, attached: false, roomId: normRoom, error: "no_live_webview" };
+  }
+
+  const action = String(body?.action ?? "").trim();
+  const selector = typeof body?.selector === "string" ? body.selector.trim() : "";
+  const text = typeof body?.text === "string" ? body.text : "";
+  const key = typeof body?.key === "string" ? body.key : "";
+  const x = typeof body?.x === "number" && Number.isFinite(body.x) ? body.x : null;
+  const y = typeof body?.y === "number" && Number.isFinite(body.y) ? body.y : null;
+  const deltaX = typeof body?.deltaX === "number" && Number.isFinite(body.deltaX) ? body.deltaX : 0;
+  const deltaY = typeof body?.deltaY === "number" && Number.isFinite(body.deltaY) ? body.deltaY : 400;
+  const script =
+    typeof body?.script === "string"
+      ? body.script
+      : typeof body?.expression === "string"
+        ? body.expression
+        : "";
+
+  try {
+    if (action === "reload") {
+      wc.reload();
+      await new Promise((r) => setTimeout(r, 120));
+      return buildLiveWebviewStatus(wc, normRoom);
+    }
+
+    if (action === "back") {
+      if (wc.navigationHistory ? wc.navigationHistory.canGoBack() : wc.canGoBack()) {
+        if (wc.navigationHistory) wc.navigationHistory.goBack();
+        else wc.goBack();
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      return buildLiveWebviewStatus(wc, normRoom);
+    }
+
+    if (action === "forward") {
+      if (wc.navigationHistory ? wc.navigationHistory.canGoForward() : wc.canGoForward()) {
+        if (wc.navigationHistory) wc.navigationHistory.goForward();
+        else wc.goForward();
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      return buildLiveWebviewStatus(wc, normRoom);
+    }
+
+    if (action === "console") {
+      return {
+        ...buildLiveWebviewStatus(wc, normRoom),
+        consoleLogs: (liveWebviewConsoleLogs.get(wc.id) ?? []).slice(-60),
+      };
+    }
+
+    if (action === "eval") {
+      const evalResult = await wc.executeJavaScript(script, true);
+      return {
+        ...buildLiveWebviewStatus(wc, normRoom),
+        evalResult,
+      };
+    }
+
+    if (action === "read_dom") {
+      const domSnapshot = await wc.executeJavaScript(
+        `(() => {
+          const text = (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 6000);
+          const headings = Array.from(document.querySelectorAll("h1,h2,h3")).slice(0, 20).map((el) => ({
+            tag: el.tagName.toLowerCase(),
+            text: (el.textContent || "").trim().slice(0, 140),
+          }));
+          const links = Array.from(document.querySelectorAll("a[href]")).slice(0, 30).map((el) => ({
+            text: (el.textContent || "").trim().slice(0, 80),
+            href: el.getAttribute("href") || "",
+          }));
+          const inputs = Array.from(document.querySelectorAll("input,textarea,select,button")).slice(0, 30).map((el) => ({
+            tag: el.tagName.toLowerCase(),
+            type: el.getAttribute("type") || undefined,
+            name: el.getAttribute("name") || undefined,
+            id: el.id || undefined,
+            placeholder: el.getAttribute("placeholder") || undefined,
+            text: (el.textContent || "").trim().slice(0, 60) || undefined,
+          }));
+          return { url: location.href, title: document.title, text, headings, links, inputs };
+        })()`,
+        false,
+      );
+      return {
+        ...buildLiveWebviewStatus(wc, normRoom),
+        evalResult: domSnapshot,
+      };
+    }
+
+    if (action === "click") {
+      let focusedEditable = false;
+      if (selector) {
+        const res = await wc.executeJavaScript(
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return { found: false };
+            el.scrollIntoView({ block: "center", inline: "center" });
+            if (typeof el.focus === "function") el.focus();
+            if (typeof el.click === "function") el.click();
+            const tag = (el.tagName || "").toUpperCase();
+            return { found: true, focusedEditable: tag === "INPUT" || tag === "TEXTAREA" || Boolean(el.isContentEditable) };
+          })()`,
+          true,
+        );
+        if (!res?.found) {
+          return { ...buildLiveWebviewStatus(wc, normRoom), ok: false, error: `Element not found: ${selector}` };
+        }
+        focusedEditable = Boolean(res.focusedEditable);
+      } else if (x !== null && y !== null) {
+        const ix = Math.round(x);
+        const iy = Math.round(y);
+        wc.sendInputEvent({ type: "mouseMove", x: ix, y: iy });
+        wc.sendInputEvent({ type: "mouseDown", x: ix, y: iy, button: "left", clickCount: 1 });
+        wc.sendInputEvent({ type: "mouseUp", x: ix, y: iy, button: "left", clickCount: 1 });
+        const res = await wc.executeJavaScript(
+          `(() => {
+            const el = document.elementFromPoint(${ix}, ${iy});
+            if (!el) return { focusedEditable: false };
+            const tag = (el.tagName || "").toUpperCase();
+            return { focusedEditable: tag === "INPUT" || tag === "TEXTAREA" || Boolean(el.isContentEditable) };
+          })()`,
+          false,
+        );
+        focusedEditable = Boolean(res?.focusedEditable);
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      return { ...buildLiveWebviewStatus(wc, normRoom), focusedEditable };
+    }
+
+    if (action === "type") {
+      if (selector) {
+        const res = await wc.executeJavaScript(
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(selector)});
+            if (!el) return { found: false };
+            el.scrollIntoView({ block: "center", inline: "center" });
+            if (typeof el.focus === "function") el.focus();
+            if ("value" in el) {
+              el.value = ${JSON.stringify(text)};
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+            } else if (el.isContentEditable) {
+              el.textContent = ${JSON.stringify(text)};
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+            return { found: true };
+          })()`,
+          true,
+        );
+        if (!res?.found) {
+          return { ...buildLiveWebviewStatus(wc, normRoom), ok: false, error: `Element not found: ${selector}` };
+        }
+      } else if (text) {
+        await wc.insertText(text);
+      }
+      return buildLiveWebviewStatus(wc, normRoom);
+    }
+
+    if (action === "scroll" || action === "wheel") {
+      await wc.executeJavaScript(`window.scrollBy(${Math.round(deltaX)}, ${Math.round(deltaY)});`, false);
+      return buildLiveWebviewStatus(wc, normRoom);
+    }
+
+    if (action === "press" || action === "key") {
+      const k = key || text || "Enter";
+      wc.sendInputEvent({ type: "keyDown", keyCode: k });
+      if (k.length === 1) {
+        wc.sendInputEvent({ type: "char", keyCode: k });
+      }
+      wc.sendInputEvent({ type: "keyUp", keyCode: k });
+      return buildLiveWebviewStatus(wc, normRoom);
+    }
+
+    // Actions like set_profile, detach, dock_background, open_system_chrome, new_tab, close_tab
+    // fall through to the existing browserHost / server handler
+    return { ok: false, attached: false, roomId: normRoom, error: `unsupported_live_webview_action:${action}` };
+  } catch (err) {
+    return {
+      ...buildLiveWebviewStatus(wc, normRoom),
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 async function ensureElectronBridgeServer() {
   if (bridgeServer && bridgeUrl && bridgeToken) {
     return { url: bridgeUrl, token: bridgeToken };
@@ -1279,6 +1701,40 @@ async function ensureElectronBridgeServer() {
         const body = await readBridgeJsonBody(req);
         const result = await executeRemoteActionInElectron(body);
         sendBridgeJson(res, result.status ?? (result.ok ? 200 : 400), result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/browser-webview/status") {
+        const roomId = reqUrl.searchParams.get("roomId") || undefined;
+        const result = getLiveWebviewStatusPayload(roomId);
+        sendBridgeJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser-webview/navigate") {
+        const body = await readBridgeJsonBody(req);
+        const result = await navigateLiveBrowserWebview(body);
+        sendBridgeJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/browser-webview/screenshot") {
+        const roomId = reqUrl.searchParams.get("roomId") || undefined;
+        const format = reqUrl.searchParams.get("format") || "jpeg";
+        const qualityParam = reqUrl.searchParams.get("quality");
+        const quality = qualityParam !== null ? Number(qualityParam) : 80;
+        const result = await captureLiveWebviewScreenshot(roomId, {
+          format,
+          quality: Number.isFinite(quality) ? quality : 80,
+        });
+        sendBridgeJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/browser-webview/action") {
+        const body = await readBridgeJsonBody(req);
+        const result = await executeLiveWebviewAction(body);
+        sendBridgeJson(res, 200, result);
         return;
       }
 
@@ -1742,36 +2198,85 @@ function registerIpcHandlers() {
     }
   });
 
+  const escapeXml = (str) =>
+    String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&apos;");
+
   const copyLocalPathToPasteboard = (resolvedPath) => {
     if (!fs.existsSync(resolvedPath)) return false;
     try {
       if (process.platform === "darwin") {
-        // Use native AppKit NSPasteboard via JXA so Finder/WeChat/Telegram/WhatsApp
+        // Primary: native AppKit NSPasteboard via JXA so Finder/WeChat/Telegram/WhatsApp
         // receive proper NSURL (public.file-url + NSFilenamesPboardType) + image data for images.
-        const jxa = [
-          'ObjC.import("AppKit");',
-          'ObjC.import("Foundation");',
-          "function run(argv) {",
-          "  var p = argv[0];",
-          "  var url = $.NSURL.fileURLWithPath(p);",
-          "  var pb = $.NSPasteboard.generalPasteboard;",
-          "  pb.clearContents;",
-          "  var objs = $.NSMutableArray.alloc.init;",
-          "  objs.addObject(url);",
-          "  var ext = String(p).toLowerCase();",
-          '  if (/\\.(png|jpe?g|webp|gif|bmp|tiff?)$/.test(ext)) {',
-          "    var img = $.NSImage.alloc.initWithContentsOfFile(p);",
-          "    if (img && !img.isNil()) { objs.addObject(img); }",
-          "  }",
-          "  var ok = pb.writeObjects(objs);",
-          "  return ok ? '1' : '0';",
-          "}",
-        ].join("\n");
-        const out = execFileSync("osascript", ["-l", "JavaScript", "-e", jxa, "--", resolvedPath], {
-          timeout: 4000,
-          encoding: "utf8",
-        }).trim();
-        return out === "1";
+        try {
+          const jxa = [
+            'ObjC.import("AppKit");',
+            'ObjC.import("Foundation");',
+            "function run(argv) {",
+            "  var p = argv[0];",
+            "  var url = $.NSURL.fileURLWithPath(p);",
+            "  var pb = $.NSPasteboard.generalPasteboard;",
+            "  pb.clearContents;",
+            "  var objs = $.NSMutableArray.alloc.init;",
+            "  objs.addObject(url);",
+            "  var ext = String(p).toLowerCase();",
+            '  if (/\\.(png|jpe?g|webp|gif|bmp|tiff?)$/.test(ext)) {',
+            "    var img = $.NSImage.alloc.initWithContentsOfFile(p);",
+            "    if (img && !img.isNil()) { objs.addObject(img); }",
+            "  }",
+            "  var ok = pb.writeObjects(objs);",
+            "  return ok ? '1' : '0';",
+            "}",
+          ].join("\n");
+          const out = execFileSync("osascript", ["-l", "JavaScript", "-e", jxa, "--", resolvedPath], {
+            timeout: 4000,
+            encoding: "utf8",
+          }).trim();
+          if (out === "1") return true;
+        } catch {
+          // Fall through to Electron pasteboard / AppleScript fallbacks
+        }
+
+        // Fallback 1: Electron native clipboard NSFilenamesPboardType plist + public.file-url
+        try {
+          const plistXml =
+            '<?xml version="1.0" encoding="UTF-8"?>\n' +
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+            '<plist version="1.0"><array><string>' +
+            escapeXml(resolvedPath) +
+            "</string></array></plist>";
+          clipboard.clear();
+          clipboard.writeBuffer("NSFilenamesPboardType", Buffer.from(plistXml, "utf8"));
+          clipboard.writeBuffer("public.file-url", Buffer.from(pathToFileURL(resolvedPath).href, "utf8"));
+          return true;
+        } catch {
+          // Fall through to AppleScript fallback
+        }
+
+        // Fallback 2: AppleScript POSIX file clipboard
+        try {
+          execFileSync(
+            "osascript",
+            [
+              "-e",
+              "on run argv",
+              "-e",
+              "set the clipboard to (POSIX file (item 1 of argv))",
+              "-e",
+              "end run",
+              "--",
+              resolvedPath,
+            ],
+            { timeout: 4000 },
+          );
+          return true;
+        } catch {
+          return false;
+        }
       }
       clipboard.writeText(resolvedPath);
       return true;
@@ -2242,6 +2747,18 @@ function registerIpcHandlers() {
     return browserHost.detachRoom(typeof roomId === "object" && roomId !== null ? roomId.roomId : roomId);
   });
 
+  ipcMain.handle("threePace:registerBrowserWebview", async (_event, payload) => {
+    const roomId = typeof payload === "object" && payload !== null ? payload.roomId : undefined;
+    const webContentsId = typeof payload === "object" && payload !== null ? payload.webContentsId : undefined;
+    return registerLiveBrowserWebview(roomId, webContentsId);
+  });
+
+  ipcMain.handle("threePace:unregisterBrowserWebview", async (_event, payload) => {
+    const roomId = typeof payload === "object" && payload !== null ? payload.roomId : undefined;
+    const webContentsId = typeof payload === "object" && payload !== null ? payload.webContentsId : undefined;
+    return unregisterLiveBrowserWebview(roomId, webContentsId);
+  });
+
   ipcMain.handle("threePace:syncBrowserCookies", async (_event, partition, cookies) => {
     const part = typeof partition === "string" ? partition.trim() : "";
     if (!part || (!part.startsWith("persist:browser-") && part !== "persist:3pace-browser")) {
@@ -2326,6 +2843,62 @@ function registerIpcHandlers() {
 
   ipcMain.handle("threePace:consumePendingShares", async () => {
     return pendingIncomingShares.splice(0, pendingIncomingShares.length);
+  });
+
+  ipcMain.on("files:startDrag", async (event, payload) => {
+    const rawPath =
+      typeof payload === "string"
+        ? payload.trim()
+        : typeof payload?.filePath === "string"
+          ? payload.filePath.trim()
+          : "";
+    if (!rawPath) return;
+    const resolved = path.resolve(rawPath);
+    try {
+      if (!fs.existsSync(resolved)) return;
+    } catch {
+      return;
+    }
+
+    const fallbackIcon = getTrayTemplateIcon() || getNotificationIcon() || nativeImage.createEmpty();
+    let icon = await app.getFileIcon(resolved, { size: "normal" }).catch(() => fallbackIcon);
+    if (!icon || icon.isEmpty()) {
+      icon = fallbackIcon;
+    }
+
+    isDraggingOut = true;
+    if (dragOutResetTimer) {
+      clearTimeout(dragOutResetTimer);
+      dragOutResetTimer = null;
+    }
+    try {
+      event.sender.startDrag({ file: resolved, icon });
+    } catch (err) {
+      console.warn("[3pace] files:startDrag failed:", err instanceof Error ? err.message : String(err));
+    } finally {
+      dragOutResetTimer = setTimeout(() => {
+        dragOutResetTimer = null;
+        isDraggingOut = false;
+      }, 600);
+      if (typeof dragOutResetTimer.unref === "function") {
+        dragOutResetTimer.unref();
+      }
+    }
+  });
+
+  ipcMain.handle("menubar:openMainWindow", async () => {
+    hideMenuBarPopover();
+    await focusOrCreateMainWindow();
+    return { ok: true };
+  });
+
+  ipcMain.handle("menubar:hide", () => {
+    hideMenuBarPopover();
+    return { ok: true };
+  });
+
+  ipcMain.handle("files:pinToFinderSidebar", async (_event, dirPath) => {
+    return pinToFinderSidebar(dirPath, { silent: false });
   });
 
   let cachedNotificationIcon;
@@ -2556,6 +3129,685 @@ function createMainWindow() {
   return creatingWindowPromise;
 }
 
+function getDefaultThreePaceFilesDir() {
+  return path.join(os.homedir(), "3pace Files");
+}
+
+async function pinToFinderSidebar(dirPath, { silent = false } = {}) {
+  const targetDir =
+    typeof dirPath === "string" && dirPath.trim()
+      ? path.resolve(dirPath.trim())
+      : getDefaultThreePaceFilesDir();
+  try {
+    await fs.promises.mkdir(targetDir, { recursive: true });
+  } catch (err) {
+    return {
+      ok: false,
+      dirPath: targetDir,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (process.platform !== "darwin") {
+    if (!silent) {
+      try {
+        await shell.openPath(targetDir);
+      } catch {
+        // ignore
+      }
+    }
+    return { ok: true, dirPath: targetDir, method: "open-path" };
+  }
+
+  // 1. Primary: Native macOS LSSharedFileList via JXA Objective-C bridge (no Automation permission needed)
+  try {
+    const jxaScript = [
+      'ObjC.import("CoreServices");',
+      'ObjC.import("Foundation");',
+      "function run(argv) {",
+      "  const targetPath = argv[0];",
+      "  const fileUrl = $.NSURL.fileURLWithPathIsDirectory(targetPath, true);",
+      '  const targetStd = ObjC.unwrap(fileUrl.URLByStandardizingPath.path).replace(/\\/+$/, "");',
+      "  const list = $.LSSharedFileListCreate(null, $.kLSSharedFileListFavoriteItems, null);",
+      '  if (!list) return "no_list";',
+      "  const snapshotRef = $.LSSharedFileListCopySnapshot(list, null);",
+      "  if (snapshotRef) {",
+      "    const items = ObjC.castRefToObject(snapshotRef);",
+      "    const count = items.count;",
+      "    for (let i = 0; i < count; i++) {",
+      "      try {",
+      "        const item = items.objectAtIndex(i);",
+      "        const resolved = $.LSSharedFileListItemCopyResolvedURL(item, 3, null);",
+      "        if (resolved) {",
+      "          const urlObj = ObjC.castRefToObject(resolved);",
+      "          if (urlObj && urlObj.path) {",
+      '            const p = ObjC.unwrap(urlObj.URLByStandardizingPath.path).replace(/\\/+$/, "");',
+      '            if (p === targetStd) return "already_pinned";',
+      "          }",
+      "        }",
+      "      } catch {}",
+      "    }",
+      "  }",
+      "  const inserted = $.LSSharedFileListInsertItemURL(",
+      "    list,",
+      "    $.kLSSharedFileListItemLast,",
+      "    null,",
+      "    null,",
+      "    fileUrl,",
+      "    null,",
+      "    null",
+      "  );",
+      '  return inserted ? "pinned" : "insert_failed";',
+      "}",
+    ].join("\n");
+    const { stdout } = await execFileAsync(
+      "/usr/bin/osascript",
+      ["-l", "JavaScript", "-e", jxaScript, targetDir],
+      { timeout: 6000, encoding: "utf8" },
+    );
+    const status = String(stdout || "").trim();
+    if (status === "pinned" || status === "already_pinned") {
+      return { ok: true, dirPath: targetDir, method: "jxa-lssharedfilelist", status };
+    }
+  } catch {
+    // fall through to Swift fallback
+  }
+
+  // 2. Fallback: Native macOS LSSharedFileList via swift -e
+  if (fs.existsSync("/usr/bin/swift")) {
+    try {
+      const swiftScript = [
+        "import Foundation",
+        "import CoreServices",
+        "let args = CommandLine.arguments",
+        "guard args.count > 1 else { exit(2) }",
+        "let targetPath = args[1]",
+        "let targetUrl = URL(fileURLWithPath: targetPath, isDirectory: true) as CFURL",
+        'let targetStd = (targetUrl as URL).standardizedFileURL.path.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)',
+        "guard let list = LSSharedFileListCreate(nil, kLSSharedFileListFavoriteItems.takeUnretainedValue(), nil)?.takeRetainedValue() else { exit(1) }",
+        "var seed: UInt32 = 0",
+        "if let snapshot = LSSharedFileListCopySnapshot(list, &seed)?.takeRetainedValue() as? [LSSharedFileListItem] {",
+        "  for item in snapshot {",
+        "    if let resolved = LSSharedFileListItemCopyResolvedURL(item, 3, nil)?.takeRetainedValue() as URL? {",
+        '      let p = resolved.standardizedFileURL.path.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)',
+        '      if p == targetStd { print("already_pinned"); exit(0) }',
+        "    }",
+        "  }",
+        "}",
+        "if LSSharedFileListInsertItemURL(list, kLSSharedFileListItemLast.takeUnretainedValue(), nil, nil, targetUrl, nil, nil) != nil {",
+        '  print("pinned"); exit(0)',
+        "}",
+        "exit(1)",
+      ].join("\n");
+      const { stdout } = await execFileAsync("/usr/bin/swift", ["-e", swiftScript, targetDir], {
+        timeout: 12000,
+        encoding: "utf8",
+      });
+      const lines = String(stdout || "")
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const status = lines[lines.length - 1] || "";
+      if (status === "pinned" || status === "already_pinned") {
+        return { ok: true, dirPath: targetDir, method: "swift-lssharedfilelist", status };
+      }
+    } catch {
+      // fall through to showItemInFolder
+    }
+  }
+
+  // 3. Final fallback: reveal in Finder so user can drag into Favorites (only when user-initiated)
+  if (silent) {
+    return { ok: false, dirPath: targetDir, error: "pin_failed" };
+  }
+  try {
+    shell.showItemInFolder(targetDir);
+    return { ok: true, dirPath: targetDir, method: "show-in-finder" };
+  } catch (err) {
+    return {
+      ok: false,
+      dirPath: targetDir,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function focusOrCreateMainWindow() {
+  const win = getMainWindow();
+  if (win && !win.isDestroyed()) {
+    if (process.platform === "darwin") {
+      app.focus({ steal: true });
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    return win;
+  }
+  const created = await createMainWindow();
+  if (created && !created.isDestroyed()) {
+    if (process.platform === "darwin") {
+      app.focus({ steal: true });
+    }
+    created.show();
+    created.focus();
+  }
+  return created;
+}
+
+// --- macOS Menu Bar Tray Icon (18x18 @1x + 36x36 @2x monochrome template PNG) ---
+
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = PNG_CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type, data) {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([typeBuf, data]);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(crcInput), 0);
+  return Buffer.concat([lenBuf, crcInput, crcBuf]);
+}
+
+function encodeRgbaPng(width, height, rgba) {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0; // compression
+  ihdr[11] = 0; // filter
+  ihdr[12] = 0; // interlace
+
+  const stride = width * 4;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (stride + 1);
+    raw[rowStart] = 0; // filter type None
+    rgba.copy(raw, rowStart + 1, y * stride, (y + 1) * stride);
+  }
+  const compressed = zlib.deflateSync(raw, { level: 9 });
+  return Buffer.concat([
+    signature,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", compressed),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/**
+ * Render a crisp monochrome 3pace glyph (three stacked stepped rounded bars)
+ * on a transparent background so macOS template rendering adapts cleanly to
+ * both Light and Dark menu bars.
+ */
+function renderTrayGlyphPng(size) {
+  const rgba = Buffer.alloc(size * size * 4, 0);
+  const scale = size / 18;
+  // Three rounded horizontal bars in an 18x18 logical grid
+  const bars = [
+    { x0: 2.5, x1: 15.5, y: 4.5, h: 2.4 },
+    { x0: 4.5, x1: 15.5, y: 9.0, h: 2.4 },
+    { x0: 2.5, x1: 13.5, y: 13.5, h: 2.4 },
+  ];
+  for (let py = 0; py < size; py += 1) {
+    const ly = (py + 0.5) / scale;
+    for (let px = 0; px < size; px += 1) {
+      const lx = (px + 0.5) / scale;
+      let minDist = Infinity;
+      for (const bar of bars) {
+        const halfH = bar.h / 2;
+        const r = halfH;
+        const cx0 = bar.x0 + r;
+        const cx1 = bar.x1 - r;
+        const clampedX = Math.max(cx0, Math.min(cx1, lx));
+        const dx = lx - clampedX;
+        const dy = ly - bar.y;
+        const dist = Math.hypot(dx, dy) - r;
+        if (dist < minDist) minDist = dist;
+      }
+      // Smooth ~0.7px anti-aliased edge
+      const aa = 0.7 / scale;
+      const coverage = Math.max(0, Math.min(1, 0.5 - minDist / aa));
+      if (coverage > 0) {
+        const idx = (py * size + px) * 4;
+        rgba[idx] = 0;
+        rgba[idx + 1] = 0;
+        rgba[idx + 2] = 0;
+        rgba[idx + 3] = Math.round(coverage * 255);
+      }
+    }
+  }
+  return encodeRgbaPng(size, size, rgba);
+}
+
+function getTrayTemplateIcon() {
+  if (cachedTrayIcon && !cachedTrayIcon.isEmpty()) {
+    return cachedTrayIcon;
+  }
+  try {
+    const png18 = renderTrayGlyphPng(18);
+    const png36 = renderTrayGlyphPng(36);
+    const img = nativeImage.createEmpty();
+    img.addRepresentation({ scaleFactor: 1.0, width: 18, height: 18, buffer: png18 });
+    img.addRepresentation({ scaleFactor: 2.0, width: 36, height: 36, buffer: png36 });
+    if (process.platform === "darwin") {
+      img.setTemplateImage(true);
+    }
+    if (!img.isEmpty()) {
+      cachedTrayIcon = img;
+      return img;
+    }
+  } catch (err) {
+    console.warn("[3pace] failed to synthesize tray template icon:", err instanceof Error ? err.message : String(err));
+  }
+
+  const fallbackCandidates = [
+    path.join(__dirname, "../assets/icon-1024.png"),
+    process.resourcesPath ? path.join(process.resourcesPath, "assets/icon-1024.png") : null,
+    path.join(REPO_ROOT, "packages/desktop/assets/icon-1024.png"),
+  ].filter(Boolean);
+  for (const candidate of fallbackCandidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const resized = nativeImage.createFromPath(candidate).resize({ width: 18, height: 18 });
+        if (!resized.isEmpty()) {
+          if (process.platform === "darwin") {
+            resized.setTemplateImage(true);
+          }
+          cachedTrayIcon = resized;
+          return resized;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
+function appendSurfaceQuery(rawUrl, surface) {
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.set("surface", surface);
+    return u.toString();
+  } catch {
+    const sep = rawUrl.includes("?") ? "&" : "?";
+    return `${rawUrl}${sep}surface=${encodeURIComponent(surface)}`;
+  }
+}
+
+function positionMenuBarWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  const winBounds = win.getBounds();
+  const width = winBounds.width || MENUBAR_WIDTH;
+  const height = winBounds.height || MENUBAR_HEIGHT;
+
+  let trayBounds = null;
+  if (menuBarTray && !menuBarTray.isDestroyed()) {
+    try {
+      trayBounds = menuBarTray.getBounds();
+    } catch {
+      trayBounds = null;
+    }
+  }
+
+  const hasValidTrayBounds =
+    trayBounds &&
+    (trayBounds.width > 0 || trayBounds.height > 0 || trayBounds.x !== 0 || trayBounds.y !== 0);
+  const cursor = screen.getCursorScreenPoint();
+  const anchor = hasValidTrayBounds
+    ? trayBounds
+    : { x: cursor.x, y: 0, width: 0, height: 0 };
+
+  const display = screen.getDisplayMatching({
+    x: Math.round(anchor.x),
+    y: Math.round(anchor.y),
+    width: Math.max(1, Math.round(anchor.width)),
+    height: Math.max(1, Math.round(anchor.height)),
+  });
+  const workArea = display.workArea;
+
+  const rawX = Math.round(anchor.x + anchor.width / 2 - width / 2);
+  const rawY = Math.round(anchor.y + anchor.height + 6);
+  const minX = workArea.x + 8;
+  const maxX = Math.max(minX, workArea.x + workArea.width - width - 8);
+  const minY = workArea.y + 4;
+  const maxY = Math.max(minY, workArea.y + workArea.height - height - 8);
+
+  const clampedX = Math.min(Math.max(rawX, minX), maxX);
+  const clampedY = Math.min(Math.max(rawY, minY), maxY);
+  win.setPosition(clampedX, clampedY, false);
+}
+
+function flushPendingMenuBarDroppedFiles(win) {
+  if (!win || win.isDestroyed() || !menuBarWindowReady || pendingMenuBarDroppedFiles.length === 0) {
+    return;
+  }
+  const files = pendingMenuBarDroppedFiles.splice(0, pendingMenuBarDroppedFiles.length);
+  try {
+    win.webContents.send("menubar:dropped-files", files);
+  } catch {
+    // ignore send errors
+  }
+}
+
+async function createMenuBarWindowImpl() {
+  await ensureLocalServer();
+  registerIpcHandlers();
+
+  const win = new BrowserWindow({
+    width: MENUBAR_WIDTH,
+    height: MENUBAR_HEIGHT,
+    show: false,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    ...(process.platform === "darwin"
+      ? {
+          vibrancy: "popover",
+          visualEffectState: "active",
+          roundedCorners: true,
+        }
+      : {}),
+    webPreferences: {
+      webviewTag: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      preload: path.join(__dirname, "preload.cjs"),
+    },
+  });
+
+  win.__threePaceMenuBarWindow = true;
+  menuBarWindow = win;
+  menuBarWindowReady = false;
+
+  if (process.platform === "darwin") {
+    try {
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    } catch {
+      // ignore if unsupported
+    }
+  }
+
+  win.webContents.on("did-finish-load", () => {
+    if (menuBarWindow === win && !win.isDestroyed()) {
+      menuBarWindowReady = true;
+      flushPendingMenuBarDroppedFiles(win);
+    }
+  });
+
+  win.on("blur", () => {
+    if (isDraggingOut) return;
+    if (!win.isDestroyed() && win.isVisible()) {
+      win.hide();
+    }
+  });
+
+  win.on("close", (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      win.hide();
+    }
+  });
+
+  win.on("closed", () => {
+    if (menuBarWindow === win) {
+      menuBarWindow = null;
+      menuBarWindowReady = false;
+    }
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    const parsed = parseUrlSafe(url);
+    if (!parsed) return { action: "deny" };
+    if (ALLOWED_LOCAL_ORIGINS.has(parsed.origin)) {
+      return { action: "allow" };
+    }
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      void shell.openExternal(parsed.toString());
+    }
+    return { action: "deny" };
+  });
+
+  win.webContents.on("will-navigate", (event, url) => {
+    if (isAllowedLocalOrigin(url)) {
+      return;
+    }
+    event.preventDefault();
+    const parsed = parseUrlSafe(url);
+    if (parsed && (parsed.protocol === "https:" || parsed.protocol === "http:")) {
+      void shell.openExternal(parsed.toString());
+    }
+  });
+
+  const prodHtml = path.resolve(__dirname, "../dist/index.html");
+  const forceProd = process.env.THREE_PACE_PROD === "1" || app.isPackaged;
+  const devUrl = appendSurfaceQuery(process.env.VITE_DEV_SERVER_URL || `http://127.0.0.1:${DEV_PORT}`, "menubar");
+  const targetProdUrl = appendSurfaceQuery(`http://127.0.0.1:${SERVER_PORT}/`, "menubar");
+
+  let failRetries = 0;
+  win.webContents.on("did-fail-load", (_event, errorCode, _desc, validatedURL) => {
+    if (errorCode === -3) return;
+    if (failRetries >= 12) return;
+    failRetries += 1;
+    setTimeout(() => {
+      if (!win.isDestroyed()) {
+        void win.loadURL(forceProd ? targetProdUrl : validatedURL || targetProdUrl);
+      }
+    }, 500);
+  });
+
+  if (forceProd) {
+    await win.loadURL(targetProdUrl);
+  } else if (await isPortListening(DEV_PORT)) {
+    await win.loadURL(devUrl);
+  } else if (await isPortListening(SERVER_PORT)) {
+    await win.loadURL(targetProdUrl);
+  } else if (fs.existsSync(prodHtml)) {
+    await win.loadFile(prodHtml, { query: { surface: "menubar" } });
+  } else {
+    await win.loadURL(devUrl);
+  }
+  return win;
+}
+
+function ensureMenuBarWindow() {
+  if (menuBarWindow && !menuBarWindow.isDestroyed()) {
+    return Promise.resolve(menuBarWindow);
+  }
+  if (creatingMenuBarWindowPromise) {
+    return creatingMenuBarWindowPromise;
+  }
+  creatingMenuBarWindowPromise = createMenuBarWindowImpl().finally(() => {
+    creatingMenuBarWindowPromise = null;
+  });
+  return creatingMenuBarWindowPromise;
+}
+
+function hideMenuBarPopover() {
+  if (menuBarWindow && !menuBarWindow.isDestroyed() && menuBarWindow.isVisible()) {
+    menuBarWindow.hide();
+  }
+}
+
+async function showMenuBarPopover(options = {}) {
+  const droppedFiles = Array.isArray(options?.droppedFiles)
+    ? Array.from(
+        new Set(
+          options.droppedFiles
+            .filter((f) => typeof f === "string" && f.trim().length > 0)
+            .map((f) => path.resolve(f.trim())),
+        ),
+      )
+    : [];
+
+  if (droppedFiles.length > 0) {
+    for (const f of droppedFiles) {
+      if (!pendingMenuBarDroppedFiles.includes(f)) {
+        pendingMenuBarDroppedFiles.push(f);
+      }
+    }
+  }
+
+  const win = await ensureMenuBarWindow();
+  if (!win || win.isDestroyed()) return;
+
+  positionMenuBarWindow(win);
+  if (process.platform === "darwin") {
+    app.focus({ steal: true });
+  }
+  win.show();
+  win.focus();
+
+  if (menuBarWindowReady) {
+    flushPendingMenuBarDroppedFiles(win);
+  }
+}
+
+async function toggleMenuBarPopover() {
+  if (menuBarWindow && !menuBarWindow.isDestroyed() && menuBarWindow.isVisible()) {
+    menuBarWindow.hide();
+    return;
+  }
+  await showMenuBarPopover();
+}
+
+function setupMenuBarTray() {
+  if (process.platform !== "darwin") return;
+  if (menuBarTray && !menuBarTray.isDestroyed()) return;
+
+  try {
+    const icon = getTrayTemplateIcon();
+    const tray = new Tray(icon);
+    tray.setToolTip("3pace — 快捷弹窗 (⌘⇧Space)");
+    menuBarTray = tray;
+
+    tray.on("click", () => {
+      void toggleMenuBarPopover();
+    });
+
+    tray.on("right-click", () => {
+      const contextMenu = Menu.buildFromTemplate([
+        {
+          label: "打开 3pace 主窗口",
+          click: () => {
+            hideMenuBarPopover();
+            void focusOrCreateMainWindow();
+          },
+        },
+        {
+          label: "快捷弹窗 (⌘⇧Space)",
+          click: () => {
+            void toggleMenuBarPopover();
+          },
+        },
+        {
+          label: "在访达中打开 3pace Files",
+          click: () => {
+            const filesDir = getDefaultThreePaceFilesDir();
+            try {
+              fs.mkdirSync(filesDir, { recursive: true });
+            } catch {
+              // ignore
+            }
+            void shell.openPath(filesDir);
+          },
+        },
+        { type: "separator" },
+        {
+          label: "退出 3pace",
+          click: () => {
+            app.quit();
+          },
+        },
+      ]);
+      tray.popUpContextMenu(contextMenu);
+    });
+
+    tray.on("drop-files", (_event, files) => {
+      const cleanFiles = Array.isArray(files)
+        ? Array.from(
+            new Set(
+              files
+                .filter((f) => typeof f === "string" && f.trim().length > 0)
+                .map((f) => path.resolve(f.trim())),
+            ),
+          )
+        : [];
+      if (cleanFiles.length === 0) return;
+      void showMenuBarPopover({ droppedFiles: cleanFiles });
+    });
+  } catch (err) {
+    console.warn("[3pace] failed to create macOS Menu Bar Tray:", err instanceof Error ? err.message : String(err));
+  }
+
+  try {
+    globalShortcut.register(MENUBAR_SHORTCUT, () => {
+      void toggleMenuBarPopover();
+    });
+  } catch (err) {
+    console.warn(
+      `[3pace] failed to register global shortcut ${MENUBAR_SHORTCUT}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+function cleanupMenuBarTray() {
+  if (dragOutResetTimer) {
+    clearTimeout(dragOutResetTimer);
+    dragOutResetTimer = null;
+  }
+  isDraggingOut = false;
+  try {
+    globalShortcut.unregister(MENUBAR_SHORTCUT);
+  } catch {
+    // ignore
+  }
+  if (menuBarWindow && !menuBarWindow.isDestroyed()) {
+    try {
+      menuBarWindow.destroy();
+    } catch {
+      // ignore
+    }
+  }
+  menuBarWindow = null;
+  menuBarWindowReady = false;
+  if (menuBarTray && !menuBarTray.isDestroyed()) {
+    try {
+      menuBarTray.destroy();
+    } catch {
+      // ignore
+    }
+  }
+  menuBarTray = null;
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!gotSingleInstanceLock) {
@@ -2608,6 +3860,10 @@ if (!gotSingleInstanceLock) {
         err instanceof Error ? err.message : String(err),
       );
     }
+    setupMenuBarTray();
+    if (process.platform === "darwin") {
+      void pinToFinderSidebar(getDefaultThreePaceFilesDir(), { silent: true }).catch(() => {});
+    }
     return createMainWindow();
   });
 
@@ -2645,6 +3901,7 @@ if (!gotSingleInstanceLock) {
 
   app.on("will-quit", () => {
     isQuitting = true;
+    cleanupMenuBarTray();
     headlessMiniAppPool.destroyAll();
     browserHost.destroyAll();
     closeElectronBridgeServer();

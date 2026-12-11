@@ -5,13 +5,21 @@ import {
   ArrowDown,
   ArrowUp,
   Bell,
+  BellOff,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronUp,
   Code2,
+  Copy,
   Download,
+  ExternalLink,
+  FileImage,
+  FileText,
   Filter,
   ImagePlus,
+  Languages,
+  ListChecks,
   Loader2,
   Lock,
   Mail,
@@ -20,18 +28,22 @@ import {
   MoreHorizontal,
   PanelLeft,
   PanelLeftOpen,
+  PanelRight,
+  Paperclip,
   PenLine,
   Plus,
   RefreshCw,
   Search,
   Send,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   desktopApi,
+  type AssistantHeartbeatConfig,
   type InboxEmailThreadMessage,
   type InboxItemClient,
 } from "../../lib/api.ts";
@@ -43,6 +55,7 @@ import {
   extractEmailAddressesFromText,
   extractRootDomain,
   isPlatformNotificationAddress,
+  normalizeConversationEmailKey,
   normalizePlatformSenderName,
   normalizeSubjectForGrouping,
   parseRecipientList,
@@ -90,6 +103,12 @@ interface BoundImapAccount {
   lastError?: string;
 }
 
+interface ImapEmailAttachmentMeta {
+  filename: string;
+  contentType: string;
+  sizeBytes?: number;
+}
+
 interface ImapEmailMessage {
   id: string;
   accountId: string;
@@ -106,6 +125,28 @@ interface ImapEmailMessage {
   htmlBody: string;
   isSent: boolean;
   read?: boolean;
+  attachments?: ImapEmailAttachmentMeta[];
+}
+
+interface ComposeAttachmentItem {
+  id: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  contentBase64: string;
+  previewUrl?: string;
+}
+
+interface ExtractedConversationAsset {
+  id: string;
+  kind: "attachment" | "image" | "link";
+  title: string;
+  subtitle: string;
+  url?: string;
+  contentType?: string;
+  sizeBytes?: number;
+  emailSubject: string;
+  timestampMs: number;
 }
 
 interface CollabEntry {
@@ -134,6 +175,7 @@ interface MailSignatureRecord {
 }
 
 interface SenderConversation {
+  conversationKey: string;
   senderEmail: string;
   senderName: string;
   avatarUrl?: string;
@@ -195,7 +237,7 @@ const IMAP_PRESETS: Array<{
     smtpPort: 465,
     placeholder: "name@gmail.com",
     hint: "使用 Google 账号「应用专用密码」(16位)，免 OAuth 审核",
-    helpUrl: "https://myaccount.google.com/apppasswords",
+    helpUrl: "https://support.google.com/accounts/answer/185833",
   },
   {
     provider: "outlook",
@@ -206,7 +248,7 @@ const IMAP_PRESETS: Array<{
     smtpPort: 587,
     placeholder: "name@outlook.com",
     hint: "支持 Outlook / Office 365 个人与企业账号",
-    helpUrl: "https://account.live.com/proofs/manage/additional",
+    helpUrl: "https://support.microsoft.com/zh-cn/account-billing/5896ed9b-4263-e681-128a-a6f2979a7944",
   },
   {
     provider: "icloud",
@@ -217,7 +259,7 @@ const IMAP_PRESETS: Array<{
     smtpPort: 587,
     placeholder: "name@icloud.com",
     hint: "使用 Apple ID 生成的「App 专用密码」",
-    helpUrl: "https://account.apple.com/account/manage",
+    helpUrl: "https://support.apple.com/zh-cn/102654",
   },
   {
     provider: "qq",
@@ -570,6 +612,35 @@ function getFastPreviewText(rawBody: string, summary?: string, subject?: string)
   return (subject || "(无主题)").trim();
 }
 
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readFileAsBase64Attachment(file: File): Promise<ComposeAttachmentItem> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const commaIdx = dataUrl.indexOf(",");
+      const contentBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+      const contentType = file.type || "application/octet-stream";
+      resolve({
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        filename: file.name || `image-${Date.now()}.png`,
+        contentType,
+        sizeBytes: file.size,
+        contentBase64,
+        previewUrl: contentType.startsWith("image/") ? dataUrl : undefined,
+      });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 function formatTimeShort(ts?: number): string {
   if (!ts) return "";
   const d = new Date(ts);
@@ -867,7 +938,7 @@ const MailConversationRow = memo(function MailConversationRow({
   unreadCount: number;
   onSelect: (key: string) => void;
 }) {
-  const key = conv.senderEmail.toLowerCase();
+  const key = conv.conversationKey;
   const unread = unreadCount > 0;
   return (
     <button
@@ -1297,6 +1368,9 @@ const CollabBubbleItem = memo(function CollabBubbleItem({
 });
 
 /** Isolated Composer so keystrokes NEVER re-render the sidebar or message stream */
+const MAIL_COMPOSER_CONTROL_CLS =
+  "tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] outline-none select-none whitespace-nowrap";
+
 const MailComposer = memo(function MailComposer({
   selectedKey,
   isSystemChannel,
@@ -1308,6 +1382,7 @@ const MailComposer = memo(function MailComposer({
   defaultBot,
   sending,
   sendFeedback,
+  externalDraft,
   onSubmit,
 }: {
   selectedKey: string;
@@ -1320,6 +1395,7 @@ const MailComposer = memo(function MailComposer({
   defaultBot: BotItem | null;
   sending: boolean;
   sendFeedback: { ok: boolean; text: string } | null;
+  externalDraft?: { id: number; text: string; subject?: string } | null;
   onSubmit: (payload: {
     text: string;
     mode: "collab" | "direct_mail";
@@ -1327,6 +1403,7 @@ const MailComposer = memo(function MailComposer({
     botId: string;
     sendAccount: string;
     subject: string;
+    attachments?: ComposeAttachmentItem[];
   }) => Promise<boolean>;
 }) {
   const [composerMode, setComposerMode] = useState<"collab" | "direct_mail">("collab");
@@ -1336,6 +1413,10 @@ const MailComposer = memo(function MailComposer({
   const [customSubject, setCustomSubject] = useState(defaultSubject);
   const [selectedSendAccount, setSelectedSendAccount] = useState(defaultAccountKey);
   const [showSubjectRow, setShowSubjectRow] = useState(false);
+  const [attachments, setAttachments] = useState<ComposeAttachmentItem[]>([]);
+  const lastExternalDraftIdRef = useRef<number>(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeBot = useMemo(
     () => availableBots.find((b) => b.id === selectedBotId) ?? defaultBot,
@@ -1349,12 +1430,49 @@ const MailComposer = memo(function MailComposer({
     setShowSubjectRow(false);
     setCustomSubject(defaultSubject);
     setSelectedSendAccount(defaultAccountKey);
+    setAttachments([]);
   }, [selectedKey, defaultSubject, defaultAccountKey]);
+
+  // Apply external draft filled from Right Sidebar AI Assistant
+  useEffect(() => {
+    if (!externalDraft || externalDraft.id === lastExternalDraftIdRef.current) return;
+    lastExternalDraftIdRef.current = externalDraft.id;
+    if (!isSystemChannel) {
+      setComposerMode("direct_mail");
+    }
+    setComposerText(externalDraft.text);
+    if (externalDraft.subject) {
+      setCustomSubject(externalDraft.subject);
+    }
+  }, [externalDraft, isSystemChannel]);
+
+  const appendFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList).slice(0, 8);
+      if (files.length === 0) return;
+      const loaded: ComposeAttachmentItem[] = [];
+      for (const file of files) {
+        if (file.size > 20 * 1024 * 1024) continue;
+        try {
+          loaded.push(await readFileAsBase64Attachment(file));
+        } catch {
+          // ignore unreadable files
+        }
+      }
+      if (loaded.length > 0) {
+        setAttachments((prev) => [...prev, ...loaded]);
+        if (!isSystemChannel) {
+          setComposerMode("direct_mail");
+        }
+      }
+    },
+    [isSystemChannel],
+  );
 
   const triggerSend = useCallback(
     async (forceDraft = false) => {
       const text = composerText.trim();
-      if (sending || (!text && !forceDraft)) return;
+      if (sending || (!text && !forceDraft && attachments.length === 0)) return;
       const ok = await onSubmit({
         text,
         mode: isSystemChannel ? "collab" : composerMode,
@@ -1362,14 +1480,17 @@ const MailComposer = memo(function MailComposer({
         botId: activeBot?.id ?? "",
         sendAccount: selectedSendAccount,
         subject: customSubject,
+        attachments: attachments.length > 0 ? attachments : undefined,
       });
       if (ok) {
         setComposerText("");
+        setAttachments([]);
         setMentionOpen(false);
       }
     },
     [
       composerText,
+      attachments,
       sending,
       onSubmit,
       isSystemChannel,
@@ -1380,23 +1501,30 @@ const MailComposer = memo(function MailComposer({
     ],
   );
 
+  const canSend = !sending && (Boolean(composerText.trim()) || attachments.length > 0);
+
   if (isSystemChannel) {
     return (
       <div className="shrink-0 px-6 pt-1 pb-5">
-        <div className="mx-auto max-w-[760px]">
+        <div className="mx-auto w-full max-w-[46rem]">
           <div
-            className="relative rounded-[20px] bg-white px-3.5 pt-2.5 pb-2.5"
+            className="relative flex flex-col gap-2 rounded-[22px] px-3 pt-3 pb-2"
             style={{
-              border: "0.5px solid var(--edge-strong, rgba(15, 23, 42, 0.14))",
-              boxShadow: "0 4px 20px rgba(15, 23, 42, 0.04)",
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-strong)",
+              boxShadow: "var(--shadow-float)",
             }}
           >
             {mentionOpen && availableBots.length > 0 && (
               <div
-                className="absolute bottom-full left-3 mb-2 max-h-[200px] w-[220px] overflow-y-auto rounded-xl bg-white p-1.5 shadow-lg"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
+                className="absolute right-0 bottom-full left-0 z-40 mb-2 max-h-[220px] overflow-y-auto rounded-[16px] p-1.5"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-strong)",
+                  boxShadow: "var(--shadow-popover)",
+                }}
               >
-                <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--ink-muted)]">
                   选择要 @ 的 Bot
                 </div>
                 {availableBots.slice(0, 12).map((b) => (
@@ -1410,10 +1538,10 @@ const MailComposer = memo(function MailComposer({
                       );
                       setMentionOpen(false);
                     }}
-                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1.5 text-left text-[12px] hover:bg-[#F4F4F5]"
+                    className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-raised)]"
                   >
                     <BotAvatar bot={b} size={20} state="idle" />
-                    <span className="truncate font-medium text-[#18181B]">{b.name}</span>
+                    <span className="truncate font-medium text-[var(--ink-primary)]">{b.name}</span>
                   </button>
                 ))}
               </div>
@@ -1428,45 +1556,40 @@ const MailComposer = memo(function MailComposer({
                 if (val.endsWith("@")) setMentionOpen(true);
               }}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void triggerSend(false);
                 }
               }}
               placeholder={`在系统通知流里 @${activeBot?.name ?? "个人助理"} 讨论或安排处理…（仅内部聊天，无外部回复）`}
-              className="w-full resize-none border-0 bg-transparent text-[13.5px] leading-[1.6] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+              className="block w-full resize-none border-0 bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
             />
 
-            <div className="mt-1 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setMentionOpen((v) => !v)}
-                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
-                  style={{ border: "none" }}
-                >
-                  <span>@ {activeBot?.name ?? "个人助理"}</span>
-                </button>
-                <span className="text-[11px] text-[var(--ink-muted)]">
-                  系统通知区仅限内部协作
-                </span>
-              </div>
-
+            <div className="flex min-w-0 items-center gap-1.5">
               <button
                 type="button"
-                disabled={sending || !composerText.trim()}
+                onClick={() => setMentionOpen((v) => !v)}
+                className={MAIL_COMPOSER_CONTROL_CLS}
+              >
+                <span className="font-medium">@ {activeBot?.name ?? "个人助理"}</span>
+              </button>
+              <span className="truncate text-[11.5px] text-[var(--ink-muted)]">
+                系统通知区仅限内部协作
+              </span>
+              <span className="flex-1" />
+              <button
+                type="button"
+                aria-label="发送内部消息"
+                title="发送内部消息（Enter）"
+                disabled={!canSend}
                 onClick={() => void triggerSend(false)}
-                title="发送内部消息"
-                className="tp-press inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border-0 transition-colors"
-                style={{
-                  background: sending || !composerText.trim() ? "#e4e4e7" : "#18181b",
-                  color: sending || !composerText.trim() ? "#a1a1aa" : "#ffffff",
-                }}
+                className="tp-round-btn tp-round-btn-solid"
+                style={{ width: 32, height: 32 }}
               >
                 {sending ? (
                   <Loader2 size={14} className="animate-spin" />
                 ) : (
-                  <ArrowUp size={15} strokeWidth={2.2} />
+                  <ArrowUp size={15.5} strokeWidth={2.2} />
                 )}
               </button>
             </div>
@@ -1478,7 +1601,7 @@ const MailComposer = memo(function MailComposer({
 
   return (
     <div className="shrink-0 px-6 pt-1 pb-5">
-      <div className="mx-auto max-w-[780px]">
+      <div className="mx-auto w-full max-w-[46rem]">
         {sendFeedback && (
           <div
             className="mb-2 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px]"
@@ -1493,21 +1616,46 @@ const MailComposer = memo(function MailComposer({
         )}
 
         <div
-          className="relative rounded-[20px] bg-white px-3.5 pt-2.5 pb-2.5"
+          className="relative flex flex-col gap-2 rounded-[22px] px-3 pt-3 pb-2"
           style={{
-            border:
-              composerMode === "direct_mail"
-                ? "1px solid #18181B"
-                : "0.5px solid var(--edge-strong, rgba(15, 23, 42, 0.14))",
-            boxShadow: "0 4px 20px rgba(15, 23, 42, 0.04)",
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-strong)",
+            boxShadow: "var(--shadow-float)",
           }}
         >
+          {/* Hidden file & image inputs */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) void appendFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) void appendFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+
           {mentionOpen && availableBots.length > 0 && (
             <div
-              className="absolute bottom-full left-3 mb-2 max-h-[210px] w-[220px] overflow-y-auto rounded-xl bg-white p-1.5 shadow-lg"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
+              className="absolute right-0 bottom-full left-0 z-40 mb-2 max-h-[220px] overflow-y-auto rounded-[16px] p-1.5"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+              }}
             >
-              <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
+              <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--ink-muted)]">
                 选择要 @ 的 Bot（内部协作）
               </div>
               {availableBots.slice(0, 12).map((b) => (
@@ -1522,10 +1670,10 @@ const MailComposer = memo(function MailComposer({
                     );
                     setMentionOpen(false);
                   }}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-2 py-1.5 text-left text-[12px] hover:bg-[#F4F4F5]"
+                  className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-raised)]"
                 >
                   <BotAvatar bot={b} size={20} state="idle" />
-                  <span className="truncate font-medium text-[#18181B]">{b.name}</span>
+                  <span className="truncate font-medium text-[var(--ink-primary)]">{b.name}</span>
                 </button>
               ))}
             </div>
@@ -1533,14 +1681,14 @@ const MailComposer = memo(function MailComposer({
 
           {composerMode === "direct_mail" && (
             <div
-              className="mb-2 flex flex-wrap items-center gap-2 pb-2 text-[12px]"
+              className="flex flex-wrap items-center gap-2 px-1 pb-2 text-[12px]"
               style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
             >
               <span className="shrink-0 text-[var(--ink-muted)]">发件箱</span>
               <select
                 value={selectedSendAccount}
                 onChange={(e) => setSelectedSendAccount(e.target.value)}
-                className="rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-0.5 text-[11.5px] font-medium text-[#18181B] outline-none"
+                className="rounded-md border-0 bg-[var(--bg-subtle)] px-2 py-0.5 text-[12px] font-medium text-[var(--ink-primary)] outline-none"
               >
                 {allAccountOptions.map((opt) => (
                   <option key={opt.key} value={opt.key}>
@@ -1548,11 +1696,11 @@ const MailComposer = memo(function MailComposer({
                   </option>
                 ))}
               </select>
-              <span className="text-[#D4D4D8]">|</span>
+              <span className="text-[var(--edge-strong)]">·</span>
               <button
                 type="button"
                 onClick={() => setShowSubjectRow((v) => !v)}
-                className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-muted)] hover:text-[#18181B]"
+                className="max-w-full cursor-pointer truncate border-0 bg-transparent p-0 text-[12px] text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)]"
               >
                 主题：{customSubject || "(编辑主题)"}
               </button>
@@ -1560,9 +1708,52 @@ const MailComposer = memo(function MailComposer({
                 <input
                   value={customSubject}
                   onChange={(e) => setCustomSubject(e.target.value)}
-                  className="w-full rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-1 text-[12px] text-[#18181B] outline-none"
+                  placeholder="输入邮件主题…"
+                  className="w-full rounded-[8px] px-2.5 py-1 text-[12.5px] text-[var(--ink-primary)] outline-none"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
                 />
               )}
+            </div>
+          )}
+
+          {/* Pending Attachments & Image Previews */}
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 px-1">
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className="inline-flex max-w-[220px] items-center gap-1.5 rounded-[10px] py-1 pr-1.5 pl-2 text-[11.5px] text-[var(--ink-secondary)]"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {att.previewUrl ? (
+                    <img
+                      src={att.previewUrl}
+                      alt={att.filename}
+                      className="h-5 w-5 shrink-0 rounded-[5px] object-cover"
+                    />
+                  ) : (
+                    <Paperclip size={11.5} className="shrink-0 text-[var(--ink-tertiary)]" />
+                  )}
+                  <span className="truncate font-medium text-[var(--ink-primary)]">
+                    {att.filename}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="移除附件"
+                    onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                    className="tp-icon-btn shrink-0"
+                    style={{ width: 18, height: 18 }}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
             </div>
           )}
 
@@ -1574,8 +1765,15 @@ const MailComposer = memo(function MailComposer({
               setComposerText(val);
               if (val.endsWith("@") && composerMode === "collab") setMentionOpen(true);
             }}
+            onPaste={(e) => {
+              const items = e.clipboardData?.files;
+              if (items && items.length > 0) {
+                e.preventDefault();
+                void appendFiles(items);
+              }
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void triggerSend(false);
               }
@@ -1583,87 +1781,110 @@ const MailComposer = memo(function MailComposer({
             placeholder={
               composerMode === "collab"
                 ? `@${activeBot?.name ?? "个人助理"} 讨论这封邮件，或让他帮你拟回复草稿…（仅内部协作，不会发给 ${senderEmail ?? ""}）`
-                : `直接回复邮件给 ${senderEmail ?? ""}…`
+                : `直接回复邮件给 ${senderEmail ?? ""}…（支持粘贴图片或添加附件）`
             }
-            className="w-full resize-none border-0 bg-transparent text-[13.5px] leading-[1.6] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+            className="block w-full resize-none border-0 bg-transparent px-1.5 text-[14.5px] leading-[24px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
           />
 
-          <div className="mt-1.5 flex items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div
-                className="inline-flex items-center rounded-full bg-[#F4F4F5] p-0.5"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setComposerMode("collab")}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-                  style={{
-                    background: composerMode === "collab" ? "#FFFFFF" : "transparent",
-                    color: composerMode === "collab" ? "#18181B" : "#71717A",
-                    boxShadow:
-                      composerMode === "collab" ? "0 1px 2px rgba(15, 23, 42, 0.08)" : "none",
-                  }}
-                >
-                  <MessageSquare size={10.5} />
-                  内部协作 (@Bot)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setComposerMode("direct_mail")}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 px-2.5 py-1 text-[11px] font-medium transition-colors"
-                  style={{
-                    background: composerMode === "direct_mail" ? "#18181B" : "transparent",
-                    color: composerMode === "direct_mail" ? "#FFFFFF" : "#71717A",
-                  }}
-                >
-                  <Mail size={10.5} />
-                  直接回邮件
-                </button>
-              </div>
+          {/* Clean Borderless Bottom Toolbar (1:1 aligned with ChatStream Composer) */}
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            <button
+              type="button"
+              aria-label="添加附件"
+              title="添加文件附件"
+              className="tp-round-btn"
+              style={{ width: 28, height: 28 }}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Paperclip size={14.5} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              aria-label="插入图片"
+              title="插入图片附件"
+              className="tp-round-btn"
+              style={{ width: 28, height: 28 }}
+              onClick={() => imageInputRef.current?.click()}
+            >
+              <ImagePlus size={14.5} strokeWidth={1.8} />
+            </button>
 
-              {composerMode === "collab" && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setMentionOpen((v) => !v)}
-                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 text-[11px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
-                  >
-                    @ {activeBot?.name ?? "个人助理"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={sending}
-                    onClick={() => void triggerSend(true)}
-                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 text-[11px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
-                  >
-                    <Sparkles size={11} />
-                    让 AI 拟草稿
-                  </button>
-                </>
-              )}
-            </div>
+            <span
+              className="mx-0.5 h-3.5 w-px shrink-0"
+              style={{ background: "var(--edge-hairline)" }}
+              aria-hidden="true"
+            />
 
             <button
               type="button"
-              disabled={sending || !composerText.trim()}
-              onClick={() => void triggerSend(false)}
-              title={composerMode === "direct_mail" ? "对外发送邮件" : "发送内部协作消息"}
-              className="tp-press inline-flex h-8 cursor-pointer items-center justify-center gap-1 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
+              onClick={() => setComposerMode("collab")}
+              className={MAIL_COMPOSER_CONTROL_CLS}
               style={{
-                background: sending || !composerText.trim() ? "#e4e4e7" : "#18181b",
-                color: sending || !composerText.trim() ? "#a1a1aa" : "#ffffff",
+                background: composerMode === "collab" ? "var(--bg-raised)" : undefined,
+                color: composerMode === "collab" ? "var(--ink-primary)" : undefined,
+                fontWeight: composerMode === "collab" ? 500 : 400,
               }}
             >
+              <MessageSquare size={12.5} strokeWidth={1.85} />
+              <span>内部协作</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setComposerMode("direct_mail")}
+              className={MAIL_COMPOSER_CONTROL_CLS}
+              style={{
+                background: composerMode === "direct_mail" ? "var(--bg-raised)" : undefined,
+                color: composerMode === "direct_mail" ? "var(--ink-primary)" : undefined,
+                fontWeight: composerMode === "direct_mail" ? 500 : 400,
+              }}
+            >
+              <Mail size={12.5} strokeWidth={1.85} />
+              <span>直接回邮件</span>
+            </button>
+
+            {composerMode === "collab" && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMentionOpen((v) => !v)}
+                  className={MAIL_COMPOSER_CONTROL_CLS}
+                  title="选择协办 Bot"
+                >
+                  <span>@ {activeBot?.name ?? "个人助理"}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={() => void triggerSend(true)}
+                  className={MAIL_COMPOSER_CONTROL_CLS}
+                  title="让 AI 根据往来邮件自动生成回复草稿"
+                >
+                  <Sparkles size={12.5} strokeWidth={1.8} />
+                  <span>AI 拟草稿</span>
+                </button>
+              </>
+            )}
+
+            <span className="flex-1" />
+
+            <button
+              type="button"
+              aria-label={composerMode === "direct_mail" ? "对外发送邮件" : "发送内部协作消息"}
+              title={
+                composerMode === "direct_mail"
+                  ? "对外发送邮件（Enter）"
+                  : "发送内部协作消息（Enter）"
+              }
+              disabled={!canSend}
+              onClick={() => void triggerSend(false)}
+              className="tp-round-btn tp-round-btn-solid"
+              style={{ width: 32, height: 32 }}
+            >
               {sending ? (
-                <Loader2 size={13} className="animate-spin" />
-              ) : composerMode === "direct_mail" ? (
-                <>
-                  <Send size={11.5} />
-                  <span>发邮件</span>
-                </>
+                <Loader2 size={14} className="animate-spin" />
               ) : (
-                <ArrowUp size={15} strokeWidth={2.2} />
+                <ArrowUp size={15.5} strokeWidth={2.2} />
               )}
             </button>
           </div>
@@ -1691,8 +1912,23 @@ export function ChatMailShell() {
   const [importingHistory, setImportingHistory] = useState(false);
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [lastSyncAt, setLastSyncAt] = useState<number>(() => Date.now());
-  const [optimisticRead, setOptimisticRead] = useState<Record<string, boolean>>({});
+  const [readOverrideIds, setReadOverrideIds] = useState<Set<string>>(() => new Set());
+  const readOverrideIdsRef = useRef<Set<string>>(new Set());
   const [optimisticDeleted, setOptimisticDeleted] = useState<Record<string, boolean>>({});
+
+  const addReadOverrides = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    let changed = false;
+    for (const id of ids) {
+      if (!readOverrideIdsRef.current.has(id)) {
+        readOverrideIdsRef.current.add(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      setReadOverrideIds(new Set(readOverrideIdsRef.current));
+    }
+  }, []);
 
   // Multi-account IMAP/SMTP state + Collab state from mail-hub backend
   const [boundAccounts, setBoundAccounts] = useState<BoundImapAccount[]>([]);
@@ -1794,6 +2030,44 @@ export function ChatMailShell() {
   const [bindAdvancedOpen, setBindAdvancedOpen] = useState(false);
   const [bindLoading, setBindLoading] = useState(false);
   const [bindError, setBindError] = useState<string | null>(null);
+
+  // Compose New Email Modal state
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeAccountKey, setComposeAccountKey] = useState("gmail");
+  const [composeTo, setComposeTo] = useState("");
+  const [composeShowCc, setComposeShowCc] = useState(false);
+  const [composeCc, setComposeCc] = useState("");
+  const [composeSubject, setComposeSubject] = useState("");
+  const [composeBody, setComposeBody] = useState("");
+  const [composeAttachments, setComposeAttachments] = useState<ComposeAttachmentItem[]>([]);
+  const [composeUseSignature, setComposeUseSignature] = useState(true);
+  const [composeDragging, setComposeDragging] = useState(false);
+  const [composeSending, setComposeSending] = useState(false);
+  const [composeError, setComposeError] = useState<string | null>(null);
+  const composeFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Collapsible Mail Right Sidebar state
+  const [rightDockOpen, setRightDockOpen] = useState(false);
+  const [rightDockTab, setRightDockTab] = useState<"assist" | "attachments" | "rules" | null>("assist");
+  const [assistLoadingAction, setAssistLoadingAction] = useState<
+    "summarize" | "translate" | "draft" | "extract_todos" | null
+  >(null);
+  const [assistResult, setAssistResult] = useState<{
+    action: "summarize" | "translate" | "draft" | "extract_todos";
+    title: string;
+    content: string;
+    draftBody?: string;
+    draftSubject?: string;
+  } | null>(null);
+  const [assistCopied, setAssistCopied] = useState(false);
+  const [externalDraft, setExternalDraft] = useState<{
+    id: number;
+    text: string;
+    subject?: string;
+  } | null>(null);
+  const [heartbeatConfig, setHeartbeatConfig] = useState<AssistantHeartbeatConfig | null>(null);
+  const [ruleSaving, setRuleSaving] = useState<"include" | "exclude" | null>(null);
+  const [ruleFeedback, setRuleFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Fetched Gmail threads per inboxItemId
   const [threadsByItem, setThreadsByItem] = useState<
@@ -1954,7 +2228,15 @@ export function ChatMailShell() {
         composioApi.fetchStatus().catch(() => null),
       ]);
       if (accRes?.ok) setBoundAccounts(accRes.accounts ?? []);
-      if (msgRes?.ok) setImapMessages(msgRes.messages ?? []);
+      if (msgRes?.ok) {
+        const incoming: ImapEmailMessage[] = msgRes.messages ?? [];
+        const overrides = readOverrideIdsRef.current;
+        setImapMessages(
+          overrides.size > 0
+            ? incoming.map((m) => (overrides.has(m.id) ? { ...m, read: true } : m))
+            : incoming,
+        );
+      }
       if (colRes?.ok) setCollabEntries(colRes.entries ?? []);
       if (sigRes?.ok && Array.isArray(sigRes.signatures)) setSignatures(sigRes.signatures);
       if (compRes?.ok && Array.isArray(compRes.apps)) {
@@ -2004,8 +2286,8 @@ export function ChatMailShell() {
   }, [snapshot.inbox, optimisticDeleted]);
 
   const systemUnreadCount = useMemo(
-    () => systemNotifications.filter((i) => !i.read && !optimisticRead[i.id]).length,
-    [systemNotifications, optimisticRead],
+    () => systemNotifications.filter((i) => !i.read && !readOverrideIds.has(i.id)).length,
+    [systemNotifications, readOverrideIds],
   );
 
   // Collect all of the user's own email addresses (native mail accounts, Composio/Gmail, me profile, sent headers)
@@ -2122,7 +2404,7 @@ export function ChatMailShell() {
         selfSentInbox.push({ item, info });
         continue;
       }
-      const key = fromLower;
+      const key = normalizeConversationEmailKey(fromLower);
       const isUnread = !item.read;
       const ts = item.createdAt ?? 0;
       const existing = map.get(key);
@@ -2132,9 +2414,13 @@ export function ChatMailShell() {
         if (!existing.avatarUrl && item.fromAvatarUrl) {
           existing.avatarUrl = item.fromAvatarUrl;
         }
+        if (existing.senderEmail.toLowerCase() !== key && fromLower === key) {
+          existing.senderEmail = info.senderEmail;
+        }
       } else {
         map.set(key, {
-          senderEmail: info.senderEmail,
+          conversationKey: key,
+          senderEmail: key.includes("@") ? key : info.senderEmail,
           senderName: info.senderName,
           avatarUrl: item.fromAvatarUrl ?? undefined,
           accountKey: "gmail",
@@ -2159,16 +2445,20 @@ export function ChatMailShell() {
         selfSentImap.push(msg);
         continue;
       }
-      const key = fromLower || "unknown";
+      const key = fromLower ? normalizeConversationEmailKey(fromLower) : "unknown";
       const displayName = normalizePlatformSenderName(msg.fromEmail, msg.fromName);
       const isImapUnread = !msg.read;
       const existing = map.get(key);
       if (existing) {
         existing.imapMessages.push(msg);
         if (isImapUnread) existing.unreadCount += 1;
+        if (existing.senderEmail.toLowerCase() !== key && fromLower === key) {
+          existing.senderEmail = msg.fromEmail;
+        }
       } else {
         map.set(key, {
-          senderEmail: msg.fromEmail,
+          conversationKey: key,
+          senderEmail: key.includes("@") ? key : msg.fromEmail,
           senderName: displayName,
           accountKey: msg.accountId,
           accountLabel: msg.accountEmail,
@@ -2199,10 +2489,10 @@ export function ChatMailShell() {
       const recipients = parseRecipientList(toRaw);
       const externalRecipient = recipients.find((r) => !selfEmailSet.has(r.email.toLowerCase()));
       if (externalRecipient) {
-        const key = externalRecipient.email.toLowerCase();
+        const key = normalizeConversationEmailKey(externalRecipient.email.toLowerCase());
         return {
           key,
-          email: externalRecipient.email,
+          email: key.includes("@") ? key : externalRecipient.email,
           name: normalizePlatformSenderName(externalRecipient.email, externalRecipient.name),
         };
       }
@@ -2218,6 +2508,7 @@ export function ChatMailShell() {
         existing.items.push(item);
       } else {
         map.set(target.key, {
+          conversationKey: target.key,
           senderEmail: target.email,
           senderName: target.name,
           accountKey: "gmail",
@@ -2243,6 +2534,7 @@ export function ChatMailShell() {
         existing.imapMessages.push(msg);
       } else {
         map.set(target.key, {
+          conversationKey: target.key,
           senderEmail: target.email,
           senderName: target.name,
           accountKey: msg.accountId,
@@ -2310,7 +2602,7 @@ export function ChatMailShell() {
     () =>
       selectedKey === "3pace-system"
         ? null
-        : conversations.find((c) => c.senderEmail.toLowerCase() === selectedKey) ?? null,
+        : conversations.find((c) => c.conversationKey === selectedKey) ?? null,
     [selectedKey, conversations],
   );
 
@@ -2375,86 +2667,163 @@ export function ChatMailShell() {
       });
   }, [activeConversation, fullBodiesById]);
 
-  // Mark unread items as read immediately when viewing a conversation OR 3pace-system
-  useEffect(() => {
-    const inFlight = markingReadIdsRef.current;
+  // Instant, optimistic + persisted unread clearing for a specific conversation or 3pace-system
+  const markConversationReadImmediate = useCallback(
+    (key: string) => {
+      const inFlight = markingReadIdsRef.current;
 
-    if (selectedKey === "3pace-system") {
-      const unreadSystemIds = systemNotifications
-        .filter((i) => !i.read && !optimisticRead[i.id] && !inFlight.has(i.id))
+      if (key === "3pace-system") {
+        const unreadSystemIds = systemNotifications
+          .filter((i) => !i.read && !readOverrideIdsRef.current.has(i.id))
+          .map((i) => i.id);
+        if (unreadSystemIds.length === 0) return;
+
+        addReadOverrides(unreadSystemIds);
+        const toPersist = unreadSystemIds.filter((id) => !inFlight.has(id));
+        if (toPersist.length === 0) return;
+        toPersist.forEach((id) => inFlight.add(id));
+        void desktopApi
+          .markInboxRead({ ids: toPersist })
+          .then((ok) => {
+            if (ok) void refreshSnapshot();
+          })
+          .finally(() => {
+            toPersist.forEach((id) => inFlight.delete(id));
+          });
+        return;
+      }
+
+      const conv = conversations.find((c) => c.conversationKey === key);
+      if (!conv) return;
+
+      const unreadInboxIds = conv.items
+        .filter((i) => !i.read && !readOverrideIdsRef.current.has(i.id))
         .map((i) => i.id);
-      if (unreadSystemIds.length === 0) return;
+      const unreadImapIds = conv.imapMessages
+        .filter((m) => !m.isSent && !m.read && !readOverrideIdsRef.current.has(m.id))
+        .map((m) => m.id);
 
-      unreadSystemIds.forEach((id) => inFlight.add(id));
-      setOptimisticRead((p) => {
-        const next = { ...p };
-        unreadSystemIds.forEach((id) => {
-          next[id] = true;
-        });
-        return next;
-      });
-      void desktopApi
-        .markInboxRead({ ids: unreadSystemIds })
-        .then((ok) => {
-          if (ok) void refreshSnapshot();
+      if (unreadInboxIds.length === 0 && unreadImapIds.length === 0) return;
+
+      // 1. Immediately clear local badges & optimistic IMAP read state
+      addReadOverrides([...unreadInboxIds, ...unreadImapIds]);
+
+      if (unreadImapIds.length > 0) {
+        const imapIdSet = new Set(unreadImapIds);
+        setImapMessages((prev) =>
+          prev.map((m) => (imapIdSet.has(m.id) ? { ...m, read: true } : m)),
+        );
+      }
+
+      // 2. Persist ALL unread items in this conversation to backend
+      const inboxToPersist = unreadInboxIds.filter((id) => !inFlight.has(id));
+      if (inboxToPersist.length > 0) {
+        inboxToPersist.forEach((id) => inFlight.add(id));
+        void desktopApi
+          .markInboxRead({ ids: inboxToPersist })
+          .then((ok) => {
+            if (ok) void refreshSnapshot();
+          })
+          .finally(() => {
+            inboxToPersist.forEach((id) => inFlight.delete(id));
+          });
+      }
+
+      const imapToPersist = unreadImapIds.filter((id) => !inFlight.has(id));
+      if (imapToPersist.length > 0) {
+        imapToPersist.forEach((id) => inFlight.add(id));
+        void fetch(mailApiUrl("/api/mail-hub/messages/mark-read"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: imapToPersist }),
         })
-        .finally(() => {
-          unreadSystemIds.forEach((id) => inFlight.delete(id));
-        });
-      return;
+          .catch(() => null)
+          .finally(() => {
+            imapToPersist.forEach((id) => inFlight.delete(id));
+          });
+      }
+    },
+    [systemNotifications, conversations, addReadOverrides, refreshSnapshot],
+  );
+
+  // Clicking any conversation (or 3pace-system) clears unread badges synchronously on click
+  const handleSelectConversation = useCallback(
+    (key: string) => {
+      setSelectedKey(key);
+      markConversationReadImmediate(key);
+    },
+    [markConversationReadImmediate],
+  );
+
+  // Also clear newly arriving unread items while viewing an active conversation or on mount
+  useEffect(() => {
+    markConversationReadImmediate(selectedKey);
+  }, [selectedKey, markConversationReadImmediate]);
+
+  // Compute total unread count across system notifications + all conversations
+  const totalUnreadCount = useMemo(() => {
+    let total = systemUnreadCount;
+    for (const conv of conversations) {
+      for (const item of conv.items) {
+        if (item.read || readOverrideIds.has(item.id)) continue;
+        const info = extractEmailInfo(item);
+        if (info.metaIsSent || selfEmailSet.has(info.senderEmail.toLowerCase())) continue;
+        total += 1;
+      }
+      for (const msg of conv.imapMessages) {
+        if (
+          !msg.isSent &&
+          !selfEmailSet.has((msg.fromEmail || "").trim().toLowerCase()) &&
+          !msg.read &&
+          !readOverrideIds.has(msg.id)
+        ) {
+          total += 1;
+        }
+      }
+    }
+    return total;
+  }, [systemUnreadCount, conversations, readOverrideIds, selfEmailSet]);
+
+  // 1-Click Mark All Read across every email & system notification
+  const handleMarkAllRead = useCallback(async () => {
+    const allInboxIds: string[] = [];
+    for (const item of systemNotifications) {
+      if (!item.read && !readOverrideIdsRef.current.has(item.id)) {
+        allInboxIds.push(item.id);
+      }
+    }
+    const allImapIds: string[] = [];
+    for (const conv of conversations) {
+      for (const item of conv.items) {
+        if (!item.read && !readOverrideIdsRef.current.has(item.id)) {
+          allInboxIds.push(item.id);
+        }
+      }
+      for (const msg of conv.imapMessages) {
+        if (!msg.isSent && !msg.read && !readOverrideIdsRef.current.has(msg.id)) {
+          allImapIds.push(msg.id);
+        }
+      }
     }
 
-    if (!activeConversation) return;
+    // Immediate optimistic clearing
+    addReadOverrides([...allInboxIds, ...allImapIds]);
+    setImapMessages((prev) => prev.map((m) => (m.read ? m : { ...m, read: true })));
 
-    const unreadInboxIds = activeConversation.items
-      .filter((i) => !i.read && !optimisticRead[i.id] && !inFlight.has(i.id))
-      .map((i) => i.id);
-    if (unreadInboxIds.length > 0) {
-      unreadInboxIds.forEach((id) => inFlight.add(id));
-      setOptimisticRead((p) => {
-        const next = { ...p };
-        unreadInboxIds.forEach((id) => {
-          next[id] = true;
-        });
-        return next;
-      });
-      void desktopApi
-        .markInboxRead({ ids: unreadInboxIds })
-        .then((ok) => {
-          if (ok) void refreshSnapshot();
-        })
-        .finally(() => {
-          unreadInboxIds.forEach((id) => inFlight.delete(id));
-        });
-    }
-
-    const unreadImapIds = activeConversation.imapMessages
-      .filter((m) => !m.isSent && !m.read && !optimisticRead[m.id] && !inFlight.has(m.id))
-      .map((m) => m.id);
-    if (unreadImapIds.length > 0) {
-      const imapIdSet = new Set(unreadImapIds);
-      unreadImapIds.forEach((id) => inFlight.add(id));
-      setOptimisticRead((p) => {
-        const next = { ...p };
-        unreadImapIds.forEach((id) => {
-          next[id] = true;
-        });
-        return next;
-      });
-      setImapMessages((prev) =>
-        prev.map((m) => (imapIdSet.has(m.id) ? { ...m, read: true } : m)),
+    // Persist to both inbox and mail-hub backends
+    const tasks: Array<Promise<unknown>> = [desktopApi.markInboxRead({ bucket: "all" })];
+    if (allImapIds.length > 0) {
+      tasks.push(
+        fetch(mailApiUrl("/api/mail-hub/messages/mark-read"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: allImapIds }),
+        }).catch(() => null),
       );
-      void fetch(mailApiUrl("/api/mail-hub/messages/mark-read"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: unreadImapIds }),
-      })
-        .catch(() => null)
-        .finally(() => {
-          unreadImapIds.forEach((id) => inFlight.delete(id));
-        });
     }
-  }, [selectedKey, activeConversation, systemNotifications, optimisticRead, refreshSnapshot]);
+    await Promise.all(tasks);
+    void refreshSnapshot();
+  }, [systemNotifications, conversations, addReadOverrides, refreshSnapshot]);
 
   // Build unified chronological stream (Emails + Internal @Bot Collab / AI Drafts)
   const unifiedStream = useMemo<StreamEntry[]>(() => {
@@ -2543,9 +2912,10 @@ export function ChatMailShell() {
     }
 
     // 3. Internal @Bot collaboration & AI Draft bubbles (unless filtered to mail_only!)
-    const convKey = activeConversation.senderEmail.toLowerCase();
+    const convKey = activeConversation.conversationKey;
+    const rawSenderLower = activeConversation.senderEmail.toLowerCase();
     for (const entry of collabEntries) {
-      if (entry.conversationKey !== convKey) continue;
+      if (entry.conversationKey !== convKey && entry.conversationKey !== rawSenderLower) continue;
       // If a draft was sent, it renders as a real sent email bubble EVEN in mail_only mode!
       if (entry.kind === "bot_draft" && entry.draft?.status === "sent") {
         list.push({
@@ -2853,6 +3223,7 @@ export function ChatMailShell() {
     subject: string;
     body: string;
     inboxItemId?: string;
+    attachments?: ComposeAttachmentItem[];
   }): Promise<{ ok: boolean; error?: string }> => {
     // 1. Check if IMAP/SMTP bound account
     const smtpRes = await fetch(mailApiUrl("/api/mail-hub/send"), {
@@ -2863,6 +3234,15 @@ export function ChatMailShell() {
         to: params.to,
         subject: params.subject,
         body: params.body,
+        ...(params.attachments && params.attachments.length > 0
+          ? {
+              attachments: params.attachments.map((a) => ({
+                filename: a.filename,
+                contentBase64: a.contentBase64,
+                contentType: a.contentType,
+              })),
+            }
+          : {}),
       }),
     }).then((r) => r.json());
 
@@ -2895,9 +3275,10 @@ export function ChatMailShell() {
       botId: string;
       sendAccount: string;
       subject: string;
+      attachments?: ComposeAttachmentItem[];
     }): Promise<boolean> => {
-      const { text, mode, forceDraft, botId, sendAccount, subject } = payload;
-      if (sending || (!text && !forceDraft)) return false;
+      const { text, mode, forceDraft, botId, sendAccount, subject, attachments } = payload;
+      if (sending || (!text && !forceDraft && (!attachments || attachments.length === 0))) return false;
       setSending(true);
       setSendFeedback(null);
       pinnedToBottomRef.current = true;
@@ -2952,6 +3333,7 @@ export function ChatMailShell() {
           subject: subject.trim() || `Re: ${conv.latestSubject}`,
           body: text,
           inboxItemId: conv.items[0]?.id,
+          attachments,
         });
         if (result.ok) {
           setSendFeedback({ ok: true, text: "已对外发送邮件" });
@@ -3099,6 +3481,461 @@ export function ChatMailShell() {
       : `Re: ${activeConversation.latestSubject}`;
   }, [activeConversation]);
 
+  // Reset right-sidebar ephemeral state when switching conversations
+  useEffect(() => {
+    setAssistResult(null);
+    setRuleFeedback(null);
+  }, [selectedKey]);
+
+  // Load heartbeat rules when right dock opens
+  useEffect(() => {
+    if (!rightDockOpen) return;
+    let cancelled = false;
+    void desktopApi.fetchAssistantHeartbeat().then((cfg) => {
+      if (!cancelled && cfg) setHeartbeatConfig(cfg);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [rightDockOpen]);
+
+  // Compose New Email handlers
+  const openComposeModal = useCallback(
+    (prefillTo?: string) => {
+      const preferredAccount =
+        accountFilter !== "all"
+          ? accountFilter
+          : boundAccounts[0]?.id ?? "gmail";
+      setComposeAccountKey(preferredAccount);
+      setComposeTo(prefillTo ?? "");
+      setComposeCc("");
+      setComposeShowCc(false);
+      setComposeSubject("");
+      setComposeBody("");
+      setComposeAttachments([]);
+      setComposeUseSignature(hasActiveSignature);
+      setComposeDragging(false);
+      setComposeError(null);
+      setComposeOpen(true);
+    },
+    [accountFilter, boundAccounts, hasActiveSignature],
+  );
+
+  const appendComposeFiles = useCallback(async (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    if (arr.length === 0) return;
+    setComposeError(null);
+    const results: ComposeAttachmentItem[] = [];
+    for (const file of arr) {
+      if (file.size > 15 * 1024 * 1024) {
+        setComposeError(`文件「${file.name}」超过 15MB 限制，请压缩后再添加`);
+        continue;
+      }
+      try {
+        const item = await readFileAsBase64Attachment(file);
+        results.push(item);
+      } catch (err) {
+        setComposeError(err instanceof Error ? err.message : "读取附件失败");
+      }
+    }
+    if (results.length > 0) {
+      setComposeAttachments((prev) => [...prev, ...results]);
+    }
+  }, []);
+
+  const handleComposePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const files = Array.from(e.clipboardData?.files ?? []);
+      if (files.length > 0) {
+        e.preventDefault();
+        void appendComposeFiles(files);
+      }
+    },
+    [appendComposeFiles],
+  );
+
+  const handleSendCompose = useCallback(async () => {
+    if (composeSending) return;
+    const to = composeTo.trim();
+    const cc = composeCc.trim();
+    const subject = composeSubject.trim() || "(无主题)";
+    const body = composeBody.trim();
+    if (!to || !to.includes("@")) {
+      setComposeError("请填写有效的收件人邮箱地址");
+      return;
+    }
+    if (!body && composeAttachments.length === 0) {
+      setComposeError("请填写邮件正文或添加附件");
+      return;
+    }
+    setComposeSending(true);
+    setComposeError(null);
+    try {
+      const res = await fetch(mailApiUrl("/api/mail-hub/send"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accountId: composeAccountKey,
+          to,
+          ...(cc ? { cc } : {}),
+          subject,
+          body,
+          useSignature: composeUseSignature,
+          attachments: composeAttachments.map((a) => ({
+            filename: a.filename,
+            contentBase64: a.contentBase64,
+            contentType: a.contentType,
+          })),
+        }),
+      }).then((r) => r.json());
+
+      if (res?.ok && !res.delegateTo3pace) {
+        await loadHubState();
+        setComposeOpen(false);
+        setImportNotice(`邮件已发送给 ${to}`);
+        return;
+      }
+
+      if (res?.delegateTo3pace) {
+        // Fallback: if we have an existing Gmail conversation with this recipient, reuse reply-email
+        const targetKey = normalizeConversationEmailKey(to);
+        const matchedConv = conversations.find((c) => c.conversationKey === targetKey);
+        const inboxItemId = matchedConv?.items[0]?.id;
+        if (inboxItemId && composeAttachments.length === 0) {
+          const gmailRes = await desktopApi.sendInboxDirectEmailReply(inboxItemId, {
+            to,
+            subject,
+            body,
+          });
+          if (gmailRes.ok) {
+            await refreshSnapshot();
+            setComposeOpen(false);
+            setImportNotice(`邮件已通过 Gmail 发送给 ${to}`);
+            return;
+          }
+          setComposeError(gmailRes.error || "Gmail 发送失败");
+          return;
+        }
+        setComposeError(
+          boundAccounts.length > 0
+            ? "新写邮件与附件发送请选择上方已连接的直连 SMTP 邮箱账号"
+            : "新写邮件与附件发送需要先在「更多操作 → 连接新邮箱」中绑定一个 SMTP 邮箱账号",
+        );
+        return;
+      }
+
+      setComposeError(res?.error || "邮件发送失败");
+    } catch (err) {
+      setComposeError(err instanceof Error ? err.message : "网络错误，发送失败");
+    } finally {
+      setComposeSending(false);
+    }
+  }, [
+    composeSending,
+    composeTo,
+    composeCc,
+    composeSubject,
+    composeBody,
+    composeAccountKey,
+    composeUseSignature,
+    composeAttachments,
+    loadHubState,
+    conversations,
+    refreshSnapshot,
+    boundAccounts.length,
+  ]);
+
+  // Right Sidebar Tab 1: Ephemeral AI Assistant Actions (never clutters email stream)
+  const handleSidebarAssistAction = useCallback(
+    async (action: "summarize" | "translate" | "draft" | "extract_todos") => {
+      const conv = activeConvRef.current;
+      if (!conv || assistLoadingAction) return;
+      const labels: Record<typeof action, string> = {
+        summarize: "往来要点总结",
+        translate: "最新邮件翻译",
+        draft: "回复草稿",
+        extract_todos: "待办与日程提取",
+      };
+      setAssistLoadingAction(action);
+      setAssistCopied(false);
+      try {
+        const latestEmailNode = [...unifiedStream]
+          .reverse()
+          .find((n): n is Extract<StreamEntry, { kind: "email" }> => n.kind === "email");
+        const accountLabel =
+          conv.accountKey === "gmail"
+            ? "Gmail"
+            : boundAccounts.find((a) => a.id === conv.accountKey)?.email ?? conv.accountLabel;
+
+        const res = await fetch(mailApiUrl("/api/mail-hub/collab/message"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            conversationKey: conv.conversationKey,
+            ephemeral: true,
+            action,
+            forceDraft: action === "draft",
+            text: labels[action],
+            botId: defaultBot?.id ?? snapshot.me.assistantBotId ?? "",
+            botName: defaultBot?.name ?? "个人助理",
+            senderEmail: conv.senderEmail,
+            senderName: conv.senderName,
+            latestSubject: latestEmailNode?.subject || conv.latestSubject,
+            latestBody: latestEmailNode?.rawBody || conv.latestBody,
+            fromAccount: accountLabel,
+          }),
+        }).then((r) => r.json());
+
+        if (res?.ok && res.result) {
+          const resultObj = res.result as {
+            content?: string;
+            draft?: { subject?: string; body?: string };
+          };
+          const draftBody = resultObj.draft?.body;
+          const draftSubject = resultObj.draft?.subject;
+          setAssistResult({
+            action,
+            title: labels[action],
+            content:
+              action === "draft" && draftBody
+                ? draftBody
+                : resultObj.content || "已完成分析。",
+            draftBody,
+            draftSubject,
+          });
+          if (action === "draft" && draftBody) {
+            setExternalDraft({
+              id: Date.now(),
+              text: draftBody,
+              subject: draftSubject,
+            });
+          }
+        }
+      } finally {
+        setAssistLoadingAction(null);
+      }
+    },
+    [assistLoadingAction, unifiedStream, boundAccounts, defaultBot, snapshot.me.assistantBotId],
+  );
+
+  // Right Sidebar Tab 2: Conversation Attachments, Images & File Links
+  const conversationAssets = useMemo<ExtractedConversationAsset[]>(() => {
+    if (!activeConversation) return [];
+    const assets: ExtractedConversationAsset[] = [];
+    const seen = new Set<string>();
+
+    // 1. Real MIME attachments on IMAP messages
+    for (const msg of activeConversation.imapMessages) {
+      for (const att of msg.attachments ?? []) {
+        const key = `imap_att:${msg.id}:${att.filename}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        assets.push({
+          id: key,
+          kind: att.contentType.startsWith("image/") ? "image" : "attachment",
+          title: att.filename,
+          subtitle: [att.contentType, formatFileSize(att.sizeBytes)].filter(Boolean).join(" · "),
+          contentType: att.contentType,
+          sizeBytes: att.sizeBytes,
+          emailSubject: msg.subject || "(无主题)",
+          timestampMs: msg.timestampMs,
+        });
+      }
+    }
+
+    // 2. Metadata attachments on 3pace Inbox items
+    for (const item of activeConversation.items) {
+      const meta = (item.metadata ?? {}) as Record<string, unknown>;
+      const rawAtts = Array.isArray(meta.attachments) ? meta.attachments : [];
+      for (let i = 0; i < rawAtts.length; i++) {
+        const a = rawAtts[i] as Record<string, unknown> | null;
+        if (!a || typeof a !== "object") continue;
+        const filename = String(a.filename || a.name || `附件 ${i + 1}`);
+        const url = typeof a.url === "string" ? a.url : undefined;
+        const key = `inbox_att:${item.id}:${filename}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        assets.push({
+          id: key,
+          kind: "attachment",
+          title: filename,
+          subtitle: [
+            typeof a.mimeType === "string" ? a.mimeType : typeof a.contentType === "string" ? a.contentType : "附件",
+            typeof a.size === "number" ? formatFileSize(a.size) : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          url,
+          emailSubject: item.emailSubject || item.title || "(无主题)",
+          timestampMs: item.createdAt ?? 0,
+        });
+      }
+    }
+
+    // 3. Embedded images & file/doc links extracted from unifiedStream email bodies
+    const fileLinkRe =
+      /https?:\/\/[^\s"'<>)\]]+(?:\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|png|jpe?g|webp|gif|svg|mp4|mov)(?:\?[^\s"'<>)\]]*)?|\/(?:file|document|spreadsheets|presentation|drive|s\/|attachments?)\/[^\s"'<>)\]]+)/gi;
+    const imgSrcRe = /<img\b[^>]*?\bsrc\s*=\s*["'](https?:\/\/[^"']+|data:image\/[^"']+)["'][^>]*>/gi;
+
+    for (const node of unifiedStream) {
+      if (node.kind !== "email") continue;
+      const combined = `${node.rawHtml || ""}\n${node.rawBody || ""}`;
+
+      // Embedded images (skip obvious tracking pixels / tiny spacers)
+      let imgMatch: RegExpExecArray | null;
+      imgSrcRe.lastIndex = 0;
+      while ((imgMatch = imgSrcRe.exec(combined)) !== null) {
+        const src = imgMatch[1]!;
+        if (
+          /open\.gif|track|pixel|spacer|beacon|1x1|unsubscribe/i.test(src) ||
+          seen.has(`img:${src}`)
+        ) {
+          continue;
+        }
+        seen.add(`img:${src}`);
+        let name = "内嵌图片";
+        if (src.startsWith("http")) {
+          try {
+            const u = new URL(src);
+            const seg = u.pathname.split("/").filter(Boolean).pop();
+            if (seg) name = decodeURIComponent(seg).slice(0, 48);
+          } catch {
+            // keep default
+          }
+        }
+        assets.push({
+          id: `img_${node.id}_${assets.length}`,
+          kind: "image",
+          title: name,
+          subtitle: src.startsWith("data:") ? "内嵌图片" : new URL(src).hostname,
+          url: src,
+          emailSubject: node.subject || "(无主题)",
+          timestampMs: node.timestampMs,
+        });
+        if (assets.length >= 40) break;
+      }
+
+      // Document / file URLs
+      let linkMatch: RegExpExecArray | null;
+      fileLinkRe.lastIndex = 0;
+      while ((linkMatch = fileLinkRe.exec(combined)) !== null) {
+        const href = linkMatch[0]!.replace(/[.,;:!?]+$/, "");
+        if (seen.has(`link:${href}`) || seen.has(`img:${href}`)) continue;
+        seen.add(`link:${href}`);
+        try {
+          const u = new URL(href);
+          const seg = u.pathname.split("/").filter(Boolean).pop() || u.hostname;
+          assets.push({
+            id: `link_${node.id}_${assets.length}`,
+            kind: "link",
+            title: decodeURIComponent(seg).slice(0, 56),
+            subtitle: u.hostname.replace(/^www\./, ""),
+            url: href,
+            emailSubject: node.subject || "(无主题)",
+            timestampMs: node.timestampMs,
+          });
+        } catch {
+          // ignore malformed url
+        }
+        if (assets.length >= 40) break;
+      }
+    }
+
+    return assets.sort((a, b) => b.timestampMs - a.timestampMs);
+  }, [activeConversation, unifiedStream]);
+
+  // Right Sidebar Tab 3: Sender Rules wired to PATCH /api/assistant/heartbeat
+  const activeSenderRuleToken = activeConversation
+    ? `from:${activeConversation.senderEmail.toLowerCase()}`
+    : "";
+
+  const isSenderImportant = useMemo(() => {
+    if (!activeConversation || !heartbeatConfig) return false;
+    const emailLower = activeConversation.senderEmail.toLowerCase();
+    return (heartbeatConfig.includeRules ?? []).some((r) => {
+      const clean = r.trim().toLowerCase();
+      return clean === emailLower || clean === `from:${emailLower}`;
+    });
+  }, [activeConversation, heartbeatConfig]);
+
+  const isSenderMuted = useMemo(() => {
+    if (!activeConversation || !heartbeatConfig) return false;
+    const emailLower = activeConversation.senderEmail.toLowerCase();
+    return (heartbeatConfig.excludeRules ?? []).some((r) => {
+      const clean = r.trim().toLowerCase();
+      return clean === emailLower || clean === `from:${emailLower}`;
+    });
+  }, [activeConversation, heartbeatConfig]);
+
+  const handleToggleSenderRule = useCallback(
+    async (mode: "include" | "exclude") => {
+      if (!activeConversation || ruleSaving) return;
+      setRuleSaving(mode);
+      setRuleFeedback(null);
+      try {
+        const currentCfg = heartbeatConfig ?? (await desktopApi.fetchAssistantHeartbeat());
+        const emailLower = activeConversation.senderEmail.toLowerCase();
+        const matchesSender = (rule: string) => {
+          const clean = rule.trim().toLowerCase();
+          return clean === emailLower || clean === `from:${emailLower}`;
+        };
+
+        const curInclude = (currentCfg?.includeRules ?? []).filter((r) => !matchesSender(r));
+        const curExclude = (currentCfg?.excludeRules ?? []).filter((r) => !matchesSender(r));
+
+        let nextInclude = curInclude;
+        let nextExclude = curExclude;
+        let feedbackText = "";
+
+        if (mode === "include") {
+          if (isSenderImportant) {
+            feedbackText = "已取消重要发件人标记";
+          } else {
+            nextInclude = [...curInclude, activeSenderRuleToken];
+            feedbackText = "已设为重要发件人（即时推送）";
+          }
+        } else {
+          if (isSenderMuted) {
+            feedbackText = "已取消静默过滤";
+          } else {
+            nextExclude = [...curExclude, activeSenderRuleToken];
+            feedbackText = "已加入静默过滤（不再推送）";
+          }
+        }
+
+        const res = await desktopApi.updateAssistantHeartbeat({
+          includeRules: nextInclude,
+          excludeRules: nextExclude,
+        });
+        if (res.ok) {
+          if (res.config) setHeartbeatConfig(res.config);
+          else {
+            setHeartbeatConfig((prev) =>
+              prev
+                ? { ...prev, includeRules: nextInclude, excludeRules: nextExclude }
+                : prev,
+            );
+          }
+          setRuleFeedback({ ok: true, text: feedbackText });
+        } else {
+          setRuleFeedback({ ok: false, text: "保存规则失败，请稍后重试" });
+        }
+      } catch {
+        setRuleFeedback({ ok: false, text: "保存规则失败，请检查网络连接" });
+      } finally {
+        setRuleSaving(null);
+      }
+    },
+    [
+      activeConversation,
+      ruleSaving,
+      heartbeatConfig,
+      isSenderImportant,
+      isSenderMuted,
+      activeSenderRuleToken,
+    ],
+  );
+
   return (
     <div
       ref={rootRef}
@@ -3115,39 +3952,62 @@ export function ChatMailShell() {
             borderRight: "0.5px solid var(--edge-hairline)",
           }}
         >
-          {/* Title bar: three quiet tools on the right (matches AppSidebar.tsx) */}
-          <div className="app-drag-region flex h-[48px] shrink-0 items-center justify-end gap-0.5 pr-3">
+          {/* Title bar: crisp Compose button on left + three quiet tools on right */}
+          <div className="app-drag-region flex h-[48px] shrink-0 items-center justify-between gap-1 px-3">
             <button
               type="button"
-              aria-label="搜索邮件"
-              title="搜索邮件"
-              onClick={() => setSearchOpen((v) => !v)}
-              className="tp-icon-btn app-no-drag"
-              style={{ width: 30, height: 30, borderRadius: 9 }}
+              onClick={() => openComposeModal()}
+              title="撰写新邮件"
+              className="app-no-drag tp-press inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-3 text-[12px] font-medium text-white shadow-sm transition-opacity hover:opacity-90"
             >
-              <Search size={16} strokeWidth={1.65} />
+              <PenLine size={12.5} strokeWidth={2} />
+              <span>写邮件</span>
             </button>
-            <button
-              type="button"
-              aria-label="同步邮箱"
-              title={`立即同步全部邮箱 · 上次同步 ${formatTimeShort(lastSyncAt)}`}
-              onClick={() => void handleManualSync()}
-              disabled={scanning}
-              className="tp-icon-btn app-no-drag"
-              style={{ width: 30, height: 30, borderRadius: 9 }}
-            >
-              <RefreshCw size={15.5} strokeWidth={1.65} className={scanning ? "animate-spin" : ""} />
-            </button>
-            <button
-              type="button"
-              aria-label="收起侧栏"
-              title="收起侧栏"
-              onClick={() => setSidebarOpen(false)}
-              className="tp-icon-btn app-no-drag"
-              style={{ width: 30, height: 30, borderRadius: 9 }}
-            >
-              <PanelLeft size={16} strokeWidth={1.65} />
-            </button>
+            <div className="flex items-center gap-0.5">
+              {totalUnreadCount > 0 && (
+                <button
+                  type="button"
+                  aria-label="全部标为已读"
+                  title={`全部标为已读（${totalUnreadCount} 条未读）`}
+                  onClick={() => void handleMarkAllRead()}
+                  className="tp-icon-btn app-no-drag"
+                  style={{ width: 30, height: 30, borderRadius: 9 }}
+                >
+                  <CheckCheck size={15.5} strokeWidth={1.75} />
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="搜索邮件"
+                title="搜索邮件"
+                onClick={() => setSearchOpen((v) => !v)}
+                className="tp-icon-btn app-no-drag"
+                style={{ width: 30, height: 30, borderRadius: 9 }}
+              >
+                <Search size={16} strokeWidth={1.65} />
+              </button>
+              <button
+                type="button"
+                aria-label="同步邮箱"
+                title={`立即同步全部邮箱 · 上次同步 ${formatTimeShort(lastSyncAt)}`}
+                onClick={() => void handleManualSync()}
+                disabled={scanning}
+                className="tp-icon-btn app-no-drag"
+                style={{ width: 30, height: 30, borderRadius: 9 }}
+              >
+                <RefreshCw size={15.5} strokeWidth={1.65} className={scanning ? "animate-spin" : ""} />
+              </button>
+              <button
+                type="button"
+                aria-label="收起侧栏"
+                title="收起侧栏"
+                onClick={() => setSidebarOpen(false)}
+                className="tp-icon-btn app-no-drag"
+                style={{ width: 30, height: 30, borderRadius: 9 }}
+              >
+                <PanelLeft size={16} strokeWidth={1.65} />
+              </button>
+            </div>
           </div>
 
           {searchOpen ? (
@@ -3192,7 +4052,7 @@ export function ChatMailShell() {
             <div className="flex justify-center pt-1 pb-4">
               <button
                 type="button"
-                onClick={() => setSelectedKey("3pace-system")}
+                onClick={() => handleSelectConversation("3pace-system")}
                 aria-current={selectedKey === "3pace-system" ? "page" : undefined}
                 className={`tp-row tp-press flex w-[104px] flex-col items-center gap-2 rounded-2xl px-2 pt-4 pb-3 text-left${
                   selectedKey === "3pace-system" ? " tp-is-active" : ""
@@ -3236,10 +4096,10 @@ export function ChatMailShell() {
             ) : (
               <div className="flex flex-col gap-px">
                 {filteredConversations.map((conv) => {
-                  const key = conv.senderEmail.toLowerCase();
+                  const key = conv.conversationKey;
                   const unreadCount =
                     conv.items.reduce((acc, item) => {
-                      if (item.read || optimisticRead[item.id]) return acc;
+                      if (item.read || readOverrideIds.has(item.id)) return acc;
                       const info = extractEmailInfo(item);
                       if (info.metaIsSent || selfEmailSet.has(info.senderEmail.toLowerCase())) {
                         return acc;
@@ -3252,7 +4112,7 @@ export function ChatMailShell() {
                         (!msg.isSent &&
                         !selfEmailSet.has((msg.fromEmail || "").trim().toLowerCase()) &&
                         !msg.read &&
-                        !optimisticRead[msg.id]
+                        !readOverrideIds.has(msg.id)
                           ? 1
                           : 0),
                       0,
@@ -3263,7 +4123,7 @@ export function ChatMailShell() {
                       conv={conv}
                       selected={selectedKey === key}
                       unreadCount={unreadCount}
-                      onSelect={setSelectedKey}
+                      onSelect={handleSelectConversation}
                     />
                   );
                 })}
@@ -3492,6 +4352,21 @@ export function ChatMailShell() {
               </div>
             </div>
           </div>
+
+          {/* Right Dock Toggle Button (matches Chat's Right Dock) */}
+          <button
+            type="button"
+            onClick={() => setRightDockOpen((v) => !v)}
+            aria-label={rightDockOpen ? "收起右侧面板" : "展开右侧面板"}
+            title={rightDockOpen ? "收起右侧面板" : "展开右侧面板（助理协办 / 往来附件 / 发件人规则）"}
+            className={`app-no-drag tp-press pointer-events-auto absolute top-3 right-3 inline-flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-full border-[0.5px] border-[var(--edge-hairline)] shadow-[var(--shadow-float)] transition-colors ${
+              rightDockOpen
+                ? "bg-[#18181B] text-white"
+                : "bg-[var(--bg-elevated)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+            }`}
+          >
+            <PanelRight size={15.5} strokeWidth={1.75} />
+          </button>
         </header>
 
         {/* Dismissible Floating Import Notice Toast */}
@@ -3706,6 +4581,7 @@ export function ChatMailShell() {
               defaultBot={defaultBot}
               sending={sending}
               sendFeedback={sendFeedback}
+              externalDraft={externalDraft}
               onSubmit={handleSubmitComposer}
             />
           </div>
@@ -3715,6 +4591,707 @@ export function ChatMailShell() {
           </div>
         )}
       </main>
+
+      {/* ================================================================== */}
+      {/* Floating Mail Right Sidebar (296px, 1:1 twin of RightFloatingDock) */}
+      {/* ================================================================== */}
+      <aside
+        aria-label="邮件右侧面板"
+        aria-hidden={!rightDockOpen}
+        className={`app-no-drag pointer-events-none absolute top-[62px] right-[20px] bottom-[20px] z-30 flex w-[296px] flex-col gap-2.5 transition-[opacity,transform] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          rightDockOpen
+            ? "translate-x-0 opacity-100"
+            : "translate-x-[24px] opacity-0 [&_*]:pointer-events-none"
+        }`}
+      >
+        {/* Top Floating Identity Card: Centered 56px Avatar + Name + Subtitle + 3-Col Nav */}
+        <div
+          className={`flex w-full shrink-0 flex-col rounded-[16px] p-2 ${
+            rightDockOpen ? "pointer-events-auto" : "pointer-events-none"
+          }`}
+          style={{
+            background: "var(--bg-elevated)",
+            border: "0.5px solid var(--edge-hairline)",
+            boxShadow: "var(--shadow-float)",
+          }}
+        >
+          <div className="flex flex-col items-center gap-1.5 px-2 pt-2.5 pb-2.5 text-center">
+            <div className="shrink-0">
+              {activeConversation ? (
+                <MailSenderAvatar
+                  email={activeConversation.senderEmail}
+                  name={activeConversation.senderName}
+                  avatarUrl={activeConversation.avatarUrl}
+                  size={56}
+                />
+              ) : (
+                <ThreePaceSystemMark size={56} />
+              )}
+            </div>
+            <div className="flex w-full min-w-0 flex-col items-center gap-0.5">
+              <span className="max-w-full truncate text-[14px] font-medium leading-[1.3] tracking-[-0.01em] text-[var(--ink-primary)]">
+                {activeConversation ? activeConversation.senderName : "系统通知"}
+              </span>
+              <span className="max-w-full truncate text-[11px] font-normal leading-[1.35] text-[var(--ink-tertiary)]">
+                {activeConversation ? activeConversation.senderEmail : "3pace 邮件协办"}
+              </span>
+            </div>
+          </div>
+
+          <div
+            className="mx-1.5 mb-2 h-[0.5px] shrink-0"
+            style={{ background: "var(--edge-hairline)" }}
+          />
+
+          <nav aria-label="邮件协办切换" className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                { id: "assist", label: "助理协办" },
+                { id: "attachments", label: "往来附件" },
+                { id: "rules", label: "发件人规则" },
+              ] as const
+            ).map((tab) => {
+              const isActive = rightDockTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => setRightDockTab(isActive ? null : tab.id)}
+                  className={`tp-press relative flex h-[34px] w-full cursor-pointer items-center justify-center rounded-[9px] border-0 px-1.5 text-[12px] font-medium outline-none transition-colors focus:outline-none ${
+                    isActive
+                      ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)]"
+                      : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  <span className="truncate leading-none">{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Bottom Independent Floating Content Card (hidden when rightDockTab === null) */}
+        {rightDockTab !== null ? (
+          <div
+            className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-[16px] ${
+              rightDockOpen ? "pointer-events-auto" : "pointer-events-none"
+            }`}
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-hairline)",
+              boxShadow: "var(--shadow-float)",
+            }}
+          >
+            {/* Right Dock Scrollable Body */}
+            <div className="flex-1 overflow-y-auto px-3.5 py-3.5">
+            {!activeConversation ? (
+              <div className="flex flex-col items-center justify-center rounded-2xl bg-white px-4 py-10 text-center" style={{ border: "0.5px solid var(--edge-hairline)" }}>
+                <Mail size={20} className="mb-2 text-[#A1A1AA]" />
+                <div className="text-[12.5px] font-medium text-[#3F3F46]">未选中邮件会话</div>
+                <div className="mt-1 text-[11.5px] text-[#71717A]">
+                  选择左侧任意发件人会话后，即可在此使用 AI 协办、查看往来附件与配置推送规则
+                </div>
+              </div>
+            ) : rightDockTab === "assist" ? (
+              <div className="flex flex-col gap-3">
+                <div
+                  className="rounded-2xl bg-white p-3"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-semibold text-[#18181B]">
+                    <Sparkles size={13} />
+                    <span>一键助理协办</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {(
+                      [
+                        {
+                          id: "summarize",
+                          label: "总结往来要点",
+                          desc: "提炼当前会话核心进展",
+                          icon: <FileText size={13.5} />,
+                        },
+                        {
+                          id: "translate",
+                          label: "翻译最新邮件",
+                          desc: "中英双语速览与核心意思",
+                          icon: <Languages size={13.5} />,
+                        },
+                        {
+                          id: "draft",
+                          label: "帮我拟回复草稿",
+                          desc: "生成草稿并自动填入下方回复框",
+                          icon: <PenLine size={13.5} />,
+                        },
+                        {
+                          id: "extract_todos",
+                          label: "提取待办 / 日程",
+                          desc: "自动识别截止时间与确认事项",
+                          icon: <ListChecks size={13.5} />,
+                        },
+                      ] as const
+                    ).map((act) => {
+                      const isLoading = assistLoadingAction === act.id;
+                      return (
+                        <button
+                          key={act.id}
+                          type="button"
+                          disabled={Boolean(assistLoadingAction)}
+                          onClick={() => void handleSidebarAssistAction(act.id)}
+                          className="tp-press flex w-full cursor-pointer items-center gap-2.5 rounded-xl border border-[#E4E4E7]/80 bg-[#FAFAFA] px-3 py-2 text-left transition-colors hover:border-[#18181B]/30 hover:bg-[#F4F4F5] disabled:opacity-55"
+                        >
+                          <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white text-[#18181B] shadow-xs">
+                            {isLoading ? <Loader2 size={13.5} className="animate-spin" /> : act.icon}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-[12px] font-medium text-[#18181B]">
+                              {act.label}
+                            </span>
+                            <span className="block truncate text-[10.5px] text-[#71717A]">
+                              {act.desc}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {assistResult && (
+                  <div
+                    className="rounded-2xl bg-white p-3.5"
+                    style={{ border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-semibold text-[#18181B]">
+                        {assistResult.title}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(assistResult.content);
+                            setAssistCopied(true);
+                            window.setTimeout(() => setAssistCopied(false), 1800);
+                          }}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border-0 bg-[#F4F4F5] px-2 py-0.5 text-[10.5px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
+                        >
+                          {assistCopied ? <Check size={10.5} /> : <Copy size={10.5} />}
+                          <span>{assistCopied ? "已复制" : "复制"}</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div className="text-[12.5px] leading-[1.65] text-[#27272A]">
+                      {assistResult.action === "draft" ? (
+                        <div className="whitespace-pre-wrap break-words rounded-xl bg-[#FAFAFA] p-2.5 text-[12px]">
+                          {assistResult.content}
+                        </div>
+                      ) : (
+                        <Markdown text={assistResult.content} />
+                      )}
+                    </div>
+                    <div className="mt-2.5 flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExternalDraft({
+                            id: Date.now(),
+                            text: assistResult.draftBody || assistResult.content,
+                            subject: assistResult.draftSubject,
+                          })
+                        }
+                        className="tp-press inline-flex cursor-pointer items-center gap-1 rounded-full border-0 bg-[#18181B] px-3 py-1 text-[11px] font-medium text-white"
+                      >
+                        <Send size={10.5} />
+                        <span>填入回复框</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : rightDockTab === "attachments" ? (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between px-0.5 text-[11px] text-[#71717A]">
+                  <span>会话内附件、图片与文件链接</span>
+                  <span className="tp-tabular font-medium text-[#3F3F46]">
+                    {conversationAssets.length} 项
+                  </span>
+                </div>
+                {conversationAssets.length === 0 ? (
+                  <div
+                    className="flex flex-col items-center justify-center rounded-2xl bg-white px-4 py-10 text-center"
+                    style={{ border: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <Paperclip size={18} className="mb-2 text-[#A1A1AA]" />
+                    <div className="text-[12.5px] font-medium text-[#3F3F46]">暂无往来附件</div>
+                    <div className="mt-1 text-[11px] text-[#71717A]">
+                      此会话的邮件中未检测到附件、图片或文件链接
+                    </div>
+                  </div>
+                ) : (
+                  conversationAssets.map((asset) => (
+                    <div
+                      key={asset.id}
+                      className="flex items-start gap-2.5 rounded-xl bg-white p-2.5"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      {asset.kind === "image" && asset.url ? (
+                        <img
+                          src={asset.url}
+                          alt={asset.title}
+                          className="h-9 w-9 shrink-0 rounded-lg border border-[#E4E4E7] object-cover"
+                        />
+                      ) : (
+                        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F4F4F5] text-[#3F3F46]">
+                          {asset.kind === "image" ? (
+                            <FileImage size={16} />
+                          ) : asset.kind === "attachment" ? (
+                            <Paperclip size={15} />
+                          ) : (
+                            <FileText size={15} />
+                          )}
+                        </span>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12px] font-medium text-[#18181B]" title={asset.title}>
+                          {asset.title}
+                        </div>
+                        <div className="mt-0.5 truncate text-[10.5px] text-[#71717A]">
+                          {asset.subtitle || asset.emailSubject}
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-[#A1A1AA]">
+                          <span className="truncate">{asset.emailSubject}</span>
+                          <span className="tp-tabular shrink-0">{formatTimeShort(asset.timestampMs)}</span>
+                        </div>
+                      </div>
+                      {asset.url && (
+                        <a
+                          href={asset.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          download={asset.kind === "attachment" ? asset.title : undefined}
+                          title={asset.kind === "attachment" ? "下载附件" : "打开预览"}
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#F4F4F5] text-[#3F3F46] no-underline transition-colors hover:bg-[#E4E4E7] hover:text-[#18181B]"
+                        >
+                          {asset.kind === "attachment" ? (
+                            <Download size={13} />
+                          ) : (
+                            <ExternalLink size={13} />
+                          )}
+                        </a>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : (
+              /* Tab 3: 发件人规则 */
+              <div className="flex flex-col gap-3">
+                {/* Sender Info Card */}
+                <div
+                  className="rounded-2xl bg-white p-3.5"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <MailSenderAvatar
+                      email={activeConversation.senderEmail}
+                      name={activeConversation.senderName}
+                      avatarUrl={activeConversation.avatarUrl}
+                      size={38}
+                      rounded={12}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13px] font-semibold text-[#18181B]">
+                        {activeConversation.senderName}
+                      </div>
+                      <div
+                        className="truncate text-[11.5px] text-[#71717A]"
+                        title={activeConversation.senderEmail}
+                      >
+                        {activeConversation.senderEmail}
+                      </div>
+                    </div>
+                  </div>
+                  <div
+                    className="mt-3 flex items-center justify-between pt-2.5 text-[11px]"
+                    style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                  >
+                    <span className="text-[#71717A]">所属邮箱账号</span>
+                    <span className="truncate font-medium text-[#18181B]">
+                      {activeConversation.accountLabel}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px]">
+                    <span className="text-[#71717A]">当前推送策略</span>
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                      style={{
+                        background: isSenderImportant
+                          ? "#ECFDF5"
+                          : isSenderMuted
+                            ? "#FEF2F2"
+                            : "#F4F4F5",
+                        color: isSenderImportant
+                          ? "#047857"
+                          : isSenderMuted
+                            ? "#B91C1C"
+                            : "#52525B",
+                      }}
+                    >
+                      {isSenderImportant
+                        ? "重要发件人 · 即时推送"
+                        : isSenderMuted
+                          ? "已静默过滤"
+                          : "默认智能筛选"}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 1-Click Heartbeat Rule Actions */}
+                <div
+                  className="rounded-2xl bg-white p-3"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <div className="mb-2 text-[11.5px] font-semibold text-[#18181B]">
+                    一键推送与过滤规则
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <button
+                      type="button"
+                      disabled={ruleSaving !== null}
+                      onClick={() => void handleToggleSenderRule("include")}
+                      className="tp-press flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border px-3 py-2 text-[12px] font-medium transition-colors disabled:opacity-55"
+                      style={{
+                        background: isSenderImportant ? "#18181B" : "#FAFAFA",
+                        color: isSenderImportant ? "#FFFFFF" : "#18181B",
+                        borderColor: isSenderImportant ? "#18181B" : "#E4E4E7",
+                      }}
+                    >
+                      {ruleSaving === "include" ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <Star size={13} className={isSenderImportant ? "fill-current" : ""} />
+                      )}
+                      <span>
+                        {isSenderImportant
+                          ? "已设为重要发件人（点击取消）"
+                          : "设为重要发件人（即时推送）"}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={ruleSaving !== null}
+                      onClick={() => void handleToggleSenderRule("exclude")}
+                      className="tp-press flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border px-3 py-2 text-[12px] font-medium transition-colors disabled:opacity-55"
+                      style={{
+                        background: isSenderMuted ? "#FEF2F2" : "#FAFAFA",
+                        color: isSenderMuted ? "#B91C1C" : "#52525B",
+                        borderColor: isSenderMuted ? "#FECACA" : "#E4E4E7",
+                      }}
+                    >
+                      {ruleSaving === "exclude" ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <BellOff size={13} />
+                      )}
+                      <span>
+                        {isSenderMuted
+                          ? "已静默过滤（点击恢复推送）"
+                          : "静默过滤（不再推送）"}
+                      </span>
+                    </button>
+                  </div>
+
+                  {ruleFeedback && (
+                    <div
+                      className="mt-2.5 flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium"
+                      style={{
+                        background: ruleFeedback.ok ? "#ECFDF5" : "#FEF2F2",
+                        color: ruleFeedback.ok ? "#047857" : "#B91C1C",
+                      }}
+                    >
+                      {ruleFeedback.ok && <Check size={12} strokeWidth={2.2} />}
+                      <span>{ruleFeedback.text}</span>
+                    </div>
+                  )}
+
+                  <div className="mt-2.5 text-[10.5px] leading-[1.5] text-[#71717A]">
+                    规则实时同步至助理巡检引擎（<code className="text-[10px]">includeRules / excludeRules</code>），对后续新邮件立即生效。
+                  </div>
+                </div>
+
+                {/* Quick Write New Email to this Sender */}
+                <button
+                  type="button"
+                  onClick={() => openComposeModal(activeConversation.senderEmail)}
+                  className="tp-press flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-2 text-[12px] font-medium text-[#18181B] transition-colors hover:bg-[#F4F4F5]"
+                >
+                  <PenLine size={12.5} />
+                  <span>给 {activeConversation.senderName} 写新邮件</span>
+                </button>
+              </div>
+            )}
+            </div>
+          </div>
+        ) : null}
+      </aside>
+
+      {/* ================================================================== */}
+      {/* Compose New Email Modal (with Attachments, Images & Signature)     */}
+      {/* ================================================================== */}
+      {composeOpen && (
+        <div
+          className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+          onClick={() => !composeSending && setComposeOpen(false)}
+        >
+          <div
+            className="flex max-h-[90vh] w-full max-w-[600px] flex-col overflow-hidden rounded-[18px] bg-white shadow-2xl"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div
+              className="flex shrink-0 items-center justify-between bg-[#FAFAFA] px-5 py-3.5"
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex items-center gap-2">
+                <PenLine size={15} className="text-[#18181B]" />
+                <h3 className="m-0 text-[14.5px] font-semibold text-[#18181B]">写新邮件</h3>
+              </div>
+              <button
+                type="button"
+                disabled={composeSending}
+                onClick={() => setComposeOpen(false)}
+                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-[#E4E4E7]/70 text-[#52525B] hover:bg-[#E4E4E7]"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {/* Form Fields */}
+            <div className="flex-1 overflow-y-auto px-5 py-3.5">
+              {/* From Account Selector */}
+              {allAccountOptions.length > 1 && (
+                <div
+                  className="mb-2 flex items-center gap-2.5 pb-2 text-[12.5px]"
+                  style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <span className="w-[56px] shrink-0 text-[12px] text-[#71717A]">发件人</span>
+                  <select
+                    value={composeAccountKey}
+                    onChange={(e) => setComposeAccountKey(e.target.value)}
+                    className="min-w-0 flex-1 cursor-pointer rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-1 text-[12.5px] font-medium text-[#18181B] outline-none focus:border-[#18181B]"
+                  >
+                    {allAccountOptions.map((opt) => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* To Input + CC Toggle */}
+              <div
+                className="mb-2 flex items-center gap-2.5 pb-2 text-[12.5px]"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <span className="w-[56px] shrink-0 text-[12px] text-[#71717A]">收件人</span>
+                <input
+                  autoFocus
+                  type="email"
+                  multiple
+                  value={composeTo}
+                  onChange={(e) => setComposeTo(e.target.value)}
+                  placeholder="name@example.com（多个邮箱用逗号分隔）"
+                  className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-[#18181B] outline-none placeholder:text-[#A1A1AA]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setComposeShowCc((v) => !v)}
+                  className="shrink-0 cursor-pointer rounded-full border-0 bg-[#F4F4F5] px-2.5 py-0.5 text-[11px] font-medium text-[#52525B] hover:bg-[#E4E4E7] hover:text-[#18181B]"
+                >
+                  {composeShowCc ? "隐藏抄送" : "抄送 CC"}
+                </button>
+              </div>
+
+              {/* Optional CC Input */}
+              {composeShowCc && (
+                <div
+                  className="mb-2 flex items-center gap-2.5 pb-2 text-[12.5px]"
+                  style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <span className="w-[56px] shrink-0 text-[12px] text-[#71717A]">抄送</span>
+                  <input
+                    type="email"
+                    multiple
+                    value={composeCc}
+                    onChange={(e) => setComposeCc(e.target.value)}
+                    placeholder="cc@example.com（多个邮箱用逗号分隔）"
+                    className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-[#18181B] outline-none placeholder:text-[#A1A1AA]"
+                  />
+                </div>
+              )}
+
+              {/* Subject Input */}
+              <div
+                className="mb-3 flex items-center gap-2.5 pb-2 text-[12.5px]"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <span className="w-[56px] shrink-0 text-[12px] text-[#71717A]">主题</span>
+                <input
+                  value={composeSubject}
+                  onChange={(e) => setComposeSubject(e.target.value)}
+                  placeholder="邮件主题"
+                  className="min-w-0 flex-1 border-0 bg-transparent text-[13px] font-medium text-[#18181B] outline-none placeholder:font-normal placeholder:text-[#A1A1AA]"
+                />
+              </div>
+
+              {/* Body Textarea with Drag-and-Drop & Cmd+V Paste Support */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setComposeDragging(true);
+                }}
+                onDragLeave={() => setComposeDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setComposeDragging(false);
+                  if (e.dataTransfer?.files?.length) {
+                    void appendComposeFiles(e.dataTransfer.files);
+                  }
+                }}
+                className="relative rounded-xl transition-colors"
+                style={{
+                  border: composeDragging
+                    ? "1.5px dashed #18181B"
+                    : "1px solid #E4E4E7",
+                  background: composeDragging ? "#F4F4F5" : "#FFFFFF",
+                }}
+              >
+                <textarea
+                  rows={8}
+                  value={composeBody}
+                  onChange={(e) => setComposeBody(e.target.value)}
+                  onPaste={handleComposePaste}
+                  placeholder="输入邮件正文…（支持直接拖拽文件或 ⌘V 粘贴截图/图片作为附件）"
+                  className="w-full resize-y border-0 bg-transparent px-3.5 py-3 text-[13px] leading-[1.68] text-[#18181B] outline-none placeholder:text-[#A1A1AA]"
+                />
+              </div>
+
+              {/* Attached File Chips */}
+              {composeAttachments.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  {composeAttachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="inline-flex max-w-full items-center gap-2 rounded-lg bg-[#F4F4F5] px-2.5 py-1.5 text-[11.5px] text-[#18181B]"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
+                    >
+                      {att.previewUrl ? (
+                        <img
+                          src={att.previewUrl}
+                          alt={att.filename}
+                          className="h-5 w-5 shrink-0 rounded object-cover"
+                        />
+                      ) : (
+                        <Paperclip size={12} className="shrink-0 text-[#52525B]" />
+                      )}
+                      <span className="max-w-[180px] truncate font-medium">{att.filename}</span>
+                      <span className="tp-tabular shrink-0 text-[10.5px] text-[#71717A]">
+                        {formatFileSize(att.sizeBytes)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setComposeAttachments((prev) => prev.filter((a) => a.id !== att.id))
+                        }
+                        title="移除附件"
+                        className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 text-[#71717A] hover:bg-[#E4E4E7] hover:text-[#18181B]"
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Error Banner */}
+              {composeError && (
+                <div className="mt-3 rounded-lg bg-[#FEF2F2] px-3 py-2 text-[11.5px] text-[#B91C1C]">
+                  {composeError}
+                </div>
+              )}
+            </div>
+
+            {/* Footer: Attachment Picker + Signature Toggle + Send */}
+            <div
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 bg-[#FAFAFA] px-5 py-3"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  ref={composeFileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      void appendComposeFiles(e.target.files);
+                    }
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => composeFileInputRef.current?.click()}
+                  className="tp-press inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-white px-3 text-[11.5px] font-medium text-[#18181B] shadow-2xs hover:bg-[#F4F4F5]"
+                  style={{ border: "0.5px solid var(--edge-strong, rgba(15, 23, 42, 0.14))" }}
+                >
+                  <Paperclip size={12.5} />
+                  <span>添加附件 / 图片</span>
+                </button>
+
+                <label className="inline-flex cursor-pointer items-center gap-1.5 select-none text-[11.5px] text-[#52525B]">
+                  <input
+                    type="checkbox"
+                    checked={composeUseSignature}
+                    onChange={(e) => setComposeUseSignature(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#18181B]"
+                  />
+                  <span>自动附带邮件签名</span>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={composeSending}
+                  onClick={() => setComposeOpen(false)}
+                  className="cursor-pointer rounded-full border-0 bg-[#E4E4E7]/70 px-4 py-1.5 text-[12px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={composeSending || !composeTo.trim()}
+                  onClick={() => void handleSendCompose()}
+                  className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-4 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+                >
+                  {composeSending ? (
+                    <Loader2 size={12.5} className="animate-spin" />
+                  ) : (
+                    <Send size={12} />
+                  )}
+                  <span>{composeSending ? "发送中…" : "发送邮件"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ================================================================== */}
       {/* Email Signature Settings Modal (Rich HTML + Native Gmail Paste)    */}

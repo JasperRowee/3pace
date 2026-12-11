@@ -82,7 +82,7 @@ const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpTls: "SSL/TLS",
     placeholder: "name@gmail.com",
     hint: "需开启 Google 两步验证并生成 16 位应用专用密码 (App Password)",
-    helpUrl: "https://myaccount.google.com/apppasswords",
+    helpUrl: "https://support.google.com/accounts/answer/185833",
   },
   {
     id: "outlook",
@@ -99,7 +99,7 @@ const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpTls: "STARTTLS",
     placeholder: "name@outlook.com",
     hint: "支持 Outlook.com / Microsoft 365 账号密码或应用密码",
-    helpUrl: "https://account.live.com/proofs/manage/additional",
+    helpUrl: "https://support.microsoft.com/zh-cn/account-billing/5896ed9b-4263-e681-128a-a6f2979a7944",
   },
   {
     id: "icloud",
@@ -116,7 +116,7 @@ const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpTls: "STARTTLS",
     placeholder: "name@icloud.com",
     hint: "前往 appleid.apple.com → 登录与安全 → 生成 App 专用密码",
-    helpUrl: "https://account.apple.com/account/manage",
+    helpUrl: "https://support.apple.com/zh-cn/102654",
   },
   {
     id: "qq",

@@ -873,6 +873,10 @@ export interface ThreadSummary {
   /** Message ID up to which older messages were summarized into contextSummary */
   compactedUpToMessageId?: string | null;
   permissionMode?: PermissionMode;
+  /** Temporary ephemeral session that can be discarded without polluting memory or persistent history */
+  ephemeral?: boolean;
+  /** Enforces physical read-only mode (no file/shell/memory/send mutations) */
+  readOnly?: boolean;
 }
 
 export interface FileContextCapsule {
@@ -2287,6 +2291,7 @@ export interface EngineAccountStatus {
 export type ServerEvent =
   | { type: "ready"; at: number }
   | { type: "snapshot_updated"; reason: string; at: number }
+  | { type: "bot_updated"; bot: Bot; at: number }
   | { type: "message_created"; threadId: string; message: Message; at: number }
   | { type: "stream_delta"; threadId: string; messageId: string; botId: string; delta: string; at: number }
   | { type: "stream_done"; threadId: string; messageId: string; botId: string; text: string; at: number }
@@ -2502,4 +2507,53 @@ export interface ImageRevisionResponse {
   url: string;
   width: number;
   height: number;
+}
+
+/** User-configured baseline gravity/floor tier for adaptive ephemeral worker model routing */
+export type WorkerDefaultTier = "T1" | "T2" | "T3" | "T4";
+
+export interface UserSettings {
+  profile: {
+    name: string;
+    aboutMe: string;
+    aboutMeItems?: AboutMeMemoryItem[];
+    launchAtLogin: boolean;
+  };
+  appearance: {
+    theme: "light" | "dark";
+    sendKey: "enter" | "cmd_enter";
+    notifications: boolean;
+    sound: boolean;
+    chatWidth: "normal" | "wide";
+    fontSize: "sm" | "md" | "lg";
+    density: "compact" | "comfortable";
+    respectQuietHours?: boolean;
+    pushWhenDesktopActive?: boolean;
+  };
+  p2p: {
+    relayFallback: boolean;
+    remoteAccess: boolean;
+  };
+  voice: {
+    ttsEnabled: boolean;
+    ttsAutoRead: boolean;
+    ttsRate: number;
+    ttsVoice: string;
+    whisperPythonPath: string;
+  };
+  security: {
+    readDefaultAllow: boolean;
+    writeConfirmCard: boolean;
+    shieldPrivateMem: boolean;
+  };
+  ai: {
+    fallbackModel: string;
+    cadencePreview: boolean;
+    groupTimeoutSec: number;
+    maxConcurrency: number;
+    turnTimeoutSec?: number;
+    workerDefaultTier?: WorkerDefaultTier;
+  };
+  /** Optional top-level alias kept in sync with `ai.workerDefaultTier` (default "T3") */
+  workerDefaultTier?: WorkerDefaultTier;
 }

@@ -632,7 +632,7 @@ export function TopRoomPill({
                 }
               : undefined
           }
-          className="tp-press relative flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform hover:scale-105"
+          className="relative flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0"
         >
           <BotAvatar bot={bot} size={28} state={mascotState} title={null} />
         </button>
@@ -923,7 +923,7 @@ export function TopRoomPill({
                   }}
                   onClick={() => onMentionBot(fr.name)}
                   title={`${fr.name} (${fr.status === "online" ? "在线" : "离线"}) — 点击 @${fr.name}`}
-                  className="tp-press relative flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform hover:scale-105"
+                  className="relative flex h-[30px] w-[30px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0"
                 >
                   <PersonAvatar
                     name={fr.name}
@@ -1175,6 +1175,27 @@ export function TopRoomPill({
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      if (composerActive) e.preventDefault();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const targetName = hoveredBot.name;
+                      closeHoverCardImmediately();
+                      onMentionBot(targetName);
+                    }}
+                    title={`提及 @${hoveredBot.name}`}
+                    aria-label={`提及 @${hoveredBot.name}`}
+                    className="tp-press inline-flex h-[22px] min-w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-full px-1.5 text-[11.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    @
+                  </button>
                   {hoveredBot.isRemoteFriendBot ? (
                     <button
                       type="button"

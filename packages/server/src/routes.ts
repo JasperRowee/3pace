@@ -3103,6 +3103,11 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         sendJson(res, out.ok ? 200 : 400, out);
         return;
       }
+      if (method === "POST" && pathname === "/api/p2p/bot-profile-update") {
+        const out = p2pMiniApp.sync.handleIncomingBotProfileUpdate(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
       if (method === "POST" && pathname === "/api/p2p/sync/doc") {
         const out = p2pMiniApp.sync.handleIncomingDocSync(body);
         sendJson(res, out.ok ? 200 : 400, out);
@@ -3958,6 +3963,14 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         sendJson(res, 200, { ok: true, threadId, expiresAt });
         return;
       }
+      if (method === "POST" && pathname === "/api/threads/ephemeral") {
+        sendJson(res, 200, crud.createEphemeralThread(body as { botId?: string }));
+        return;
+      }
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/threads/ephemeral/:threadId"))) {
+        sendJson(res, 200, crud.deleteEphemeralThread(params.threadId!));
+        return;
+      }
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/clear"))) {
         sendJson(res, 200, clearOrCompactThread(store, params.threadId!, "clear"));
         return;
@@ -4410,7 +4423,28 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         sendJson(res, 200, { ok: true, botId: bot.id, botName: bot.name, clearedSessions });
         return;
       }
-      if (method === "PATCH" && (params = matchPath(pathname, "/api/bots/:botId"))) return sendJson(res, 200, crud.patchBot(params.botId!, body));
+      if (method === "PATCH" && (params = matchPath(pathname, "/api/bots/:botId"))) {
+        const patched = crud.patchBot(params.botId!, body);
+        if (patched.ok && patched.bot && !patched.bot.isRemoteFriendBot) {
+          const P2P_BOT_PROFILE_FIELDS = [
+            "avatarShape",
+            "avatarColor",
+            "avatarUrl",
+            "name",
+            "title",
+            "model",
+            "engine",
+            "mascotExpression",
+          ];
+          const hasVisibleProfileChange = P2P_BOT_PROFILE_FIELDS.some(
+            (key) => (body as Record<string, unknown>)[key] !== undefined,
+          );
+          if (hasVisibleProfileChange) {
+            void p2pMiniApp.sync.syncBotProfileToPeers(patched.bot.id).catch(() => {});
+          }
+        }
+        return sendJson(res, 200, patched);
+      }
       if (method === "DELETE" && (params = matchPath(pathname, "/api/bots/:botId"))) {
         const deleted = crud.deleteBot(params.botId!);
         if (deleted.ok && Array.isArray(deleted.affectedGroupIds) && deleted.affectedGroupIds.length > 0) {
@@ -6027,11 +6061,21 @@ export function normalizeMessagePostBody(body: Record<string, unknown>): Paramet
     body.permissionMode === "full_auto"
       ? body.permissionMode
       : undefined;
+  const reuseMessageId =
+    typeof body.reuseMessageId === "string" && body.reuseMessageId.trim()
+      ? body.reuseMessageId.trim()
+      : undefined;
+  const resumeMode =
+    body.resumeMode === "foreground" || body.resumeMode === "background"
+      ? body.resumeMode
+      : undefined;
   return {
     ...(body as unknown as Parameters<typeof postThreadMessage>[2]),
     replyToId,
     clientMsgId,
     permissionMode,
+    ...(reuseMessageId ? { reuseMessageId } : {}),
+    ...(resumeMode ? { resumeMode } : {}),
   };
 }
 

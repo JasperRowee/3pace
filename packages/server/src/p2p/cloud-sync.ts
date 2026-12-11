@@ -667,7 +667,7 @@ export function buildIncrementalPayloadForNamespace(
   nextMessagesCursor: { lastMessageCreatedAt: number; pushedMessageIds: string[] };
   nextDocUpdatedAt: Record<string, number>;
 } {
-  const snap = store.getSnapshot();
+  const snap = store.getSnapshotReadOnly();
   const senderId = snap.me.irohNodeId || snap.me.id || "local";
 
   const [scope, scopeId] = namespace.split(":", 2);
@@ -789,7 +789,7 @@ export function mergeRemoteEnvelopesIntoStore(
   if (decodedEnvelopes.length === 0) return 0;
 
   const tombstones = loadDeletedDocTombstones(store.dataDir);
-  const currentSnap = store.getSnapshot();
+  const currentSnap = store.getSnapshotReadOnly();
   const existingDocsById = new Map<string, DocItem>();
   for (const d of currentSnap.docs ?? []) {
     existingDocsById.set(d.id, d);

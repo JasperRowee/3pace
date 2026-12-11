@@ -160,7 +160,7 @@ const TOOLS = [
   {
     name: "propose_execution_plan",
     description:
-      "Propose a structured execution plan to the user as an approval ActionCard (「确认开工」) before editing files or dispatching teammates. Stop your turn after calling this and wait for user approval.",
+      "Propose a structured execution plan to the user as an approval ActionCard (「确认开工」) ONLY before real mutating work (editing files, running mutating shell commands, creating docs/slides, or dispatching teammates). NEVER call this for pure conversation, brainstorming, discussing concepts, Q&A, or outlining text in chat — just reply directly in plain text.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -2158,7 +2158,7 @@ const TOOLS = [
   {
     name: "propose_workflow",
     description:
-      "Create a ready-to-start workflow card (phase='proposed') in the thread with ZERO background execution. Use in Discuss Mode once requirements are clear so the user can edit or click Start.",
+      "Create a ready-to-start workflow card (phase='proposed') in the thread ONLY for real multi-step execution work (editing code/files, creating deliverables, running commands, or coordinating teammates). NEVER call this for pure conversation, brainstorming, conceptual discussion, Q&A, or drafting ideas/outlines in chat — just reply directly in plain text.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",

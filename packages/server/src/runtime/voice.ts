@@ -4,9 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AiEngineId, Bot } from "@3pace/shared";
-import { getEngineStatuses } from "../ai/engines.ts";
-import { runSinglePrompt } from "../ai/runner.ts";
+import { loadStoredEngineAccounts, loadStoredEngines } from "../ai/engines.ts";
 import type { ThreePaceStore } from "../db.ts";
 
 export type VoiceEngineKind =
@@ -629,13 +627,14 @@ export interface PolishVoiceResult {
   error?: string;
 }
 
-interface VoicePolishTarget {
-  engine: AiEngineId;
-  model: string;
-  accountProfileId: string | null;
+type DirectPolishProviderId = "gemini" | "openai" | "deepseek" | "anthropic" | "openrouter";
+
+interface DirectProviderCredential {
+  apiKey: string;
+  baseUrl?: string;
 }
 
-const VOICE_POLISH_TIMEOUT_MS = 12_000;
+const DIRECT_POLISH_TIMEOUT_MS = 2_500;
 
 const VOICE_POLISH_SYSTEM_PROMPT = [
   "你是语音转写润色助手。请将用户的口语语音转写文本整理为清晰、自然的书面表达：",
@@ -645,64 +644,368 @@ const VOICE_POLISH_SYSTEM_PROMPT = [
   "4. 仅输出润色后的最终文本本身，不要添加任何解释、前缀、引号或额外说明。",
 ].join("\n");
 
-const AUTO_CHEAPEST_POLISH_CANDIDATES: Array<{
-  engines: AiEngineId[];
-  model: string;
-}> = [
-  { engines: ["gemini", "antigravity", "antigravity-acp"], model: "gemini-4-hydrogen" },
-  { engines: ["claude"], model: "claude-haiku-5-5" },
-  { engines: ["codex"], model: "gpt-6.1-terra" },
+const DIRECT_PROVIDER_ORDER: DirectPolishProviderId[] = [
+  "gemini",
+  "openai",
+  "deepseek",
+  "anthropic",
+  "openrouter",
 ];
 
-function resolveVoicePolishTarget(
-  store: ThreePaceStore,
+function normalizeProviderAlias(raw: string): DirectPolishProviderId | null {
+  const key = raw.trim().toLowerCase();
+  if (key === "gemini" || key === "google" || key === "google-ai" || key === "antigravity" || key === "antigravity-acp") {
+    return "gemini";
+  }
+  if (key === "openai" || key === "codex") return "openai";
+  if (key === "deepseek") return "deepseek";
+  if (key === "anthropic" || key === "claude") return "anthropic";
+  if (key === "openrouter") return "openrouter";
+  return null;
+}
+
+function readSettingsApiKeys(dataDir: string): Partial<Record<DirectPolishProviderId, DirectProviderCredential>> {
+  const out: Partial<Record<DirectPolishProviderId, DirectProviderCredential>> = {};
+  try {
+    const settingsPath = path.join(dataDir, "settings.json");
+    if (!fs.existsSync(settingsPath)) return out;
+    const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return out;
+
+    const sources: unknown[] = [
+      parsed.apiKeys,
+      parsed.ai && typeof parsed.ai === "object" ? (parsed.ai as Record<string, unknown>).apiKeys : undefined,
+    ];
+    for (const src of sources) {
+      if (!src || typeof src !== "object" || Array.isArray(src)) continue;
+      for (const [rawKey, rawVal] of Object.entries(src as Record<string, unknown>)) {
+        const provider = normalizeProviderAlias(rawKey);
+        if (!provider) continue;
+        if (typeof rawVal === "string" && rawVal.trim()) {
+          out[provider] = { apiKey: rawVal.trim() };
+        } else if (rawVal && typeof rawVal === "object") {
+          const rec = rawVal as Record<string, unknown>;
+          const apiKey = typeof rec.apiKey === "string" ? rec.apiKey.trim() : "";
+          if (!apiKey) continue;
+          const baseUrl =
+            typeof rec.baseUrl === "string" && rec.baseUrl.trim()
+              ? rec.baseUrl.trim().replace(/\/+$/, "")
+              : undefined;
+          out[provider] = { apiKey, ...(baseUrl ? { baseUrl } : {}) };
+        }
+      }
+    }
+  } catch {
+    // ignore malformed or missing settings.json
+  }
+  return out;
+}
+
+function collectDirectPolishCredentials(
+  dataDir?: string,
+): Partial<Record<DirectPolishProviderId, DirectProviderCredential>> {
+  const creds: Partial<Record<DirectPolishProviderId, DirectProviderCredential>> = {};
+
+  // 1. Environment variables (lowest precedence; overridden by explicit workspace config)
+  const geminiEnvKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim();
+  if (geminiEnvKey) creds.gemini = { apiKey: geminiEnvKey };
+
+  const openaiEnvKey = process.env.OPENAI_API_KEY?.trim();
+  if (openaiEnvKey) {
+    const baseUrl = process.env.OPENAI_BASE_URL?.trim().replace(/\/+$/, "");
+    creds.openai = { apiKey: openaiEnvKey, ...(baseUrl ? { baseUrl } : {}) };
+  }
+
+  const deepseekEnvKey = process.env.DEEPSEEK_API_KEY?.trim();
+  if (deepseekEnvKey) {
+    const baseUrl = process.env.DEEPSEEK_BASE_URL?.trim().replace(/\/+$/, "");
+    creds.deepseek = { apiKey: deepseekEnvKey, ...(baseUrl ? { baseUrl } : {}) };
+  }
+
+  const anthropicEnvKey = process.env.ANTHROPIC_API_KEY?.trim();
+  if (anthropicEnvKey) {
+    const baseUrl = process.env.ANTHROPIC_BASE_URL?.trim().replace(/\/+$/, "");
+    creds.anthropic = { apiKey: anthropicEnvKey, ...(baseUrl ? { baseUrl } : {}) };
+  }
+
+  const openrouterEnvKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (openrouterEnvKey) creds.openrouter = { apiKey: openrouterEnvKey };
+
+  if (!dataDir) return creds;
+
+  // 2. settings.json
+  const fromSettings = readSettingsApiKeys(dataDir);
+  for (const [provider, entry] of Object.entries(fromSettings) as Array<
+    [DirectPolishProviderId, DirectProviderCredential | undefined]
+  >) {
+    if (entry?.apiKey) creds[provider] = entry;
+  }
+
+  // 3. engines.json
+  try {
+    const storedEngines = loadStoredEngines(dataDir);
+    for (const [engineId, entry] of Object.entries(storedEngines.engines ?? {})) {
+      if (!entry || typeof entry !== "object") continue;
+      const apiKey = typeof entry.apiKey === "string" ? entry.apiKey.trim() : "";
+      if (!apiKey) continue;
+      const provider = normalizeProviderAlias(engineId);
+      if (!provider) continue;
+      const baseUrl = entry.baseUrl?.trim().replace(/\/+$/, "");
+      creds[provider] = { apiKey, ...(baseUrl ? { baseUrl } : {}) };
+    }
+  } catch {
+    // ignore engines.json read failure
+  }
+
+  // 4. engine-accounts.json (prefer active account per engine if it carries an apiKey)
+  try {
+    const storedAccounts = loadStoredEngineAccounts(dataDir);
+    const activeMap = storedAccounts.activeByEngine ?? {};
+    for (const account of storedAccounts.accounts ?? []) {
+      const apiKey = typeof account.apiKey === "string" ? account.apiKey.trim() : "";
+      if (!apiKey) continue;
+      const provider = normalizeProviderAlias(account.engine);
+      if (!provider) continue;
+      const isActive = activeMap[account.engine] === account.id;
+      if (!creds[provider] || isActive) {
+        creds[provider] = {
+          ...(creds[provider] ?? {}),
+          apiKey,
+        };
+      }
+    }
+  } catch {
+    // ignore engine-accounts.json read failure
+  }
+
+  return creds;
+}
+
+function orderDirectProviders(
+  creds: Partial<Record<DirectPolishProviderId, DirectProviderCredential>>,
   preferredModel?: string | null,
-): VoicePolishTarget | null {
-  const connected = getEngineStatuses(store.dataDir, store).filter((e) => e.available);
-  if (connected.length === 0) return null;
+): DirectPolishProviderId[] {
+  const available = DIRECT_PROVIDER_ORDER.filter((p) => Boolean(creds[p]?.apiKey));
+  const trimmedPref = (preferredModel ?? "").trim().toLowerCase();
+  if (!trimmedPref || trimmedPref === "auto_cheapest") return available;
 
-  const findConnected = (engines: AiEngineId[]) =>
-    engines.map((id) => connected.find((e) => e.engine === id)).find((e) => Boolean(e));
+  let preferredProvider: DirectPolishProviderId | null = null;
+  if (trimmedPref.startsWith("gemini")) preferredProvider = "gemini";
+  else if (trimmedPref.startsWith("gpt") || trimmedPref.startsWith("o1") || trimmedPref.startsWith("o3") || trimmedPref.startsWith("o4")) {
+    preferredProvider = "openai";
+  } else if (trimmedPref.startsWith("deepseek")) preferredProvider = "deepseek";
+  else if (trimmedPref.startsWith("claude")) preferredProvider = "anthropic";
+  else if (trimmedPref.includes("/")) preferredProvider = "openrouter";
 
-  const trimmedPref = (preferredModel ?? "").trim();
-  if (trimmedPref && trimmedPref !== "auto_cheapest") {
-    const lower = trimmedPref.toLowerCase();
-    let preferredEngines: AiEngineId[] = [];
-    if (lower.startsWith("gemini")) {
-      preferredEngines = ["gemini", "antigravity", "antigravity-acp"];
-    } else if (lower.startsWith("claude")) {
-      preferredEngines = ["claude"];
-    } else if (lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("o4") || lower.includes("codex")) {
-      preferredEngines = ["codex", "openai"];
-    }
-    const matched = findConnected(preferredEngines);
-    if (matched) {
-      return {
-        engine: matched.engine,
-        model: trimmedPref,
-        accountProfileId: matched.activeAccountId ?? null,
+  if (!preferredProvider || !available.includes(preferredProvider)) return available;
+  return [preferredProvider, ...available.filter((p) => p !== preferredProvider)];
+}
+
+function resolveDirectModelForProvider(
+  provider: DirectPolishProviderId,
+  preferredModel?: string | null,
+): string {
+  const pref = (preferredModel ?? "").trim();
+  const lower = pref.toLowerCase();
+  switch (provider) {
+    case "gemini":
+      if (lower.startsWith("gemini-2.") || lower.startsWith("gemini-1.5") || lower.includes("flash")) {
+        return pref;
+      }
+      return "gemini-2.5-flash";
+    case "openai":
+      if (lower === "gpt-4.1-nano" || lower === "gpt-4.1-mini" || lower === "gpt-4o-mini") {
+        return pref;
+      }
+      return "gpt-4o-mini";
+    case "deepseek":
+      return "deepseek-chat";
+    case "anthropic":
+      if (lower.startsWith("claude-3-5-haiku") || lower.startsWith("claude-haiku")) {
+        return pref;
+      }
+      return "claude-3-5-haiku-latest";
+    case "openrouter":
+      if (pref.includes("/")) return pref;
+      return "google/gemini-2.5-flash";
+  }
+}
+
+async function callDirectPolishProvider(
+  provider: DirectPolishProviderId,
+  cred: DirectProviderCredential,
+  text: string,
+  preferredModel: string | null | undefined,
+  timeoutMs: number,
+): Promise<{ text: string; modelUsed: string } | null> {
+  if (timeoutMs < 150) return null;
+  const model = resolveDirectModelForProvider(provider, preferredModel);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+
+  try {
+    if (provider === "gemini") {
+      const base = (cred.baseUrl || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+      const endpoint = `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cred.apiKey)}`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: VOICE_POLISH_SYSTEM_PROMPT }] },
+          contents: [{ role: "user", parts: [{ text }] }],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 256,
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
+      const output =
+        data?.candidates?.[0]?.content?.parts
+          ?.map((part) => (typeof part.text === "string" ? part.text : ""))
+          .join("")
+          .trim() ?? "";
+      return output ? { text: output, modelUsed: model } : null;
+    }
+
+    if (provider === "anthropic") {
+      const rawBase = (cred.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
+      const endpoint = rawBase.endsWith("/v1") ? `${rawBase}/messages` : `${rawBase}/v1/messages`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": cred.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 256,
+          temperature: 0.1,
+          system: VOICE_POLISH_SYSTEM_PROMPT,
+          messages: [{ role: "user", content: text }],
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        content?: Array<{ type?: string; text?: string }>;
+      };
+      const output =
+        data?.content
+          ?.filter((block) => block.type === "text" && typeof block.text === "string")
+          .map((block) => block.text ?? "")
+          .join("")
+          .trim() ?? "";
+      return output ? { text: output, modelUsed: model } : null;
+    }
+
+    // OpenAI / DeepSeek / OpenRouter (OpenAI-compatible chat completions)
+    const defaultBase =
+      provider === "deepseek"
+        ? "https://api.deepseek.com/v1"
+        : provider === "openrouter"
+          ? "https://openrouter.ai/api/v1"
+          : "https://api.openai.com/v1";
+    const rawBase = (cred.baseUrl || defaultBase).replace(/\/+$/, "");
+    const endpoint = rawBase.endsWith("/chat/completions") ? rawBase : `${rawBase}/chat/completions`;
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cred.apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        max_tokens: 256,
+        messages: [
+          { role: "system", content: VOICE_POLISH_SYSTEM_PROMPT },
+          { role: "user", content: text },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const output = (data?.choices?.[0]?.message?.content ?? "").trim();
+    return output ? { text: output, modelUsed: model } : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Instant (<5ms) deterministic local transcript polisher.
+ * Trims spoken filler interjections, collapses repeated stutter words,
+ * cleans punctuation artifacts, and adds clean Chinese/English sentence punctuation.
+ */
+export function localFastPolishTranscript(rawText: string): string {
+  const original = rawText.trim();
+  if (original.length < 4) return original;
+
+  let text = original.replace(/[ \t]+/g, " ").trim();
+
+  // 1. Trim leading spoken filler interjections (Chinese & English)
+  const withoutLeadingFillers = text
+    .replace(/^(?:(?:嗯+|啊+|呃+|额+|噢+|哦+|哎+|那个|就是说|然后的话|然后呢|怎么说呢)[，,、\s]*)+/u, "")
+    .replace(/^(?:(?:um+|uh+|er+|ah+|you know)[,\s]+)+/i, "")
+    .trim();
+  if (withoutLeadingFillers.length >= 2) {
+    text = withoutLeadingFillers;
+  }
+
+  // 2. Remove inline/trailing spoken fillers bounded by punctuation or spaces
+  text = text
+    .replace(/([，,。！？；\s])(?:嗯+|呃+|额+|那个|就是说)(?=[，,。！？；\s])/gu, "$1")
+    .replace(/([，,、\s])(?:嗯+|啊+|呃+|额+)$/u, "")
+    .replace(/([\s,])(?:um+|uh+|er+)(?=[\s,.!?])/gi, "$1");
+
+  // 3. Collapse repeated stutter words (avoiding legitimate Chinese reduplications like 看看/慢慢/好好)
+  text = text
+    .replace(/(我|你|他|她|它|这|那|就|把|让|给|在|是|要|想)(?:[，,\s]*\1)+/gu, "$1")
+    .replace(/(我们|你们|他们|这个|那个|就是|然后|因为|所以|但是|如果|可以|需要)(?:[，,\s]*\1)+/gu, "$1")
+    .replace(/\b([A-Za-z]{1,16})(?:\s+\1\b)+/gi, "$1");
+
+  // 4. Clean punctuation artifacts & stray spaces around CJK punctuation
+  text = text
+    .replace(/[，,]{2,}/g, "，")
+    .replace(/。{2,}/g, "。")
+    .replace(/[？?]{2,}/g, "？")
+    .replace(/[！!]{2,}/g, "！")
+    .replace(/\s+([，。！？；：])/g, "$1")
+    .replace(/^[，,、；;：:\s]+/, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+
+  if (text.length < 2) return original;
+
+  // 5. Add clean sentence-ending punctuation if missing
+  if (text.length >= 6 && !/[.!?。！？…；;：:~～)）」』】"'`]$/.test(text)) {
+    const hasCjk = /[\u4e00-\u9fff]/.test(text);
+    if (hasCjk) {
+      const isQuestion =
+        /[吗呢么]$/.test(text) ||
+        /^(?:请问|怎么|为什么|啥|谁|哪|是否|能不能|可不可以|有没有)/.test(text);
+      text += isQuestion ? "？" : "。";
+    } else if (/[A-Za-z]/.test(text)) {
+      const isQuestion =
+        /^(?:what|why|how|when|where|who|which|is|are|can|could|would|should|do|does|did)\b/i.test(text);
+      text += isQuestion ? "?" : ".";
     }
   }
 
-  for (const candidate of AUTO_CHEAPEST_POLISH_CANDIDATES) {
-    const matched = findConnected(candidate.engines);
-    if (matched) {
-      return {
-        engine: matched.engine,
-        model: candidate.model,
-        accountProfileId: matched.activeAccountId ?? null,
-      };
-    }
-  }
-
-  const fallbackEngine = connected[0];
-  if (!fallbackEngine) return null;
-  return {
-    engine: fallbackEngine.engine,
-    model: fallbackEngine.defaultModel,
-    accountProfileId: fallbackEngine.activeAccountId ?? null,
-  };
+  return text || original;
 }
 
 function sanitizePolishedOutput(rawOutput: string, rawText: string): string | null {
@@ -757,125 +1060,50 @@ export async function polishVoiceTranscript(
     };
   }
 
-  if (!opts.store) {
-    return {
-      ok: true,
-      text: trimmed,
-      rawText: safeRaw,
-      polished: false,
-      modelUsed: null,
-      durationMs: Date.now() - startedAt,
-    };
-  }
-
-  const target = resolveVoicePolishTarget(opts.store, opts.preferredModel);
-  if (!target) {
-    return {
-      ok: true,
-      text: trimmed,
-      rawText: safeRaw,
-      polished: false,
-      modelUsed: null,
-      durationMs: Date.now() - startedAt,
-    };
-  }
-
   const isTestMode = process.env.THREE_PACE_TEST_MODE === "1" || Boolean(process.env.VITEST);
-  if (isTestMode) {
-    return {
-      ok: true,
-      text: trimmed,
-      rawText: safeRaw,
-      polished: false,
-      modelUsed: target.model,
-      durationMs: Date.now() - startedAt,
-    };
-  }
+  if (!isTestMode) {
+    const creds = collectDirectPolishCredentials(opts.store?.dataDir);
+    const providers = orderDirectProviders(creds, opts.preferredModel);
+    const deadline = startedAt + DIRECT_POLISH_TIMEOUT_MS;
 
-  const snap = opts.store.getSnapshot();
-  const polishBot: Bot = {
-    id: "__voice_polish__",
-    name: "Voice Polish",
-    title: "Voice Polish",
-    ownerId: snap.me.id,
-    ownerName: snap.me.name,
-    ownerDeviceName: snap.me.deviceName,
-    engine: target.engine,
-    model: target.model,
-    accountProfileId: target.accountProfileId,
-    effortLevel: "low",
-    memoryGeneral: "",
-    memoryOwnerPrivate: "",
-    systemPrompt: VOICE_POLISH_SYSTEM_PROMPT,
-    callPolicy: {
-      allowedCallers: [],
-      allowChatAndRead: true,
-      allowDocAndSheetWrite: false,
-      allowShellExecution: false,
-      allowMiniAppWrite: false,
-      allowBrowserControl: false,
-      exposeOwnerPrivateMemoryInGroups: false,
-    },
-    skillIds: [],
-    busy: false,
-    dmThreadId: "",
-    createdAt: 0,
-  };
+    for (const provider of providers) {
+      const cred = creds[provider];
+      if (!cred) continue;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < 150) break;
 
-  const controller = new AbortController();
-  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutHandle = setTimeout(() => {
-      controller.abort();
-      reject(new Error(`Voice polish timed out after ${VOICE_POLISH_TIMEOUT_MS}ms`));
-    }, VOICE_POLISH_TIMEOUT_MS);
-    timeoutHandle.unref?.();
-  });
+      const directRes = await callDirectPolishProvider(
+        provider,
+        cred,
+        trimmed,
+        opts.preferredModel,
+        remainingMs,
+      );
+      if (!directRes) continue;
 
-  const prompt = `${VOICE_POLISH_SYSTEM_PROMPT}\n\n[原始语音转写]\n${trimmed}`;
-
-  try {
-    const rawOut = await Promise.race([
-      runSinglePrompt(opts.store, {
-        bot: polishBot,
-        systemContext: "",
-        userPrompt: prompt,
-        rawPromptMode: true,
-        disableCollabMcp: true,
-        readOnly: true,
-        run: { controller },
-      }),
-      timeoutPromise,
-    ]);
-    const sanitized = sanitizePolishedOutput(rawOut, trimmed);
-    if (!sanitized) {
-      return {
-        ok: true,
-        text: trimmed,
-        rawText: safeRaw,
-        polished: false,
-        modelUsed: target.model,
-        durationMs: Date.now() - startedAt,
-      };
+      const sanitized = sanitizePolishedOutput(directRes.text, trimmed);
+      if (sanitized) {
+        return {
+          ok: true,
+          text: sanitized,
+          rawText: safeRaw,
+          polished: sanitized !== trimmed,
+          modelUsed: directRes.modelUsed,
+          durationMs: Date.now() - startedAt,
+        };
+      }
     }
-    return {
-      ok: true,
-      text: sanitized,
-      rawText: safeRaw,
-      polished: true,
-      modelUsed: target.model,
-      durationMs: Date.now() - startedAt,
-    };
-  } catch {
-    return {
-      ok: true,
-      text: trimmed,
-      rawText: safeRaw,
-      polished: false,
-      modelUsed: target.model,
-      durationMs: Date.now() - startedAt,
-    };
-  } finally {
-    if (timeoutHandle) clearTimeout(timeoutHandle);
   }
+
+  // Fast deterministic local fallback (<5ms) — never stall spawning a heavy CLI subprocess
+  const localPolished = localFastPolishTranscript(trimmed);
+  const didLocalPolish = localPolished !== trimmed;
+  return {
+    ok: true,
+    text: localPolished,
+    rawText: safeRaw,
+    polished: didLocalPolish,
+    modelUsed: didLocalPolish ? "local-fast" : null,
+    durationMs: Date.now() - startedAt,
+  };
 }

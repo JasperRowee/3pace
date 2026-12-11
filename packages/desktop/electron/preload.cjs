@@ -24,6 +24,16 @@ const browserBridge = {
   browserPopoutWindow: (roomId) => ipcRenderer.invoke("threePace:browserPopoutWindow", roomId),
   syncBrowserCookies: (partition, cookies) =>
     ipcRenderer.invoke("threePace:syncBrowserCookies", partition, cookies),
+  registerBrowserWebview: (roomId, webContentsId) =>
+    ipcRenderer.invoke("threePace:registerBrowserWebview", { roomId, webContentsId }),
+  unregisterBrowserWebview: (roomId, webContentsId) =>
+    ipcRenderer.invoke("threePace:unregisterBrowserWebview", { roomId, webContentsId }),
+  onBrowserAiNavigate: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on("browser:ai-navigate", handler);
+    return () => ipcRenderer.removeListener("browser:ai-navigate", handler);
+  },
 };
 
 const incomingShareBridge = {
@@ -34,6 +44,19 @@ const incomingShareBridge = {
     return () => ipcRenderer.removeListener("threePace:incomingShare", handler);
   },
   consumePendingShares: () => ipcRenderer.invoke("threePace:consumePendingShares"),
+};
+
+const menuBarBridge = {
+  startFileDrag: (filePath) => ipcRenderer.send("files:startDrag", { filePath }),
+  openMainWindow: () => ipcRenderer.invoke("menubar:openMainWindow"),
+  hideMenuBarPopover: () => ipcRenderer.invoke("menubar:hide"),
+  pinToFinderSidebar: (dirPath) => ipcRenderer.invoke("files:pinToFinderSidebar", dirPath),
+  onMenuBarDroppedFiles: (cb) => {
+    if (typeof cb !== "function") return () => {};
+    const handler = (_e, files) => cb(files);
+    ipcRenderer.on("menubar:dropped-files", handler);
+    return () => ipcRenderer.removeListener("menubar:dropped-files", handler);
+  },
 };
 
 contextBridge.exposeInMainWorld("threePace", {
@@ -54,6 +77,7 @@ contextBridge.exposeInMainWorld("threePace", {
   ...clipboardBridge,
   ...browserBridge,
   ...incomingShareBridge,
+  ...menuBarBridge,
   getPathForFile: (file) => {
     try {
       return webUtils && typeof webUtils.getPathForFile === "function" ? webUtils.getPathForFile(file) : "";
@@ -70,4 +94,5 @@ contextBridge.exposeInMainWorld("threePaceDesktop", {
   ...clipboardBridge,
   ...browserBridge,
   ...incomingShareBridge,
+  ...menuBarBridge,
 });

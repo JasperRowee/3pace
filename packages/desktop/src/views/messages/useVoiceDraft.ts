@@ -174,6 +174,26 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
   const recorderMimeRef = useRef<string>("audio/webm");
   const recorderStoppedPromiseRef = useRef<Promise<Blob | null> | null>(null);
 
+  // Rolling live-preview fallback state (for Electron / environments where Web Speech stays silent)
+  const webSpeechReceivedRef = useRef(false);
+  const livePreviewTranscriptRef = useRef("");
+  const livePreviewInFlightRef = useRef(false);
+  const livePreviewLastBytesRef = useRef(0);
+  const livePreviewStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const livePreviewIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopLivePreviewTimers = useCallback(() => {
+    if (livePreviewStartTimerRef.current !== null) {
+      clearTimeout(livePreviewStartTimerRef.current);
+      livePreviewStartTimerRef.current = null;
+    }
+    if (livePreviewIntervalRef.current !== null) {
+      clearInterval(livePreviewIntervalRef.current);
+      livePreviewIntervalRef.current = null;
+    }
+    livePreviewInFlightRef.current = false;
+  }, []);
+
   const reportError = useCallback((msg: string) => {
     if (unmountedRef.current) return;
     setError(msg);
@@ -181,6 +201,8 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
   }, []);
 
   const releaseMediaResources = useCallback(() => {
+    stopLivePreviewTimers();
+
     const rec = recognitionRef.current;
     recognitionRef.current = null;
     if (rec) {
@@ -219,7 +241,7 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
         }
       });
     }
-  }, []);
+  }, [stopLivePreviewTimers]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -245,10 +267,15 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     }
 
     const sid = ++sessionIdRef.current;
+    stopLivePreviewTimers();
     cancelledRef.current = false;
     baseDraftRef.current = getCurrentDraftRef.current?.() ?? "";
     finalSpeechRef.current = "";
     interimSpeechRef.current = "";
+    webSpeechReceivedRef.current = false;
+    livePreviewTranscriptRef.current = "";
+    livePreviewInFlightRef.current = false;
+    livePreviewLastBytesRef.current = 0;
     audioChunksRef.current = [];
     recorderStoppedPromiseRef.current = null;
 
@@ -290,7 +317,8 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
           recorder.onerror = () => resolve(null);
         });
 
-        recorder.start();
+        // Use 1s timeslice so audioChunksRef grows continuously for rolling live-preview snapshots
+        recorder.start(1000);
       } catch (err) {
         if (!SpeechCtor) {
           const msg = err instanceof Error ? err.message : "无法获取麦克风权限";
@@ -327,6 +355,10 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
           finalSpeechRef.current = finalPart;
           interimSpeechRef.current = interimPart;
           const combinedSpoken = `${finalPart}${interimPart}`.trim();
+          if (combinedSpoken) {
+            webSpeechReceivedRef.current = true;
+            stopLivePreviewTimers();
+          }
           setLiveTranscript(combinedSpoken);
           onDraftChangeRef.current(composeDraft(baseDraftRef.current, combinedSpoken));
         };
@@ -350,15 +382,99 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
       }
     }
 
+    // 3. Rolling live-preview fallback: if Web Speech hasn't produced interim text within 1.8s
+    // (common in macOS Electron where Chromium cannot reach Google's web speech backend),
+    // periodically snapshot the growing MediaRecorder buffer every ~2.2s and stream text live.
+    if (mediaRecorderRef.current) {
+      const runLivePreviewSnapshot = async () => {
+        if (
+          unmountedRef.current ||
+          cancelledRef.current ||
+          sid !== sessionIdRef.current ||
+          webSpeechReceivedRef.current ||
+          livePreviewInFlightRef.current
+        ) {
+          return;
+        }
+        const recorder = mediaRecorderRef.current;
+        if (!recorder || recorder.state !== "recording") return;
+
+        const chunks = audioChunksRef.current;
+        if (chunks.length === 0) return;
+        const totalBytes = chunks.reduce((sum, c) => sum + c.size, 0);
+        if (totalBytes < 1024 || totalBytes === livePreviewLastBytesRef.current) return;
+
+        const snapshotBlob = new Blob(chunks, { type: recorderMimeRef.current || "audio/webm" });
+        livePreviewInFlightRef.current = true;
+        livePreviewLastBytesRef.current = totalBytes;
+
+        try {
+          const audioBase64 = await blobToBase64(snapshotBlob);
+          if (
+            unmountedRef.current ||
+            cancelledRef.current ||
+            sid !== sessionIdRef.current ||
+            webSpeechReceivedRef.current ||
+            !mediaRecorderRef.current
+          ) {
+            return;
+          }
+          const res = await desktopApi.transcribeVoice({
+            audioBase64,
+            mimeType: snapshotBlob.type || recorderMimeRef.current || "audio/webm",
+            language: language.split("-")[0] || "zh",
+          });
+          if (
+            unmountedRef.current ||
+            cancelledRef.current ||
+            sid !== sessionIdRef.current ||
+            webSpeechReceivedRef.current ||
+            !mediaRecorderRef.current
+          ) {
+            return;
+          }
+          const previewText = res.ok ? res.text?.trim() ?? "" : "";
+          if (previewText) {
+            livePreviewTranscriptRef.current = previewText;
+            setLiveTranscript(previewText);
+            onDraftChangeRef.current(composeDraft(baseDraftRef.current, previewText));
+          }
+        } catch {
+          // Best-effort live preview; finalization transcribes the complete recording
+        } finally {
+          livePreviewInFlightRef.current = false;
+        }
+      };
+
+      livePreviewStartTimerRef.current = setTimeout(() => {
+        livePreviewStartTimerRef.current = null;
+        if (
+          unmountedRef.current ||
+          cancelledRef.current ||
+          sid !== sessionIdRef.current ||
+          webSpeechReceivedRef.current ||
+          !mediaRecorderRef.current
+        ) {
+          return;
+        }
+        void runLivePreviewSnapshot();
+        livePreviewIntervalRef.current = setInterval(() => {
+          void runLivePreviewSnapshot();
+        }, 2200);
+      }, 1800);
+    }
+
     if (!unmountedRef.current && sid === sessionIdRef.current) {
       setVoiceState("recording");
     }
-  }, [language, reportError, voiceState]);
+  }, [language, reportError, stopLivePreviewTimers, voiceState]);
 
   const finalizeRecording = useCallback(async () => {
     const sid = sessionIdRef.current;
     const baseDraft = baseDraftRef.current;
     const stopPromise = recorderStoppedPromiseRef.current;
+
+    stopLivePreviewTimers();
 
     // Stop recognition & recorder cleanly
     const rec = recognitionRef.current;
@@ -434,6 +550,10 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
       return;
     }
 
+    if (!rawSpoken && livePreviewTranscriptRef.current) {
+      rawSpoken = livePreviewTranscriptRef.current;
+    }
+
     if (!rawSpoken) {
       setVoiceState("idle");
       return;
@@ -453,6 +573,19 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
           model,
         });
         if (unmountedRef.current || cancelledRef.current || sid !== sessionIdRef.current) return;
+
+        // Dirty-draft guard: if user cleared or manually edited the input while polishing ran,
+        // abort applying the polish result so we never overwrite their edits.
+        const liveDraft = getCurrentDraftRef.current?.();
+        if (
+          liveDraft !== undefined &&
+          (liveDraft.trim() === "" || liveDraft.trim() !== rawFullDraft.trim())
+        ) {
+          setLastRawVoiceDraft(null);
+          setLastPolishedModel(null);
+          setVoiceState("idle");
+          return;
+        }
 
         const finalSpoken =
           polishRes.ok && polishRes.text?.trim() ? polishRes.text.trim() : rawSpoken;
@@ -491,7 +624,7 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     if (!unmountedRef.current && sid === sessionIdRef.current) {
       setVoiceState("idle");
     }
-  }, [language, reportError]);
+  }, [language, reportError, stopLivePreviewTimers]);
 
   const stopRecording = useCallback(() => {
     if (voiceState !== "recording") return;

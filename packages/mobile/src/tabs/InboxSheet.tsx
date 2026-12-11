@@ -87,32 +87,182 @@ interface SenderConversation {
 const EMAIL_CHANNELS = new Set<string>(["gmail", "email", "mail", "imap", "outlook"]);
 const COLLAB_STORAGE_KEY = "3pace_mobile_hosted_mail_collab_v1";
 
-const AVATAR_TONES = [
-  { bg: "#EFF6FF", fg: "#1D4ED8" },
-  { bg: "#ECFDF5", fg: "#047857" },
-  { bg: "#F5F3FF", fg: "#6D28D9" },
-  { bg: "#FFF1F2", fg: "#BE123C" },
-  { bg: "#FEF3C7", fg: "#B45309" },
-  { bg: "#F4F4F5", fg: "#3F3F46" },
-];
+const GENERIC_WEBMAIL_DOMAINS = new Set<string>([
+  "gmail.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "qq.com",
+  "163.com",
+  "126.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "yahoo.com",
+  "foxmail.com",
+  "proton.me",
+  "protonmail.com",
+  "privaterelay.appleid.com",
+]);
 
-function hashSeed(str: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
+const MULTI_PART_TLDS = new Set<string>([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "com.cn",
+  "net.cn",
+  "org.cn",
+  "gov.cn",
+  "co.jp",
+  "com.au",
+  "com.hk",
+  "com.tw",
+  "com.sg",
+  "co.kr",
+]);
+
+const KNOWN_BRAND_DISPLAY_NAMES: Record<string, string> = {
+  "dribbble.com": "Dribbble",
+  "github.com": "GitHub",
+  "apple.com": "Apple",
+  "google.com": "Google",
+  "stripe.com": "Stripe",
+  "figma.com": "Figma",
+  "notion.so": "Notion",
+  "makenotion.com": "Notion",
+  "linear.app": "Linear",
+  "slack.com": "Slack",
+  "vercel.com": "Vercel",
+  "openai.com": "OpenAI",
+  "anthropic.com": "Anthropic",
+  "claude.ai": "Anthropic",
+  "linkedin.com": "LinkedIn",
+  "youtube.com": "YouTube",
+  "cloudflare.com": "Cloudflare",
+  "supabase.com": "Supabase",
+  "supabase.io": "Supabase",
+  "raycast.com": "Raycast",
+  "substack.com": "Substack",
+  "medium.com": "Medium",
+  "discord.com": "Discord",
+  "amazon.com": "Amazon",
+  "paypal.com": "PayPal",
+  "airbnb.com": "Airbnb",
+  "uber.com": "Uber",
+  "x.com": "X",
+  "twitter.com": "X",
+};
+
+const GENERIC_LOCAL_PARTS = new Set<string>([
+  "noreply",
+  "no-reply",
+  "no_reply",
+  "donotreply",
+  "do-not-reply",
+  "notifications",
+  "notification",
+  "notify",
+  "support",
+  "hello",
+  "hi",
+  "team",
+  "info",
+  "mail",
+  "news",
+  "newsletter",
+  "updates",
+  "update",
+  "billing",
+  "security",
+  "account",
+  "accounts",
+  "admin",
+  "mailer",
+  "bounce",
+  "automated",
+  "digest",
+  "alerts",
+  "alert",
+  "service",
+  "contact",
+  "help",
+]);
+
+function extractSenderDomain(email: string): string | null {
+  const cleaned = (email || "").trim().toLowerCase();
+  const angleMatch = cleaned.match(/<([^>]+)>/);
+  const target = angleMatch ? angleMatch[1]!.trim() : cleaned;
+  const m = target.match(/@([a-z0-9.-]+\.[a-z]{2,})$/i);
+  if (!m) return null;
+  const host = m[1]!.replace(/^\.+|\.+$/g, "");
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length < 2) return null;
+  const lastTwo = parts.slice(-2).join(".");
+  if (parts.length >= 3 && MULTI_PART_TLDS.has(lastTwo)) {
+    return parts.slice(-3).join(".");
   }
-  return Math.abs(h);
+  return lastTwo;
+}
+
+function formatBrandFromDomain(domain: string): string {
+  const known = KNOWN_BRAND_DISPLAY_NAMES[domain];
+  if (known) return known;
+  const parts = domain.split(".");
+  const label = parts[0] || domain;
+  return label
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+function formatDisplaySenderName(name: string, email: string): string {
+  const cleanEmail = (email || "").trim();
+  const lowerEmail = cleanEmail.toLowerCase();
+  const localPart = cleanEmail.includes("@") ? cleanEmail.split("@")[0]!.trim() : "";
+  const domain = extractSenderDomain(cleanEmail);
+  const isGenericDomain = !domain || GENERIC_WEBMAIL_DOMAINS.has(domain);
+
+  const cleanedName = (name || "")
+    .replace(/<[^>]*>/g, "")
+    .replace(/^["'\s]+|["'\s]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const lowerName = cleanedName.toLowerCase();
+  const nameIsUsable =
+    Boolean(cleanedName) &&
+    cleanedName !== "未知发件人" &&
+    !cleanedName.includes("@") &&
+    lowerName !== lowerEmail &&
+    !(
+      !isGenericDomain &&
+      (GENERIC_LOCAL_PARTS.has(lowerName) ||
+        (localPart && lowerName === localPart.toLowerCase() && GENERIC_LOCAL_PARTS.has(localPart.toLowerCase())))
+    );
+
+  if (nameIsUsable) {
+    return cleanedName;
+  }
+
+  if (domain && !isGenericDomain) {
+    return formatBrandFromDomain(domain);
+  }
+
+  if (localPart) {
+    return localPart;
+  }
+  return cleanEmail || "未知发件人";
 }
 
 function parseSender(raw: string): { name: string; email: string } {
   const trimmed = (raw || "").trim();
   const angle = trimmed.match(/^"?([^"<]+?)"?\s*<([^>]+)>$/);
   if (angle) {
-    return { name: angle[1]!.trim() || angle[2]!.trim(), email: angle[2]!.trim().toLowerCase() };
+    return { name: angle[1]!.trim(), email: angle[2]!.trim().toLowerCase() };
   }
   if (trimmed.includes("@")) {
-    return { name: trimmed.split("@")[0] || trimmed, email: trimmed.toLowerCase() };
+    return { name: "", email: trimmed.toLowerCase() };
   }
   return { name: trimmed || "未知发件人", email: trimmed.toLowerCase() };
 }
@@ -158,7 +308,8 @@ function extractEmailInfo(item: InboxItemExt) {
     item.title ||
     "(无主题)";
   const rawBody = item.body || item.summary || item.syncedSummary || "";
-  return { senderName: parsed.name, senderEmail: email, subject, rawBody };
+  const displayName = formatDisplaySenderName(parsed.name, email);
+  return { senderName: displayName, senderEmail: email, subject, rawBody };
 }
 
 function escapeHtml(str: string): string {
@@ -185,25 +336,163 @@ function synthesizeGithubHtmlIfMatched(fromEmail: string, subject: string, plain
   return `<!doctype html><html><body style="margin:0;padding:8px;background:#fff;font-family:-apple-system,sans-serif;color:#1f2328;"><div style="border:1px solid #d0d7de;border-radius:10px;overflow:hidden;"><div style="display:flex;align-items:center;justify-content:space-between;padding:9px 12px;background:#f6f8fa;border-bottom:1px solid #d0d7de;"><span style="font-size:12px;font-weight:600;">${escapeHtml(repo)}</span><span style="font-size:10px;font-weight:600;padding:2px 7px;border-radius:999px;background:${badgeBg};color:${badgeFg};">${isFailed ? "✕ Run failed" : "✓ Succeeded"}</span></div><div style="padding:10px 12px;"><div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">${escapeHtml(titleText)}</div><div style="font-size:11.5px;color:#57606a;">Workflow: <strong style="color:#1f2328;">${escapeHtml(workflow)}</strong> · ${escapeHtml(duration)}</div></div></div></body></html>`;
 }
 
-function extractSenderDomain(email: string): string | null {
-  const m = (email || "").trim().toLowerCase().match(/@([a-z0-9.-]+\.[a-z]{2,})$/i);
-  if (!m) return null;
-  const host = m[1]!;
-  // Strip common mail subdomains like mail., notifications., noreply., mg., em.
-  const parts = host.split(".");
-  if (parts.length >= 3 && /^(mail|email|notify|notifications|noreply|news|updates|bounce|mg|em|e|m|id|accounts?)$/.test(parts[0]!)) {
-    return parts.slice(1).join(".");
+type BrandAvatarKey =
+  | "dribbble"
+  | "github"
+  | "apple"
+  | "google"
+  | "stripe"
+  | "figma"
+  | "notion"
+  | "linear"
+  | "slack"
+  | "vercel"
+  | "openai"
+  | "anthropic";
+
+function detectBrandKey(domain: string | null, email: string, name: string): BrandAvatarKey | null {
+  const lowerEmail = (email || "").toLowerCase();
+  const lowerName = (name || "").toLowerCase();
+  const combined = `${domain ?? ""} ${lowerEmail} ${lowerName}`;
+
+  if (domain === "dribbble.com" || combined.includes("dribbble")) return "dribbble";
+  if (domain === "github.com" || combined.includes("github")) return "github";
+  if (domain === "apple.com" || lowerEmail.includes("apple.com") || /\bapple\b/.test(lowerName)) return "apple";
+  if (domain === "google.com" || lowerEmail.includes("google.com") || /\bgoogle\b/.test(lowerName)) return "google";
+  if (domain === "stripe.com" || combined.includes("stripe")) return "stripe";
+  if (domain === "figma.com" || combined.includes("figma")) return "figma";
+  if (domain === "notion.so" || domain === "makenotion.com" || combined.includes("notion")) return "notion";
+  if (domain === "linear.app" || /\blinear\b/.test(combined)) return "linear";
+  if (domain === "slack.com" || combined.includes("slack")) return "slack";
+  if (domain === "vercel.com" || combined.includes("vercel")) return "vercel";
+  if (domain === "openai.com" || combined.includes("openai") || combined.includes("chatgpt")) return "openai";
+  if (domain === "anthropic.com" || domain === "claude.ai" || combined.includes("anthropic")) return "anthropic";
+  return null;
+}
+
+function renderBrandLogoSvg(brand: BrandAvatarKey, iconSize: number) {
+  switch (brand) {
+    case "dribbble":
+      return (
+        <svg
+          width={iconSize}
+          height={iconSize}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="#18181B"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <circle cx="12" cy="12" r="9.5" />
+          <path d="M8.56 2.75c4.37 6.03 6.02 9.42 8.03 17.72" />
+          <path d="M19.13 5.09C15.22 9.14 10 10.44 2.25 10.94" />
+          <path d="M21.75 12.84c-6.62-1.41-12.14 1-16.38 6.32" />
+        </svg>
+      );
+    case "github":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 16 16" fill="#18181B">
+          <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" />
+        </svg>
+      );
+    case "apple":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="#18181B">
+          <path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z" />
+        </svg>
+      );
+    case "google":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="#18181B">
+          <path d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81z" />
+        </svg>
+      );
+    case "stripe":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="#18181B">
+          <path d="M13.976 9.15c-2.172-.806-3.356-1.426-3.356-2.409 0-.831.683-1.305 1.901-1.305 2.227 0 4.515.858 6.09 1.631l.89-5.494C18.252.975 15.697 0 12.165 0 9.667 0 7.589.654 6.104 1.872 4.56 3.147 3.757 4.992 3.757 7.218c0 4.039 2.467 5.76 6.476 7.219 2.585.92 3.445 1.574 3.445 2.583 0 .98-.84 1.545-2.354 1.545-1.875 0-4.965-.921-6.99-2.109l-.9 5.555C5.175 22.99 8.385 24 11.714 24c2.641 0 4.843-.624 6.328-1.813 1.664-1.305 2.525-3.236 2.525-5.732 0-4.128-2.524-5.851-6.591-7.305z" />
+        </svg>
+      );
+    case "figma":
+      return (
+        <svg
+          width={iconSize}
+          height={iconSize}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="#18181B"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M9 2h3v7H9a3.5 3.5 0 0 1 0-7z" />
+          <path d="M12 2h3a3.5 3.5 0 0 1 0 7h-3V2z" />
+          <path d="M12 12.5a3.5 3.5 0 1 1 7 0 3.5 3.5 0 1 1-7 0z" />
+          <path d="M5.5 19.5A3.5 3.5 0 0 1 9 16h3v3.5a3.5 3.5 0 1 1-6.5 0z" />
+          <path d="M5.5 12.5A3.5 3.5 0 0 1 9 9h3v7H9a3.5 3.5 0 0 1-3.5-3.5z" />
+        </svg>
+      );
+    case "notion":
+      return (
+        <svg
+          width={iconSize}
+          height={iconSize}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="#18181B"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <rect x="3.5" y="3.5" width="17" height="17" rx="3" />
+          <path d="M8.5 16.5V7.5l7 9V7.5" />
+        </svg>
+      );
+    case "linear":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="#18181B">
+          <path d="M2.27 13.73l8 8a9.97 9.97 0 0 1-8-8zm-.24-2.85l11.09 11.09a10.1 10.1 0 0 1-1.93-.28L2.31 12.81c-.13-.63-.22-1.27-.28-1.93zm1.08-3.09l13.1 13.1c-.45.28-.92.52-1.41.73L2.38 9.2c.21-.49.45-.96.73-1.41zm2.05-2.55l13.6 13.6c-.34.36-.7.7-1.08 1.02L4.14 6.32c.32-.38.66-.74 1.02-1.08zM12 2a10 10 0 0 1 8.15 15.79L6.21 3.85A9.95 9.95 0 0 1 12 2z" />
+        </svg>
+      );
+    case "slack":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="#18181B">
+          <path d="M5.042 15.165a2.528 2.528 0 0 1-2.52 2.523A2.528 2.528 0 0 1 0 15.165a2.527 2.527 0 0 1 2.522-2.52h2.52v2.52zm1.271 0a2.527 2.527 0 0 1 2.521-2.52 2.527 2.527 0 0 1 2.521 2.52v6.313A2.528 2.528 0 0 1 8.834 24a2.528 2.528 0 0 1-2.521-2.522v-6.313zM8.834 5.042a2.528 2.528 0 0 1-2.521-2.52A2.528 2.528 0 0 1 8.834 0a2.528 2.528 0 0 1 2.521 2.522v2.52H8.834zm0 1.271a2.528 2.528 0 0 1 2.521 2.521 2.528 2.528 0 0 1-2.521 2.521H2.522A2.528 2.528 0 0 1 0 8.834a2.528 2.528 0 0 1 2.522-2.521h6.312zm10.122 2.521a2.528 2.528 0 0 1 2.522-2.521A2.528 2.528 0 0 1 24 8.834a2.528 2.528 0 0 1-2.522 2.521h-2.522V8.834zm-1.268 0a2.528 2.528 0 0 1-2.523 2.521 2.527 2.527 0 0 1-2.52-2.521V2.522A2.527 2.527 0 0 1 15.165 0a2.528 2.528 0 0 1 2.523 2.522v6.312zm-2.523 10.122a2.528 2.528 0 0 1 2.523 2.522A2.528 2.528 0 0 1 15.165 24a2.527 2.527 0 0 1-2.52-2.522v-2.522h2.52zm0-1.268a2.527 2.527 0 0 1-2.52-2.523 2.526 2.526 0 0 1 2.52-2.52h6.313A2.527 2.527 0 0 1 24 15.165a2.528 2.528 0 0 1-2.522 2.523h-6.313z" />
+        </svg>
+      );
+    case "vercel":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="#18181B">
+          <path d="M12 3.5L21.5 20h-19L12 3.5z" />
+        </svg>
+      );
+    case "openai":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="#18181B">
+          <path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z" />
+        </svg>
+      );
+    case "anthropic":
+      return (
+        <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="#18181B">
+          <path d="M13.827 3.52h3.603L24 20.48h-3.603l-6.57-16.96zm-7.258 0h3.767L16.906 20.48h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 10.422L8.453 8.133l-2.248 5.81h4.496z" />
+        </svg>
+      );
   }
-  return host;
 }
 
 function SenderAvatar({ email, name, size = 40 }: { email: string; name: string; size?: number }) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const lower = (email || "").toLowerCase();
-  const isGithub = lower.includes("github");
   const domain = extractSenderDomain(email);
+  const [imgFailed, setImgFailed] = useState(false);
 
-  if (isGithub) {
+  useEffect(() => {
+    setImgFailed(false);
+  }, [domain]);
+
+  const brand = detectBrandKey(domain, email, name);
+  if (brand) {
+    const iconSize = Math.round(size * 0.54);
     return (
       <span
         style={{
@@ -218,17 +507,15 @@ function SenderAvatar({ email, name, size = 40 }: { email: string; name: string;
           flexShrink: 0,
         }}
       >
-        <svg width={Math.round(size * 0.52)} height={Math.round(size * 0.52)} viewBox="0 0 16 16" fill="#18181B">
-          <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" />
-        </svg>
+        {renderBrandLogoSvg(brand, iconSize)}
       </span>
     );
   }
 
-  const isGenericWebmail = domain ? /^(gmail\.com|icloud\.com|qq\.com|163\.com|126\.com|outlook\.com|hotmail\.com|yahoo\.com|privaterelay\.appleid\.com)$/.test(domain) : true;
+  const isGenericWebmail = !domain || GENERIC_WEBMAIL_DOMAINS.has(domain);
 
   if (domain && !isGenericWebmail && !imgFailed) {
-    const iconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=128`;
+    const iconUrl = `https://icon.horse/icon/${encodeURIComponent(domain)}`;
     return (
       <span
         style={{
@@ -259,15 +546,16 @@ function SenderAvatar({ email, name, size = 40 }: { email: string; name: string;
     );
   }
 
-  const tone = AVATAR_TONES[hashSeed(email || name) % AVATAR_TONES.length]!;
+  const displayName = formatDisplaySenderName(name, email);
   return (
     <span
       style={{
         width: size,
         height: size,
         borderRadius: 999,
-        background: tone.bg,
-        color: tone.fg,
+        background: "#F4F4F5",
+        color: "#18181B",
+        border: "0.5px solid rgba(15,23,42,0.08)",
         fontSize: Math.max(11, Math.round(size * 0.35)),
         fontWeight: 650,
         display: "inline-flex",
@@ -276,7 +564,7 @@ function SenderAvatar({ email, name, size = 40 }: { email: string; name: string;
         flexShrink: 0,
       }}
     >
-      {getInitials(name || email)}
+      {getInitials(displayName)}
     </span>
   );
 }
@@ -509,6 +797,9 @@ export function InboxSheet({
   const [threadsByItem, setThreadsByItem] = useState<Record<string, MobileInboxEmailThreadMessage[]>>({});
   const fetchedRef = useRef<Set<string>>(new Set());
   const [mailRenderMode, setMailRenderMode] = useState<"reader" | "html">("reader");
+  const [mailOnlyFilter, setMailOnlyFilter] = useState(false);
+  const [readOverrideIds, setReadOverrideIds] = useState<Record<string, boolean>>({});
+  const [markingRead, setMarkingRead] = useState(false);
   const [expandedMailIds, setExpandedMailIds] = useState<Record<string, boolean>>({});
   const [forcePlain, setForcePlain] = useState<Record<string, boolean>>({});
 
@@ -579,17 +870,18 @@ export function InboxSheet({
     for (const item of raw) {
       const info = extractEmailInfo(item);
       const key = info.senderEmail.toLowerCase();
+      const isRead = Boolean(item.read || readOverrideIds[item.id]);
       const existing = map.get(key);
       if (existing) {
         existing.items.push(item);
-        if (!item.read) existing.unreadCount += 1;
+        if (!isRead) existing.unreadCount += 1;
       } else {
         map.set(key, {
           senderEmail: info.senderEmail,
           senderName: info.senderName,
           items: [item],
           latestItem: item,
-          unreadCount: item.read ? 0 : 1,
+          unreadCount: isRead ? 0 : 1,
           previewText: "",
           latestSubject: info.subject,
           latestBody: info.rawBody,
@@ -600,6 +892,7 @@ export function InboxSheet({
       conv.items.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
       conv.latestItem = conv.items[0]!;
       const latest = extractEmailInfo(conv.latestItem);
+      conv.senderName = latest.senderName;
       conv.latestSubject = latest.subject;
       conv.latestBody = latest.rawBody;
       const strippedPreview = latest.rawBody
@@ -617,7 +910,7 @@ export function InboxSheet({
     });
     list.sort((a, b) => (b.latestItem.createdAt ?? 0) - (a.latestItem.createdAt ?? 0));
     return list;
-  }, [snapshot.inbox]);
+  }, [snapshot.inbox, readOverrideIds]);
 
   const filteredConversations = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -668,6 +961,7 @@ export function InboxSheet({
   // Fetch full thread when opening a sender conversation
   useEffect(() => {
     setComposerMode("collab");
+    setMailOnlyFilter(false);
     setMentionPopoverOpen(false);
     setFeedback(null);
     if (!activeConversation) return;
@@ -688,10 +982,47 @@ export function InboxSheet({
     setScanning(true);
     try {
       await onRefresh?.();
+      if (activeConversation && typeof api.fetchInboxEmailThread === "function") {
+        const latest = activeConversation.latestItem;
+        const res = await api.fetchInboxEmailThread(latest.id).catch(() => null);
+        if (res?.messages) {
+          setThreadsByItem((p) => ({ ...p, [latest.id]: res.messages ?? [] }));
+        }
+      }
     } finally {
       setScanning(false);
     }
-  }, [scanning, onRefresh]);
+  }, [scanning, onRefresh, activeConversation, api]);
+
+  const handleMarkAllRead = useCallback(
+    async (items: InboxItemExt[]) => {
+      if (markingRead) return;
+      const unreadIds = items
+        .filter((it) => !it.read && !readOverrideIds[it.id])
+        .map((it) => it.id);
+      if (unreadIds.length === 0) return;
+
+      setMarkingRead(true);
+      setReadOverrideIds((prev) => {
+        const next = { ...prev };
+        for (const id of unreadIds) next[id] = true;
+        return next;
+      });
+      try {
+        if (typeof api.markInboxReadBatch === "function") {
+          await api.markInboxReadBatch({ ids: unreadIds });
+        } else if (typeof api.markInboxRead === "function") {
+          await Promise.all(unreadIds.map((id) => api.markInboxRead(id)));
+        }
+        await onRefresh?.();
+      } catch {
+        // Keep optimistic state on transient error; next sync will reconcile
+      } finally {
+        setMarkingRead(false);
+      }
+    },
+    [markingRead, readOverrideIds, api, onRefresh],
+  );
 
   const pushCollab = (newEntries: MobileCollabEntry[]) => {
     setCollabEntries((prev) => {
@@ -822,6 +1153,19 @@ export function InboxSheet({
   if (activeKey) {
     const isSystem = activeKey === "3pace-system";
     const convCollab = collabEntries.filter((e) => e.conversationKey === activeKey);
+    const visibleCollab =
+      !isSystem && mailOnlyFilter
+        ? convCollab.filter((e) => e.kind === "bot_draft" && e.draft?.status === "sent")
+        : convCollab;
+    const activeDisplayName = isSystem
+      ? "3pace 系统通知"
+      : formatDisplaySenderName(
+          activeConversation?.senderName || "",
+          activeConversation?.senderEmail || activeKey,
+        );
+    const activeItems = isSystem ? systemItems : activeConversation?.items ?? [];
+    const activeUnreadCount = activeItems.filter((it) => !it.read && !readOverrideIds[it.id]).length;
+    const mailCount = activeConversation?.items.length ?? 0;
 
     return (
       <SwipeBackScreen onBack={() => setActiveKey(null)}>
@@ -836,7 +1180,7 @@ export function InboxSheet({
             flexDirection: "column",
           }}
         >
-          {/* Floating Frosted Glass Capsule Header (1:1 with ChatDetailScreen) */}
+          {/* Floating Frosted Glass Capsule Header (1:1 with ChatDetailScreen) + Desktop-Parity Toolbar Strip */}
           <div
             className="tp-safe-top"
             style={{
@@ -905,7 +1249,7 @@ export function InboxSheet({
                   ) : (
                     <SenderAvatar
                       email={activeConversation?.senderEmail || activeKey}
-                      name={activeConversation?.senderName || activeKey}
+                      name={activeDisplayName}
                       size={24}
                     />
                   )}
@@ -921,58 +1265,181 @@ export function InboxSheet({
                       minWidth: 0,
                     }}
                   >
-                    {isSystem
-                      ? "3pace 系统通知"
-                      : activeConversation?.senderName || activeConversation?.senderEmail || activeKey}
+                    {activeDisplayName}
                   </span>
                 </div>
 
-                {!isSystem ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSync()}
+                  disabled={scanning}
+                  aria-label="刷新邮件"
+                  className="tp-tap"
+                  style={{
+                    width: 36,
+                    minWidth: 36,
+                    height: 36,
+                    minHeight: 36,
+                    borderRadius: 12,
+                    border: "none",
+                    background: "transparent",
+                    color: "#52525B",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                    cursor: scanning ? "default" : "pointer",
+                  }}
+                >
+                  <RefreshCw size={15.5} strokeWidth={2} className={scanning ? "animate-spin" : ""} />
+                </button>
+              </div>
+            </div>
+
+            {/* Secondary Compact Toolbar Strip (Desktop ChatMailShell Parity) */}
+            {(!isSystem || activeUnreadCount > 0) && (
+              <div
+                style={{
+                  padding: "2px 12px 6px",
+                  pointerEvents: "auto",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    padding: "4px 6px",
+                    borderRadius: 14,
+                    background: "rgba(255,255,255,0.82)",
+                    backdropFilter: "blur(20px) saturate(160%)",
+                    WebkitBackdropFilter: "blur(20px) saturate(160%)",
+                    border: "0.5px solid rgba(15,23,42,0.07)",
+                    boxShadow: "0 2px 10px rgba(0,0,0,0.04)",
+                  }}
+                >
                   <div
                     style={{
-                      display: "inline-flex",
+                      display: "flex",
                       alignItems: "center",
-                      padding: 2,
-                      borderRadius: 999,
-                      background: "var(--m-subtle, #f4f4f5)",
-                      flexShrink: 0,
+                      gap: 6,
+                      minWidth: 0,
+                      flex: 1,
                     }}
                   >
-                    {(
-                      [
-                        { id: "reader" as const, label: "正文" },
-                        { id: "html" as const, label: "HTML" },
-                      ] as const
-                    ).map((m) => (
+                    {!isSystem && (
                       <button
-                        key={m.id}
                         type="button"
-                        onClick={() => {
-                          setMailRenderMode(m.id);
-                          setForcePlain({});
+                        onClick={() => setMailOnlyFilter((v) => !v)}
+                        className="tp-tap"
+                        style={{
+                          height: 26,
+                          padding: "0 10px",
+                          borderRadius: 999,
+                          border: mailOnlyFilter ? "none" : "0.5px solid rgba(15,23,42,0.08)",
+                          background: mailOnlyFilter ? "#18181B" : "#F4F4F5",
+                          color: mailOnlyFilter ? "#FFFFFF" : "#52525B",
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          cursor: "pointer",
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
                         }}
+                      >
+                        <Mail size={11} strokeWidth={2} />
+                        <span>仅看邮件</span>
+                        <span
+                          className="tp-tabular"
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            opacity: mailOnlyFilter ? 0.8 : 0.72,
+                          }}
+                        >
+                          {mailCount}
+                        </span>
+                      </button>
+                    )}
+
+                    {activeUnreadCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={markingRead}
+                        onClick={() => void handleMarkAllRead(activeItems)}
+                        className="tp-tap"
                         style={{
                           height: 26,
                           padding: "0 9px",
                           borderRadius: 999,
-                          border: "none",
-                          background: mailRenderMode === m.id ? "#FFFFFF" : "transparent",
-                          color: mailRenderMode === m.id ? "#18181B" : "#71717A",
+                          border: "0.5px solid rgba(15,23,42,0.08)",
+                          background: "#F4F4F5",
+                          color: "#18181B",
                           fontSize: 11.5,
-                          fontWeight: mailRenderMode === m.id ? 650 : 500,
-                          boxShadow: mailRenderMode === m.id ? "0 1px 2px rgba(15,23,42,0.08)" : "none",
-                          cursor: "pointer",
+                          fontWeight: 600,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3.5,
+                          cursor: markingRead ? "default" : "pointer",
+                          opacity: markingRead ? 0.6 : 1,
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
                         }}
                       >
-                        {m.label}
+                        <Check size={11} strokeWidth={2.2} />
+                        <span>全部已读</span>
                       </button>
-                    ))}
+                    )}
                   </div>
-                ) : (
-                  <div style={{ width: 36, flexShrink: 0 }} />
-                )}
+
+                  {!isSystem && (
+                    <div
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        padding: 2,
+                        borderRadius: 999,
+                        background: "#F4F4F5",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {(
+                        [
+                          { id: "reader" as const, label: "正文" },
+                          { id: "html" as const, label: "HTML" },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            setMailRenderMode(m.id);
+                            setForcePlain({});
+                          }}
+                          style={{
+                            height: 22,
+                            padding: "0 9px",
+                            borderRadius: 999,
+                            border: "none",
+                            background: mailRenderMode === m.id ? "#FFFFFF" : "transparent",
+                            color: mailRenderMode === m.id ? "#18181B" : "#71717A",
+                            fontSize: 11,
+                            fontWeight: mailRenderMode === m.id ? 650 : 500,
+                            boxShadow: mailRenderMode === m.id ? "0 1px 2px rgba(15,23,42,0.08)" : "none",
+                            cursor: "pointer",
+                          }}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           {/* Stream Body (Pinned to bottom through ALL iframe resizes; only unpins when user manually touches/wheels up!) */}
@@ -1145,7 +1612,7 @@ export function InboxSheet({
             )}
 
             {/* Internal @Bot Collab & Editable AI Draft Bubbles */}
-            {convCollab.map((entry) => {
+            {visibleCollab.map((entry) => {
               if (entry.kind === "bot_draft" && entry.draft?.status === "sent") {
                 return (
                   <div key={entry.id} style={{ display: "flex", justifyContent: "flex-end" }}>
@@ -1891,7 +2358,7 @@ export function InboxSheet({
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {conv.senderEmail}
+                    {formatDisplaySenderName(conv.senderName, conv.senderEmail)}
                   </span>
                   <span
                     className="tp-tabular"

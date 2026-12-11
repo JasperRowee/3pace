@@ -1478,6 +1478,38 @@ function PermissionModePopover({
 }
 
 /* -------------------------------------------------------------------------- */
+/* Ownership-Scoped Model Routing Key Helpers                                 */
+/* -------------------------------------------------------------------------- */
+
+export interface ParsedModelRoutingKey {
+  scope: "me" | "owner" | "legacy";
+  ownerId?: string;
+  modelId: string;
+}
+
+export function parseModelRoutingKey(routing: string | null | undefined): ParsedModelRoutingKey | null {
+  if (!routing || !routing.startsWith("model:")) return null;
+  const rest = routing.slice(6).trim();
+  if (!rest) return null;
+  if (rest.startsWith("me:")) {
+    const modelId = rest.slice(3).trim();
+    return modelId ? { scope: "me", modelId } : null;
+  }
+  if (rest.startsWith("owner:")) {
+    const afterOwner = rest.slice(6);
+    const colonIdx = afterOwner.indexOf(":");
+    if (colonIdx > 0) {
+      const ownerId = afterOwner.slice(0, colonIdx).trim();
+      const modelId = afterOwner.slice(colonIdx + 1).trim();
+      if (ownerId && modelId) {
+        return { scope: "owner", ownerId, modelId };
+      }
+    }
+  }
+  return { scope: "legacy", modelId: rest };
+}
+
+/* -------------------------------------------------------------------------- */
 /* Group Routing Popover                                                      */
 /* -------------------------------------------------------------------------- */
 
@@ -1485,6 +1517,8 @@ function GroupRoutingPopover({
   open,
   anchor,
   group,
+  meName,
+  hasFriendsInGroup,
   memberBots,
   modelOptions,
   effectiveRouting,
@@ -1497,6 +1531,8 @@ function GroupRoutingPopover({
   open: boolean;
   anchor: { x: number; y: number } | null;
   group: Group;
+  meName?: string;
+  hasFriendsInGroup: boolean;
   memberBots: Bot[];
   modelOptions: QuickModelOption[];
   effectiveRouting: GroupRecipientRouting;
@@ -1509,39 +1545,103 @@ function GroupRoutingPopover({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
 
+  const myDisplayName = meName?.trim() || "我";
+
+  const ownerModelGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        routingKey: GroupRecipientRouting;
+        isOwn: boolean;
+        ownerId?: string;
+        ownerLabel: string;
+        model: string;
+        engine: AiEngineId;
+        family: ModelFamily;
+        label: string;
+        bots: Bot[];
+      }
+    >();
+
+    for (const bot of memberBots) {
+      const raw = bot.model?.trim();
+      if (!raw) continue;
+      const modelNorm = raw.toLowerCase();
+      const isOwn = !bot.isRemoteFriendBot;
+      const ownerId = isOwn ? undefined : (bot.ownerId?.trim() || bot.ownerName?.trim() || "friend");
+      const ownerLabel = isOwn ? myDisplayName : (bot.ownerName?.trim() || "好友");
+      const groupKey = isOwn ? `me:${modelNorm}` : `owner:${ownerId!.toLowerCase()}:${modelNorm}`;
+      const existing = map.get(groupKey);
+      if (existing) {
+        existing.bots.push(bot);
+      } else {
+        const matched = modelOptions.find((o) => o.model.toLowerCase() === modelNorm);
+        const routingKey = (
+          isOwn ? `model:me:${raw}` : `model:owner:${ownerId}:${raw}`
+        ) as GroupRecipientRouting;
+        map.set(groupKey, {
+          key: groupKey,
+          routingKey,
+          isOwn,
+          ownerId,
+          ownerLabel,
+          model: raw,
+          engine: bot.engine,
+          family: detectModelFamily(raw, bot.engine),
+          label: matched ? matched.label : formatModelLabel(raw),
+          bots: [bot],
+        });
+      }
+    }
+
+    return [...map.values()].sort((a, b) => {
+      if (a.isOwn !== b.isOwn) return a.isOwn ? -1 : 1;
+      if (a.ownerLabel !== b.ownerLabel) return a.ownerLabel.localeCompare(b.ownerLabel);
+      return a.label.localeCompare(b.label);
+    });
+  }, [memberBots, modelOptions, myDisplayName]);
+
   const distinctModels = useMemo(() => {
-    const seen = new Set<string>();
-    const out: Array<{
-      model: string;
-      engine: AiEngineId;
-      family: ModelFamily;
-      label: string;
-    }> = [];
+    const map = new Map<
+      string,
+      {
+        model: string;
+        engine: AiEngineId;
+        family: ModelFamily;
+        label: string;
+        bots: Bot[];
+      }
+    >();
     for (const bot of memberBots) {
       const raw = bot.model?.trim();
       if (!raw) continue;
       const key = raw.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const matched = modelOptions.find((o) => o.model.toLowerCase() === key);
-      out.push({
-        model: raw,
-        engine: bot.engine,
-        family: detectModelFamily(raw, bot.engine),
-        label: matched ? matched.label : formatModelLabel(raw),
-      });
+      const existing = map.get(key);
+      if (existing) {
+        existing.bots.push(bot);
+      } else {
+        const matched = modelOptions.find((o) => o.model.toLowerCase() === key);
+        map.set(key, {
+          model: raw,
+          engine: bot.engine,
+          family: detectModelFamily(raw, bot.engine),
+          label: matched ? matched.label : formatModelLabel(raw),
+          bots: [bot],
+        });
+      }
     }
-    return out;
+    return [...map.values()];
   }, [memberBots, modelOptions]);
 
   useLayoutEffect(() => {
     if (!open || !anchor) return;
     const el = panelRef.current;
-    const w = el?.offsetWidth ?? 296;
+    const w = el?.offsetWidth ?? (hasFriendsInGroup ? 336 : 304);
     const h = el?.offsetHeight ?? 280;
     const next = clampFloatingCoords(anchor.x, anchor.y, w, h, true);
     setCoords((prev) => (prev.left === next.left && prev.top === next.top ? prev : next));
-  }, [open, anchor?.x, anchor?.y, memberBots.length, distinctModels.length]);
+  }, [open, anchor?.x, anchor?.y, hasFriendsInGroup, memberBots.length, distinctModels.length, ownerModelGroups.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -1569,10 +1669,26 @@ function GroupRoutingPopover({
 
   if (!open || !anchor || typeof document === "undefined") return null;
 
-  const isMentionOnlyActive =
-    effectiveRouting === "mention_only" ||
-    (effectiveRouting === "by_member" && !activeDefaultBot);
-  const isAutoActive = effectiveRouting === "auto";
+  const parsedModelRouting = parseModelRoutingKey(effectiveRouting);
+  const isMentionOnlyActive = hasFriendsInGroup
+    ? !parsedModelRouting
+    : effectiveRouting === "mention_only" ||
+      (effectiveRouting === "by_member" && !activeDefaultBot);
+  const isAutoActive = !hasFriendsInGroup && effectiveRouting === "auto";
+
+  const isOwnerModelItemActive = (item: (typeof ownerModelGroups)[number]) => {
+    if (!parsedModelRouting) return false;
+    if (parsedModelRouting.modelId.toLowerCase() !== item.model.toLowerCase()) return false;
+    if (parsedModelRouting.scope === "me") return item.isOwn;
+    if (parsedModelRouting.scope === "owner") {
+      return (
+        !item.isOwn &&
+        (item.ownerId?.toLowerCase() === parsedModelRouting.ownerId?.toLowerCase() ||
+          item.ownerLabel.toLowerCase() === parsedModelRouting.ownerId?.toLowerCase())
+      );
+    }
+    return item.isOwn;
+  };
 
   return createPortal(
     <div
@@ -1580,7 +1696,10 @@ function GroupRoutingPopover({
       role="dialog"
       aria-label={`${group.name} 默认路由`}
       onContextMenu={(e) => e.preventDefault()}
-      className="flex w-[296px] flex-col gap-1 overflow-hidden rounded-[14px] border border-[#EBECEF] bg-white p-1.5 select-none [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]"
+      className={cn(
+        "flex flex-col gap-1 overflow-hidden rounded-[14px] border border-[#EBECEF] bg-white p-1.5 select-none [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]",
+        hasFriendsInGroup ? "w-[336px]" : "w-[304px]",
+      )}
       style={{
         position: "fixed",
         left: coords.left,
@@ -1589,177 +1708,284 @@ function GroupRoutingPopover({
         boxShadow: "var(--shadow-popover)",
       }}
     >
-      {/* 1. 给真人聊（仅 @ 时回复） & 2. 智能分配 */}
-      <div className="flex flex-col gap-0.5">
-        <button
-          type="button"
-          onClick={() => {
-            onSelectRouting("mention_only");
-            onClose();
-          }}
-          className={cn(
-            "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[12.5px] outline-none transition-colors",
-            isMentionOnlyActive
-              ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
-              : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-          )}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <Users size={13} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />
-            <span className="truncate">给真人聊（仅 @ 时回复）</span>
-          </span>
-          <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-            {isMentionOnlyActive ? <Check size={13} strokeWidth={2.3} /> : null}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            onSelectRouting("auto");
-            onClose();
-          }}
-          className={cn(
-            "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[12.5px] outline-none transition-colors",
-            isAutoActive
-              ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
-              : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-          )}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <Sparkles size={13} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />
-            <span className="truncate">智能分配</span>
-          </span>
-          <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-            {isAutoActive ? <Check size={13} strokeWidth={2.3} /> : null}
-          </span>
-        </button>
-      </div>
-
-      {/* 3. 默认发给某只 Bot */}
-      {memberBots.length > 0 ? (
-        <div className="flex flex-col gap-0.5 border-t border-[#EBECEF] pt-1.5 [.dark_&]:border-[var(--edge-hairline)]">
-          <div className="px-2 pb-0.5 text-[10.5px] font-medium tracking-wide text-[var(--ink-muted)]">
-            默认发给某只 Bot
+      {hasFriendsInGroup ? (
+        <>
+          {/* Friend Group Mode 1: 仅 @ 唤醒 */}
+          <div className="flex flex-col gap-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                onSelectRouting("mention_only");
+                onClose();
+              }}
+              className={cn(
+                "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[12.5px] outline-none transition-colors",
+                isMentionOnlyActive
+                  ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+                  : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Users size={13} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />
+                <span className="truncate">仅 @ 唤醒</span>
+              </span>
+              <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                {isMentionOnlyActive ? <Check size={13} strokeWidth={2.3} /> : null}
+              </span>
+            </button>
           </div>
-          <div className="flex max-h-[168px] flex-col gap-0.5 overflow-y-auto">
-            {memberBots.map((bot) => {
-              const isActive =
-                effectiveRouting === "by_member" && activeDefaultBot?.id === bot.id;
-              const matched = modelOptions.find(
-                (o) => o.model.toLowerCase() === bot.model.toLowerCase(),
-              );
-              const modelLabel = matched ? matched.label : formatModelLabel(bot.model);
 
-              return (
-                <div
-                  key={bot.id}
-                  className={cn(
-                    "flex min-h-[34px] w-full items-center gap-1.5 rounded-[9px] px-2 py-1 transition-colors",
-                    isActive
-                      ? "bg-[#F5F6F8] [.dark_&]:bg-[var(--bg-raised)]"
-                      : "hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSelectDefaultBot(bot.id);
-                      onClose();
-                    }}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-left outline-none"
-                  >
-                    <BotAvatar bot={bot} size={18} title={null} className="shrink-0" />
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span
-                        className={cn(
-                          "truncate text-[12.5px] leading-[1.3] text-[var(--ink-primary)]",
-                          isActive ? "font-medium" : "font-normal",
-                        )}
-                      >
-                        {bot.name}
-                      </span>
-                      <span className="truncate text-[10.5px] leading-[1.3] text-[var(--ink-tertiary)]">
-                        {modelLabel}
-                      </span>
-                    </span>
-                  </button>
-
-                  {isActive ? (
+          {/* Friend Group Mode 2: 按模型选择 (scoped by owner) */}
+          {ownerModelGroups.length > 0 ? (
+            <div className="flex flex-col gap-0.5 border-t border-[#EBECEF] pt-1.5 [.dark_&]:border-[var(--edge-hairline)]">
+              <div className="px-2 pb-0.5 text-[10.5px] font-medium tracking-wide text-[var(--ink-muted)]">
+                按模型选择
+              </div>
+              <div className="flex max-h-[220px] flex-col gap-0.5 overflow-y-auto">
+                {ownerModelGroups.map((item) => {
+                  const isActive = isOwnerModelItemActive(item);
+                  return (
                     <button
+                      key={item.key}
                       type="button"
-                      data-model-menu-trigger="true"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenBotModelMenu(bot);
+                      onClick={() => {
+                        onSelectRouting(item.routingKey);
+                        onClose();
                       }}
-                      className="tp-press shrink-0 cursor-pointer rounded-[6px] border px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                      style={{
-                        background: "var(--bg-canvas)",
-                        borderColor: "var(--edge-hairline)",
-                      }}
+                      className={cn(
+                        "flex min-h-[34px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1 text-left text-[12.5px] outline-none transition-colors",
+                        isActive
+                          ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+                          : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                      )}
                     >
-                      换模型
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span className="shrink-0 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                          {item.ownerLabel}
+                        </span>
+                        <ModelBrandIcon
+                          family={item.family}
+                          model={item.model}
+                          engine={item.engine}
+                          size={13}
+                          className="shrink-0"
+                        />
+                        <span className="min-w-0 truncate text-[var(--ink-primary)]">
+                          {item.label}
+                        </span>
+                      </span>
+
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <span className="inline-flex items-center -space-x-1">
+                          {item.bots.map((b) => (
+                            <span
+                              key={b.id}
+                              title={b.name}
+                              className="inline-flex rounded-full ring-1 ring-white [.dark_&]:ring-[var(--bg-elevated)]"
+                            >
+                              <BotAvatar bot={b} size={18} title={null} />
+                            </span>
+                          ))}
+                        </span>
+                        <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                          {isActive ? <Check size={13} strokeWidth={2.3} /> : null}
+                        </span>
+                      </span>
                     </button>
-                  ) : null}
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <>
+          {/* Solo Group Mode 1: 默认成员 */}
+          {memberBots.length > 0 ? (
+            <div className="flex flex-col gap-0.5">
+              <div className="px-2 pb-0.5 text-[10.5px] font-medium tracking-wide text-[var(--ink-muted)]">
+                默认成员
+              </div>
+              <div className="flex max-h-[168px] flex-col gap-0.5 overflow-y-auto">
+                {memberBots.map((bot) => {
+                  const isActive =
+                    effectiveRouting === "by_member" && activeDefaultBot?.id === bot.id;
+                  const matched = modelOptions.find(
+                    (o) => o.model.toLowerCase() === bot.model.toLowerCase(),
+                  );
+                  const modelLabel = matched ? matched.label : formatModelLabel(bot.model);
 
-                  <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                    {isActive ? <Check size={13} strokeWidth={2.3} /> : null}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      ) : null}
+                  return (
+                    <div
+                      key={bot.id}
+                      className={cn(
+                        "flex min-h-[34px] w-full items-center gap-1.5 rounded-[9px] px-2 py-1 transition-colors",
+                        isActive
+                          ? "bg-[#F5F6F8] [.dark_&]:bg-[var(--bg-raised)]"
+                          : "hover:bg-[var(--bg-hover)]",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectDefaultBot(bot.id);
+                          onClose();
+                        }}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-left outline-none"
+                      >
+                        <BotAvatar bot={bot} size={18} title={null} className="shrink-0" />
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span
+                            className={cn(
+                              "truncate text-[12.5px] leading-[1.3] text-[var(--ink-primary)]",
+                              isActive ? "font-medium" : "font-normal",
+                            )}
+                          >
+                            {bot.name}
+                          </span>
+                          <span className="truncate text-[10.5px] leading-[1.3] text-[var(--ink-tertiary)]">
+                            {modelLabel}
+                          </span>
+                        </span>
+                      </button>
 
-      {/* 4. 按模型路由 */}
-      {distinctModels.length > 0 ? (
-        <div className="flex flex-col gap-0.5 border-t border-[#EBECEF] pt-1.5 [.dark_&]:border-[var(--edge-hairline)]">
-          <div className="px-2 pb-0.5 text-[10.5px] font-medium tracking-wide text-[var(--ink-muted)]">
-            按模型路由
-          </div>
-          <div className="flex max-h-[136px] flex-col gap-0.5 overflow-y-auto">
-            {distinctModels.map((item) => {
-              const routingKey = `model:${item.model}` as GroupRecipientRouting;
-              const isActive =
-                effectiveRouting.startsWith("model:") &&
-                effectiveRouting.slice(6).trim().toLowerCase() === item.model.toLowerCase();
+                      {isActive ? (
+                        <button
+                          type="button"
+                          data-model-menu-trigger="true"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenBotModelMenu(bot);
+                          }}
+                          className="tp-press shrink-0 cursor-pointer rounded-[6px] border px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                          style={{
+                            background: "var(--bg-canvas)",
+                            borderColor: "var(--edge-hairline)",
+                          }}
+                        >
+                          换模型
+                        </button>
+                      ) : null}
 
-              return (
-                <button
-                  key={item.model}
-                  type="button"
-                  onClick={() => {
-                    onSelectRouting(routingKey);
-                    onClose();
-                  }}
-                  className={cn(
-                    "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1 text-left text-[12.5px] outline-none transition-colors",
-                    isActive
-                      ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
-                      : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
-                  )}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <ModelBrandIcon
-                      family={item.family}
-                      model={item.model}
-                      engine={item.engine}
-                      size={13}
-                      className="shrink-0"
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
-                    {isActive ? <Check size={13} strokeWidth={2.3} /> : null}
-                  </span>
-                </button>
-              );
-            })}
+                      <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                        {isActive ? <Check size={13} strokeWidth={2.3} /> : null}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          {/* Solo Group Mode 2 & 4: 智能匹配 & 仅 @ 唤醒 */}
+          <div className="flex flex-col gap-0.5 border-t border-[#EBECEF] pt-1.5 [.dark_&]:border-[var(--edge-hairline)]">
+            <button
+              type="button"
+              onClick={() => {
+                onSelectRouting("auto");
+                onClose();
+              }}
+              className={cn(
+                "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[12.5px] outline-none transition-colors",
+                isAutoActive
+                  ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+                  : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Sparkles size={13} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />
+                <span className="truncate">智能匹配</span>
+              </span>
+              <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                {isAutoActive ? <Check size={13} strokeWidth={2.3} /> : null}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onSelectRouting("mention_only");
+                onClose();
+              }}
+              className={cn(
+                "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[12.5px] outline-none transition-colors",
+                isMentionOnlyActive
+                  ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+                  : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Users size={13} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />
+                <span className="truncate">仅 @ 唤醒</span>
+              </span>
+              <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                {isMentionOnlyActive ? <Check size={13} strokeWidth={2.3} /> : null}
+              </span>
+            </button>
           </div>
-        </div>
-      ) : null}
+
+          {/* Solo Group Mode 3: 按模型选择 */}
+          {distinctModels.length > 0 ? (
+            <div className="flex flex-col gap-0.5 border-t border-[#EBECEF] pt-1.5 [.dark_&]:border-[var(--edge-hairline)]">
+              <div className="px-2 pb-0.5 text-[10.5px] font-medium tracking-wide text-[var(--ink-muted)]">
+                按模型选择
+              </div>
+              <div className="flex max-h-[136px] flex-col gap-0.5 overflow-y-auto">
+                {distinctModels.map((item) => {
+                  const routingKey = `model:me:${item.model}` as GroupRecipientRouting;
+                  const isActive =
+                    Boolean(parsedModelRouting) &&
+                    parsedModelRouting!.modelId.toLowerCase() === item.model.toLowerCase();
+
+                  return (
+                    <button
+                      key={item.model}
+                      type="button"
+                      onClick={() => {
+                        onSelectRouting(routingKey);
+                        onClose();
+                      }}
+                      className={cn(
+                        "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1 text-left text-[12.5px] outline-none transition-colors",
+                        isActive
+                          ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+                          : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                      )}
+                    >
+                      <span className="flex min-w-0 flex-1 items-center gap-2">
+                        <ModelBrandIcon
+                          family={item.family}
+                          model={item.model}
+                          engine={item.engine}
+                          size={13}
+                          className="shrink-0"
+                        />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <span className="inline-flex items-center -space-x-1">
+                          {item.bots.map((b) => (
+                            <span
+                              key={b.id}
+                              title={b.name}
+                              className="inline-flex rounded-full ring-1 ring-white [.dark_&]:ring-[var(--bg-elevated)]"
+                            >
+                              <BotAvatar bot={b} size={18} title={null} />
+                            </span>
+                          ))}
+                        </span>
+                        <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                          {isActive ? <Check size={13} strokeWidth={2.3} /> : null}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </>
+      )}
     </div>,
     document.body,
   );
@@ -1771,6 +1997,7 @@ function GroupRoutingPopover({
 
 export interface ComposerControlsProps {
   threadId?: string;
+  meName?: string;
   group: Group | undefined;
   dmBot: Bot | undefined;
   memberBots: Bot[];
@@ -1808,6 +2035,7 @@ export interface ComposerControlsProps {
 
 export function ComposerControls({
   threadId,
+  meName,
   threadKind,
   group,
   dmBot,
@@ -1920,6 +2148,16 @@ export function ComposerControls({
     );
   }, [modelMenuTarget, explicitTargetBots, recipientBots, memberBots, dmBot]);
 
+  const hasFriendsInGroup = useMemo(
+    () =>
+      Boolean(
+        group &&
+          ((group.memberFriendIds?.length ?? 0) > 0 ||
+            memberBots.some((b) => b.isRemoteFriendBot)),
+      ),
+    [group, memberBots],
+  );
+
   const hasConnected = useMemo(
     () => hasAnyConnectedEngine(liveEngines, modelOptions),
     [liveEngines, modelOptions],
@@ -2019,7 +2257,7 @@ export function ComposerControls({
   };
 
   const renderPermissionSelector = () => (
-    <div className="inline-flex shrink-0 items-center gap-1.5">
+    <div className="inline-flex shrink-0 items-center">
       <button
         type="button"
         aria-haspopup="true"
@@ -2031,27 +2269,11 @@ export function ComposerControls({
           setRoutingAnchor(null);
           setPermAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
         }}
-        className={cn(
-          "tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px] outline-none select-none whitespace-nowrap transition-colors",
-          effectivePermissionMode === "discuss"
-            ? "font-medium text-[var(--ink-primary)]"
-            : "font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-        )}
-        style={
-          effectivePermissionMode === "discuss"
-            ? {
-                background: "var(--bg-subtle)",
-                border: "0.5px solid var(--edge-hairline)",
-              }
-            : {
-                background: "transparent",
-                border: "0.5px solid var(--edge-hairline)",
-              }
-        }
+        className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent px-1.5 text-[12px] font-normal text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)]/70 hover:text-[var(--ink-primary)]"
       >
-        <PermissionModeIcon mode={effectivePermissionMode} size={11.5} className="opacity-85" />
+        <PermissionModeIcon mode={effectivePermissionMode} size={12} className="opacity-85" />
         <span>{currentPermOption.label}</span>
-        <ChevronDown size={11} className="opacity-60" />
+        <ChevronDown size={11} className="opacity-55" />
       </button>
 
       <PermissionModePopover
@@ -2075,30 +2297,21 @@ export function ComposerControls({
             type="button"
             data-model-menu-trigger="true"
             title="尚未连接任何模型账号，点击前往设置绑定"
-            className={cn(
-              BORDERLESS_CONTROL_CLS,
-              "h-[26px] rounded-full pr-2",
-              opts.showAvatar ? "pl-1" : "pl-2.5",
-            )}
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
+            className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent px-1.5 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)]/70 hover:text-[var(--ink-primary)]"
             onClick={(e) => handleToggleBotModelMenu(targetBot, e.currentTarget, false)}
           >
             {opts.showAvatar ? (
               <BotAvatar bot={targetBot} size={18} title={null} className="shrink-0" />
             ) : null}
             <span className="text-[var(--ink-muted)]">未绑定模型</span>
-            <ChevronDown size={11} className="opacity-65" />
+            <ChevronDown size={11} className="opacity-55" />
           </button>
           <button
             type="button"
             onClick={() =>
               window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }))
             }
-            className="tp-press h-6 rounded-md border px-2 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer outline-none transition-colors"
-            style={{
-              background: "var(--bg-subtle)",
-              borderColor: "var(--edge-hairline)",
-            }}
+            className="tp-press h-6 rounded-md border-0 bg-transparent px-1.5 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]/70 cursor-pointer outline-none transition-colors"
           >
             前往连接
           </button>
@@ -2117,15 +2330,7 @@ export function ComposerControls({
             ? `${targetBot.name} · ${modelLabel} (${effortText}) — 点击切换模型与思考强度`
             : `${targetBot.name} · ${modelLabel} — 点击切换模型`
         }
-        className={cn(
-          "tp-press inline-flex h-[26px] max-w-[240px] min-w-0 cursor-pointer items-center gap-1.5 rounded-full pr-2 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-          opts.showAvatar ? "pl-1" : "pl-2.5",
-          isMenuOpen && "bg-[var(--bg-hover)] text-[var(--ink-primary)]",
-        )}
-        style={{
-          background: isMenuOpen ? "var(--bg-hover)" : "transparent",
-          border: "0.5px solid var(--edge-hairline)",
-        }}
+        className="tp-press inline-flex h-[26px] max-w-[240px] min-w-0 cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent px-1.5 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)]/70 hover:text-[var(--ink-primary)]"
         onClick={(e) => handleToggleBotModelMenu(targetBot, e.currentTarget, false)}
       >
         {opts.showAvatar ? (
@@ -2149,7 +2354,7 @@ export function ComposerControls({
             </span>
           </>
         ) : null}
-        <ChevronDown size={11} className="shrink-0 opacity-60" />
+        <ChevronDown size={11} className="shrink-0 opacity-55" />
       </button>
     );
   };
@@ -2164,10 +2369,10 @@ export function ComposerControls({
         <div
           role="group"
           aria-label="本次发送的目标成员"
-          className="inline-flex max-w-full shrink-0 items-center gap-1 overflow-x-auto px-0.5 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="inline-flex max-w-full shrink-0 items-center gap-0.5 overflow-x-auto px-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           {explicitTargetBots.map((bot) => {
-            const { modelLabel, effortText } = resolveBotModelInfo(bot);
+            const { modelLabel, family, effortText } = resolveBotModelInfo(bot);
             const isMenuOpen = modelMenuTarget?.botId === bot.id;
             return (
               <button
@@ -2183,12 +2388,16 @@ export function ComposerControls({
                     : `${bot.name} · ${modelLabel} — 点击切换模型`
                 }
                 onClick={(e) => handleToggleBotModelMenu(bot, e.currentTarget, true)}
-                className={cn(
-                  "tp-press relative flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 outline-none transition-transform hover:scale-110",
-                  isMenuOpen && "ring-[1.5px] ring-[var(--ink-primary)]/50",
-                )}
+                className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-md border-0 bg-transparent px-1.5 outline-none transition-colors hover:bg-[var(--bg-hover)]/70"
               >
-                <BotAvatar bot={bot} size={20} title={null} />
+                <BotAvatar bot={bot} size={18} title={null} className="shrink-0" />
+                <ModelBrandIcon
+                  family={family}
+                  model={bot.model}
+                  engine={bot.engine}
+                  size={13}
+                  className="shrink-0"
+                />
               </button>
             );
           })}
@@ -2202,31 +2411,41 @@ export function ComposerControls({
   const renderGroupRoutingCapsule = () => {
     if (!group) return null;
     const isOpen = Boolean(routingAnchor);
+    const parsedModel = parseModelRoutingKey(resolvedGroupRouting);
 
     let iconNode: React.ReactNode;
     let labelText: string;
-    let hasLeadingAvatar = false;
+    let titleText: string;
 
-    if (
-      resolvedGroupRouting === "mention_only" ||
-      (resolvedGroupRouting === "by_member" && !activeDefaultBot)
-    ) {
-      iconNode = <Users size={12} strokeWidth={1.85} className="shrink-0 opacity-80" />;
-      labelText = "仅 @ 回复";
-    } else if (resolvedGroupRouting === "auto") {
-      iconNode = <Sparkles size={12} strokeWidth={1.85} className="shrink-0 opacity-80" />;
-      labelText = "智能分配";
-    } else if (resolvedGroupRouting.startsWith("model:")) {
-      const targetModelId = resolvedGroupRouting.slice(6).trim();
-      const matchedBot = memberBots.find(
-        (b) => b.model.trim().toLowerCase() === targetModelId.toLowerCase(),
-      );
+    if (parsedModel) {
+      const targetModelId = parsedModel.modelId;
+      const targetModelLower = targetModelId.toLowerCase();
+      const matchedBot =
+        parsedModel.scope === "owner" && parsedModel.ownerId
+          ? memberBots.find(
+              (b) =>
+                b.isRemoteFriendBot &&
+                b.model.trim().toLowerCase() === targetModelLower &&
+                ((b.ownerId ?? "").trim().toLowerCase() === parsedModel.ownerId!.toLowerCase() ||
+                  (b.ownerName ?? "").trim().toLowerCase() === parsedModel.ownerId!.toLowerCase()),
+            )
+          : memberBots.find(
+              (b) =>
+                (!b.isRemoteFriendBot || parsedModel.scope === "legacy") &&
+                b.model.trim().toLowerCase() === targetModelLower,
+            ) ?? memberBots.find((b) => b.model.trim().toLowerCase() === targetModelLower);
       const matchedOpt = modelOptions.find(
-        (o) => o.model.trim().toLowerCase() === targetModelId.toLowerCase(),
+        (o) => o.model.trim().toLowerCase() === targetModelLower,
       );
       const engine = matchedBot?.engine ?? matchedOpt?.engine;
       const family = detectModelFamily(targetModelId, engine);
-      const label = matchedOpt ? matchedOpt.label : formatModelLabel(targetModelId);
+      const modelLabel = matchedOpt ? matchedOpt.label : formatModelLabel(targetModelId);
+      const ownerPrefix = hasFriendsInGroup
+        ? parsedModel.scope === "owner"
+          ? matchedBot?.ownerName?.trim() || parsedModel.ownerId || "好友"
+          : meName?.trim() || "我"
+        : null;
+
       iconNode = (
         <ModelBrandIcon
           family={family}
@@ -2236,11 +2455,37 @@ export function ComposerControls({
           className="shrink-0"
         />
       );
-      labelText = `指定 ${label}`;
+      labelText = ownerPrefix ? `${ownerPrefix} · ${modelLabel}` : modelLabel;
+      titleText = `群默认路由：${labelText} — 点击切换`;
+    } else if (
+      hasFriendsInGroup ||
+      resolvedGroupRouting === "mention_only" ||
+      (resolvedGroupRouting === "by_member" && !activeDefaultBot)
+    ) {
+      iconNode = <Users size={12} strokeWidth={1.85} className="shrink-0 opacity-80" />;
+      labelText = "仅 @ 唤醒";
+      titleText = "群默认路由：仅 @ 唤醒 — 点击切换";
+    } else if (resolvedGroupRouting === "auto") {
+      iconNode = <Sparkles size={12} strokeWidth={1.85} className="shrink-0 opacity-80" />;
+      labelText = "智能匹配";
+      titleText = "群默认路由：智能匹配 — 点击切换";
     } else {
-      hasLeadingAvatar = true;
-      iconNode = <BotAvatar bot={activeDefaultBot!} size={18} title={null} className="shrink-0" />;
-      labelText = `默认给 ${activeDefaultBot!.name}`;
+      const defaultBot = activeDefaultBot!;
+      const { modelLabel, family } = resolveBotModelInfo(defaultBot);
+      iconNode = (
+        <>
+          <BotAvatar bot={defaultBot} size={18} title={null} className="shrink-0" />
+          <ModelBrandIcon
+            family={family}
+            model={defaultBot.model}
+            engine={defaultBot.engine}
+            size={12}
+            className="shrink-0"
+          />
+        </>
+      );
+      labelText = modelLabel;
+      titleText = `群默认成员：${defaultBot.name} · ${modelLabel} — 点击切换路由或模型`;
     }
 
     return (
@@ -2250,46 +2495,49 @@ export function ComposerControls({
         data-routing-menu-trigger="true"
         aria-haspopup="true"
         aria-expanded={isOpen}
-        title={`群默认路由：${labelText} — 点击切换`}
+        title={titleText}
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
           setPermAnchor(null);
           setModelMenuTarget(null);
           setRoutingAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
         }}
-        className={cn(
-          "tp-press inline-flex h-[26px] max-w-[220px] min-w-0 cursor-pointer items-center gap-1.5 rounded-full pr-2 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-          hasLeadingAvatar ? "pl-1" : "pl-2.5",
-          isOpen && "bg-[var(--bg-hover)] text-[var(--ink-primary)]",
-        )}
-        style={{
-          background: isOpen ? "var(--bg-hover)" : "transparent",
-          border: "0.5px solid var(--edge-hairline)",
-        }}
+        className="tp-press inline-flex h-[26px] max-w-[260px] min-w-0 cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent px-1.5 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)]/70 hover:text-[var(--ink-primary)]"
       >
         {iconNode}
         <span className="min-w-0 truncate">{labelText}</span>
-        <ChevronDown size={11} className="shrink-0 opacity-60" />
+        <ChevronDown size={11} className="shrink-0 opacity-55" />
       </button>
     );
   };
 
+  const secondaryControl =
+    !group && dmBot
+      ? renderSingleBotModelPill(dmBot, { showAvatar: false })
+      : group
+        ? hasExplicitTarget
+          ? renderExplicitGroupTargets()
+          : renderGroupRoutingCapsule()
+        : null;
+
   return (
     <>
       {renderPermissionSelector()}
-      {!group && dmBot
-        ? renderSingleBotModelPill(dmBot, { showAvatar: false })
-        : group
-          ? hasExplicitTarget
-            ? renderExplicitGroupTargets()
-            : renderGroupRoutingCapsule()
-          : null}
+      {secondaryControl ? (
+        <span
+          className="h-3.5 w-px shrink-0 bg-[var(--edge-hairline)]"
+          aria-hidden="true"
+        />
+      ) : null}
+      {secondaryControl}
 
       {group && !hasExplicitTarget ? (
         <GroupRoutingPopover
           open={Boolean(routingAnchor)}
           anchor={routingAnchor}
           group={group}
+          meName={meName}
+          hasFriendsInGroup={hasFriendsInGroup}
           memberBots={memberBots}
           modelOptions={modelOptions}
           effectiveRouting={resolvedGroupRouting}

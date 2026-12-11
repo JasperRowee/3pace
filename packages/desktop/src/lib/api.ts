@@ -123,6 +123,7 @@ export type ModelLabEffortLevel = "low" | "medium" | "high" | "max";
 export type ModelLabSystemPromptMode = "none" | "default" | "bot" | "custom";
 
 export type {
+  AssistantHeartbeatConfig,
   BrowserProfileInfo,
   LiveBrowserActionPayload,
   LiveBrowserActionType,
@@ -506,12 +507,22 @@ export const desktopApi = {
       body: JSON.stringify(text !== undefined ? { text } : {}),
     }).then((r) => r.ok),
 
-  continueBotMessage: (threadId: string, messageId: string, botId?: string) =>
+  continueBotMessage: (
+    threadId: string,
+    messageId: string,
+    botId?: string,
+    opts?: { reuseMessageId?: string; resumeMode?: "foreground" | "background" },
+  ) =>
     reqJson<{ ok?: boolean; error?: string }>(
       `/api/threads/${encodeURIComponent(threadId)}/continue`,
       {
         method: "POST",
-        body: JSON.stringify({ messageId, botId }),
+        body: JSON.stringify({
+          messageId,
+          botId,
+          ...(opts?.reuseMessageId ? { reuseMessageId: opts.reuseMessageId } : {}),
+          ...(opts?.resumeMode ? { resumeMode: opts.resumeMode } : {}),
+        }),
       },
     ).then((r) => Boolean(r.ok && (r.data?.ok ?? true))),
 
@@ -556,6 +567,41 @@ export const desktopApi = {
       method: "POST",
       body: JSON.stringify({ moduleRouting }),
     }).then((r) => r.ok),
+
+  async createEphemeralThread(
+    botId?: string,
+  ): Promise<{ ok: boolean; thread?: ThreadSummary; threadId?: string; error?: string }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      thread?: ThreadSummary;
+      threadId?: string;
+      error?: string;
+    }>("/api/threads/ephemeral", {
+      method: "POST",
+      body: JSON.stringify(botId ? { botId } : {}),
+    });
+    const thread = res.data?.thread;
+    const threadId = res.data?.threadId ?? thread?.id;
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false && threadId),
+      thread,
+      threadId,
+      error: res.data?.error ?? (!res.ok ? `创建临时只读会话失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
+  async deleteEphemeralThread(threadId: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; error?: string }>(
+      `/api/threads/ephemeral/${encodeURIComponent(threadId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      error: res.data?.error ?? (!res.ok ? `销毁临时只读会话失败 (HTTP ${res.status})` : undefined),
+    };
+  },
 
   patchThread: (
     threadId: string,
@@ -1000,8 +1046,20 @@ export const desktopApi = {
   createBot: (payload: Partial<Bot> & { name: string; title: string }) =>
     reqJson("/api/bots", { method: "POST", body: JSON.stringify(payload) }).then((r) => r.ok),
 
-  patchBot: (botId: string, patch: Partial<Bot>) =>
-    reqJson(`/api/bots/${encodeURIComponent(botId)}`, { method: "PATCH", body: JSON.stringify(patch) }).then((r) => r.ok),
+  async patchBot(
+    botId: string,
+    patch: Partial<Bot>,
+  ): Promise<{ ok: boolean; bot?: Bot; error?: string }> {
+    const res = await reqJson<{ ok?: boolean; bot?: Bot; error?: string }>(
+      `/api/bots/${encodeURIComponent(botId)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+    return {
+      ok: Boolean(res.ok && res.data?.ok !== false),
+      bot: res.data?.bot,
+      error: res.data?.error,
+    };
+  },
 
   deleteBot: (botId: string) =>
     reqJson(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => r.ok),
@@ -4595,6 +4653,8 @@ export interface UserSettingsClient {
     cadencePreview: boolean;
     groupTimeoutSec: number;
     maxConcurrency: number;
+    turnTimeoutSec?: number;
+    workerDefaultTier?: "T1" | "T2" | "T3" | "T4";
   };
 }
 

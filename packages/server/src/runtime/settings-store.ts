@@ -12,51 +12,22 @@ import type {
   RoutineItem,
   SkillItem,
   ThinkingModulePreset,
+  UserSettings,
+  WorkerDefaultTier,
 } from "@3pace/shared";
 import QRCode from "qrcode";
 import type { ThreePaceStore } from "../db.ts";
 
-export interface UserSettings {
-  profile: {
-    name: string;
-    aboutMe: string;
-    aboutMeItems?: AboutMeMemoryItem[];
-    launchAtLogin: boolean;
-  };
-  appearance: {
-    theme: "light" | "dark";
-    sendKey: "enter" | "cmd_enter";
-    notifications: boolean;
-    sound: boolean;
-    chatWidth: "normal" | "wide";
-    fontSize: "sm" | "md" | "lg";
-    density: "compact" | "comfortable";
-    respectQuietHours?: boolean;
-    pushWhenDesktopActive?: boolean;
-  };
-  p2p: {
-    relayFallback: boolean;
-    remoteAccess: boolean;
-  };
-  voice: {
-    ttsEnabled: boolean;
-    ttsAutoRead: boolean;
-    ttsRate: number;
-    ttsVoice: string;
-    whisperPythonPath: string;
-  };
-  security: {
-    readDefaultAllow: boolean;
-    writeConfirmCard: boolean;
-    shieldPrivateMem: boolean;
-  };
-  ai: {
-    fallbackModel: string;
-    cadencePreview: boolean;
-    groupTimeoutSec: number;
-    maxConcurrency: number;
-    turnTimeoutSec?: number;
-  };
+export type { UserSettings, WorkerDefaultTier };
+
+const VALID_WORKER_DEFAULT_TIERS = new Set<WorkerDefaultTier>(["T1", "T2", "T3", "T4"]);
+
+export function normalizeWorkerDefaultTier(raw: unknown): WorkerDefaultTier {
+  if (typeof raw === "string") {
+    const upper = raw.trim().toUpperCase() as WorkerDefaultTier;
+    if (VALID_WORKER_DEFAULT_TIERS.has(upper)) return upper;
+  }
+  return "T3";
 }
 
 export interface StorageAndUsageStats {
@@ -158,7 +129,9 @@ function defaultSettings(currentName: string, cadenceEnabled: boolean): UserSett
       groupTimeoutSec: 90,
       maxConcurrency: 6,
       turnTimeoutSec: 600,
+      workerDefaultTier: "T3",
     },
+    workerDefaultTier: "T3",
   };
 }
 
@@ -259,7 +232,13 @@ export function loadUserSettings(store: ThreePaceStore): UserSettings {
         ...base.ai,
         ...(parsed.ai ?? {}),
         cadencePreview: readCadenceEnabled(store.dataDir),
+        workerDefaultTier: normalizeWorkerDefaultTier(
+          parsed.ai?.workerDefaultTier ?? parsed.workerDefaultTier ?? base.ai.workerDefaultTier,
+        ),
       },
+      workerDefaultTier: normalizeWorkerDefaultTier(
+        parsed.ai?.workerDefaultTier ?? parsed.workerDefaultTier ?? base.ai.workerDefaultTier,
+      ),
     };
   } catch {
     return base;
@@ -275,6 +254,7 @@ export function saveUserSettings(
     voice: Partial<UserSettings["voice"]>;
     security: Partial<UserSettings["security"]>;
     ai: Partial<UserSettings["ai"]>;
+    workerDefaultTier: WorkerDefaultTier;
   }>,
 ): UserSettings {
   const current = loadUserSettings(store);
@@ -282,6 +262,13 @@ export function saveUserSettings(
     patch.profile && "aboutMeItems" in patch.profile
       ? sanitizeAboutMeItems(patch.profile.aboutMeItems)
       : current.profile.aboutMeItems;
+
+  const resolvedWorkerDefaultTier = normalizeWorkerDefaultTier(
+    patch.ai?.workerDefaultTier ??
+      patch.workerDefaultTier ??
+      current.ai.workerDefaultTier ??
+      current.workerDefaultTier,
+  );
 
   const next: UserSettings = {
     profile: {
@@ -293,7 +280,8 @@ export function saveUserSettings(
     p2p: { ...current.p2p, ...(patch.p2p ?? {}) },
     voice: { ...current.voice, ...(patch.voice ?? {}) },
     security: { ...current.security, ...(patch.security ?? {}) },
-    ai: { ...current.ai, ...(patch.ai ?? {}) },
+    ai: { ...current.ai, ...(patch.ai ?? {}), workerDefaultTier: resolvedWorkerDefaultTier },
+    workerDefaultTier: resolvedWorkerDefaultTier,
   };
 
   if (patch.profile && Array.isArray(patch.profile.aboutMeItems) && incomingItems) {

@@ -1695,6 +1695,7 @@ function InlineScreenPanel({
   onUpdateSharedScreen,
   onChangeDisplayMode,
   onExpandSplitBrowser,
+  onCloseSplitBrowser,
   splitBrowserOpen,
   pendingTerminalCommand,
   onConsumePendingTerminalCommand,
@@ -1715,6 +1716,7 @@ function InlineScreenPanel({
   }) => void;
   onChangeDisplayMode: (mode: ScreenDisplayMode) => void;
   onExpandSplitBrowser?: () => void;
+  onCloseSplitBrowser?: () => void;
   splitBrowserOpen?: boolean;
   pendingTerminalCommand?: { id: number; command: string } | null;
   onConsumePendingTerminalCommand?: () => void;
@@ -1792,6 +1794,7 @@ function InlineScreenPanel({
               initialUrl={sharedScreen?.browserUrl}
               compact={true}
               onExpandSplitBrowser={onExpandSplitBrowser}
+              onCloseSplitBrowser={onCloseSplitBrowser}
               splitBrowserOpen={splitBrowserOpen}
             />
           </div>
@@ -4524,6 +4527,7 @@ export interface RightFloatingDockProps {
   }) => void;
   onChangeScreenDisplayMode: (mode: ScreenDisplayMode) => void;
   onExpandSplitBrowser?: () => void;
+  onCloseSplitBrowser?: () => void;
   splitBrowserOpen?: boolean;
   onExpandFileSidebar: (item: InlineFileItem) => void;
   onMentionBot?: (botName: string) => void;
@@ -4547,6 +4551,7 @@ export function RightFloatingDock({
   onUpdateSharedScreen,
   onChangeScreenDisplayMode,
   onExpandSplitBrowser,
+  onCloseSplitBrowser,
   splitBrowserOpen,
   onExpandFileSidebar,
   onMentionBot,
@@ -4779,6 +4784,7 @@ export function RightFloatingDock({
                 onUpdateSharedScreen={onUpdateSharedScreen}
                 onChangeDisplayMode={onChangeScreenDisplayMode}
                 onExpandSplitBrowser={onExpandSplitBrowser}
+                onCloseSplitBrowser={onCloseSplitBrowser}
                 splitBrowserOpen={splitBrowserOpen}
                 pendingTerminalCommand={pendingTerminalCommand}
                 onConsumePendingTerminalCommand={onConsumePendingTerminalCommand}

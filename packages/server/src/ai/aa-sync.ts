@@ -15,6 +15,7 @@ import {
   type ModuleRoutingRule,
   type ScoreboardDomainId,
   type TierRoutingDomainId,
+  type WorkerDefaultTier,
   detectModelPlatform,
 } from "@3pace/shared";
 import type { ThreePaceStore } from "../db.ts";
@@ -2023,11 +2024,71 @@ function stripEffortParen(label: string): string {
 export function normalizeRhythmModelTierToId(raw?: string | null): ModelTierId | null {
   if (!raw) return null;
   const s = raw.trim().toLowerCase();
-  if (s === "flagship" || s === "heavy") return "flagship";
-  if (s === "sub_flagship" || s === "balanced") return "sub_flagship";
-  if (s === "mainstream") return "mainstream";
-  if (s === "value" || s === "light") return "value";
+  if (s === "flagship" || s === "heavy" || s === "t1") return "flagship";
+  if (s === "sub_flagship" || s === "balanced" || s === "t2") return "sub_flagship";
+  if (s === "mainstream" || s === "t3") return "mainstream";
+  if (s === "value" || s === "light" || s === "t4") return "value";
   return null;
+}
+
+const COMPLEX_WORKER_TASK_RE =
+  /(?:architect|architecture|refactor|debug|root\s*cause|audit|security|algorithm|system\s*design|migration|performance|optimi[sz]e|full\s*test|code\s*review|implement|brochure|whitepaper|strategy|架构|重构|排查|根因|审计|安全|算法|系统设计|迁移|性能优化|全量测试|代码审查|深度分析|核心实现|设计方案|修复\s*bug|修复问题|手册|方案)/i;
+
+const LIGHT_WORKER_TASK_RE =
+  /(?:format|translate|summari[sz]e|rename|typo|list\s+files|check\s+status|extract|copy|lookup|fetch\s+title|simple\s+check|翻译|摘要|总结|润色|整理列表|格式化|简单查询|检索|提取|核对|检查状态|重命名|错别字|列出)/i;
+
+export type WorkerTaskComplexity = "complex" | "medium" | "light";
+
+export function classifyWorkerTaskComplexity(taskText: string): WorkerTaskComplexity {
+  const clean = (taskText || "").trim();
+  if (!clean) return "medium";
+  if (COMPLEX_WORKER_TASK_RE.test(clean) || clean.length >= 360) {
+    return "complex";
+  }
+  if (LIGHT_WORKER_TASK_RE.test(clean) && clean.length < 220) {
+    return "light";
+  }
+  return "medium";
+}
+
+/**
+ * Resolve the adaptive ModelTierId for an ephemeral worker using the user's configured
+ * `workerDefaultTier` ("T1" | "T2" | "T3" | "T4", default "T3") as baseline gravity/floor:
+ * - T1 (旗舰): complex/medium -> flagship (T1), light -> sub_flagship (T2) (NEVER drops to value/T4)
+ * - T2 (次旗舰): complex -> flagship (T1), medium -> sub_flagship (T2), light -> mainstream (T3) (NEVER drops to value/T4)
+ * - T3 (主力, default): complex -> sub_flagship (T2), medium -> mainstream (T3), light -> value (T4)
+ * - T4 (轻量): default value (T4), complex bumps up to mainstream (T3)
+ */
+export function resolveAdaptiveWorkerTier(
+  baseline: WorkerDefaultTier | null | undefined,
+  taskText: string,
+  explicitTier?: ModelTierId | null,
+): ModelTierId {
+  const effectiveBaseline: WorkerDefaultTier =
+    baseline === "T1" || baseline === "T2" || baseline === "T3" || baseline === "T4" ? baseline : "T3";
+
+  if (explicitTier) {
+    if ((effectiveBaseline === "T1" || effectiveBaseline === "T2") && explicitTier === "value") {
+      return "mainstream";
+    }
+    return explicitTier;
+  }
+
+  const complexity = classifyWorkerTaskComplexity(taskText);
+  switch (effectiveBaseline) {
+    case "T1":
+      return complexity === "light" ? "sub_flagship" : "flagship";
+    case "T2":
+      if (complexity === "complex") return "flagship";
+      if (complexity === "light") return "mainstream";
+      return "sub_flagship";
+    case "T3":
+      if (complexity === "complex") return "sub_flagship";
+      if (complexity === "light") return "value";
+      return "mainstream";
+    case "T4":
+      return complexity === "complex" ? "mainstream" : "value";
+  }
 }
 
 export interface TierCandidateEntry {

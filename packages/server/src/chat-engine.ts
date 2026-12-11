@@ -51,6 +51,7 @@ import {
   getActiveWorkerSnapshot,
   isThreadAiRunActive,
   isWorkflowOrchestratedTurn,
+  reconcileGhostBusyBots,
   recordSkillUsage,
   resolveEffectiveWorkflowTopMode,
   resolveThreadExecutionWorkspace,
@@ -863,12 +864,12 @@ function getActiveBotTurnCount(key: string): number {
 
 export function getBotMaxConcurrency(store: ThreePaceStore, botId: string): number {
   if (isPrimaryAssistantBot(store, botId)) return Number.POSITIVE_INFINITY;
-  const bot = store.getSnapshot().bots.find((b) => b.id === botId);
+  const bot = store.getSnapshotReadOnly().bots.find((b) => b.id === botId);
   const raw = bot?.maxConcurrency;
   if (typeof raw === "number" && Number.isFinite(raw)) {
     return Math.max(1, Math.min(10, Math.round(raw)));
   }
-  return 1;
+  return 3;
 }
 
 function isBotAtConcurrencyCapacity(
@@ -882,10 +883,28 @@ function isBotAtConcurrencyCapacity(
   const localActive = getActiveBotTurnCount(effectiveQueueKey);
   if (maxConc <= 1) {
     const isRunnerActive = effectiveQueueKey === botId ? isThreadAiRunActive(undefined, botId) : false;
-    const isStoreBusy =
-      options?.bypassStoreBusyCheck || effectiveQueueKey !== botId
-        ? false
-        : Boolean(store.getSnapshot().bots.find((b) => b.id === botId)?.busy);
+    let isStoreBusy = false;
+    if (!options?.bypassStoreBusyCheck && effectiveQueueKey === botId) {
+      const botSnap = store.getSnapshotReadOnly().bots.find((b) => b.id === botId);
+      isStoreBusy = Boolean(botSnap?.busy);
+      if (
+        isStoreBusy &&
+        !isRunnerActive &&
+        localActive === 0 &&
+        botSnap &&
+        !botSnap.isRemoteFriendBot &&
+        botSnap.turnPhase === "accepted"
+      ) {
+        const healed = reconcileGhostBusyBots(store, {
+          botId,
+          acceptedGraceMs: 0,
+          isBotActiveExternally: (id) => getActiveBotTurnCount(id) > 0,
+        });
+        if (healed.includes(botId)) {
+          isStoreBusy = false;
+        }
+      }
+    }
     return localActive >= 1 || isRunnerActive || isStoreBusy;
   }
   const activeRunnerCount = effectiveQueueKey === botId ? getActiveAiRunCount(botId) : 0;
@@ -980,7 +999,7 @@ async function drainBotTurnQueue(store: ThreePaceStore, queueKey: string, botIdF
 }
 
 function isPrimaryAssistantBot(store: ThreePaceStore, botId: string): boolean {
-  const assistantId = store.getSnapshot().me.assistantBotId;
+  const assistantId = store.getSnapshotReadOnly().me.assistantBotId;
   return Boolean(assistantId && botId === assistantId);
 }
 
@@ -2200,7 +2219,7 @@ export function pushBotTurnStatusToP2pIfRegistered(
 ): void {
   const pusher = p2pBotStatusPushers.get(store);
   if (!pusher) return;
-  const snap = store.getSnapshot();
+  const snap = store.getSnapshotReadOnly();
   const thread = snap.threads.find((t) => t.id === payload.threadId);
   if (!thread) return;
   let groupId = payload.groupId ?? null;
@@ -2231,7 +2250,7 @@ export function pushMessageToP2pIfRegistered(
   if (!message || message.isRemoteFriend) return;
   const pusher = p2pMessagePushers.get(store);
   if (!pusher) return;
-  const snap = store.getSnapshot();
+  const snap = store.getSnapshotReadOnly();
   const thread = snap.threads.find((t) => t.id === threadId);
   if (!thread) return;
   if (thread.kind === "group") {
@@ -3074,6 +3093,8 @@ function scheduleBotTurnWithHandoff(
     needsStartApproval?: boolean;
     triggeredByUserId?: string;
     relockGreenlightAfterTurn?: boolean;
+    reuseMessageId?: string | null;
+    resumeMode?: "foreground" | "background";
   },
   chain: HandoffChainContext,
 ): Message | null {
@@ -3121,6 +3142,8 @@ function scheduleBotTurnWithHandoff(
           sessionRole: runOpts.sessionRole,
           needsStartApproval: runOpts.needsStartApproval,
           triggeredByUserId: runOpts.triggeredByUserId,
+          ...(runOpts.reuseMessageId ? { reuseMessageId: runOpts.reuseMessageId } : {}),
+          ...(runOpts.resumeMode ? { resumeMode: runOpts.resumeMode } : {}),
           customRunner: boundCustomRunner,
           onTurnComplete: (info: TurnCompleteInfo) => {
             handleBotTurnCompleteHandoff(store, info, chain);
@@ -3978,6 +4001,8 @@ export function postThreadMessage(
     loopEnabled?: boolean;
     loopMaxRounds?: number | null;
     steerTaskLineId?: string | null;
+    reuseMessageId?: string;
+    resumeMode?: "foreground" | "background";
   },
   execOpts?: PostThreadExecOptions,
 ) {
@@ -4932,7 +4957,7 @@ export function postThreadMessage(
               respondingBots.length > 1 ||
               isGroup ||
               rb.id === snap.me.assistantBotId ||
-              (typeof rb.maxConcurrency === "number" && rb.maxConcurrency > 1),
+              (typeof rb.maxConcurrency === "number" ? rb.maxConcurrency > 1 : true),
             taskLineId: rbIsRealMembersOnly ? null : (createdTaskLine?.id ?? null),
             taskStepId: rbIsRealMembersOnly ? null : assignedStepId,
             trackTaskLine: rbIsRealMembersOnly ? false : undefined,
@@ -5158,17 +5183,6 @@ export function postThreadMessage(
     const isAssistantBot = isPrimaryAssistantBot(store, deferred.bot.id);
     const botMaxConcurrency = getBotMaxConcurrency(store, deferred.bot.id);
     const canAcceptConcurrentInDm = isAssistantBot || botMaxConcurrency > 1;
-    const activeBotSlots = Math.max(
-      getActiveBotTurnCount(deferred.bot.id),
-      getActiveAiRunCount(deferred.bot.id),
-    );
-    const isSpecialistBusyInSameThread =
-      !isAssistantBot &&
-      (botMaxConcurrency <= 1
-        ? getActiveWorkerSnapshot(deferred.bot.id).active ||
-          isThreadAiRunActive(threadId, deferred.bot.id) ||
-          getActiveBotTurnCount(deferred.bot.id) > 0
-        : activeBotSlots >= botMaxConcurrency);
 
     const immediatePlaceholder = scheduleBotTurnWithHandoff(
       store,
@@ -5189,6 +5203,8 @@ export function postThreadMessage(
         needsStartApproval: deferred.needsStartApproval,
         triggeredByUserId: deferred.triggeredByUserId,
         relockGreenlightAfterTurn: deferred.relockGreenlightAfterTurn,
+        ...(body.reuseMessageId ? { reuseMessageId: body.reuseMessageId } : {}),
+        ...(body.resumeMode ? { resumeMode: body.resumeMode } : {}),
       },
       {
         handoffDepth: 0,
@@ -5207,43 +5223,6 @@ export function postThreadMessage(
     );
     if (immediatePlaceholder) {
       tx.response.botMessages.push(immediatePlaceholder);
-    }
-
-    // Case A (Specialist bot busy in the SAME thread):
-    // The user's message has been queued above for the Worker's next step;
-    // immediately trigger a non-blocking Front-Desk fast reply so the bot responds in ~2-4s.
-    if (isSpecialistBusyInSameThread) {
-      const boundFrontRunner = execOpts?.customRunner
-        ? (ctx: {
-            signal: AbortSignal;
-            onDelta: (delta: string) => void;
-            userPrompt: string;
-            systemContext: string;
-            dynamicContext?: string;
-            readOnly?: boolean;
-            sessionRole?: "worker" | "front";
-          }) => execOpts.customRunner!({ ...ctx, bot: deferred.bot, threadId })
-        : undefined;
-      const frontPlaceholder = startThreadAiRun(store, {
-        threadId,
-        bot: deferred.bot,
-        userMsg: deferred.userMsg,
-        promptText: runPrompt,
-        isGroup: deferred.isGroup,
-        contextCapsule: body.contextCapsule ?? null,
-        allowConcurrentInThread: true,
-        sessionRole: "front",
-        deliveryKind: "ack",
-        readOnly: true,
-        trackTaskLine: false,
-        steeringQueuedForWorker: true,
-        workflowSnapshot: deferred.workflowSnapshot,
-        customRunner: boundFrontRunner,
-        onTurnComplete: (info) => {
-          pushCompletedBotMessageToP2p(store, info);
-        },
-      });
-      tx.response.botMessages.push(frontPlaceholder);
     }
   }
   return tx.response;
@@ -6548,6 +6527,9 @@ export function continueStoppedBotMessage(
   opts: {
     messageId: string;
     botId?: string;
+    reuseMessageId?: string;
+    resumeMode?: "foreground" | "background";
+    customPrompt?: string;
     customRunner?: Parameters<typeof startThreadAiRun>[1]["customRunner"];
   },
 ):
@@ -6613,16 +6595,27 @@ export function continueStoppedBotMessage(
     const previousPartial = (targetMsg.text || "")
       .replace(/（?已手动停止[^）]*）?/g, "")
       .trim();
-    const continuationPrompt = [
-      "【系统指令：静默继续未完成的任务】",
-      "你上一次针对以下用户原始请求的执行被中途停止（或中断）了。请直接从断点继续完成该原始任务，不要偏题到群里其他成员或后续无关的新话题，也不要重复已经完成的步骤。",
-      originalInstruction ? `\n[原始用户请求]\n${originalInstruction}` : "",
-      previousPartial
-        ? `\n[上次中断前已输出的部分内容（供衔接参考）]\n${previousPartial.slice(0, 1500)}`
-        : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const customPromptTrimmed = typeof opts.customPrompt === "string" ? opts.customPrompt.trim() : "";
+    const continuationPrompt = customPromptTrimmed
+      ? [
+          customPromptTrimmed,
+          originalInstruction ? `\n[原始用户请求]\n${originalInstruction}` : "",
+          previousPartial
+            ? `\n[上次中断前已输出的部分内容（供衔接参考）]\n${previousPartial.slice(0, 1500)}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : [
+          "【系统指令：静默继续未完成的任务】",
+          "你上一次针对以下用户原始请求的执行被中途停止（或中断）了。请直接从断点继续完成该原始任务，不要偏题到群里其他成员或后续无关的新话题，也不要重复已经完成的步骤。",
+          originalInstruction ? `\n[原始用户请求]\n${originalInstruction}` : "",
+          previousPartial
+            ? `\n[上次中断前已输出的部分内容（供衔接参考）]\n${previousPartial.slice(0, 1500)}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
 
     if (!botPerm.allowed) {
       const cardRes = createActionCardAndNeedsYou(snap, helpers, {
@@ -6691,6 +6684,19 @@ export function continueStoppedBotMessage(
 
     const useRealAsyncRun = Boolean(opts.customRunner) || process.env.THREE_PACE_TEST_MODE !== "1";
     const anchorUserMsg = originalUserMsg ?? targetMsg;
+    const wasPlainForegroundChat = targetMsg.kind === "text" && !targetMsg.liveTaskCard;
+    const effectiveResumeMode: "foreground" | "background" =
+      opts.resumeMode === "foreground" || opts.resumeMode === "background"
+        ? opts.resumeMode
+        : wasPlainForegroundChat
+          ? "foreground"
+          : "background";
+    const effectiveReuseMessageId =
+      typeof opts.reuseMessageId === "string" && opts.reuseMessageId.trim()
+        ? opts.reuseMessageId.trim()
+        : targetMsg.role === "bot"
+          ? targetMsg.id
+          : undefined;
     if (useRealAsyncRun) {
       return {
         response: {
@@ -6708,27 +6714,44 @@ export function continueStoppedBotMessage(
           anchorUserMsg: structuredClone(anchorUserMsg),
           continuationPrompt,
           isGroup,
+          reuseMessageId: effectiveReuseMessageId,
+          resumeMode: effectiveResumeMode,
         },
       };
     }
 
     const replyText = `${bot.name} 已从断点静默继续原任务（${(originalInstruction || targetMsg.text).slice(0, 60)}）。`;
-    const replyMsg: Message = {
-      id: makeId("msg"),
-      threadId,
-      role: "bot",
-      senderBotId: bot.id,
-      senderName: bot.name,
-      kind: "text",
-      text: replyText,
-      replyToId: originalUserMsg?.id ?? messageId,
-      contextCapsule: anchorUserMsg.contextCapsule ?? null,
-      createdAt: Date.now(),
-    };
-    (snap.messagesByThread[threadId] ??= []).push(replyMsg);
+    const reuseTargetMsg = effectiveReuseMessageId
+      ? threadMsgs.find((m) => m.id === effectiveReuseMessageId && m.role === "bot")
+      : undefined;
+    let replyMsg: Message;
+    if (reuseTargetMsg) {
+      reuseTargetMsg.text = replyText;
+      (reuseTargetMsg as Message & { streaming?: boolean }).streaming = false;
+      if (effectiveResumeMode === "foreground") {
+        reuseTargetMsg.kind = "text";
+        delete reuseTargetMsg.liveTaskCard;
+        delete reuseTargetMsg.needsStartApproval;
+      }
+      replyMsg = reuseTargetMsg;
+    } else {
+      replyMsg = {
+        id: makeId("msg"),
+        threadId,
+        role: "bot",
+        senderBotId: bot.id,
+        senderName: bot.name,
+        kind: "text",
+        text: replyText,
+        replyToId: originalUserMsg?.id ?? messageId,
+        contextCapsule: anchorUserMsg.contextCapsule ?? null,
+        createdAt: Date.now(),
+      };
+      (snap.messagesByThread[threadId] ??= []).push(replyMsg);
+    }
     thread.hidden = false;
     thread.lastMessagePreview = replyText;
-    thread.lastMessageAt = replyMsg.createdAt;
+    thread.lastMessageAt = Date.now();
     helpers.emitMessage(replyMsg);
 
     return {
@@ -6761,7 +6784,8 @@ export function continueStoppedBotMessage(
   }
 
   if (tx.deferred) {
-    const { bot, anchorUserMsg, continuationPrompt, isGroup } = tx.deferred;
+    const { bot, anchorUserMsg, continuationPrompt, isGroup, reuseMessageId, resumeMode } = tx.deferred;
+    const isBackgroundResume = resumeMode === "background";
     let immediatePlaceholder: Message | null = null;
     enqueueBotTurn(store, bot.id, threadId, () =>
       runQueuedBotAiTurn(
@@ -6774,8 +6798,10 @@ export function continueStoppedBotMessage(
           isGroup,
           contextCapsule: anchorUserMsg.contextCapsule ?? null,
           allowConcurrentInThread: true,
-          trackTaskLine: true,
-          immediateLiveTaskCard: true,
+          ...(reuseMessageId ? { reuseMessageId } : {}),
+          resumeMode,
+          trackTaskLine: isBackgroundResume,
+          immediateLiveTaskCard: isBackgroundResume,
           ...(opts.customRunner ? { customRunner: opts.customRunner } : {}),
         },
         (placeholder) => {

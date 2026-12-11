@@ -21,6 +21,7 @@ import {
 import {
   detectPromptScoreboardDomain,
   normalizeRhythmModelTierToId,
+  resolveAdaptiveWorkerTier,
   resolveModelForTier,
 } from "../ai/aa-sync.ts";
 import {
@@ -43,6 +44,7 @@ import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
 import { notifyPairedMobiles } from "./push-notify.ts";
+import { loadUserSettings } from "./settings-store.ts";
 
 export interface WorkerAssignmentRecord extends AssignmentItem {
   isWorker?: boolean;
@@ -2171,16 +2173,23 @@ export function spawnWorkers(
     workerBotId: string;
   }> = [];
 
+  const workerDefaultTier = loadUserSettings(store).ai.workerDefaultTier ?? "T3";
+
   for (let i = 0; i < validSpecs.length; i += 1) {
     const spec = validSpecs[i]!;
     const fallbackEngine: AiEngineId = fromBot?.engine ?? "claude";
     let resolvedTierSlot: { engine: AiEngineId; model: string } | null = null;
-    if (!spec.model && effectiveTierId) {
+    if (!spec.model) {
       const effectiveDomain =
         input.domain ??
         turnWf?.domain ??
         (spec.task ? detectPromptScoreboardDomain(spec.task) : "default");
-      const tierRes = resolveModelForTier(store, effectiveDomain, effectiveTierId);
+      const workerTierId = resolveAdaptiveWorkerTier(
+        workerDefaultTier,
+        `${spec.role} ${spec.task}`,
+        effectiveTierId,
+      );
+      const tierRes = resolveModelForTier(store, effectiveDomain, workerTierId);
       if (tierRes.slot) {
         resolvedTierSlot = { engine: tierRes.slot.engine, model: tierRes.slot.model };
       }

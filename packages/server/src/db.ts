@@ -7,6 +7,7 @@ import {
   isMediaV2Content,
   normalizeMiniAppPermissions,
   type AppBootstrapSnapshot,
+  type Bot,
   type CoreWorkflowRhythm,
   type Friend,
   type LiveTaskCardPayload,
@@ -23,6 +24,7 @@ import {
   type SubagentRun,
   type TaskLineItem,
   type ThinkingModulePreset,
+  type ThreadSummary,
 } from "@3pace/shared";
 import { deckToLegacySlides, isSlideContent, legacyToDeck, parseDeck } from "@3pace/canvas-core";
 import { buildBundledAaModels, hasLegacyFakeAaScores, sanitizeModelDomainPrefs } from "./ai/aa-sync.ts";
@@ -685,6 +687,105 @@ function sweepRunningToolCallsOnMessage(msg: Message, now: number): boolean {
   return changed;
 }
 
+export interface InterruptedWorkflowResumeItem {
+  threadId: string;
+  messageId: string;
+  botId: string;
+  title: string;
+  completedSteps: string[];
+  pendingSteps: string[];
+}
+
+const INTERRUPTED_WORKFLOW_RESUME_WINDOW_MS = 30 * 60_000;
+
+/**
+ * Detect active local-bot workflows interrupted within the last 30 minutes before boot cleanup
+ * settles their `liveTaskCard.phase` from `"running"` to `"cancelled"`.
+ * Deduplicated per `(threadId, botId)`, keeping the latest message per bot/thread.
+ */
+export function collectRecentlyInterruptedWorkflowsOnBoot(
+  snap: AppBootstrapSnapshot,
+  now = Date.now(),
+): InterruptedWorkflowResumeItem[] {
+  const byThread = snap.messagesByThread;
+  if (!byThread || typeof byThread !== "object") return [];
+
+  const botsById = new Map<string, Bot>();
+  for (const bot of snap.bots ?? []) {
+    if (bot && typeof bot.id === "string") {
+      botsById.set(bot.id, bot);
+    }
+  }
+
+  const latestByThreadBot = new Map<string, { ts: number; item: InterruptedWorkflowResumeItem }>();
+
+  for (const threadId of Object.keys(byThread)) {
+    const list = byThread[threadId];
+    if (!Array.isArray(list) || list.length === 0) continue;
+
+    for (const msg of list) {
+      if (!msg || typeof msg.id !== "string") continue;
+      const card = msg.liveTaskCard;
+      if (!card || card.phase !== "running") continue;
+
+      // Workflow-net runs and persisted loops have their own dedicated startup resumers.
+      if (typeof card.taskLineId === "string" && card.taskLineId.startsWith("tl_wf_")) continue;
+      if (
+        card.loopState &&
+        (card.loopState.status === "running" || card.loopState.interruptedByRestart === true)
+      ) {
+        continue;
+      }
+
+      const lastActiveAt = card.updatedAt || msg.createdAt || 0;
+      if (lastActiveAt <= 0 || now - lastActiveAt > INTERRUPTED_WORKFLOW_RESUME_WINDOW_MS) {
+        continue;
+      }
+
+      const trimmedText = (msg.text ?? "").trim();
+      if (trimmedText.includes("已手动停止")) continue;
+
+      const steps = Array.isArray(card.steps) ? card.steps : [];
+      const hasUnfinishedSteps = steps.length > 0 && steps.some((s) => s.status !== "done");
+      const lacksRealOutput = !trimmedText || trimmedText === (card.title ?? "").trim();
+      if (!hasUnfinishedSteps && !lacksRealOutput) continue;
+
+      const botId = (msg.senderBotId || card.leadBotId || "").trim();
+      if (!botId) continue;
+      const bot = botsById.get(botId);
+      if (!bot || bot.isRemoteFriendBot === true) continue;
+
+      const completedSteps = steps
+        .filter((s) => s.status === "done")
+        .map((s) => (s.title || s.id || "").trim())
+        .filter(Boolean);
+      const pendingSteps = steps
+        .filter((s) => s.status !== "done")
+        .map((s) => (s.title || s.id || "").trim())
+        .filter(Boolean);
+      const title = (card.title || "").trim() || "未命名工作流";
+
+      const key = `${threadId}::${botId}`;
+      const prev = latestByThreadBot.get(key);
+      if (!prev || lastActiveAt >= prev.ts) {
+        latestByThreadBot.set(key, {
+          ts: lastActiveAt,
+          item: {
+            threadId,
+            messageId: msg.id,
+            botId,
+            title,
+            completedSteps,
+            pendingSteps,
+          },
+        });
+      }
+    }
+  }
+
+  return Array.from(latestByThreadBot.values()).map((entry) => entry.item);
+}
+
 /**
  * Settle a stale `liveTaskCard` whose `phase === "running"` on boot or idle sweep.
  *
@@ -797,6 +898,31 @@ export function cleanupStaleP2pLiveMessages(snap: AppBootstrapSnapshot): boolean
   }
 
   return changed;
+}
+
+const EPHEMERAL_THREAD_TTL_MS = 12 * 60 * 60 * 1000;
+
+/**
+ * Boot cleanup for leftover ephemeral read-only threads older than 12 hours.
+ */
+export function cleanupStaleEphemeralThreadsOnBoot(snap: AppBootstrapSnapshot, now = Date.now()): boolean {
+  if (!Array.isArray(snap.threads) || snap.threads.length === 0) return false;
+  const staleIds = new Set<string>();
+  for (const t of snap.threads) {
+    if (!t || t.ephemeral !== true) continue;
+    const lastAt = typeof t.lastMessageAt === "number" && Number.isFinite(t.lastMessageAt) ? t.lastMessageAt : 0;
+    if (now - lastAt > EPHEMERAL_THREAD_TTL_MS) {
+      staleIds.add(t.id);
+    }
+  }
+  if (staleIds.size === 0) return false;
+  snap.threads = snap.threads.filter((t) => !staleIds.has(t.id));
+  if (snap.messagesByThread && typeof snap.messagesByThread === "object") {
+    for (const id of staleIds) {
+      delete snap.messagesByThread[id];
+    }
+  }
+  return true;
 }
 
 /**
@@ -914,6 +1040,14 @@ export class ThreePaceStore {
   private pendingSnapshotEvent: ServerEvent | null = null;
   private static readonly SNAPSHOT_COALESCE_MS = 250;
   private pendingVaultEvents: ServerEvent[] = [];
+  private interruptedWorkflowsToResume: Array<{
+    threadId: string;
+    messageId: string;
+    botId: string;
+    title: string;
+    completedSteps: string[];
+    pendingSteps: string[];
+  }> = [];
   private persistenceStats: StorePersistenceStats = {
     lastEntitiesWritten: 0,
     lastEntitiesDeleted: 0,
@@ -987,8 +1121,30 @@ export class ThreePaceStore {
         }
       }
       const cleanedP2pLive = cleanupStaleP2pLiveMessages(this.snapshot);
+      this.interruptedWorkflowsToResume = collectRecentlyInterruptedWorkflowsOnBoot(this.snapshot);
       const cleanedHistorical = cleanupHistoricalMessagesOnBoot(this.snapshot);
-      if (clearedStaleGroupApproval || cleanedP2pLive || cleanedHistorical) {
+      const cleanedEphemeral = cleanupStaleEphemeralThreadsOnBoot(this.snapshot);
+      // Boot recovery: no local AI runner is alive right after loading from disk, so clear any
+      // leftover busy / accepted ghost state on local bots (preserve waiting_approval).
+      let clearedGhostBusyBots = false;
+      for (const bot of this.snapshot.bots ?? []) {
+        if (bot.isRemoteFriendBot) continue;
+        if (bot.turnPhase === "waiting_approval") continue;
+        if (
+          bot.busy === true ||
+          bot.turnPhase === "accepted" ||
+          bot.turnPhase === "starting" ||
+          bot.turnPhase === "thinking" ||
+          bot.turnPhase === "queued"
+        ) {
+          bot.busy = false;
+          bot.turnPhase = "idle";
+          bot.activeThreadId = null;
+          bot.currentActivity = null;
+          clearedGhostBusyBots = true;
+        }
+      }
+      if (clearedStaleGroupApproval || cleanedP2pLive || cleanedHistorical || cleanedEphemeral || clearedGhostBusyBots) {
         this.persistFullSnapshot(this.snapshot);
       }
     }
@@ -1023,6 +1179,12 @@ export class ThreePaceStore {
 
   public getSchemaVersion(): number {
     return this.schemaVersion;
+  }
+
+  public consumeInterruptedWorkflowsToResume(): InterruptedWorkflowResumeItem[] {
+    const items = this.interruptedWorkflowsToResume;
+    this.interruptedWorkflowsToResume = [];
+    return items;
   }
 
   /** Baseline backfill (batched, async) + periodic trash purge / object GC. Timers never keep the process alive. */
@@ -1316,6 +1478,139 @@ export class ThreePaceStore {
       this.broadcast(event);
     }
     return result;
+  }
+
+  /**
+   * Fast O(1) incremental bot patch (<10ms): mutates the single bot (and its DM thread if changed)
+   * in-place, writes ONLY the 1-2 affected rows directly to SQLite `entities`, and emits lightweight
+   * SSE events — zero full-snapshot cloning.
+   */
+  public patchBotEntityFast<T>(
+    botId: string,
+    updater: (bot: Bot, dmThread: ThreadSummary | undefined, snap: Readonly<AppBootstrapSnapshot>) => T,
+    opts?: { reason?: string },
+  ): T {
+    if (this.closed) throw new StoreClosedError("patchBotEntityFast");
+    const botIdx = this.snapshot.bots.findIndex((b) => b.id === botId);
+    if (botIdx < 0) throw new Error(`Bot not found: ${botId}`);
+    const bot = this.snapshot.bots[botIdx]!;
+    const dmThreadIdx = bot.dmThreadId
+      ? this.snapshot.threads.findIndex((t) => t.id === bot.dmThreadId)
+      : -1;
+    const dmThread = dmThreadIdx >= 0 ? this.snapshot.threads[dmThreadIdx] : undefined;
+
+    // Tiny rollback backup (only 1-2 objects, ~2KB instead of 35MB)
+    const botBackup = structuredClone(bot);
+    const dmThreadBackup = dmThread ? structuredClone(dmThread) : undefined;
+    const dmThreadBeforeJson = dmThread ? JSON.stringify(dmThread) : null;
+
+    let result: T;
+    try {
+      result = updater(bot, dmThread, this.snapshot);
+      if (typeof bot.avatarUrl === "string" && bot.avatarUrl.startsWith("data:")) {
+        bot.avatarUrl = externalizeInlineAvatar(this.dataDir, bot.avatarUrl);
+      }
+
+      const now = Date.now();
+      const botJson = JSON.stringify(bot);
+      const botSig = `${botIdx}|${botJson}`;
+      const botKey = `bots::${bot.id}`;
+
+      const dmThreadAfterJson = dmThread ? JSON.stringify(dmThread) : null;
+      const dmThreadChanged = Boolean(dmThread && dmThreadAfterJson !== dmThreadBeforeJson);
+      const dmThreadSig = dmThread && dmThreadAfterJson !== null ? `${dmThreadIdx}|${dmThreadAfterJson}` : null;
+      const dmThreadKey = dmThread ? `threads::${dmThread.id}` : null;
+
+      const insertEntity = this.db.prepare(
+        "INSERT OR REPLACE INTO entities (collection, id, position, data_json, updated_at) VALUES (?, ?, ?, ?, ?)",
+      );
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        insertEntity.run("bots", bot.id, botIdx, botJson, now);
+        if (dmThread && dmThreadChanged && dmThreadAfterJson !== null) {
+          insertEntity.run("threads", dmThread.id, dmThreadIdx, dmThreadAfterJson, now);
+        }
+        this.db.exec("COMMIT");
+      } catch (dbErr) {
+        try {
+          const dbWithTx = this.db as unknown as { isTransaction?: boolean };
+          if (dbWithTx.isTransaction !== false) {
+            this.db.exec("ROLLBACK");
+          }
+        } catch {
+          // ignore rollback error
+        }
+        throw dbErr;
+      }
+
+      if (this.persistCacheValid) {
+        this.lastEntityJsonByKey.set(botKey, botSig);
+        if (dmThreadChanged && dmThreadKey && dmThreadSig) {
+          this.lastEntityJsonByKey.set(dmThreadKey, dmThreadSig);
+        }
+      }
+
+      this.broadcast({ type: "bot_updated", bot: structuredClone(bot), at: now });
+      this.broadcast({ type: "snapshot_updated", reason: opts?.reason ?? "bot_patched", at: now });
+      return result;
+    } catch (err) {
+      // Restore in-memory state cleanly on validation error or DB error
+      this.snapshot.bots[botIdx] = botBackup;
+      if (dmThreadIdx >= 0 && dmThreadBackup) {
+        this.snapshot.threads[dmThreadIdx] = dmThreadBackup;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Fast permanent deletion of an ephemeral thread and all of its messages from memory + SQLite.
+   */
+  public deleteEphemeralThreadFast(threadId: string): { ok: true; deleted: boolean; deletedMessages: number } {
+    if (this.closed) throw new StoreClosedError("deleteEphemeralThreadFast");
+    const idx = this.snapshot.threads.findIndex((t) => t.id === threadId);
+    const existing = idx >= 0 ? this.snapshot.threads[idx] : undefined;
+    if (existing && existing.ephemeral !== true) {
+      const err = new Error("Only ephemeral threads can be deleted via this endpoint") as Error & { status?: number };
+      err.status = 403;
+      throw err;
+    }
+    const existingMsgs = this.snapshot.messagesByThread[threadId] ?? [];
+    const deletedMsgIds = existingMsgs.map((m) => m.id);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM entities WHERE collection = 'threads' AND id = ?").run(threadId);
+      this.db.prepare("DELETE FROM messages WHERE thread_id = ?").run(threadId);
+      this.db.exec("COMMIT");
+    } catch (dbErr) {
+      try {
+        const dbWithTx = this.db as unknown as { isTransaction?: boolean };
+        if (dbWithTx.isTransaction !== false) {
+          this.db.exec("ROLLBACK");
+        }
+      } catch {
+        // ignore rollback error
+      }
+      throw dbErr;
+    }
+
+    if (idx >= 0) {
+      this.snapshot.threads.splice(idx, 1);
+    }
+    delete this.snapshot.messagesByThread[threadId];
+
+    if (this.persistCacheValid) {
+      this.lastEntityJsonByKey.delete(`threads::${threadId}`);
+      for (const msgId of deletedMsgIds) {
+        this.lastMessageJsonById.delete(msgId);
+      }
+    }
+
+    if (idx >= 0 || deletedMsgIds.length > 0) {
+      this.broadcast({ type: "snapshot_updated", reason: "ephemeral_thread_deleted", at: Date.now() });
+    }
+    return { ok: true, deleted: idx >= 0, deletedMessages: deletedMsgIds.length };
   }
 
   /**

@@ -12,6 +12,7 @@ import { desktopApi } from "./lib/api.ts";
 import { useAppState, type NavSection } from "./state/AppStateContext.tsx";
 import { I18nProvider } from "./state/I18nContext.tsx";
 import { InboxView } from "./views/InboxView.tsx";
+import { MenuBarPopoverView } from "./views/MenuBarPopoverView.tsx";
 import { MessagesView } from "./views/MessagesView.tsx";
 import { ModelLabView } from "./views/ModelLabView.tsx";
 import { Onboarding } from "./views/Onboarding.tsx";
@@ -47,6 +48,19 @@ const tabSuspenseFallback = (
 );
 
 export function App() {
+  const isMenuBarSurface = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    return new URLSearchParams(window.location.search).get("surface") === "menubar";
+  }, []);
+
+  if (isMenuBarSurface) {
+    return (
+      <I18nProvider>
+        <MenuBarPopoverView />
+      </I18nProvider>
+    );
+  }
+
   return (
     <I18nProvider>
       <AppShell />

@@ -669,11 +669,21 @@ if (IS_DEVELOPER_ID) {
   }
   console.log(`[build-dmg] Signed ${nestedLibs.length} nested libraries/addons`);
 
-  // 6b. Sign nested helper executables inside frameworks (e.g. chrome_crashpad_handler, ShipIt)
+  // 6b. Sign nested helper executables inside frameworks (e.g. chrome_crashpad_handler, app_shim_loader, ShipIt)
   const extraExecs = [
     path.join(frameworksDir, "Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler"),
+    path.join(frameworksDir, "Electron Framework.framework/Versions/A/Helpers/app_shim_loader"),
     path.join(frameworksDir, "Squirrel.framework/Versions/A/Resources/ShipIt"),
   ];
+  const electronHelpersDir = path.join(frameworksDir, "Electron Framework.framework/Versions/A/Helpers");
+  if (fs.existsSync(electronHelpersDir)) {
+    for (const entry of fs.readdirSync(electronHelpersDir)) {
+      const full = path.join(electronHelpersDir, entry);
+      if (fs.statSync(full).isFile() && !extraExecs.includes(full)) {
+        extraExecs.push(full);
+      }
+    }
+  }
   for (const bin of extraExecs) {
     if (fs.existsSync(bin)) signFile(bin, false);
   }

@@ -1535,8 +1535,11 @@ class LiveLivingBotActor implements ThreePaceBotController {
     this.bgSheenEl = this.bgGroupEl.querySelector(".bg-sheen");
   }
 
-  shouldRunLoop(_nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()): boolean {
-    return this.isDomVisible();
+  shouldRunLoop(nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()): boolean {
+    if (!this.isDomVisible()) return false;
+    if (this.hovered || nowMs < this.pokeUntilMs || this.followPointer) return true;
+    if (this.state !== "idle" && this.state !== "listening" && this.state !== "sleeping") return true;
+    return !this.settled || this.clipPathDirty;
   }
 
   private resetToNeutralPose() {
@@ -1719,6 +1722,11 @@ class LiveLivingBotActor implements ThreePaceBotController {
     this.syncFaceDom(mode);
 
     const isQuietState = mode === "idle" || mode === "listening" || mode === "sleeping";
+    if (isQuietState && !this.hovered && !isPoking && !this.followPointer && this.settled && !this.clipPathDirty) {
+      this.resetToNeutralPose();
+      this.applyStaticAccessoryContourTransforms();
+      return false;
+    }
 
     const effectiveDt =
       this.lastTickMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - this.lastTickMs) * 0.001)) : dt;

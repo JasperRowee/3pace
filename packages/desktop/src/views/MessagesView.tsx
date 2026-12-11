@@ -1,9 +1,13 @@
 import type { Bot, GroupSharedScreenState, SharedScreenKind } from "@3pace/shared";
 import { SplitPane, cn } from "@3pace/ui";
+import { MessageSquare, Minimize2, Minus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
-import { BrowserSplitPane } from "./messages/BrowserSplitPane.tsx";
+import {
+  BROWSER_AI_NAVIGATE_EVENT,
+  BrowserSplitPane,
+} from "./messages/BrowserSplitPane.tsx";
 import { ChatStream } from "./messages/ChatStream.tsx";
 import type { FilesSubTab, OsSubTab } from "./messages/DockTaskAndLive.tsx";
 import {
@@ -70,12 +74,15 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
   const [screenDisplayMode, setScreenDisplayMode] = useState<ScreenDisplayMode>("dock");
   const [expandedFile, setExpandedFile] = useState<InlineFileItem | null>(null);
   const [browserSplitOpen, setBrowserSplitOpen] = useState(false);
-  const [browserSplitRatio, setBrowserSplitRatio] = useState(() => {
-    if (typeof window === "undefined") return 0.5;
-    const saved = Number(window.localStorage.getItem("3pace-browser-split-ratio"));
-    return Number.isFinite(saved) && saved >= 0.3 && saved <= 0.7 ? saved : 0.5;
+  const [browserFullscreen, setBrowserFullscreen] = useState(false);
+  const [floatingChatOpen, setFloatingChatOpen] = useState(false);
+  const [floatingChatOffset, setFloatingChatOffset] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
   });
-  const [isResizingBrowserSplit, setIsResizingBrowserSplit] = useState(false);
+  const [isDraggingFloatingChat, setIsDraggingFloatingChat] = useState(false);
+  const floatingChatRef = useRef<HTMLDivElement | null>(null);
+  const [aiBrowserNavUrl, setAiBrowserNavUrl] = useState<string | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [pendingDangerCommand, setPendingDangerCommand] = useState<{
@@ -154,12 +161,34 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     setExpandedFile(null);
     setScreenDisplayMode("dock");
     setBrowserSplitOpen(false);
+    setBrowserFullscreen(false);
+    setFloatingChatOpen(false);
+    setFloatingChatOffset({ x: 0, y: 0 });
+    setAiBrowserNavUrl(null);
     setActiveDockSection((prev) => (prev === "screen" ? "tasks" : prev));
     return () => {
       if (activeThreadKey) {
         void window.threePace?.browserDetachSplit?.({ roomId: activeThreadKey });
       }
     };
+  }, [activeThreadKey]);
+
+  // Automatically open BrowserSplitPane when AI calls browser_navigate (via browser:ai-navigate IPC event)
+  useEffect(() => {
+    const onAiNavigate = (e: Event) => {
+      const detail = (e as CustomEvent<{ roomId?: string; url?: string }>).detail;
+      if (!detail?.url) return;
+      const targetRoom = (detail.roomId || "").trim();
+      if (targetRoom && targetRoom !== "default" && activeThreadKey && targetRoom !== activeThreadKey) {
+        return;
+      }
+      setAiBrowserNavUrl(detail.url);
+      setExpandedFile(null);
+      setScreenDisplayMode("dock");
+      setBrowserSplitOpen(true);
+    };
+    window.addEventListener(BROWSER_AI_NAVIGATE_EVENT, onAiNavigate);
+    return () => window.removeEventListener(BROWSER_AI_NAVIGATE_EVENT, onAiNavigate);
   }, [activeThreadKey]);
 
   // If shared screen is closed externally, return display mode to dock
@@ -388,38 +417,81 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
 
   const handleCloseSplitBrowser = useCallback(() => {
     setBrowserSplitOpen(false);
+    setBrowserFullscreen(false);
+    setFloatingChatOpen(false);
+    setFloatingChatOffset({ x: 0, y: 0 });
     if (activeThreadKey) {
       void window.threePace?.browserDetachSplit?.({ roomId: activeThreadKey });
     }
   }, [activeThreadKey]);
 
-  const handleBrowserSplitterPointerDown = useCallback(
+  const handleToggleBrowserFullscreen = useCallback(() => {
+    setBrowserFullscreen((prev) => {
+      const next = !prev;
+      if (!next) {
+        setFloatingChatOpen(false);
+        setFloatingChatOffset({ x: 0, y: 0 });
+      }
+      return next;
+    });
+  }, []);
+
+  const handleExitBrowserFullscreen = useCallback(() => {
+    setBrowserFullscreen(false);
+    setFloatingChatOpen(false);
+    setFloatingChatOffset({ x: 0, y: 0 });
+  }, []);
+
+  const handleFloatingChatDragStart = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
       e.preventDefault();
-      setIsResizingBrowserSplit(true);
-      const container = splitContainerRef.current;
-      const startMove = (moveEvt: PointerEvent) => {
-        if (!container) return;
-        const rect = container.getBoundingClientRect();
-        if (rect.width <= 0) return;
-        const rightPx = rect.right - moveEvt.clientX;
-        const nextRatio = Math.min(0.68, Math.max(0.32, rightPx / rect.width));
-        setBrowserSplitRatio(nextRatio);
-        try {
-          window.localStorage.setItem("3pace-browser-split-ratio", nextRatio.toFixed(3));
-        } catch {
-          // ignore
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const originX = floatingChatOffset.x;
+      const originY = floatingChatOffset.y;
+      const containerRect = splitContainerRef.current?.getBoundingClientRect();
+      const popoverRect = floatingChatRef.current?.getBoundingClientRect();
+      const maxLeftMove = containerRect && popoverRect ? -(containerRect.width - popoverRect.width - 32) : -600;
+      const maxUpMove = containerRect && popoverRect ? -(containerRect.height - popoverRect.height - 32) : -400;
+
+      let latestX = originX;
+      let latestY = originY;
+      let rafId: number | null = null;
+      setIsDraggingFloatingChat(true);
+
+      const applyFrame = () => {
+        rafId = null;
+        if (floatingChatRef.current) {
+          floatingChatRef.current.style.transform = `translate3d(${latestX}px, ${latestY}px, 0)`;
         }
       };
-      const endMove = () => {
-        setIsResizingBrowserSplit(false);
-        window.removeEventListener("pointermove", startMove);
-        window.removeEventListener("pointerup", endMove);
+
+      const onMove = (moveEvt: PointerEvent) => {
+        latestX = Math.max(Math.min(0, maxLeftMove), Math.min(0, originX + (moveEvt.clientX - startX)));
+        latestY = Math.max(Math.min(0, maxUpMove), Math.min(0, originY + (moveEvt.clientY - startY)));
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(applyFrame);
+        }
       };
-      window.addEventListener("pointermove", startMove);
-      window.addEventListener("pointerup", endMove);
+
+      const onUp = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        setIsDraggingFloatingChat(false);
+        setFloatingChatOffset({ x: latestX, y: latestY });
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
     },
-    [],
+    [floatingChatOffset.x, floatingChatOffset.y],
   );
 
   const handleToggleDock = useCallback(() => {
@@ -546,184 +618,327 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
   const hasActiveBadge =
     menuCounts.pendingApprovalCount > 0 || menuCounts.runningTaskCount > 0;
 
-  const showFloatingDock = !standaloneSidebarOpen && !browserSplitOpen && floatingDockVisible;
+  const isBrowserFullscreenActive = browserSplitOpen && browserFullscreen;
+  const floatingChatTitle = group?.name || dmBot?.name || thread?.title || "群聊";
+  const floatingChatUnreadCount = thread?.unreadCount ?? 0;
+
+  const showFloatingDock =
+    !standaloneSidebarOpen && !browserSplitOpen && !isBrowserFullscreenActive && floatingDockVisible;
   const floatingRightInset = showFloatingDock ? 316 : 0;
 
   return (
     <div ref={splitContainerRef} className="relative flex h-full w-full overflow-hidden">
-      <div
-        ref={chatWrapperRef}
-        className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
-      >
-        <ChatStream
-          dockOpen={standaloneSidebarOpen}
-          roomPanelOpen={false}
-          onToggleDock={handleToggleDock}
-          menuOpen={false}
-          menuMuted={!standaloneSidebarOpen && !floatingDockVisible}
-          menuTriggerRef={menuTriggerRef}
-          menuPendingCount={menuCounts.pendingApprovalCount}
-          menuHasActive={hasActiveBadge}
-          rightFloatingInset={floatingRightInset}
-          onOpenRoomPanel={handleOpenRoomPanel}
-          onOpenWorkflowPanel={handleOpenWorkflowPanel}
-          onFocusLiveSurface={handleFocusLiveSurface}
-          onSendToTerminal={handleSendToTerminal}
-          onOpenThreadInfo={handleOpenThreadInfo}
-          pendingInsert={pendingInsert}
-          onConsumeInsert={consumePendingInsert}
-        />
-
-        {/* Non-blocking inline confirmation banner for destructive 1-click shell commands */}
-        {pendingDangerCommand ? (
-          <div
-            role="alert"
-            className="app-no-drag pointer-events-auto absolute top-[62px] left-1/2 z-30 flex max-w-[520px] -translate-x-1/2 items-center gap-3 rounded-[12px] px-3.5 py-2.5"
-            style={{
-              background: "var(--bg-elevated)",
-              border: "0.5px solid color-mix(in srgb, var(--status-warning) 55%, var(--edge-strong))",
-              boxShadow: "var(--shadow-popover)",
-            }}
-          >
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <span className="text-[12px] font-medium text-[var(--ink-primary)]">
-                检测到高危命令（{pendingDangerCommand.reason}），确认在终端运行？
-              </span>
-              <code className="font-mono-code truncate text-[11px] text-[var(--ink-tertiary)]">
-                {pendingDangerCommand.command}
-              </code>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setPendingDangerCommand(null)}
-                className="tp-press inline-flex h-[26px] cursor-pointer items-center rounded-[7px] border-0 bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const cmd = pendingDangerCommand.command;
-                  setPendingDangerCommand(null);
-                  runCommandInPty(cmd);
-                }}
-                className="tp-press inline-flex h-[26px] cursor-pointer items-center rounded-[7px] border-0 px-2.5 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90"
-                style={{ background: "var(--status-danger)" }}
-              >
-                确认运行
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        {/* Redesigned Right Floating Dock: Top 3×2 Grid + Bottom Unified Inline Card */}
-        <RightFloatingDock
-          visible={showFloatingDock}
-          activeSection={activeDockSection}
-          onSelectSection={setActiveDockSection}
-          activeScreenSubTab={activeScreenSubTab}
-          onSelectScreenSubTab={setActiveScreenSubTab}
-          sharedScreen={effectiveSharedScreen}
-          screenDisplayMode={screenDisplayMode}
-          onSelectScreenKind={handleSelectScreenKind}
-          onUpdateSharedScreen={handleUpdateSharedScreen}
-          onChangeScreenDisplayMode={handleChangeScreenDisplayMode}
-          onExpandSplitBrowser={handleExpandSplitBrowser}
-          splitBrowserOpen={browserSplitOpen}
-          onExpandFileSidebar={handleExpandFileSidebar}
-          onMentionBot={handleMentionBot}
-          onInsertText={handleInsertText}
-          focusedBotId={focusedBotId}
-          focusedDocId={focusedDocId}
-          focusedDocNonce={focusedDocNonce}
-          pendingTerminalCommand={pendingTerminalCommand}
-          onConsumePendingTerminalCommand={consumePendingTerminalCommand}
-        />
-      </div>
-
-      {/* Antigravity-style Same-Window Right Split-Pane Browser with 4px Draggable Left Splitter */}
-      {browserSplitOpen ? (
-        <>
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="调整聊天与浏览器分屏宽度"
-            onPointerDown={handleBrowserSplitterPointerDown}
-            className={cn(
-              "group relative z-30 h-full w-[4px] shrink-0 cursor-col-resize select-none transition-colors",
-              isResizingBrowserSplit
-                ? "bg-[var(--ink-primary)]/30"
-                : "bg-transparent hover:bg-[var(--ink-primary)]/18",
-            )}
+      {!isBrowserFullscreenActive ? (
+        <div
+          ref={chatWrapperRef}
+          className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+        >
+          <ChatStream
+            dockOpen={standaloneSidebarOpen}
+            roomPanelOpen={false}
+            onToggleDock={handleToggleDock}
+            menuOpen={false}
+            menuMuted={!standaloneSidebarOpen && !floatingDockVisible}
+            menuTriggerRef={menuTriggerRef}
+            menuPendingCount={menuCounts.pendingApprovalCount}
+            menuHasActive={hasActiveBadge}
+            rightFloatingInset={floatingRightInset}
+            onOpenRoomPanel={handleOpenRoomPanel}
+            onOpenWorkflowPanel={handleOpenWorkflowPanel}
+            onFocusLiveSurface={handleFocusLiveSurface}
+            onSendToTerminal={handleSendToTerminal}
+            onOpenThreadInfo={handleOpenThreadInfo}
+            pendingInsert={pendingInsert}
+            onConsumeInsert={consumePendingInsert}
           />
-          <div
-            className="relative h-full shrink-0 overflow-hidden"
-            style={{
-              width: `${Math.round(browserSplitRatio * 1000) / 10}%`,
-              minWidth: 360,
-            }}
-          >
-            <BrowserSplitPane
-              roomId={activeThreadKey || undefined}
-              initialUrl={effectiveSharedScreen?.browserUrl}
-              onClose={handleCloseSplitBrowser}
-            />
-          </div>
+
+          {/* Non-blocking inline confirmation banner for destructive 1-click shell commands */}
+          {pendingDangerCommand ? (
+            <div
+              role="alert"
+              className="app-no-drag pointer-events-auto absolute top-[62px] left-1/2 z-30 flex max-w-[520px] -translate-x-1/2 items-center gap-3 rounded-[12px] px-3.5 py-2.5"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid color-mix(in srgb, var(--status-warning) 55%, var(--edge-strong))",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+                  检测到高危命令（{pendingDangerCommand.reason}），确认在终端运行？
+                </span>
+                <code className="font-mono-code truncate text-[11px] text-[var(--ink-tertiary)]">
+                  {pendingDangerCommand.command}
+                </code>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setPendingDangerCommand(null)}
+                  className="tp-press inline-flex h-[26px] cursor-pointer items-center rounded-[7px] border-0 bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cmd = pendingDangerCommand.command;
+                    setPendingDangerCommand(null);
+                    runCommandInPty(cmd);
+                  }}
+                  className="tp-press inline-flex h-[26px] cursor-pointer items-center rounded-[7px] border-0 px-2.5 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90"
+                  style={{ background: "var(--status-danger)" }}
+                >
+                  确认运行
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Redesigned Right Floating Dock: Top 3×2 Grid + Bottom Unified Inline Card */}
+          <RightFloatingDock
+            visible={showFloatingDock}
+            activeSection={activeDockSection}
+            onSelectSection={setActiveDockSection}
+            activeScreenSubTab={activeScreenSubTab}
+            onSelectScreenSubTab={setActiveScreenSubTab}
+            sharedScreen={effectiveSharedScreen}
+            screenDisplayMode={screenDisplayMode}
+            onSelectScreenKind={handleSelectScreenKind}
+            onUpdateSharedScreen={handleUpdateSharedScreen}
+            onChangeScreenDisplayMode={handleChangeScreenDisplayMode}
+            onExpandSplitBrowser={handleExpandSplitBrowser}
+            onCloseSplitBrowser={handleCloseSplitBrowser}
+            splitBrowserOpen={browserSplitOpen}
+            onExpandFileSidebar={handleExpandFileSidebar}
+            onMentionBot={handleMentionBot}
+            onInsertText={handleInsertText}
+            focusedBotId={focusedBotId}
+            focusedDocId={focusedDocId}
+            focusedDocNonce={focusedDocNonce}
+            pendingTerminalCommand={pendingTerminalCommand}
+            onConsumePendingTerminalCommand={consumePendingTerminalCommand}
+          />
+        </div>
+      ) : null}
+
+      {/* Same-Window Right Split-Pane Browser (or Fullscreen Browser) */}
+      {browserSplitOpen ? (
+        <BrowserSplitPane
+          roomId={activeThreadKey || undefined}
+          initialUrl={aiBrowserNavUrl || effectiveSharedScreen?.browserUrl}
+          onClose={handleCloseSplitBrowser}
+          fullscreen={isBrowserFullscreenActive}
+          onToggleFullscreen={handleToggleBrowserFullscreen}
+          onExitFullscreen={handleExitBrowserFullscreen}
+          onPickElement={(_el, formattedRef) => {
+            handleInsertText(formattedRef);
+            if (isBrowserFullscreenActive) {
+              setFloatingChatOpen(true);
+            }
+          }}
+        />
+      ) : null}
+
+      {/* Fullscreen Mode: Floating Group Chat Popover (Bottom-Right) */}
+      {isBrowserFullscreenActive ? (
+        <>
+          {isDraggingFloatingChat ? (
+            <div className="pointer-events-auto fixed inset-0 z-40 cursor-grabbing bg-transparent" />
+          ) : null}
+          {floatingChatOpen ? (
+            <div
+              ref={floatingChatRef}
+              role="dialog"
+              aria-label={`${floatingChatTitle} 对话浮窗`}
+              className="app-no-drag absolute right-4 bottom-4 z-50 flex flex-col overflow-hidden rounded-2xl"
+              style={{
+                width: "min(400px, calc(100% - 32px))",
+                height: "min(580px, 76vh)",
+                transform: `translate3d(${floatingChatOffset.x}px, ${floatingChatOffset.y}px, 0)`,
+                background: "var(--bg-canvas)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              {/* Draggable Header Bar */}
+              <div
+                onPointerDown={handleFloatingChatDragStart}
+                className="flex h-[38px] shrink-0 cursor-grab items-center justify-between gap-2 px-3 select-none active:cursor-grabbing"
+                style={{
+                  background: "var(--bg-elevated)",
+                  borderBottom: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <MessageSquare
+                    size={13}
+                    strokeWidth={1.9}
+                    className="shrink-0 text-[var(--ink-secondary)]"
+                  />
+                  <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                    {floatingChatTitle}
+                  </span>
+                  {hasActiveBotTurnInThread ? (
+                    <span
+                      title="AI 正在处理中"
+                      className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
+                      style={{ background: "var(--status-online)" }}
+                    />
+                  ) : null}
+                </div>
+                <div
+                  className="flex shrink-0 items-center gap-1"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    onClick={handleExitBrowserFullscreen}
+                    title="退出全屏 (Esc)"
+                    aria-label="退出全屏"
+                    className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    <Minimize2 size={12.5} strokeWidth={1.85} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFloatingChatOpen(false)}
+                    title="收起对话浮窗"
+                    aria-label="收起对话浮窗"
+                    className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    <Minus size={13} strokeWidth={1.9} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Live ChatStream */}
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+                <ChatStream
+                  dockOpen={false}
+                  roomPanelOpen={false}
+                  onToggleDock={() => setFloatingChatOpen(false)}
+                  menuOpen={false}
+                  menuMuted={true}
+                  rightFloatingInset={0}
+                  onOpenRoomPanel={(sec) => {
+                    handleExitBrowserFullscreen();
+                    handleOpenRoomPanel(sec);
+                  }}
+                  onOpenWorkflowPanel={() => {
+                    handleExitBrowserFullscreen();
+                    handleOpenWorkflowPanel();
+                  }}
+                  onFocusLiveSurface={(surface, opts) => {
+                    handleExitBrowserFullscreen();
+                    handleFocusLiveSurface(surface, opts);
+                  }}
+                  onSendToTerminal={(cmd) => {
+                    handleExitBrowserFullscreen();
+                    handleSendToTerminal(cmd);
+                  }}
+                  onOpenThreadInfo={(tab) => {
+                    handleExitBrowserFullscreen();
+                    handleOpenThreadInfo(tab);
+                  }}
+                  pendingInsert={pendingInsert}
+                  onConsumeInsert={consumePendingInsert}
+                />
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setFloatingChatOpen(true)}
+              title={`打开「${floatingChatTitle}」对话浮窗`}
+              aria-label={`打开 ${floatingChatTitle} 对话浮窗`}
+              className="tp-press app-no-drag absolute right-4 bottom-4 z-50 inline-flex h-[40px] max-w-[260px] cursor-pointer items-center gap-2 rounded-full px-3.5 text-[12.5px] font-medium text-[var(--ink-primary)] transition-transform hover:scale-[1.02]"
+              style={{
+                background: "color-mix(in srgb, var(--bg-elevated) 92%, transparent)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+                backdropFilter: "blur(14px)",
+              }}
+            >
+              <MessageSquare
+                size={14}
+                strokeWidth={1.9}
+                className="shrink-0 text-[var(--ink-secondary)]"
+              />
+              <span className="truncate">{floatingChatTitle}</span>
+              {hasActiveBotTurnInThread ? (
+                <span
+                  title="AI 正在处理中"
+                  className="h-2 w-2 shrink-0 animate-pulse rounded-full"
+                  style={{ background: "var(--status-online)" }}
+                />
+              ) : null}
+              {floatingChatUnreadCount > 0 ? (
+                <span
+                  className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1 text-[10.5px] font-semibold text-white"
+                  style={{ background: "var(--status-danger)" }}
+                >
+                  {floatingChatUnreadCount > 99 ? "99+" : floatingChatUnreadCount}
+                </span>
+              ) : null}
+            </button>
+          )}
         </>
       ) : null}
 
       {/* Pure Tabless Standalone Right Sidebar (ONLY for expanded File Preview OR expanded Single Screen) */}
-      <div
-        aria-hidden={!standaloneSidebarOpen}
-        className={cn(
-          "relative h-full shrink-0 overflow-hidden",
-          !isResizingSidebar &&
-            "transition-[width,opacity] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
-          !standaloneSidebarOpen && "pointer-events-none",
-        )}
-        style={{
-          width: standaloneSidebarOpen ? sidebarWidth : 0,
-          opacity: standaloneSidebarOpen ? 1 : 0,
-        }}
-      >
-        {standaloneSidebarOpen ? (
-          <SplitPane
-            side="right"
-            width={sidebarWidth}
-            minWidth={SIDEBAR_MIN_W}
-            maxWidth={SIDEBAR_MAX_W}
-            onWidthChange={handleSidebarWidthChange}
-            onDraggingChange={setIsResizingSidebar}
-          >
-            <div
-              aria-label={standaloneSidebarKind === "screen" ? "共享屏幕侧边栏" : "文件预览侧边栏"}
-              className="relative h-full w-full overflow-hidden"
-              style={{
-                background: "var(--bg-canvas)",
-                borderLeft: "0.5px solid var(--edge-hairline)",
-              }}
+      {!isBrowserFullscreenActive ? (
+        <div
+          aria-hidden={!standaloneSidebarOpen}
+          className={cn(
+            "relative h-full shrink-0 overflow-hidden",
+            !isResizingSidebar &&
+              "transition-[width,opacity] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+            !standaloneSidebarOpen && "pointer-events-none",
+          )}
+          style={{
+            width: standaloneSidebarOpen ? sidebarWidth : 0,
+            opacity: standaloneSidebarOpen ? 1 : 0,
+          }}
+        >
+          {standaloneSidebarOpen ? (
+            <SplitPane
+              side="right"
+              width={sidebarWidth}
+              minWidth={SIDEBAR_MIN_W}
+              maxWidth={SIDEBAR_MAX_W}
+              onWidthChange={handleSidebarWidthChange}
+              onDraggingChange={setIsResizingSidebar}
             >
-              {standaloneSidebarKind === "screen" && activeScreenKind ? (
-                <StandaloneScreenSidebar
-                  kind={activeScreenKind}
-                  sharedScreen={effectiveSharedScreen}
-                  memberBots={memberBots}
-                  onUpdateSharedScreen={handleUpdateSharedScreen}
-                  onReturnToDock={() => setScreenDisplayMode("dock")}
-                  onCloseScreen={() => handleSelectScreenKind(null)}
-                />
-              ) : standaloneSidebarKind === "file" && expandedFile ? (
-                <StandaloneFileSidebar
-                  item={expandedFile}
-                  onItemUpdated={(next) => setExpandedFile(next)}
-                  onClose={() => setExpandedFile(null)}
-                />
-              ) : null}
-            </div>
-          </SplitPane>
-        ) : null}
-      </div>
+              <div
+                aria-label={standaloneSidebarKind === "screen" ? "共享屏幕侧边栏" : "文件预览侧边栏"}
+                className="relative h-full w-full overflow-hidden"
+                style={{
+                  background: "var(--bg-canvas)",
+                  borderLeft: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                {standaloneSidebarKind === "screen" && activeScreenKind ? (
+                  <StandaloneScreenSidebar
+                    kind={activeScreenKind}
+                    sharedScreen={effectiveSharedScreen}
+                    memberBots={memberBots}
+                    onUpdateSharedScreen={handleUpdateSharedScreen}
+                    onReturnToDock={() => setScreenDisplayMode("dock")}
+                    onCloseScreen={() => handleSelectScreenKind(null)}
+                  />
+                ) : standaloneSidebarKind === "file" && expandedFile ? (
+                  <StandaloneFileSidebar
+                    item={expandedFile}
+                    onItemUpdated={(next) => setExpandedFile(next)}
+                    onClose={() => setExpandedFile(null)}
+                  />
+                ) : null}
+              </div>
+            </SplitPane>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

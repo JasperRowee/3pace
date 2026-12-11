@@ -18,6 +18,18 @@ export interface ImapAccountConfig {
   lastError?: string;
 }
 
+export interface MailAttachmentMeta {
+  filename: string;
+  contentType: string;
+  sizeBytes?: number;
+}
+
+export interface MailAttachmentPayload {
+  filename: string;
+  contentBase64: string;
+  contentType: string;
+}
+
 export interface ImapEmailMessage {
   id: string;
   accountId: string;
@@ -34,6 +46,7 @@ export interface ImapEmailMessage {
   htmlBody: string;
   isSent: boolean;
   read?: boolean;
+  attachments?: MailAttachmentMeta[];
 }
 
 export interface CollabEntry {
@@ -334,10 +347,15 @@ function decodePartBody(body: string, transferEncoding: string): string {
   return Buffer.from(body, "latin1").toString("utf8");
 }
 
-function extractMimeParts(raw: string, out: { plain: string; html: string }, depth = 0): void {
+function extractMimeParts(
+  raw: string,
+  out: { plain: string; html: string; attachments: MailAttachmentMeta[] },
+  depth = 0,
+): void {
   if (depth > 6) return;
   const { headers, body } = splitHeadersAndBody(raw);
   const ct = headers["content-type"] || "text/plain";
+  const cd = headers["content-disposition"] || "";
   const cte = headers["content-transfer-encoding"] || "";
   const boundaryMatch = ct.match(/boundary="?([^";\r\n]+)"?/i);
   if (/multipart\//i.test(ct) && boundaryMatch) {
@@ -350,6 +368,29 @@ function extractMimeParts(raw: string, out: { plain: string; html: string }, dep
     }
     return;
   }
+
+  const filenameMatch =
+    cd.match(/filename\*?=(?:"([^"]+)"|([^;\r\n]+))/i) ||
+    ct.match(/name\*?=(?:"([^"]+)"|([^;\r\n]+))/i);
+  const isAttachment =
+    /attachment/i.test(cd) ||
+    (Boolean(filenameMatch) && !/^text\/(?:plain|html)/i.test(ct.trim()));
+
+  if (isAttachment) {
+    const rawName = (filenameMatch?.[1] || filenameMatch?.[2] || "attachment").trim().replace(/^UTF-8''/i, "");
+    let filename = decodeRfc2047(rawName);
+    try {
+      if (/%[0-9A-Fa-f]{2}/.test(filename)) filename = decodeURIComponent(filename);
+    } catch {
+      // keep raw
+    }
+    const contentType = ct.split(";")[0]?.trim() || "application/octet-stream";
+    const cleanB64 = cte.toLowerCase().trim() === "base64" ? body.replace(/\s+/g, "") : "";
+    const sizeBytes = cleanB64 ? Math.floor((cleanB64.length * 3) / 4) : Buffer.byteLength(body, "latin1");
+    out.attachments.push({ filename, contentType, sizeBytes });
+    return;
+  }
+
   const decoded = decodePartBody(body, cte);
   if (/text\/html/i.test(ct)) {
     if (!out.html || decoded.length > out.html.length) out.html = decoded;
@@ -385,7 +426,7 @@ async function verifyAndFetchImap(account: ImapAccountConfig, limit = 15): Promi
         const subject = decodeRfc2047(headers["subject"] || "(无主题)");
         const dateRaw = headers["date"] || new Date().toISOString();
         const ts = Date.parse(dateRaw) || Date.now();
-        const parts = { plain: "", html: "" };
+        const parts = { plain: "", html: "", attachments: [] as MailAttachmentMeta[] };
         extractMimeParts(rfc822, parts);
         results.push({
           id: `imap_${account.id}_${uid}`,
@@ -403,6 +444,7 @@ async function verifyAndFetchImap(account: ImapAccountConfig, limit = 15): Promi
           htmlBody: parts.html.slice(0, 200_000),
           isSent: fromParsed.email.toLowerCase() === account.email.toLowerCase(),
           read: fromParsed.email.toLowerCase() === account.email.toLowerCase(),
+          ...(parts.attachments.length > 0 ? { attachments: parts.attachments } : {}),
         });
       } catch {
         // skip single malformed message
@@ -462,14 +504,40 @@ function extractInlineDataUriImages(html: string): { html: string; inlineImages:
   return { html: processedHtml, inlineImages };
 }
 
+function encodeHeaderValueIfNonAscii(val: string): string {
+  const clean = val.replace(/[\r\n"]+/g, " ").trim() || "attachment";
+  if (/^[\x20-\x7e]+$/.test(clean)) return clean;
+  return `=?UTF-8?B?${Buffer.from(clean, "utf8").toString("base64")}?=`;
+}
+
+function extractRecipientAddresses(raw?: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const matches = raw.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g);
+  if (!matches) return [];
+  return Array.from(new Set(matches.map((m) => m.trim().toLowerCase())));
+}
+
 function buildSmtpMimeMessage(
   fromEmail: string,
-  payload: { to: string; subject: string; body: string; htmlBody?: string },
+  payload: {
+    to: string;
+    cc?: string;
+    subject: string;
+    body: string;
+    htmlBody?: string;
+    attachments?: MailAttachmentPayload[];
+  },
 ): string {
   const b64Subject = `=?UTF-8?B?${Buffer.from(payload.subject, "utf8").toString("base64")}?=`;
+  const toAddresses = extractRecipientAddresses(payload.to);
+  const ccAddresses = extractRecipientAddresses(payload.cc);
+  const toHeader =
+    toAddresses.length > 0 ? toAddresses.map((addr) => `<${addr}>`).join(", ") : `<${payload.to}>`;
+
   const commonHeaders = [
     `From: <${fromEmail}>`,
-    `To: <${payload.to}>`,
+    `To: ${toHeader}`,
+    ...(ccAddresses.length > 0 ? [`Cc: ${ccAddresses.map((addr) => `<${addr}>`).join(", ")}`] : []),
     `Subject: ${b64Subject}`,
     `Date: ${new Date().toUTCString()}`,
     `Message-ID: <${crypto.randomBytes(8).toString("hex")}.${Date.now()}@3pace>`,
@@ -477,78 +545,116 @@ function buildSmtpMimeMessage(
   ];
 
   const htmlRaw = payload.htmlBody?.trim() || "";
+  const attachments = Array.isArray(payload.attachments)
+    ? payload.attachments.filter((a) => a && a.filename && a.contentBase64)
+    : [];
+
+  let bodyContentTypeHeader: string;
+  let bodyContentLines: string[];
+
   if (!htmlRaw) {
-    return [
-      ...commonHeaders,
+    bodyContentTypeHeader = `Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64`;
+    bodyContentLines = [wrapBase64(Buffer.from(payload.body, "utf8").toString("base64"))];
+  } else {
+    const { html: processedHtml, inlineImages } = extractInlineDataUriImages(htmlRaw);
+    const altBoundary = `----=_3pace_alt_${crypto.randomBytes(8).toString("hex")}`;
+    const plainPart = [
+      `--${altBoundary}`,
       `Content-Type: text/plain; charset=UTF-8`,
       `Content-Transfer-Encoding: base64`,
       ``,
       wrapBase64(Buffer.from(payload.body, "utf8").toString("base64")),
+    ].join("\r\n");
+
+    let htmlOrRelatedPart: string;
+    if (inlineImages.length === 0) {
+      htmlOrRelatedPart = [
+        `--${altBoundary}`,
+        `Content-Type: text/html; charset=UTF-8`,
+        `Content-Transfer-Encoding: base64`,
+        ``,
+        wrapBase64(Buffer.from(processedHtml, "utf8").toString("base64")),
+      ].join("\r\n");
+    } else {
+      const relBoundary = `----=_3pace_rel_${crypto.randomBytes(8).toString("hex")}`;
+      const cidParts = inlineImages.map((img) =>
+        [
+          `--${relBoundary}`,
+          `Content-Type: ${img.mimeType}; name="${img.cid}.${img.ext}"`,
+          `Content-Transfer-Encoding: base64`,
+          `Content-ID: <${img.cid}>`,
+          `Content-Disposition: inline; filename="${img.cid}.${img.ext}"`,
+          ``,
+          wrapBase64(img.base64Data),
+        ].join("\r\n"),
+      );
+
+      htmlOrRelatedPart = [
+        `--${altBoundary}`,
+        `Content-Type: multipart/related; type="text/html"; boundary="${relBoundary}"`,
+        ``,
+        `--${relBoundary}`,
+        `Content-Type: text/html; charset=UTF-8`,
+        `Content-Transfer-Encoding: base64`,
+        ``,
+        wrapBase64(Buffer.from(processedHtml, "utf8").toString("base64")),
+        ...cidParts,
+        `--${relBoundary}--`,
+      ].join("\r\n");
+    }
+
+    bodyContentTypeHeader = `Content-Type: multipart/alternative; boundary="${altBoundary}"`;
+    bodyContentLines = [plainPart, htmlOrRelatedPart, `--${altBoundary}--`];
+  }
+
+  if (attachments.length === 0) {
+    return [
+      ...commonHeaders,
+      bodyContentTypeHeader,
+      ``,
+      ...bodyContentLines,
       `.`,
     ].join("\r\n");
   }
 
-  const { html: processedHtml, inlineImages } = extractInlineDataUriImages(htmlRaw);
-  const altBoundary = `----=_3pace_alt_${crypto.randomBytes(8).toString("hex")}`;
-  const plainPart = [
-    `--${altBoundary}`,
-    `Content-Type: text/plain; charset=UTF-8`,
-    `Content-Transfer-Encoding: base64`,
-    ``,
-    wrapBase64(Buffer.from(payload.body, "utf8").toString("base64")),
-  ].join("\r\n");
-
-  let htmlOrRelatedPart: string;
-  if (inlineImages.length === 0) {
-    htmlOrRelatedPart = [
-      `--${altBoundary}`,
-      `Content-Type: text/html; charset=UTF-8`,
+  const mixedBoundary = `----=_3pace_mix_${crypto.randomBytes(8).toString("hex")}`;
+  const attachmentParts = attachments.map((att) => {
+    const encodedName = encodeHeaderValueIfNonAscii(att.filename);
+    const mimeType = (att.contentType || "application/octet-stream").replace(/[\r\n;]+/g, "").trim() || "application/octet-stream";
+    return [
+      `--${mixedBoundary}`,
+      `Content-Type: ${mimeType}; name="${encodedName}"`,
       `Content-Transfer-Encoding: base64`,
+      `Content-Disposition: attachment; filename="${encodedName}"`,
       ``,
-      wrapBase64(Buffer.from(processedHtml, "utf8").toString("base64")),
+      wrapBase64(att.contentBase64),
     ].join("\r\n");
-  } else {
-    const relBoundary = `----=_3pace_rel_${crypto.randomBytes(8).toString("hex")}`;
-    const cidParts = inlineImages.map((img) =>
-      [
-        `--${relBoundary}`,
-        `Content-Type: ${img.mimeType}; name="${img.cid}.${img.ext}"`,
-        `Content-Transfer-Encoding: base64`,
-        `Content-ID: <${img.cid}>`,
-        `Content-Disposition: inline; filename="${img.cid}.${img.ext}"`,
-        ``,
-        wrapBase64(img.base64Data),
-      ].join("\r\n"),
-    );
-
-    htmlOrRelatedPart = [
-      `--${altBoundary}`,
-      `Content-Type: multipart/related; type="text/html"; boundary="${relBoundary}"`,
-      ``,
-      `--${relBoundary}`,
-      `Content-Type: text/html; charset=UTF-8`,
-      `Content-Transfer-Encoding: base64`,
-      ``,
-      wrapBase64(Buffer.from(processedHtml, "utf8").toString("base64")),
-      ...cidParts,
-      `--${relBoundary}--`,
-    ].join("\r\n");
-  }
+  });
 
   return [
     ...commonHeaders,
-    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
     ``,
-    plainPart,
-    htmlOrRelatedPart,
-    `--${altBoundary}--`,
+    `--${mixedBoundary}`,
+    bodyContentTypeHeader,
+    ``,
+    ...bodyContentLines,
+    ...attachmentParts,
+    `--${mixedBoundary}--`,
     `.`,
   ].join("\r\n");
 }
 
 async function sendSmtpEmail(
   account: ImapAccountConfig,
-  payload: { to: string; subject: string; body: string; htmlBody?: string },
+  payload: {
+    to: string;
+    cc?: string;
+    subject: string;
+    body: string;
+    htmlBody?: string;
+    attachments?: MailAttachmentPayload[];
+  },
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const socket = tls.connect(
@@ -560,9 +666,19 @@ async function sendSmtpEmail(
     const timer = setTimeout(() => {
       socket.destroy();
       reject(new Error("SMTP 发送超时"));
-    }, 15000);
+    }, 20000);
 
     const mimeMsg = buildSmtpMimeMessage(account.email, payload);
+    const allRecipients = Array.from(
+      new Set([
+        ...extractRecipientAddresses(payload.to),
+        ...extractRecipientAddresses(payload.cc),
+      ]),
+    );
+    const rcptCommands =
+      allRecipients.length > 0
+        ? allRecipients.map((addr) => `RCPT TO:<${addr}>`)
+        : [`RCPT TO:<${payload.to}>`];
 
     const commands = [
       `EHLO 3pace.local`,
@@ -570,7 +686,7 @@ async function sendSmtpEmail(
       Buffer.from(account.email, "utf8").toString("base64"),
       Buffer.from(account.password, "utf8").toString("base64"),
       `MAIL FROM:<${account.email}>`,
-      `RCPT TO:<${payload.to}>`,
+      ...rcptCommands,
       `DATA`,
       mimeMsg,
       `QUIT`,
@@ -612,6 +728,7 @@ function buildBotCollabResponse(params: {
   botName: string;
   userText: string;
   forceDraft: boolean;
+  action?: "summarize" | "translate" | "draft" | "extract_todos";
   conversationKey: string;
   senderEmail: string;
   senderName: string;
@@ -620,8 +737,96 @@ function buildBotCollabResponse(params: {
   fromAccount: string;
   signoffName?: string;
 }): { kind: "bot_reply" | "bot_draft"; content: string; draft?: CollabEntry["draft"] } {
-  const { botName, userText, forceDraft, conversationKey, senderEmail, senderName, latestSubject, latestBody, fromAccount, signoffName } =
-    params;
+  const {
+    botName,
+    userText,
+    forceDraft,
+    action,
+    conversationKey,
+    senderEmail,
+    senderName,
+    latestSubject,
+    latestBody,
+    fromAccount,
+    signoffName,
+  } = params;
+
+  const cleanPlain = (latestBody || "")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (action === "summarize") {
+    const sentences = cleanPlain
+      .split(/(?<=[。！？.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 6)
+      .slice(0, 4);
+    return {
+      kind: "bot_reply",
+      content: [
+        `### 往来要点总结`,
+        `- **对方**：${senderName}（\`${senderEmail}\`）`,
+        `- **最新主题**：${latestSubject || "(无主题)"}`,
+        ...(sentences.length > 0
+          ? sentences.map((s) => `- ${s.slice(0, 140)}${s.length > 140 ? "…" : ""}`)
+          : [`- 正文摘要：${cleanPlain.slice(0, 180) || "（暂无正文内容）"}`]),
+      ].join("\n"),
+    };
+  }
+
+  if (action === "translate") {
+    const isMostlyEnglish =
+      (cleanPlain.match(/[a-zA-Z]/g)?.length ?? 0) > (cleanPlain.match(/[\u4e00-\u9fa5]/g)?.length ?? 0);
+    const snippet = cleanPlain.slice(0, 500);
+    return {
+      kind: "bot_reply",
+      content: [
+        `### 邮件内容速览与翻译参考`,
+        `- **原文主题**：${latestSubject || "(无主题)"}`,
+        `- **识别语种**：${isMostlyEnglish ? "英文 → 中文要点" : "中文 → 英文参考"}`,
+        "",
+        snippet
+          ? `> ${snippet}${cleanPlain.length > 500 ? "…" : ""}`
+          : "> （未检测到可翻译的纯文本正文）",
+        "",
+        isMostlyEnglish
+          ? `**核心意思**：发件人 **${senderName}** 就「${latestSubject || "该邮件"}」发来通知/沟通，建议重点核对正文中的时间节点、链接或确认动作。`
+          : `**English Summary**: Email from **${senderName}** regarding "${latestSubject || "this thread"}". Please review the key details and respond if confirmation is needed.`,
+      ].join("\n"),
+    };
+  }
+
+  if (action === "extract_todos") {
+    const dateMatches = cleanPlain.match(
+      /(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?|\b\d{1,2}:\d{2}\s*(?:AM|PM|UTC)?)/gi,
+    );
+    const actionLines = cleanPlain
+      .split(/[。！？.!?\n]+/)
+      .map((s) => s.trim())
+      .filter((s) =>
+        /(?:please|confirm|review|reply|action|deadline|due|schedule|meeting|invoice|pay|verify|请|确认|回复|截止|会议|日程|处理|核对|支付)/i.test(
+          s,
+        ),
+      )
+      .slice(0, 4);
+    return {
+      kind: "bot_reply",
+      content: [
+        `### 提取的待办与日程`,
+        ...(actionLines.length > 0
+          ? actionLines.map((line) => `- [ ] ${line.slice(0, 120)}${line.length > 120 ? "…" : ""}`)
+          : [`- [ ] 查看并确认来自 **${senderName}** 关于「${latestSubject || "(无主题)"}」的邮件`]),
+        ...(dateMatches && dateMatches.length > 0
+          ? ["", `- **识别到的时间/日期**：${Array.from(new Set(dateMatches)).slice(0, 5).join("、")}`]
+          : []),
+      ].join("\n"),
+    };
+  }
 
   // System notifications channel NEVER generates external email drafts
   if (conversationKey === "3pace-system") {
@@ -638,6 +843,7 @@ function buildBotCollabResponse(params: {
   }
 
   const wantsDraft =
+    action === "draft" ||
     forceDraft ||
     /草稿|拟|起草|帮我回|回复他|回复一下|写一封|写邮件|发邮件|draft|reply/i.test(userText);
 
@@ -886,9 +1092,24 @@ export async function handleMailHubApi(
     if (pathname === "/_mail-lab/send" && method === "POST") {
       const accountId = String(body.accountId || "").trim();
       const to = String(body.to || "").trim();
+      const cc = typeof body.cc === "string" ? body.cc.trim() : "";
       const subject = String(body.subject || "(无主题)").trim();
       const textBody = String(body.body || "").trim();
       const callerHtmlBody = typeof body.htmlBody === "string" ? body.htmlBody.trim() : "";
+      const useSignature = body.useSignature !== false;
+      const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
+      const attachments: MailAttachmentPayload[] = rawAttachments
+        .map((item) => {
+          if (!item || typeof item !== "object") return null;
+          const rec = item as Record<string, unknown>;
+          const filename = String(rec.filename || "").trim();
+          const rawB64 = String(rec.contentBase64 || "").trim();
+          const contentBase64 = rawB64.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+          const contentType = String(rec.contentType || "application/octet-stream").trim();
+          if (!filename || !contentBase64) return null;
+          return { filename, contentBase64, contentType };
+        })
+        .filter((a): a is MailAttachmentPayload => Boolean(a));
 
       const state = loadState(dataDir);
       const acc = state.accounts.find((a) => a.id === accountId || a.email === accountId);
@@ -896,7 +1117,7 @@ export async function handleMailHubApi(
         return { handled: true, status: 200, payload: { ok: true, delegateTo3pace: true } };
       }
 
-      const effectiveSig = resolveEffectiveMailSignature(dataDir, acc.id);
+      const effectiveSig = useSignature ? resolveEffectiveMailSignature(dataDir, acc.id) : null;
       let finalHtmlBody: string | undefined;
       if (callerHtmlBody) {
         finalHtmlBody = effectiveSig
@@ -908,9 +1129,11 @@ export async function handleMailHubApi(
 
       await sendSmtpEmail(acc, {
         to,
+        ...(cc ? { cc } : {}),
         subject,
         body: textBody,
         ...(finalHtmlBody ? { htmlBody: finalHtmlBody } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
       });
       const sentMsg: ImapEmailMessage = {
         id: `imap_sent_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
@@ -928,6 +1151,15 @@ export async function handleMailHubApi(
         htmlBody: finalHtmlBody || "",
         isSent: true,
         read: true,
+        ...(attachments.length > 0
+          ? {
+              attachments: attachments.map((a) => ({
+                filename: a.filename,
+                contentType: a.contentType,
+                sizeBytes: Math.floor((a.contentBase64.length * 3) / 4),
+              })),
+            }
+          : {}),
       };
       state.imapMessages.push(sentMsg);
       saveState(dataDir, state);
@@ -946,14 +1178,41 @@ export async function handleMailHubApi(
       const botName = String(body.botName || assistantDefaults?.botName || "个人助理").trim();
       const signoffName = assistantDefaults?.userName?.trim() || undefined;
       const forceDraft = Boolean(body.forceDraft);
+      const ephemeral = Boolean(body.ephemeral);
+      const rawAction = typeof body.action === "string" ? body.action.trim() : "";
+      const action =
+        rawAction === "summarize" ||
+        rawAction === "translate" ||
+        rawAction === "draft" ||
+        rawAction === "extract_todos"
+          ? rawAction
+          : undefined;
       const senderEmail = String(body.senderEmail || conversationKey).trim();
       const senderName = String(body.senderName || senderEmail).trim();
       const latestSubject = String(body.latestSubject || "").trim();
       const latestBody = String(body.latestBody || "").trim();
       const fromAccount = String(body.fromAccount || "Gmail").trim();
 
-      if (!conversationKey || (!userText && !forceDraft)) {
+      if (!conversationKey || (!userText && !forceDraft && !action)) {
         return { handled: true, status: 400, payload: { ok: false, error: "缺少会话或消息内容" } };
+      }
+
+      const aiResp = buildBotCollabResponse({
+        botName,
+        userText: userText || `@${botName} 请帮我起草一封回复草稿`,
+        forceDraft,
+        action,
+        conversationKey,
+        senderEmail,
+        senderName,
+        latestSubject,
+        latestBody,
+        fromAccount,
+        signoffName,
+      });
+
+      if (ephemeral) {
+        return { handled: true, status: 200, payload: { ok: true, result: aiResp } };
       }
 
       const now = Date.now();
@@ -971,19 +1230,6 @@ export async function handleMailHubApi(
         state.collab.push(userNote);
         created.push(userNote);
       }
-
-      const aiResp = buildBotCollabResponse({
-        botName,
-        userText: userText || `@${botName} 请帮我起草一封回复草稿`,
-        forceDraft,
-        conversationKey,
-        senderEmail,
-        senderName,
-        latestSubject,
-        latestBody,
-        fromAccount,
-        signoffName,
-      });
 
       const botEntry: CollabEntry = {
         id: `bot_${now + 1}_${crypto.randomBytes(3).toString("hex")}`,

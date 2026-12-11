@@ -191,7 +191,48 @@ const BRAND_DISPLAY_NAMES: Record<string, string> = {
 };
 
 const PLATFORM_NOTIFICATION_LOCAL_RE =
-  /^(?:notifications?|notify|no[-_.]?reply|do[-_.]?not[-_.]?reply|automated|mailer[-_.]?daemon|alerts?|ci|builds?|bot)(?:[+.].*)?$/i;
+  /^(?:notifications?|notify|no[-_.]?reply|do[-_.]?not[-_.]?reply|automated|mailer[-_.]?daemon|alerts?|ci|builds?|bot)(?:[-+.].*)?$/i;
+
+const AUTOMATED_TOKEN_LOCAL_RE =
+  /^(no-?reply|donotreply|do-not-reply|bounce|notifications?)[-+][a-z0-9_.-]{6,}$/i;
+
+/**
+ * Precision conversation key normalizer for email senders/recipients:
+ * - NEVER merges personal/public mail domains (gmail.com, outlook.com, icloud.com, qq.com, etc.).
+ * - NEVER merges distinct functional prefixes (service@, business@, support@, billing@, security@, team@).
+ * - ONLY strips dynamic one-time random tokens embedded in automated local parts
+ *   (e.g. `no-reply-19vBU7kBMzZ1bjAIZD2WOw@mail.anthropic.com` -> `no-reply@mail.anthropic.com`,
+ *   `noreply+abc123def@foo.com` -> `no-reply@foo.com`).
+ */
+export function normalizeConversationEmailKey(email: string): string {
+  const trimmed = (email || "").trim().toLowerCase();
+  const atIdx = trimmed.lastIndexOf("@");
+  if (atIdx <= 0 || atIdx === trimmed.length - 1) return trimmed;
+
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1);
+  const rootDomain = extractRootDomain(trimmed);
+
+  // Never merge personal/public mail domains
+  if (PERSONAL_MAIL_DOMAINS.has(domain) || (rootDomain && PERSONAL_MAIL_DOMAINS.has(rootDomain))) {
+    return trimmed;
+  }
+
+  const tokenMatch = local.match(AUTOMATED_TOKEN_LOCAL_RE);
+  if (!tokenMatch) {
+    return trimmed;
+  }
+
+  const rawPrefix = tokenMatch[1]!.toLowerCase();
+  const normalizedPrefix =
+    rawPrefix === "noreply" || rawPrefix === "no-reply"
+      ? "no-reply"
+      : rawPrefix === "donotreply" || rawPrefix === "do-not-reply"
+        ? "do-not-reply"
+        : rawPrefix;
+
+  return `${normalizedPrefix}@${domain}`;
+}
 
 export function isPlatformNotificationAddress(email: string): boolean {
   const local = (email.split("@")[0] || "").trim();

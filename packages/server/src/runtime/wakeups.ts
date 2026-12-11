@@ -132,7 +132,7 @@ function armDelayWatcher(store: ThreePaceStore, wakeup: AgentWakeup): void {
     // Re-arm after MAX_TIMEOUT_MS chunk
     const chunkTimer = setTimeout(() => {
       activeTimers.delete(wakeup.id);
-      const current = (store.getSnapshot().wakeups ?? []).find((w) => w.id === wakeup.id);
+      const current = (store.getSnapshotReadOnly().wakeups ?? []).find((w) => w.id === wakeup.id);
       if (current && current.status === "pending") {
         armDelayWatcher(store, current);
       }
@@ -196,7 +196,7 @@ function armWakeupWatcher(store: ThreePaceStore, wakeup: AgentWakeup): void {
 }
 
 export function listWakeups(store: ThreePaceStore, threadId?: string): AgentWakeup[] {
-  const all = store.getSnapshot().wakeups ?? [];
+  const all = store.getSnapshotReadOnly().wakeups ?? [];
   if (!threadId?.trim()) return all;
   const tid = threadId.trim();
   return all.filter((w) => w.threadId === tid);
@@ -374,7 +374,7 @@ export function notifyBotCompletedForWakeups(
   completedBotId: string,
   summary: string,
 ): AgentWakeup[] {
-  const pending = (store.getSnapshot().wakeups ?? []).filter(
+  const pending = (store.getSnapshotReadOnly().wakeups ?? []).filter(
     (w) =>
       w.status === "pending" &&
       w.triggerKind === "on_bot_complete" &&
@@ -402,7 +402,7 @@ export function notifyProcessExitedForWakeups(
   exitCode: number | null,
   tailLogs: string,
 ): AgentWakeup[] {
-  const pending = (store.getSnapshot().wakeups ?? []).filter(
+  const pending = (store.getSnapshotReadOnly().wakeups ?? []).filter(
     (w) =>
       w.status === "pending" &&
       w.triggerKind === "on_process_exit" &&
@@ -424,7 +424,7 @@ export function notifyProcessExitedForWakeups(
 }
 
 export function hydrateWakeupWatchers(store: ThreePaceStore): number {
-  const pending = (store.getSnapshot().wakeups ?? []).filter((w) => w.status === "pending");
+  const pending = (store.getSnapshotReadOnly().wakeups ?? []).filter((w) => w.status === "pending");
   let armed = 0;
   for (const w of pending) {
     if (w.triggerKind === "after_delay" || w.triggerKind === "on_file_change") {

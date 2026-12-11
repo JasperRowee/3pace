@@ -105,6 +105,8 @@ export interface LiveBrowserPanelProps {
   compact?: boolean;
   /** Open same-window Antigravity-style right split-pane browser */
   onExpandSplitBrowser?: () => void;
+  /** Close same-window split-pane browser and return to dock preview */
+  onCloseSplitBrowser?: () => void;
   /** Whether the same-window split browser pane is currently open */
   splitBrowserOpen?: boolean;
 }
@@ -115,6 +117,7 @@ export function LiveBrowserPanel({
   active = true,
   compact = true,
   onExpandSplitBrowser,
+  onCloseSplitBrowser,
   splitBrowserOpen = false,
 }: LiveBrowserPanelProps) {
   const { snapshot, refreshSnapshot } = useAppState();
@@ -358,11 +361,31 @@ export function LiveBrowserPanel({
     setHeadedBannerDismissed(false);
   }, [currentUrl]);
 
-  // Sync Electron native <webview> navigation & title events
+  // Sync Electron native <webview> navigation, title events & register live webContentsId with main
   useEffect(() => {
-    if (!useNativeWebview || !isSurfaceActive) return;
+    if (!useNativeWebview || !isSurfaceActive || splitBrowserOpen) return;
     const el = webviewRef.current;
     if (!el) return;
+    let registeredWcId: number | undefined;
+    const boundRoom = roomId || "default";
+    const registerFn =
+      window.threePace?.registerBrowserWebview ?? window.threePaceDesktop?.registerBrowserWebview;
+    const unregisterFn =
+      window.threePace?.unregisterBrowserWebview ?? window.threePaceDesktop?.unregisterBrowserWebview;
+
+    const registerLiveWc = () => {
+      if (!active || splitBrowserOpen || typeof registerFn !== "function") return;
+      try {
+        const wcId = el.getWebContentsId?.();
+        if (typeof wcId === "number" && Number.isFinite(wcId) && wcId > 0) {
+          registeredWcId = wcId;
+          void registerFn(boundRoom, wcId);
+        }
+      } catch {
+        // ignore webview readiness race
+      }
+    };
+
     const syncNav = () => {
       try {
         const nextUrl = el.getURL();
@@ -382,22 +405,29 @@ export function LiveBrowserPanel({
         setCurrentTitle(title);
       }
     };
+    el.addEventListener("dom-ready", registerLiveWc);
     el.addEventListener("did-navigate", syncNav);
     el.addEventListener("did-navigate-in-page", syncNav);
     el.addEventListener("page-title-updated", onTitle);
+    // Attempt immediate registration if already ready
+    registerLiveWc();
     return () => {
+      el.removeEventListener("dom-ready", registerLiveWc);
       el.removeEventListener("did-navigate", syncNav);
       el.removeEventListener("did-navigate-in-page", syncNav);
       el.removeEventListener("page-title-updated", onTitle);
+      if (registeredWcId !== undefined && typeof unregisterFn === "function") {
+        void unregisterFn(boundRoom, registeredWcId);
+      }
     };
-  }, [useNativeWebview, isSurfaceActive, webviewSrc]);
+  }, [useNativeWebview, isSurfaceActive, webviewSrc, active, splitBrowserOpen, roomId]);
 
   // Smart screenshot polling:
-  // - Paused completely when !running, !active, document is hidden, or rendering native Electron <webview>
+  // - Paused completely when !running, !active, splitBrowserOpen, document is hidden, or rendering native Electron <webview>
   // - 650ms when actively viewing small preview (!detached)
   // - 1500ms slow-poll while detached so CPU stays whisper-quiet
   useEffect(() => {
-    if (!active) return;
+    if (!active || splitBrowserOpen) return;
 
     let cancelled = false;
 
@@ -476,7 +506,7 @@ export function LiveBrowserPanel({
       window.clearInterval(statusTimer);
       document.removeEventListener("visibilitychange", onVisChange);
     };
-  }, [running, active, detached, useNativeWebview, roomId, activeTabId, applyStatusResponse]);
+  }, [running, active, splitBrowserOpen, detached, useNativeWebview, roomId, activeTabId, applyStatusResponse]);
 
   const handleLaunch = async (targetUrl?: string, overrideProfileId?: string): Promise<boolean> => {
     if (launching) return false;
@@ -707,6 +737,10 @@ export function LiveBrowserPanel({
 
   const handleToggleDetach = async () => {
     if (togglingDetach) return;
+    if (splitBrowserOpen && onCloseSplitBrowser) {
+      onCloseSplitBrowser();
+      return;
+    }
     if (onExpandSplitBrowser && !detached) {
       setTogglingDetach(true);
       setError(null);
@@ -1000,7 +1034,53 @@ export function LiveBrowserPanel({
           )}
         </button>
 
-        {isSurfaceActive ? (
+        {splitBrowserOpen ? (
+          <div className="flex min-h-[210px] flex-1 flex-col items-center justify-center gap-2.5 bg-[var(--bg-canvas)] px-4 py-6 text-center">
+            <div
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink-secondary)]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <Globe size={17} strokeWidth={1.65} />
+            </div>
+            <div className="flex max-w-full flex-col items-center gap-1">
+              <span className="text-[12.5px] font-medium tracking-[-0.01em] text-[var(--ink-primary)]">
+                已在右侧浏览器展开
+              </span>
+              {currentTitle || currentUrl ? (
+                <span
+                  title={currentUrl || currentTitle}
+                  className="max-w-[230px] truncate text-[11px] text-[var(--ink-tertiary)]"
+                >
+                  {currentTitle || currentUrl}
+                </span>
+              ) : null}
+            </div>
+            {onCloseSplitBrowser ? (
+              <button
+                type="button"
+                onClick={onCloseSplitBrowser}
+                className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-full bg-transparent px-3.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <PanelRightClose size={12} strokeWidth={1.8} />
+                <span>收起回到小屏</span>
+              </button>
+            ) : onExpandSplitBrowser ? (
+              <button
+                type="button"
+                onClick={onExpandSplitBrowser}
+                className="tp-press inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-full bg-transparent px-3.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <PanelRightOpen size={12} strokeWidth={1.8} />
+                <span>聚焦右侧浏览器</span>
+              </button>
+            ) : null}
+          </div>
+        ) : isSurfaceActive ? (
         useNativeWebview ? (
           <div className="relative min-h-[260px] flex-1 overflow-hidden bg-white">
             <webview
@@ -1412,7 +1492,7 @@ export function LiveBrowserPanel({
             <ChevronDown size={10.5} className="shrink-0 opacity-60" />
           </button>
 
-          {isSurfaceActive ? (
+          {isSurfaceActive && !splitBrowserOpen ? (
             <div className="flex shrink-0 items-center gap-0.5">
               <button
                 type="button"
@@ -1465,7 +1545,7 @@ export function LiveBrowserPanel({
             style={{ border: "0.5px solid var(--edge-hairline)" }}
           />
 
-          {isSurfaceActive ? (
+          {isSurfaceActive && !splitBrowserOpen ? (
             <button
               type="button"
               disabled={stopping}

@@ -2525,9 +2525,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
           isMultiStageWorkflow ? "rounded-[12px]" : "rounded-[10px]",
         )}
         style={{
-          background: isMultiStageWorkflow
-            ? "var(--bg-elevated)"
-            : "color-mix(in srgb, var(--bg-subtle) 55%, var(--bg-elevated))",
+          background: "var(--bg-elevated)",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >

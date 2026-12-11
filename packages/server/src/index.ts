@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SERVER_PORT } from "@3pace/shared";
 import { resolveThreadExecutionWorkspace, stopAllAiRuns } from "./ai/runner.ts";
-import { recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
+import { continueStoppedBotMessage, recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
 import { killAllChromeRenders } from "./runtime/chrome-bounded-exec.ts";
 import { pruneOrphanGroupBotIds } from "./crud-handlers.ts";
 import { ThreePaceStore, resolveDataDir } from "./db.ts";
@@ -160,6 +160,48 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
     ensureBundledToolingBackground(store.dataDir);
   }
 
+  const interruptedResumeTimers: Array<ReturnType<typeof setTimeout>> = [];
+  if (!process.env.VITEST && process.env.THREE_PACE_TEST_MODE !== "1") {
+    const bootResumeTimer = setTimeout(() => {
+      try {
+        const items = store.consumeInterruptedWorkflowsToResume();
+        if (items.length === 0) return;
+        items.forEach((item, index) => {
+          const triggerResume = () => {
+            try {
+              const completedStr = item.completedSteps.length > 0 ? item.completedSteps.join("、") : "无";
+              const pendingStr = item.pendingSteps.length > 0 ? item.pendingSteps.join("、") : "继续完成剩余输出";
+              const customPrompt = `应用刚刚完成重启更新，你的上一轮工作流被临时打断。已完成步骤：[${completedStr}]。未完成步骤：[${pendingStr}]。请直接从中断处接着往下执行剩余步骤，不要重复已完成的工作。`;
+              const res = continueStoppedBotMessage(store, item.threadId, {
+                messageId: item.messageId,
+                botId: item.botId,
+                reuseMessageId: item.messageId,
+                resumeMode: "background",
+                customPrompt,
+              });
+              if (!res.ok) {
+                console.warn(`[boot-resume] skipped ${item.threadId}/${item.messageId}: ${res.error}`);
+              }
+            } catch (err) {
+              console.warn(`[boot-resume] failed to resume ${item.threadId}/${item.messageId}:`, err);
+            }
+          };
+          if (index === 0) {
+            triggerResume();
+          } else {
+            const staggerTimer = setTimeout(triggerResume, index * 500);
+            staggerTimer.unref();
+            interruptedResumeTimers.push(staggerTimer);
+          }
+        });
+      } catch (err) {
+        console.warn("[boot-resume] failed to consume interrupted workflows:", err);
+      }
+    }, 3_000);
+    bootResumeTimer.unref();
+    interruptedResumeTimers.push(bootResumeTimer);
+  }
+
   return {
     server,
     store,
@@ -181,6 +223,10 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       stopAllAiRuns();
       stopAllLoopTimers();
       stopWorkflowNetResumeTimers();
+      for (const t of interruptedResumeTimers) {
+        clearTimeout(t);
+      }
+      interruptedResumeTimers.length = 0;
       stopAllProcesses();
       closeAllTerminalSessions();
       await stopLiveBrowser();

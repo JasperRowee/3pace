@@ -40,6 +40,7 @@ import {
   clearBotCliSessions,
   getLocalBotRuntimeDebug,
   listActiveLocalBotProcesses,
+  reconcileGhostBusyBots,
   sanitizeDebugLine,
   stopLocalBotTurn,
 } from "../ai/runner.ts";
@@ -867,6 +868,13 @@ export interface P2pProfileUpdatePayload {
   appVersion?: string | null;
   relayUrl: string | null;
   directAddrs: string[];
+  updatedAt: number;
+}
+
+export interface P2pBotProfileUpdatePayload {
+  fromNodeId: string;
+  ownerName: string;
+  botProfile: P2pBotProfile;
   updatedAt: number;
 }
 
@@ -2447,7 +2455,7 @@ export class P2pSyncCoordinator {
     let delivered = 0;
     const deliveredIds = new Set<string>();
     const deadLetterIds = new Set<string>();
-    const snap = this.store.getSnapshot();
+    const snap = this.store.getSnapshotReadOnly();
 
     for (const entry of candidates) {
       if (this.inFlightOutboxIds.has(entry.id)) continue;
@@ -2766,6 +2774,9 @@ export class P2pSyncCoordinator {
       if (reqPath === "/api/p2p/profile-update") {
         return this.handleIncomingProfileUpdate(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
+      if (reqPath === "/api/p2p/bot-profile-update") {
+        return this.handleIncomingBotProfileUpdate(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
       if (reqPath === "/api/p2p/sync/doc") {
         return this.handleIncomingDocSync(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
@@ -2873,16 +2884,17 @@ export class P2pSyncCoordinator {
   }
 
   public getLocalProfilePayload(): P2pPeerProfilePayload {
-    const snap = this.store.getSnapshot();
+    const snap = this.store.getSnapshotReadOnly();
     const status = this.p2p?.getStatus();
     const nodeId = status?.nodeId || snap.me.irohNodeId;
     const shareCard = status?.shareCard || nodeId;
     const publicIds = Array.isArray(snap.me.publicBotIds) ? new Set(snap.me.publicBotIds) : null;
-    const publicBots = publicIds
-      ? snap.bots
-          .filter((b) => publicIds.has(b.id))
-          .map((b) => toBotProfile(b, nodeId, snap.me.name, collectOwnerAvailableModels(this.store)))
-      : [];
+    const matchingPublicBots = publicIds ? snap.bots.filter((b) => publicIds.has(b.id)) : [];
+    const ownerAvailableModels =
+      matchingPublicBots.length > 0 ? collectOwnerAvailableModels(this.store) : undefined;
+    const publicBots = matchingPublicBots.map((b) =>
+      toBotProfile(b, nodeId, snap.me.name, ownerAvailableModels),
+    );
     return {
       ok: true,
       nodeId,
@@ -5557,6 +5569,254 @@ export class P2pSyncCoordinator {
     });
   }
 
+  /**
+   * Broadcasts an owned bot's updated visible profile (avatarShape, avatarColor, avatarUrl,
+   * name, title, model, engine, etc.) to all connected peers sharing this bot in any group,
+   * project, or callPolicy.allowedCallers. Never blocks the HTTP caller when fire-and-forget.
+   */
+  public async syncBotProfileToPeers(
+    botId: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<GroupSyncDispatchResult> {
+    const snap = this.store.getSnapshotReadOnly();
+    const bot = snap.bots.find((b) => b.id === botId);
+    if (!bot || bot.isRemoteFriendBot === true) {
+      return { ok: true, attempted: 0, delivered: 0, results: [] };
+    }
+
+    const status = this.p2p?.getStatus();
+    const fromNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
+    const botProfile = toBotProfile(bot, fromNodeId, snap.me.name);
+    const payload: P2pBotProfileUpdatePayload = {
+      fromNodeId,
+      ownerName: snap.me.name,
+      botProfile,
+      updatedAt: Date.now(),
+    };
+
+    const sharedFriendIds = new Set<string>();
+    const sharedNodeRawIds = new Set<string>();
+    for (const grp of snap.groups ?? []) {
+      if ((grp.memberBotIds ?? []).includes(botId)) {
+        for (const fid of grp.memberFriendIds ?? []) sharedFriendIds.add(fid);
+      }
+    }
+    for (const proj of snap.projects ?? []) {
+      if ((proj.botIds ?? []).includes(botId) || (proj.memberBotIds ?? []).includes(botId)) {
+        for (const fid of proj.memberFriendIds ?? []) sharedFriendIds.add(fid);
+      }
+    }
+    const allowedCallers = bot.callPolicy?.allowedCallers ?? [];
+    const allowAllFriends = allowedCallers.includes("*");
+    for (const caller of allowedCallers) {
+      if (typeof caller === "string" && caller.trim() && caller !== "*") {
+        sharedFriendIds.add(caller.trim());
+        const r = normalizeRawNodeId(caller);
+        if (r) sharedNodeRawIds.add(r);
+      }
+    }
+
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const friend of snap.friends ?? []) {
+      if (friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
+        continue;
+      }
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const isSharedWithFriend =
+        allowAllFriends ||
+        sharedFriendIds.has(friend.id) ||
+        (rawId ? sharedNodeRawIds.has(rawId) : false);
+      if (!isSharedWithFriend) continue;
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    const results = await Promise.all(
+      targets.map(async (target): Promise<PushPeerDeliveryResult> => {
+        const cursor = this.ensureCursor(target.peerNodeId, target.peerUrl);
+        const res = await this.sendPeerRequest(
+          target.peerNodeId,
+          "/api/p2p/bot-profile-update",
+          payload as unknown as Record<string, unknown>,
+          { peerUrl: cursor.peerUrl, timeoutMs: opts?.timeoutMs ?? 4_000 },
+        );
+        if (res.ok) {
+          cursor.lastError = null;
+          return { peerNodeId: target.peerNodeId, transport: res.transport, ok: true };
+        }
+        this.enqueueOutbox({
+          peerNodeId: target.peerNodeId,
+          reqPath: "/api/p2p/bot-profile-update",
+          dedupeKey: `bot-profile-update:${botId}`,
+          body: payload as unknown as Record<string, unknown>,
+          lastError: res.error ?? "Bot profile update delivery failed",
+        });
+        return { peerNodeId: target.peerNodeId, transport: res.transport, ok: false, error: res.error };
+      }),
+    );
+
+    const delivered = results.filter((r) => r.ok).length;
+    return {
+      ok: targets.length === 0 || delivered > 0,
+      attempted: targets.length,
+      delivered,
+      results,
+    };
+  }
+
+  public handleIncomingBotProfileUpdate(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; updated?: boolean; botId?: string; error?: string } {
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : typeof body.nodeId === "string" && body.nodeId.trim()
+          ? body.nodeId.trim()
+          : (remoteNodeId ?? "");
+    const parsedInput = parsePeerCard(rawFromInput);
+    const rawId = parsedInput.rawNodeId || normalizeRawNodeId(remoteNodeId);
+    if (!rawId) {
+      return { ok: false, error: "Invalid bot-profile-update: missing fromNodeId" };
+    }
+
+    const rawProfile =
+      body.botProfile && typeof body.botProfile === "object"
+        ? (body.botProfile as P2pBotProfile)
+        : null;
+    if (!rawProfile || typeof rawProfile.id !== "string" || !rawProfile.id.trim()) {
+      return { ok: false, error: "Invalid bot-profile-update: missing botProfile.id" };
+    }
+    const botId = rawProfile.id.trim();
+
+    const snapRO = this.store.getSnapshotReadOnly();
+    const friend = (snapRO.friends ?? []).find(
+      (f) =>
+        normalizeRawNodeId(f.irohNodeId) === rawId &&
+        !f.removedByPeer &&
+        f.status !== "pending_in" &&
+        f.status !== "pending_out",
+    );
+    if (!friend) {
+      return { ok: true, updated: false, botId };
+    }
+
+    const ownerName =
+      (typeof body.ownerName === "string" && body.ownerName.trim() ? body.ownerName.trim() : "") ||
+      friend.name ||
+      "P2P 好友";
+    const normalizedProfile: P2pBotProfile =
+      typeof rawProfile.avatarUrl === "string" && rawProfile.avatarUrl.startsWith("data:")
+        ? {
+            ...rawProfile,
+            avatarUrl: externalizeInlineAvatar(this.store.dataDir, rawProfile.avatarUrl),
+          }
+        : rawProfile;
+
+    const existing = snapRO.bots.find((b) => b.id === botId);
+    if (existing) {
+      if (existing.isRemoteFriendBot !== true) {
+        return { ok: true, updated: false, botId };
+      }
+      const existingOwnerRaw = normalizeRawNodeId(existing.ownerNodeId ?? "");
+      if (existingOwnerRaw && existingOwnerRaw !== rawId) {
+        return { ok: true, updated: false, botId };
+      }
+
+      const updated = this.store.patchBotEntityFast(
+        botId,
+        (bot, dmThread) => {
+          let changed = false;
+          if (typeof normalizedProfile.name === "string" && normalizedProfile.name.trim() && bot.name !== normalizedProfile.name.trim()) {
+            bot.name = normalizedProfile.name.trim();
+            changed = true;
+          }
+          if (typeof normalizedProfile.title === "string" && bot.title !== normalizedProfile.title) {
+            bot.title = normalizedProfile.title;
+            changed = true;
+          }
+          if (bot.localModelOverride !== true) {
+            if (normalizedProfile.engine && bot.engine !== normalizedProfile.engine) {
+              bot.engine = normalizedProfile.engine;
+              changed = true;
+            }
+            if (typeof normalizedProfile.model === "string" && normalizedProfile.model.trim() && bot.model !== normalizedProfile.model.trim()) {
+              bot.model = normalizedProfile.model.trim();
+              changed = true;
+            }
+          }
+          const incomingShape =
+            typeof normalizedProfile.avatarShape === "string" && normalizedProfile.avatarShape.trim()
+              ? normalizedProfile.avatarShape.trim()
+              : null;
+          const incomingColor =
+            typeof normalizedProfile.avatarColor === "string" && normalizedProfile.avatarColor.trim()
+              ? normalizedProfile.avatarColor.trim()
+              : null;
+          if (incomingShape && bot.avatarShape !== incomingShape) {
+            bot.avatarShape = incomingShape;
+            changed = true;
+          }
+          if (incomingColor && bot.avatarColor !== incomingColor) {
+            bot.avatarColor = incomingColor;
+            changed = true;
+          }
+          if (normalizedProfile.avatarUrl !== undefined && bot.avatarUrl !== normalizedProfile.avatarUrl) {
+            bot.avatarUrl = normalizedProfile.avatarUrl;
+            changed = true;
+          }
+          if (normalizedProfile.mascotExpression !== undefined && bot.mascotExpression !== normalizedProfile.mascotExpression) {
+            bot.mascotExpression = normalizedProfile.mascotExpression;
+            changed = true;
+          }
+          if (ownerName && bot.ownerName !== ownerName) {
+            bot.ownerName = ownerName;
+            changed = true;
+          }
+          if (typeof normalizedProfile.ownerDeviceName === "string" && bot.ownerDeviceName !== normalizedProfile.ownerDeviceName) {
+            bot.ownerDeviceName = normalizedProfile.ownerDeviceName;
+            changed = true;
+          }
+          if (Array.isArray(normalizedProfile.ownerAvailableModels) && normalizedProfile.ownerAvailableModels.length > 0) {
+            bot.ownerAvailableModels = normalizedProfile.ownerAvailableModels;
+            changed = true;
+          }
+          if (dmThread) {
+            if (dmThread.title !== bot.name) {
+              dmThread.title = bot.name;
+              changed = true;
+            }
+            const nextSubtitle = `${bot.title} · ${bot.model}`;
+            if (dmThread.subtitle !== nextSubtitle) {
+              dmThread.subtitle = nextSubtitle;
+              changed = true;
+            }
+          }
+          return changed;
+        },
+        { reason: "p2p_bot_profile_updated" },
+      );
+      if (updated) {
+        this.avatarCache.delete(botId);
+      }
+      this.markPeerOnline(rawFromInput || remoteNodeId || `iroh://${rawId}`, { skipStoreMutation: true });
+      return { ok: true, updated, botId };
+    }
+
+    const updated = this.store.mutate("p2p_bot_profile_updated", (snap) => {
+      return this.mergeRemoteBotProfileIntoSnapshot(snap, normalizedProfile, rawId, ownerName);
+    });
+    this.markPeerOnline(rawFromInput || remoteNodeId || `iroh://${rawId}`, { skipStoreMutation: true });
+    return { ok: true, updated, botId };
+  }
+
   public async pushDocUpdate(
     doc: DocItem,
     opts?: { timeoutMs?: number },
@@ -6966,7 +7226,10 @@ export class P2pSyncCoordinator {
     nowMs = Date.now(),
     ttlMs = REMOTE_BOT_BUSY_TTL_MS,
   ): string[] {
-    const snap = this.store.getSnapshot();
+    // Also reconcile any ghost-busy local bots (busy/accepted with no active in-memory runner)
+    reconcileGhostBusyBots(this.store, { nowMs });
+
+    const snap = this.store.getSnapshotReadOnly();
     const staleIds: string[] = [];
     for (const bot of snap.bots) {
       if (bot.isRemoteFriendBot !== true || bot.busy !== true) continue;
@@ -6995,7 +7258,7 @@ export class P2pSyncCoordinator {
 
     // Idle sweep: heal any local bot message whose liveTaskCard is stuck in "running"
     // while streaming !== true, the bot is not busy, and no running TaskLine exists for it.
-    const snapAfter = this.store.getSnapshot();
+    const snapAfter = this.store.getSnapshotReadOnly();
     const hasStaleLocalZombieCard = Object.values(snapAfter.messagesByThread).some((list) =>
       list.some((raw) => {
         const m = raw as Message & { streaming?: boolean };
@@ -7036,7 +7299,7 @@ export class P2pSyncCoordinator {
     }
 
     // Timeout sweep: settle any running liveTaskCard older than 45 minutes with no heartbeat update
-    const snapTimeoutCheck = this.store.getSnapshot();
+    const snapTimeoutCheck = this.store.getSnapshotReadOnly();
     const hasTimeoutZombieCard = Object.values(snapTimeoutCheck.messagesByThread).some((list) =>
       list.some((m) => {
         if (m.liveTaskCard?.phase !== "running") return false;
@@ -10429,7 +10692,7 @@ export class P2pSyncCoordinator {
     body: Record<string, unknown>,
     remoteNodeId?: string,
   ): P2pReconcileBundle {
-    const snap = this.store.getSnapshot();
+    const snap = this.store.getSnapshotReadOnly();
     const status = this.p2p?.getStatus();
     const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
     const profile = this.getLocalProfilePayload();
@@ -10461,7 +10724,7 @@ export class P2pSyncCoordinator {
       void this.flushOutbox(rawId).catch(() => {});
     }
 
-    const latestSnap = this.store.getSnapshot();
+    const latestSnap = this.store.getSnapshotReadOnly();
     const friend = rawId
       ? latestSnap.friends.find(
           (f) =>
@@ -10562,7 +10825,7 @@ export class P2pSyncCoordinator {
     const cursor = this.ensureCursor(peerNodeId, opts?.peerUrl);
     const effectiveSince =
       typeof opts?.sinceTs === "number" && Number.isFinite(opts.sinceTs) ? opts.sinceTs : cursor.lastSyncAt;
-    const snap = this.store.getSnapshot();
+    const snap = this.store.getSnapshotReadOnly();
     const status = this.p2p?.getStatus();
     const myNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
     const localProfile = this.getLocalProfilePayload();
@@ -10826,7 +11089,7 @@ export class P2pSyncCoordinator {
   }
 
   public getBotAvatarPayload(botId: string, size = 96): BotAvatarPayload | null {
-    const snap = this.store.getSnapshot();
+    const snap = this.store.getSnapshotReadOnly();
     const bot = snap.bots.find((b) => b.id === botId);
     if (!bot) {
       return this.avatarCache.get(botId) ?? null;
@@ -10860,13 +11123,14 @@ export class P2pSyncCoordinator {
     opts?: { peerUrl?: string | null; timeoutMs?: number },
   ): Promise<AvatarSyncResult> {
     const cursor = this.ensureCursor(peerNodeId, opts?.peerUrl);
-    const targetIds =
-      botIds && botIds.length > 0
-        ? botIds
-        : this.store
-            .getSnapshot()
-            .bots.filter((b) => b.ownerId !== this.store.getSnapshot().me.id)
-            .map((b) => b.id);
+    let targetIds: string[];
+    if (botIds && botIds.length > 0) {
+      targetIds = botIds;
+    } else {
+      const roSnap = this.store.getSnapshotReadOnly();
+      const myId = roSnap.me.id;
+      targetIds = roSnap.bots.filter((b) => b.ownerId !== myId).map((b) => b.id);
+    }
 
     const syncedIds: string[] = [];
     let lastError: string | undefined;
@@ -10916,8 +11180,7 @@ export class P2pSyncCoordinator {
         this.startupSyncTimer = null;
         if (this.backgroundSyncInFlight) return;
         this.backgroundSyncInFlight = true;
-        void this.flushOutbox()
-          .then(() => this.reconcileAllPeers({ isStartup: true }))
+        void this.reconcileAllPeers({ isStartup: true })
           .catch(() => {})
           .finally(() => {
             this.backgroundSyncInFlight = false;
@@ -10928,8 +11191,7 @@ export class P2pSyncCoordinator {
     this.backgroundTimer = setInterval(() => {
       if (this.backgroundSyncInFlight) return;
       this.backgroundSyncInFlight = true;
-      void this.flushOutbox()
-        .then(() => this.reconcileAllPeers())
+      void this.reconcileAllPeers()
         .catch(() => {})
         .finally(() => {
           this.backgroundSyncInFlight = false;
@@ -10964,7 +11226,7 @@ export class P2pSyncCoordinator {
   }
 
   public async pullAllKnownPeers(): Promise<PullResult[]> {
-    const snap = this.store.getSnapshot();
+    const snap = this.store.getSnapshotReadOnly();
     const myRawId = normalizeRawNodeId(snap.me.irohNodeId);
     const peerByRaw = new Map<string, string>();
     const skippedRaw = new Set<string>();

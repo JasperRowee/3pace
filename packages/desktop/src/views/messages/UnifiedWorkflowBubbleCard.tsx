@@ -1773,7 +1773,7 @@ function PureWhiteBubbleWorkflow({
 
 const OFFICE_EXT_RE = /\.(pdf|docx?|xlsx?|pptx?)$/i;
 
-function isOfficeOrPdfAttachment(att: ChatAttachment): boolean {
+export function isOfficeOrPdfAttachment(att: ChatAttachment): boolean {
   if (OFFICE_EXT_RE.test(att.name ?? "")) return true;
   const mime = (att.mimeType ?? "").toLowerCase();
   return (

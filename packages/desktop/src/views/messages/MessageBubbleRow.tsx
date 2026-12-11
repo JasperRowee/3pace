@@ -93,6 +93,7 @@ import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { EmailSendConfirmCard, LoginChallengeCard } from "./InteractiveActionCards.tsx";
 import { BlindResultFooter, isUnifiedWorkflowCard, LiveTaskCard } from "./LiveTaskCard.tsx";
+import { isOfficeOrPdfAttachment } from "./UnifiedWorkflowBubbleCard.tsx";
 import type { QuickModelOption } from "./modelHelpers.ts";
 import {
   StreamingMarkdown,
@@ -4520,6 +4521,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   // Keep LiveTaskCard rendered directly below prose in the same bubble across all phases
   // (proposed -> running -> awaiting_approval -> completed); LiveTaskCard natively collapses on completion.
   const shouldFoldLiveTaskCard = false;
+  const officeAttachmentsRenderedInCard = Boolean(
+    !isRemoteHuman &&
+      renderableLiveTaskCard &&
+      !shouldFoldLiveTaskCard &&
+      isUnifiedWorkflowCard(renderableLiveTaskCard) &&
+      renderableLiveTaskCard.phase === "completed",
+  );
+  const topAttachments = officeAttachmentsRenderedInCard
+    ? attachments.filter((att) => !isOfficeOrPdfAttachment(att))
+    : attachments;
   const shouldFoldWorkflowSteps = Boolean(
     isTerminalFinishedWithBody && msg.workflowSteps && msg.workflowSteps.length > 0,
   );
@@ -5403,10 +5414,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         ) : null}
 
         <div className={cn("flex min-w-0 flex-1 flex-col gap-2", multiSelectMode && "pointer-events-none")}>
-          {attachments.length > 0 ? (
+          {topAttachments.length > 0 ? (
             <div className="flex max-w-full items-start gap-2">
               <MessageAttachmentsList
-                attachments={attachments}
+                attachments={topAttachments}
                 align="start"
                 isRemoteMessage={false}
                 projectId={effectiveProjectId}
@@ -5654,10 +5665,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
             className="flex min-w-0 flex-col items-start gap-1.5"
             style={{ maxWidth: `calc(100% - ${rowGutter}px)` }}
           >
-            {attachments.length > 0 ? (
+            {topAttachments.length > 0 ? (
               <div className="flex max-w-full items-start gap-2">
                 <MessageAttachmentsList
-                  attachments={attachments}
+                  attachments={topAttachments}
                   align="start"
                   isRemoteMessage={isRemoteHuman}
                   projectId={effectiveProjectId}

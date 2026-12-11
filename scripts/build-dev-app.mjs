@@ -38,6 +38,19 @@ function detectSigningIdentity() {
   return "-";
 }
 
+function findLatestDmg() {
+  const dir = path.join(REPO_ROOT, "dist-release");
+  const candidates = fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".dmg"))
+    .map((f) => ({ file: path.join(dir, f), mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
+    .sort((a, b) => b.mtime - a.mtime);
+  if (candidates.length === 0) {
+    throw new Error(`No built .dmg found in ${dir}`);
+  }
+  return candidates[0].file;
+}
+
 async function main() {
   if (process.env.THREE_PACE_DEV_SKIP_BUILD !== "1") {
     console.log("[build-dev-app] Building fresh 3pace bundle...");
@@ -46,17 +59,35 @@ async function main() {
     });
   }
 
-  if (!fs.existsSync(SOURCE_APP)) {
-    throw new Error(`Built source app not found at ${SOURCE_APP}`);
-  }
-
   console.log("[build-dev-app] Stopping any running 3pace Dev instance...");
   spawnSync("osascript", ["-e", 'tell application "3pace Dev" to quit'], { stdio: "ignore" });
   spawnSync("pkill", ["-f", "/Applications/3pace Dev.app"], { stdio: "ignore" });
 
-  console.log(`[build-dev-app] Installing ${TARGET_APP}...`);
-  fs.rmSync(TARGET_APP, { recursive: true, force: true });
-  run("ditto", [SOURCE_APP, TARGET_APP]);
+  let mountedDir = null;
+  let sourceAppPath = SOURCE_APP;
+  if (!fs.existsSync(sourceAppPath)) {
+    const dmgPath = findLatestDmg();
+    console.log(`[build-dev-app] Mounting ${path.basename(dmgPath)}...`);
+    const out = execFileSync("hdiutil", ["attach", "-nobrowse", "-mountrandom", "/tmp", dmgPath], {
+      encoding: "utf8",
+    });
+    const mountMatch = out.match(/(\/private\/tmp\/[^\s]+|\/tmp\/[^\s]+)/);
+    if (!mountMatch?.[1]) {
+      throw new Error(`Failed to parse mount point from hdiutil output:\n${out}`);
+    }
+    mountedDir = mountMatch[1].trim();
+    sourceAppPath = path.join(mountedDir, "3pace.app");
+  }
+
+  try {
+    console.log(`[build-dev-app] Installing ${TARGET_APP}...`);
+    fs.rmSync(TARGET_APP, { recursive: true, force: true });
+    run("ditto", [sourceAppPath, TARGET_APP]);
+  } finally {
+    if (mountedDir) {
+      spawnSync("hdiutil", ["detach", mountedDir], { stdio: "ignore" });
+    }
+  }
 
   // Patch Info.plist for independent Bundle ID & App Name
   const plistPath = path.join(TARGET_APP, "Contents", "Info.plist");

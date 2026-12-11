@@ -10,6 +10,7 @@ import {
   type EngineAccountStatus,
   type EngineQuotaReading,
   type Group,
+  type GroupRecipientRouting,
   type ModelFamily,
   type RhythmDesignFirst,
   type SkillItem,
@@ -24,11 +25,14 @@ import {
   MessageSquare,
   Shield,
   ShieldCheck,
+  Sparkles,
+  Users,
   Zap,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { siClaude } from "simple-icons";
+import { desktopApi } from "../../lib/api.ts";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
 import {
   formatEffortLabel,
@@ -1474,6 +1478,294 @@ function PermissionModePopover({
 }
 
 /* -------------------------------------------------------------------------- */
+/* Group Routing Popover                                                      */
+/* -------------------------------------------------------------------------- */
+
+function GroupRoutingPopover({
+  open,
+  anchor,
+  group,
+  memberBots,
+  modelOptions,
+  effectiveRouting,
+  activeDefaultBot,
+  onSelectRouting,
+  onSelectDefaultBot,
+  onOpenBotModelMenu,
+  onClose,
+}: {
+  open: boolean;
+  anchor: { x: number; y: number } | null;
+  group: Group;
+  memberBots: Bot[];
+  modelOptions: QuickModelOption[];
+  effectiveRouting: GroupRecipientRouting;
+  activeDefaultBot: Bot | undefined;
+  onSelectRouting: (next: GroupRecipientRouting) => void;
+  onSelectDefaultBot: (botId: string) => void;
+  onOpenBotModelMenu: (bot: Bot) => void;
+  onClose: () => void;
+}) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+
+  const distinctModels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{
+      model: string;
+      engine: AiEngineId;
+      family: ModelFamily;
+      label: string;
+    }> = [];
+    for (const bot of memberBots) {
+      const raw = bot.model?.trim();
+      if (!raw) continue;
+      const key = raw.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const matched = modelOptions.find((o) => o.model.toLowerCase() === key);
+      out.push({
+        model: raw,
+        engine: bot.engine,
+        family: detectModelFamily(raw, bot.engine),
+        label: matched ? matched.label : formatModelLabel(raw),
+      });
+    }
+    return out;
+  }, [memberBots, modelOptions]);
+
+  useLayoutEffect(() => {
+    if (!open || !anchor) return;
+    const el = panelRef.current;
+    const w = el?.offsetWidth ?? 296;
+    const h = el?.offsetHeight ?? 280;
+    const next = clampFloatingCoords(anchor.x, anchor.y, w, h, true);
+    setCoords((prev) => (prev.left === next.left && prev.top === next.top ? prev : next));
+  }, [open, anchor?.x, anchor?.y, memberBots.length, distinctModels.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (panelRef.current?.contains(target)) return;
+      if (target?.closest("[data-routing-menu-trigger]")) return;
+      onClose();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [open, onClose]);
+
+  if (!open || !anchor || typeof document === "undefined") return null;
+
+  const isMentionOnlyActive =
+    effectiveRouting === "mention_only" ||
+    (effectiveRouting === "by_member" && !activeDefaultBot);
+  const isAutoActive = effectiveRouting === "auto";
+
+  return createPortal(
+    <div
+      ref={panelRef}
+      role="dialog"
+      aria-label={`${group.name} 默认路由`}
+      onContextMenu={(e) => e.preventDefault()}
+      className="flex w-[296px] flex-col gap-1 overflow-hidden rounded-[14px] border border-[#EBECEF] bg-white p-1.5 select-none [.dark_&]:border-[var(--edge-strong)] [.dark_&]:bg-[var(--bg-elevated)]"
+      style={{
+        position: "fixed",
+        left: coords.left,
+        top: coords.top,
+        zIndex: 9600,
+        boxShadow: "var(--shadow-popover)",
+      }}
+    >
+      {/* 1. 给真人聊（仅 @ 时回复） & 2. 智能分配 */}
+      <div className="flex flex-col gap-0.5">
+        <button
+          type="button"
+          onClick={() => {
+            onSelectRouting("mention_only");
+            onClose();
+          }}
+          className={cn(
+            "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[12.5px] outline-none transition-colors",
+            isMentionOnlyActive
+              ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+              : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+          )}
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Users size={13} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />
+            <span className="truncate">给真人聊（仅 @ 时回复）</span>
+          </span>
+          <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+            {isMentionOnlyActive ? <Check size={13} strokeWidth={2.3} /> : null}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onSelectRouting("auto");
+            onClose();
+          }}
+          className={cn(
+            "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1.5 text-left text-[12.5px] outline-none transition-colors",
+            isAutoActive
+              ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+              : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+          )}
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Sparkles size={13} strokeWidth={1.85} className="shrink-0 text-[var(--ink-secondary)]" />
+            <span className="truncate">智能分配</span>
+          </span>
+          <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+            {isAutoActive ? <Check size={13} strokeWidth={2.3} /> : null}
+          </span>
+        </button>
+      </div>
+
+      {/* 3. 默认发给某只 Bot */}
+      {memberBots.length > 0 ? (
+        <div className="flex flex-col gap-0.5 border-t border-[#EBECEF] pt-1.5 [.dark_&]:border-[var(--edge-hairline)]">
+          <div className="px-2 pb-0.5 text-[10.5px] font-medium tracking-wide text-[var(--ink-muted)]">
+            默认发给某只 Bot
+          </div>
+          <div className="flex max-h-[168px] flex-col gap-0.5 overflow-y-auto">
+            {memberBots.map((bot) => {
+              const isActive =
+                effectiveRouting === "by_member" && activeDefaultBot?.id === bot.id;
+              const matched = modelOptions.find(
+                (o) => o.model.toLowerCase() === bot.model.toLowerCase(),
+              );
+              const modelLabel = matched ? matched.label : formatModelLabel(bot.model);
+
+              return (
+                <div
+                  key={bot.id}
+                  className={cn(
+                    "flex min-h-[34px] w-full items-center gap-1.5 rounded-[9px] px-2 py-1 transition-colors",
+                    isActive
+                      ? "bg-[#F5F6F8] [.dark_&]:bg-[var(--bg-raised)]"
+                      : "hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectDefaultBot(bot.id);
+                      onClose();
+                    }}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-left outline-none"
+                  >
+                    <BotAvatar bot={bot} size={18} title={null} className="shrink-0" />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span
+                        className={cn(
+                          "truncate text-[12.5px] leading-[1.3] text-[var(--ink-primary)]",
+                          isActive ? "font-medium" : "font-normal",
+                        )}
+                      >
+                        {bot.name}
+                      </span>
+                      <span className="truncate text-[10.5px] leading-[1.3] text-[var(--ink-tertiary)]">
+                        {modelLabel}
+                      </span>
+                    </span>
+                  </button>
+
+                  {isActive ? (
+                    <button
+                      type="button"
+                      data-model-menu-trigger="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenBotModelMenu(bot);
+                      }}
+                      className="tp-press shrink-0 cursor-pointer rounded-[6px] border px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                      style={{
+                        background: "var(--bg-canvas)",
+                        borderColor: "var(--edge-hairline)",
+                      }}
+                    >
+                      换模型
+                    </button>
+                  ) : null}
+
+                  <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                    {isActive ? <Check size={13} strokeWidth={2.3} /> : null}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {/* 4. 按模型路由 */}
+      {distinctModels.length > 0 ? (
+        <div className="flex flex-col gap-0.5 border-t border-[#EBECEF] pt-1.5 [.dark_&]:border-[var(--edge-hairline)]">
+          <div className="px-2 pb-0.5 text-[10.5px] font-medium tracking-wide text-[var(--ink-muted)]">
+            按模型路由
+          </div>
+          <div className="flex max-h-[136px] flex-col gap-0.5 overflow-y-auto">
+            {distinctModels.map((item) => {
+              const routingKey = `model:${item.model}` as GroupRecipientRouting;
+              const isActive =
+                effectiveRouting.startsWith("model:") &&
+                effectiveRouting.slice(6).trim().toLowerCase() === item.model.toLowerCase();
+
+              return (
+                <button
+                  key={item.model}
+                  type="button"
+                  onClick={() => {
+                    onSelectRouting(routingKey);
+                    onClose();
+                  }}
+                  className={cn(
+                    "flex min-h-[32px] w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border-0 px-2.5 py-1 text-left text-[12.5px] outline-none transition-colors",
+                    isActive
+                      ? "bg-[#F5F6F8] font-medium text-[var(--ink-primary)] [.dark_&]:bg-[var(--bg-raised)]"
+                      : "bg-transparent text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]",
+                  )}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ModelBrandIcon
+                      family={item.family}
+                      model={item.model}
+                      engine={item.engine}
+                      size={13}
+                      className="shrink-0"
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                    {isActive ? <Check size={13} strokeWidth={2.3} /> : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </div>,
+    document.body,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* ComposerControls                                                           */
 /* -------------------------------------------------------------------------- */
 
@@ -1483,6 +1775,10 @@ export interface ComposerControlsProps {
   dmBot: Bot | undefined;
   memberBots: Bot[];
   recipientBots?: Bot[];
+  explicitMentionBots?: Bot[];
+  explicitMentionFriendsCount?: number;
+  replyTargetBotId?: string | null;
+  effectiveGroupRouting?: GroupRecipientRouting;
   modelOptions: QuickModelOption[];
   liveEngines: EngineAccountStatus[];
   skills?: SkillItem[];
@@ -1517,6 +1813,10 @@ export function ComposerControls({
   dmBot,
   memberBots,
   recipientBots,
+  explicitMentionBots,
+  explicitMentionFriendsCount = 0,
+  replyTargetBotId,
+  effectiveGroupRouting,
   modelOptions,
   liveEngines,
   discussion,
@@ -1525,17 +1825,35 @@ export function ComposerControls({
   onChangeDiscussion,
   onChangePermissionMode,
   onUpdateBot,
+  onUpdateGroup,
 }: ComposerControlsProps) {
   const [modelMenuTarget, setModelMenuTarget] = useState<{
     botId: string;
     anchor: { x: number; y: number };
+    showBotHeader?: boolean;
   } | null>(null);
   const [permAnchor, setPermAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [routingAnchor, setRoutingAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [localRoutingTick, setLocalRoutingTick] = useState(0);
+  const routingButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     setModelMenuTarget(null);
     setPermAnchor(null);
+    setRoutingAnchor(null);
   }, [threadId]);
+
+  useEffect(() => {
+    if (!group) return;
+    const onRoutingChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ groupId?: string }>).detail;
+      if (!detail?.groupId || detail.groupId === group.id) {
+        setLocalRoutingTick((t) => t + 1);
+      }
+    };
+    window.addEventListener(GROUP_ROUTING_CHANGED_EVENT, onRoutingChanged);
+    return () => window.removeEventListener(GROUP_ROUTING_CHANGED_EVENT, onRoutingChanged);
+  }, [group?.id]);
 
   const effectivePermissionMode: DisplayPermissionMode = normalizeThreadPermissionMode(
     permissionMode ?? readThreadPermissionMode(threadId, Boolean(discussion.enabled)),
@@ -1546,19 +1864,61 @@ export function ComposerControls({
     PERMISSION_MODE_OPTIONS.find((o) => o.value === effectivePermissionMode) ??
     PERMISSION_MODE_OPTIONS[2]!;
 
-  const targetBots = useMemo<Bot[]>(() => {
-    if (recipientBots) return recipientBots;
-    return dmBot ? [dmBot] : [];
-  }, [recipientBots, dmBot]);
+  const resolvedGroupRouting = useMemo<GroupRecipientRouting>(() => {
+    void localRoutingTick;
+    if (effectiveGroupRouting) return effectiveGroupRouting;
+    return resolveEffectiveGroupRouting(group);
+  }, [effectiveGroupRouting, group, localRoutingTick]);
+
+  const hasExplicitTarget = Boolean(
+    group &&
+      ((explicitMentionBots && explicitMentionBots.length > 0) ||
+        explicitMentionFriendsCount > 0 ||
+        Boolean(replyTargetBotId)),
+  );
+
+  const explicitTargetBots = useMemo<Bot[]>(() => {
+    if (!group || !hasExplicitTarget) return [];
+    if (explicitMentionBots && explicitMentionBots.length > 0) return explicitMentionBots;
+    if (explicitMentionFriendsCount > 0) return [];
+    if (replyTargetBotId) {
+      const replyBot =
+        memberBots.find((b) => b.id === replyTargetBotId) ??
+        recipientBots?.find((b) => b.id === replyTargetBotId);
+      return replyBot ? [replyBot] : [];
+    }
+    return [];
+  }, [
+    group,
+    hasExplicitTarget,
+    explicitMentionBots,
+    explicitMentionFriendsCount,
+    replyTargetBotId,
+    memberBots,
+    recipientBots,
+  ]);
+
+  const activeDefaultBot = useMemo<Bot | undefined>(() => {
+    if (!group) return undefined;
+    if (group.defaultResponder.kind === "bot") {
+      const defaultBotId = group.defaultResponder.botId;
+      return memberBots.find((b) => b.id === defaultBotId) ?? memberBots[0];
+    }
+    if (group.defaultResponder.kind === "mention_only") {
+      return undefined;
+    }
+    return memberBots[0];
+  }, [group, memberBots]);
 
   const activeMenuBot = useMemo(() => {
     if (!modelMenuTarget) return undefined;
     return (
-      targetBots.find((b) => b.id === modelMenuTarget.botId) ??
+      explicitTargetBots.find((b) => b.id === modelMenuTarget.botId) ??
+      recipientBots?.find((b) => b.id === modelMenuTarget.botId) ??
       memberBots.find((b) => b.id === modelMenuTarget.botId) ??
       (dmBot?.id === modelMenuTarget.botId ? dmBot : undefined)
     );
-  }, [modelMenuTarget, targetBots, memberBots, dmBot]);
+  }, [modelMenuTarget, explicitTargetBots, recipientBots, memberBots, dmBot]);
 
   const hasConnected = useMemo(
     () => hasAnyConnectedEngine(liveEngines, modelOptions),
@@ -1582,11 +1942,53 @@ export function ComposerControls({
     return { modelLabel, family, effortText };
   };
 
-  const handleToggleBotModelMenu = (bot: Bot, el: HTMLElement) => {
+  const handleToggleBotModelMenu = (bot: Bot, el: HTMLElement, showBotHeader = false) => {
     const r = el.getBoundingClientRect();
+    setPermAnchor(null);
+    setRoutingAnchor(null);
     setModelMenuTarget((curr) =>
-      curr && curr.botId === bot.id ? null : { botId: bot.id, anchor: { x: r.left, y: r.top } },
+      curr && curr.botId === bot.id
+        ? null
+        : { botId: bot.id, anchor: { x: r.left, y: r.top }, showBotHeader },
     );
+  };
+
+  const persistGroupPatch = (patch: Partial<Group>) => {
+    if (!group) return;
+    if (onUpdateGroup) {
+      void onUpdateGroup(group.id, patch);
+    } else {
+      void desktopApi.updateGroup(group.id, patch);
+    }
+  };
+
+  const handleSelectGroupRouting = (nextRouting: GroupRecipientRouting) => {
+    if (!group) return;
+    writeLocalGroupRouting(group.id, nextRouting);
+    setLocalRoutingTick((t) => t + 1);
+    persistGroupPatch({ recipientRouting: nextRouting });
+  };
+
+  const handleSelectDefaultBot = (botId: string) => {
+    if (!group) return;
+    writeLocalGroupRouting(group.id, "by_member");
+    setLocalRoutingTick((t) => t + 1);
+    persistGroupPatch({
+      recipientRouting: "by_member",
+      defaultResponder: { kind: "bot", botId },
+    });
+  };
+
+  const handleOpenBotModelMenuFromRouting = (bot: Bot) => {
+    const anchorRect = routingButtonRef.current?.getBoundingClientRect();
+    const fallbackAnchor = routingAnchor ?? { x: 16, y: 16 };
+    setRoutingAnchor(null);
+    setPermAnchor(null);
+    setModelMenuTarget({
+      botId: bot.id,
+      anchor: anchorRect ? { x: anchorRect.left, y: anchorRect.top } : fallbackAnchor,
+      showBotHeader: true,
+    });
   };
 
   const handleSelectPermissionMode = (nextMode: ThreadPermissionMode) => {
@@ -1625,6 +2027,8 @@ export function ComposerControls({
         title={`权限：${currentPermOption.label} — ${currentPermOption.description}`}
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
+          setModelMenuTarget(null);
+          setRoutingAnchor(null);
           setPermAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
         }}
         className={cn(
@@ -1660,100 +2064,109 @@ export function ComposerControls({
     </div>
   );
 
-  const renderTargetBotControls = () => {
-    if (targetBots.length === 1) {
-      const targetBot = targetBots[0]!;
-      const { modelLabel, family, effortText } = resolveBotModelInfo(targetBot);
-      const isMenuOpen = modelMenuTarget?.botId === targetBot.id;
+  const renderSingleBotModelPill = (targetBot: Bot, opts: { showAvatar: boolean }) => {
+    const { modelLabel, family, effortText } = resolveBotModelInfo(targetBot);
+    const isMenuOpen = modelMenuTarget?.botId === targetBot.id;
 
-      if (!hasConnected && !targetBot.isRemoteFriendBot) {
-        return (
-          <div className="inline-flex min-w-0 items-center gap-1">
-            <button
-              type="button"
-              data-model-menu-trigger="true"
-              title="尚未连接任何模型账号，点击前往设置绑定"
-              className={cn(
-                BORDERLESS_CONTROL_CLS,
-                "h-[26px] rounded-full pr-2 pl-1",
-              )}
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-              onClick={(e) => handleToggleBotModelMenu(targetBot, e.currentTarget)}
-            >
-              <BotAvatar bot={targetBot} size={18} title={null} className="shrink-0" />
-              <span className="text-[var(--ink-muted)]">未绑定模型</span>
-              <ChevronDown size={11} className="opacity-65" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }))
-              }
-              className="tp-press h-6 rounded-md border px-2 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer outline-none transition-colors"
-              style={{
-                background: "var(--bg-subtle)",
-                borderColor: "var(--edge-hairline)",
-              }}
-            >
-              前往连接
-            </button>
-          </div>
-        );
-      }
-
+    if (!hasConnected && !targetBot.isRemoteFriendBot) {
       return (
-        <button
-          type="button"
-          data-model-menu-trigger="true"
-          aria-haspopup="true"
-          aria-expanded={isMenuOpen}
-          title={
-            effortText
-              ? `${targetBot.name} · ${modelLabel} (${effortText}) — 点击切换模型与思考强度`
-              : `${targetBot.name} · ${modelLabel} — 点击切换模型`
-          }
-          className={cn(
-            "tp-press inline-flex h-[26px] max-w-[240px] min-w-0 cursor-pointer items-center gap-1.5 rounded-full pr-2 pl-1 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-            isMenuOpen && "bg-[var(--bg-hover)] text-[var(--ink-primary)]",
-          )}
-          style={{
-            background: isMenuOpen ? "var(--bg-hover)" : "transparent",
-            border: "0.5px solid var(--edge-hairline)",
-          }}
-          onClick={(e) => handleToggleBotModelMenu(targetBot, e.currentTarget)}
-        >
-          <BotAvatar bot={targetBot} size={18} title={null} className="shrink-0" />
-          <ModelBrandIcon
-            family={family}
-            model={targetBot.model}
-            engine={targetBot.engine}
-            size={12}
-            className="shrink-0"
-          />
-          <span className="min-w-0 truncate font-medium text-[var(--ink-primary)]">
-            {modelLabel}
-          </span>
-          {effortText ? (
-            <span
-              className="shrink-0 rounded-full px-1.5 py-[1px] text-[10.5px] leading-[1.3] font-normal text-[var(--ink-tertiary)]"
-              style={{ background: "var(--bg-subtle)" }}
-            >
-              {effortText}
-            </span>
-          ) : null}
-          <ChevronDown size={11} className="shrink-0 opacity-60" />
-        </button>
+        <div className="inline-flex min-w-0 items-center gap-1">
+          <button
+            type="button"
+            data-model-menu-trigger="true"
+            title="尚未连接任何模型账号，点击前往设置绑定"
+            className={cn(
+              BORDERLESS_CONTROL_CLS,
+              "h-[26px] rounded-full pr-2",
+              opts.showAvatar ? "pl-1" : "pl-2.5",
+            )}
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+            onClick={(e) => handleToggleBotModelMenu(targetBot, e.currentTarget, false)}
+          >
+            {opts.showAvatar ? (
+              <BotAvatar bot={targetBot} size={18} title={null} className="shrink-0" />
+            ) : null}
+            <span className="text-[var(--ink-muted)]">未绑定模型</span>
+            <ChevronDown size={11} className="opacity-65" />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "ai" } }))
+            }
+            className="tp-press h-6 rounded-md border px-2 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer outline-none transition-colors"
+            style={{
+              background: "var(--bg-subtle)",
+              borderColor: "var(--edge-hairline)",
+            }}
+          >
+            前往连接
+          </button>
+        </div>
       );
     }
 
-    if (targetBots.length >= 2) {
+    return (
+      <button
+        type="button"
+        data-model-menu-trigger="true"
+        aria-haspopup="true"
+        aria-expanded={isMenuOpen}
+        title={
+          effortText
+            ? `${targetBot.name} · ${modelLabel} (${effortText}) — 点击切换模型与思考强度`
+            : `${targetBot.name} · ${modelLabel} — 点击切换模型`
+        }
+        className={cn(
+          "tp-press inline-flex h-[26px] max-w-[240px] min-w-0 cursor-pointer items-center gap-1.5 rounded-full pr-2 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+          opts.showAvatar ? "pl-1" : "pl-2.5",
+          isMenuOpen && "bg-[var(--bg-hover)] text-[var(--ink-primary)]",
+        )}
+        style={{
+          background: isMenuOpen ? "var(--bg-hover)" : "transparent",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+        onClick={(e) => handleToggleBotModelMenu(targetBot, e.currentTarget, false)}
+      >
+        {opts.showAvatar ? (
+          <BotAvatar bot={targetBot} size={18} title={null} className="shrink-0" />
+        ) : null}
+        <ModelBrandIcon
+          family={family}
+          model={targetBot.model}
+          engine={targetBot.engine}
+          size={12}
+          className="shrink-0"
+        />
+        <span className="min-w-0 truncate font-medium text-[var(--ink-primary)]">
+          {modelLabel}
+        </span>
+        {effortText ? (
+          <>
+            <span className="shrink-0 text-[var(--ink-muted)]">·</span>
+            <span className="shrink-0 text-[11px] font-normal text-[var(--ink-tertiary)]">
+              {effortText}
+            </span>
+          </>
+        ) : null}
+        <ChevronDown size={11} className="shrink-0 opacity-60" />
+      </button>
+    );
+  };
+
+  const renderExplicitGroupTargets = () => {
+    if (explicitTargetBots.length === 1) {
+      return renderSingleBotModelPill(explicitTargetBots[0]!, { showAvatar: true });
+    }
+
+    if (explicitTargetBots.length >= 2) {
       return (
         <div
           role="group"
           aria-label="本次发送的目标成员"
           className="inline-flex max-w-full shrink-0 items-center gap-1 overflow-x-auto px-0.5 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          {targetBots.map((bot) => {
+          {explicitTargetBots.map((bot) => {
             const { modelLabel, effortText } = resolveBotModelInfo(bot);
             const isMenuOpen = modelMenuTarget?.botId === bot.id;
             return (
@@ -1769,7 +2182,7 @@ export function ComposerControls({
                     ? `${bot.name} · ${modelLabel} (${effortText}) — 点击切换模型`
                     : `${bot.name} · ${modelLabel} — 点击切换模型`
                 }
-                onClick={(e) => handleToggleBotModelMenu(bot, e.currentTarget)}
+                onClick={(e) => handleToggleBotModelMenu(bot, e.currentTarget, true)}
                 className={cn(
                   "tp-press relative flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 outline-none transition-transform hover:scale-110",
                   isMenuOpen && "ring-[1.5px] ring-[var(--ink-primary)]/50",
@@ -1786,16 +2199,113 @@ export function ComposerControls({
     return null;
   };
 
+  const renderGroupRoutingCapsule = () => {
+    if (!group) return null;
+    const isOpen = Boolean(routingAnchor);
+
+    let iconNode: React.ReactNode;
+    let labelText: string;
+    let hasLeadingAvatar = false;
+
+    if (
+      resolvedGroupRouting === "mention_only" ||
+      (resolvedGroupRouting === "by_member" && !activeDefaultBot)
+    ) {
+      iconNode = <Users size={12} strokeWidth={1.85} className="shrink-0 opacity-80" />;
+      labelText = "仅 @ 回复";
+    } else if (resolvedGroupRouting === "auto") {
+      iconNode = <Sparkles size={12} strokeWidth={1.85} className="shrink-0 opacity-80" />;
+      labelText = "智能分配";
+    } else if (resolvedGroupRouting.startsWith("model:")) {
+      const targetModelId = resolvedGroupRouting.slice(6).trim();
+      const matchedBot = memberBots.find(
+        (b) => b.model.trim().toLowerCase() === targetModelId.toLowerCase(),
+      );
+      const matchedOpt = modelOptions.find(
+        (o) => o.model.trim().toLowerCase() === targetModelId.toLowerCase(),
+      );
+      const engine = matchedBot?.engine ?? matchedOpt?.engine;
+      const family = detectModelFamily(targetModelId, engine);
+      const label = matchedOpt ? matchedOpt.label : formatModelLabel(targetModelId);
+      iconNode = (
+        <ModelBrandIcon
+          family={family}
+          model={targetModelId}
+          engine={engine}
+          size={12}
+          className="shrink-0"
+        />
+      );
+      labelText = `指定 ${label}`;
+    } else {
+      hasLeadingAvatar = true;
+      iconNode = <BotAvatar bot={activeDefaultBot!} size={18} title={null} className="shrink-0" />;
+      labelText = `默认给 ${activeDefaultBot!.name}`;
+    }
+
+    return (
+      <button
+        ref={routingButtonRef}
+        type="button"
+        data-routing-menu-trigger="true"
+        aria-haspopup="true"
+        aria-expanded={isOpen}
+        title={`群默认路由：${labelText} — 点击切换`}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setPermAnchor(null);
+          setModelMenuTarget(null);
+          setRoutingAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
+        }}
+        className={cn(
+          "tp-press inline-flex h-[26px] max-w-[220px] min-w-0 cursor-pointer items-center gap-1.5 rounded-full pr-2 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+          hasLeadingAvatar ? "pl-1" : "pl-2.5",
+          isOpen && "bg-[var(--bg-hover)] text-[var(--ink-primary)]",
+        )}
+        style={{
+          background: isOpen ? "var(--bg-hover)" : "transparent",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        {iconNode}
+        <span className="min-w-0 truncate">{labelText}</span>
+        <ChevronDown size={11} className="shrink-0 opacity-60" />
+      </button>
+    );
+  };
+
   return (
     <>
-      {renderTargetBotControls()}
       {renderPermissionSelector()}
+      {!group && dmBot
+        ? renderSingleBotModelPill(dmBot, { showAvatar: false })
+        : group
+          ? hasExplicitTarget
+            ? renderExplicitGroupTargets()
+            : renderGroupRoutingCapsule()
+          : null}
+
+      {group && !hasExplicitTarget ? (
+        <GroupRoutingPopover
+          open={Boolean(routingAnchor)}
+          anchor={routingAnchor}
+          group={group}
+          memberBots={memberBots}
+          modelOptions={modelOptions}
+          effectiveRouting={resolvedGroupRouting}
+          activeDefaultBot={activeDefaultBot}
+          onSelectRouting={handleSelectGroupRouting}
+          onSelectDefaultBot={handleSelectDefaultBot}
+          onOpenBotModelMenu={handleOpenBotModelMenuFromRouting}
+          onClose={() => setRoutingAnchor(null)}
+        />
+      ) : null}
 
       <SimpleModelMenu
         open={Boolean(modelMenuTarget && activeMenuBot)}
         anchor={modelMenuTarget?.anchor ?? null}
         preferAbove
-        showBotHeader={targetBots.length >= 2}
+        showBotHeader={Boolean(modelMenuTarget?.showBotHeader)}
         bot={activeMenuBot}
         modelOptions={modelOptions}
         liveEngines={liveEngines}

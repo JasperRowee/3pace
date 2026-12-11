@@ -4591,6 +4591,10 @@ export function ChatStream({
                 dmBot={dmBot}
                 memberBots={memberBots}
                 recipientBots={recipientBots}
+                explicitMentionBots={explicitMentionBots}
+                explicitMentionFriendsCount={explicitMentionFriends.length}
+                replyTargetBotId={replyTo?.senderBotId ?? null}
+                effectiveGroupRouting={group ? effectiveGroupRouting : undefined}
                 modelOptions={modelOptions}
                 liveEngines={liveEngines}
                 skills={snapshot.skills}

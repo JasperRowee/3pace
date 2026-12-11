@@ -181,7 +181,9 @@ const IMAP_PRESETS: Array<{
   imapPort: number;
   smtpHost: string;
   smtpPort: number;
+  placeholder: string;
   hint: string;
+  helpUrl?: string;
 }> = [
   {
     provider: "gmail",
@@ -190,34 +192,9 @@ const IMAP_PRESETS: Array<{
     imapPort: 993,
     smtpHost: "smtp.gmail.com",
     smtpPort: 465,
+    placeholder: "name@gmail.com",
     hint: "使用 Google 账号「应用专用密码」(16位)，免 OAuth 审核",
-  },
-  {
-    provider: "icloud",
-    name: "iCloud",
-    imapHost: "imap.mail.me.com",
-    imapPort: 993,
-    smtpHost: "smtp.mail.me.com",
-    smtpPort: 587,
-    hint: "使用 Apple ID 生成的「App 专用密码」",
-  },
-  {
-    provider: "qq",
-    name: "QQ 邮箱",
-    imapHost: "imap.qq.com",
-    imapPort: 993,
-    smtpHost: "smtp.qq.com",
-    smtpPort: 465,
-    hint: "在 QQ 邮箱设置 → 账户中开启 IMAP 并获取 16 位授权码",
-  },
-  {
-    provider: "163",
-    name: "163 邮箱",
-    imapHost: "imap.163.com",
-    imapPort: 993,
-    smtpHost: "smtp.163.com",
-    smtpPort: 465,
-    hint: "在 163 邮箱设置 → POP3/SMTP/IMAP 中获取授权密码",
+    helpUrl: "https://myaccount.google.com/apppasswords",
   },
   {
     provider: "outlook",
@@ -226,15 +203,51 @@ const IMAP_PRESETS: Array<{
     imapPort: 993,
     smtpHost: "smtp.office365.com",
     smtpPort: 587,
+    placeholder: "name@outlook.com",
     hint: "支持 Outlook / Office 365 个人与企业账号",
+    helpUrl: "https://account.live.com/proofs/manage/additional",
+  },
+  {
+    provider: "icloud",
+    name: "iCloud",
+    imapHost: "imap.mail.me.com",
+    imapPort: 993,
+    smtpHost: "smtp.mail.me.com",
+    smtpPort: 587,
+    placeholder: "name@icloud.com",
+    hint: "使用 Apple ID 生成的「App 专用密码」",
+    helpUrl: "https://account.apple.com/account/manage",
+  },
+  {
+    provider: "qq",
+    name: "QQ 邮箱",
+    imapHost: "imap.qq.com",
+    imapPort: 993,
+    smtpHost: "smtp.qq.com",
+    smtpPort: 465,
+    placeholder: "123456@qq.com",
+    hint: "在 QQ 邮箱设置 → 账户中开启 IMAP 并获取 16 位授权码",
+    helpUrl: "https://service.mail.qq.com/detail/0/75",
+  },
+  {
+    provider: "163",
+    name: "163 邮箱",
+    imapHost: "imap.163.com",
+    imapPort: 993,
+    smtpHost: "smtp.163.com",
+    smtpPort: 465,
+    placeholder: "name@163.com",
+    hint: "在 163 邮箱设置 → POP3/SMTP/IMAP 中获取授权密码",
+    helpUrl: "https://help.mail.163.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac2a5feb28b66796d3b",
   },
   {
     provider: "custom",
-    name: "自定义企业邮",
+    name: "自定义",
     imapHost: "",
     imapPort: 993,
     smtpHost: "",
     smtpPort: 465,
+    placeholder: "name@company.com",
     hint: "支持任意标准 IMAP + SMTP 邮箱服务器",
   },
 ];
@@ -1760,10 +1773,12 @@ export function ChatMailShell() {
   const [bindPreset, setBindPreset] = useState<BoundImapAccount["provider"]>("gmail");
   const [bindEmail, setBindEmail] = useState("");
   const [bindPassword, setBindPassword] = useState("");
+  const [bindLabel, setBindLabel] = useState("");
   const [bindImapHost, setBindImapHost] = useState("imap.gmail.com");
   const [bindImapPort, setBindImapPort] = useState("993");
   const [bindSmtpHost, setBindSmtpHost] = useState("smtp.gmail.com");
   const [bindSmtpPort, setBindSmtpPort] = useState("465");
+  const [bindAdvancedOpen, setBindAdvancedOpen] = useState(false);
   const [bindLoading, setBindLoading] = useState(false);
   const [bindError, setBindError] = useState<string | null>(null);
 
@@ -2662,7 +2677,7 @@ export function ChatMailShell() {
           imapPort: Number(bindImapPort) || 993,
           smtpHost: bindSmtpHost.trim(),
           smtpPort: Number(bindSmtpPort) || 465,
-          label: bindEmail.trim(),
+          label: bindLabel.trim() || bindEmail.trim(),
         }),
       }).then((r) => r.json());
       if (!res.ok) {
@@ -2671,6 +2686,8 @@ export function ChatMailShell() {
       }
       setBindEmail("");
       setBindPassword("");
+      setBindLabel("");
+      setBindAdvancedOpen(false);
       setBindModalOpen(false);
       await loadHubState();
     } catch (err) {
@@ -3434,9 +3451,10 @@ export function ChatMailShell() {
                 type="button"
                 onClick={() => {
                   setBindError(null);
+                  setBindAdvancedOpen(false);
                   setBindModalOpen(true);
                 }}
-                title="绑定新邮箱 (IMAP / SMTP)"
+                title="连接新邮箱"
                 className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[#18181B] transition-colors hover:bg-[#E4E4E7]"
                 style={{ border: "0.5px solid var(--edge-hairline)" }}
               >
@@ -3911,182 +3929,252 @@ export function ChatMailShell() {
       {/* ================================================================== */}
       {/* Bind New Mailbox Modal (Direct IMAP IDLE + SMTP, Zero Composio!)   */}
       {/* ================================================================== */}
-      {bindModalOpen && (
-        <div
-          className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
-          onClick={() => setBindModalOpen(false)}
-        >
+      {bindModalOpen && (() => {
+        const activePreset = IMAP_PRESETS.find((p) => p.provider === bindPreset) ?? IMAP_PRESETS[0]!;
+        const isCustom = bindPreset === "custom";
+        const serverFields = (
+          <>
+            <div className="grid grid-cols-3 gap-2">
+              <div className="col-span-2">
+                <label className="mb-1 block text-[11px] text-[#71717A]">IMAP 服务器</label>
+                <input
+                  value={bindImapHost}
+                  onChange={(e) => setBindImapHost(e.target.value)}
+                  placeholder="imap.example.com"
+                  className="w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none focus:border-[#18181B]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[#71717A]">IMAP 端口</label>
+                <input
+                  value={bindImapPort}
+                  onChange={(e) => setBindImapPort(e.target.value)}
+                  className="w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none focus:border-[#18181B]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div className="col-span-2">
+                <label className="mb-1 block text-[11px] text-[#71717A]">SMTP 服务器</label>
+                <input
+                  value={bindSmtpHost}
+                  onChange={(e) => setBindSmtpHost(e.target.value)}
+                  placeholder="smtp.example.com"
+                  className="w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none focus:border-[#18181B]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[#71717A]">SMTP 端口</label>
+                <input
+                  value={bindSmtpPort}
+                  onChange={(e) => setBindSmtpPort(e.target.value)}
+                  className="w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none focus:border-[#18181B]"
+                />
+              </div>
+            </div>
+          </>
+        );
+
+        return (
           <div
-            className="w-full max-w-[460px] rounded-[18px] bg-white p-5 shadow-xl"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
-            onClick={(e) => e.stopPropagation()}
+            className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+            onClick={() => setBindModalOpen(false)}
           >
-            <div className="mb-3 flex items-center justify-between">
-              <div>
-                <h3 className="m-0 text-[15px] font-semibold text-[#18181B]">
-                  绑定托管邮箱（IMAP / SMTP 直连）
-                </h3>
-                <p className="mt-0.5 mb-0 text-[11.5px] text-[#71717A]">
-                  不经过第三方中转，本地直连，支持完整原版 HTML 与无限多账号
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBindModalOpen(false)}
-                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-[#F4F4F5] text-[#52525B]"
-              >
-                <X size={14} />
-              </button>
-            </div>
-
-            {/* Provider Presets */}
-            <div className="mb-3 flex flex-wrap gap-1.5">
-              {IMAP_PRESETS.map((p) => (
+            <div
+              className="w-full max-w-[460px] rounded-[18px] bg-white p-5 shadow-xl"
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mb-3.5 flex items-center justify-between">
+                <div>
+                  <h3 className="m-0 text-[15px] font-semibold text-[#18181B]">
+                    连接邮箱
+                  </h3>
+                  <p className="mt-0.5 mb-0 text-[11.5px] text-[#71717A]">
+                    凭证仅保存在本机，无需任何云端中转
+                  </p>
+                </div>
                 <button
-                  key={p.provider}
                   type="button"
-                  onClick={() => {
-                    setBindPreset(p.provider);
-                    setBindImapHost(p.imapHost);
-                    setBindImapPort(String(p.imapPort));
-                    setBindSmtpHost(p.smtpHost);
-                    setBindSmtpPort(String(p.smtpPort));
-                  }}
-                  className="cursor-pointer rounded-full border-0 px-3 py-1 text-[11.5px] font-medium transition-colors"
-                  style={{
-                    background: bindPreset === p.provider ? "#18181B" : "#F4F4F5",
-                    color: bindPreset === p.provider ? "#FFFFFF" : "#3F3F46",
-                  }}
+                  onClick={() => setBindModalOpen(false)}
+                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-[#F4F4F5] text-[#52525B]"
                 >
-                  {p.name}
+                  <X size={14} />
                 </button>
-              ))}
-            </div>
-
-            <div className="mb-3 rounded-lg bg-[#FAFAFA] px-3 py-2 text-[11.5px] text-[#52525B]">
-              {IMAP_PRESETS.find((p) => p.provider === bindPreset)?.hint}
-            </div>
-
-            <div className="flex flex-col gap-2.5">
-              <div>
-                <label className="mb-1 block text-[11.5px] font-medium text-[#3F3F46]">
-                  邮箱地址
-                </label>
-                <input
-                  value={bindEmail}
-                  onChange={(e) => setBindEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  className="w-full rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-[12.5px] text-[#18181B] outline-none focus:border-[#18181B]"
-                />
               </div>
 
-              <div>
-                <label className="mb-1 block text-[11.5px] font-medium text-[#3F3F46]">
-                  应用专用密码 / 授权码
-                </label>
-                <input
-                  type="password"
-                  value={bindPassword}
-                  onChange={(e) => setBindPassword(e.target.value)}
-                  placeholder="16 位应用密码或邮箱授权码"
-                  className="w-full rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-[12.5px] text-[#18181B] outline-none focus:border-[#18181B]"
-                />
+              {/* Provider Presets */}
+              <div className="mb-3.5 flex flex-wrap gap-1.5">
+                {IMAP_PRESETS.map((p) => (
+                  <button
+                    key={p.provider}
+                    type="button"
+                    onClick={() => {
+                      setBindPreset(p.provider);
+                      setBindImapHost(p.imapHost);
+                      setBindImapPort(String(p.imapPort));
+                      setBindSmtpHost(p.smtpHost);
+                      setBindSmtpPort(String(p.smtpPort));
+                      setBindAdvancedOpen(false);
+                      setBindError(null);
+                    }}
+                    className="cursor-pointer rounded-full border-0 px-3 py-1 text-[11.5px] font-medium transition-colors"
+                    style={{
+                      background: bindPreset === p.provider ? "#18181B" : "#F4F4F5",
+                      color: bindPreset === p.provider ? "#FFFFFF" : "#3F3F46",
+                    }}
+                  >
+                    {p.name}
+                  </button>
+                ))}
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2">
-                  <label className="mb-1 block text-[11px] text-[#71717A]">IMAP 服务器</label>
-                  <input
-                    value={bindImapHost}
-                    onChange={(e) => setBindImapHost(e.target.value)}
-                    placeholder="imap.example.com"
-                    className="w-full rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none"
-                  />
-                </div>
+              <div className="flex flex-col gap-3">
                 <div>
-                  <label className="mb-1 block text-[11px] text-[#71717A]">端口 (TLS)</label>
+                  <label className="mb-1 block text-[11.5px] font-medium text-[#3F3F46]">
+                    邮箱地址
+                  </label>
                   <input
-                    value={bindImapPort}
-                    onChange={(e) => setBindImapPort(e.target.value)}
-                    className="w-full rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none"
+                    autoFocus
+                    type="email"
+                    value={bindEmail}
+                    onChange={(e) => setBindEmail(e.target.value)}
+                    placeholder={activePreset.placeholder}
+                    className="w-full rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-[12.5px] text-[#18181B] outline-none focus:border-[#18181B]"
                   />
                 </div>
-              </div>
 
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2">
-                  <label className="mb-1 block text-[11px] text-[#71717A]">SMTP 服务器</label>
-                  <input
-                    value={bindSmtpHost}
-                    onChange={(e) => setBindSmtpHost(e.target.value)}
-                    placeholder="smtp.example.com"
-                    className="w-full rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none"
-                  />
-                </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-[#71717A]">端口 (SSL)</label>
-                  <input
-                    value={bindSmtpPort}
-                    onChange={(e) => setBindSmtpPort(e.target.value)}
-                    className="w-full rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {bindError && (
-              <div className="mt-3 rounded-lg bg-[#FEF2F2] px-3 py-2 text-[11.5px] text-[#B91C1C]">
-                {bindError}
-              </div>
-            )}
-
-            {/* Existing bound IMAP accounts */}
-            {boundAccounts.length > 0 && (
-              <div className="mt-4 border-t border-[#F4F4F5] pt-3">
-                <div className="mb-1.5 text-[11px] font-medium text-[#71717A]">
-                  已直连的 IMAP 邮箱
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  {boundAccounts.map((acc) => (
-                    <div
-                      key={acc.id}
-                      className="flex items-center justify-between rounded-lg bg-[#FAFAFA] px-2.5 py-1.5 text-[12px]"
-                    >
-                      <span className="truncate font-medium text-[#18181B]">{acc.email}</span>
-                      <button
-                        type="button"
-                        onClick={() => void handleRemoveAccount(acc.id)}
-                        className="cursor-pointer border-0 bg-transparent text-[11px] text-[#EF4444]"
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label htmlFor="inbox-bind-password" className="block text-[11.5px] font-medium text-[#3F3F46]">
+                      应用专用密码 / 授权码
+                    </label>
+                    {activePreset.helpUrl ? (
+                      <a
+                        href={activePreset.helpUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          window.open(activePreset.helpUrl!, "_blank", "noopener,noreferrer");
+                        }}
+                        className="text-[11.5px] font-medium text-[#52525B] no-underline transition-opacity hover:opacity-75"
                       >
-                        解绑
-                      </button>
-                    </div>
-                  ))}
+                        如何获取 ↗
+                      </a>
+                    ) : null}
+                  </div>
+                  <input
+                    id="inbox-bind-password"
+                    type="password"
+                    value={bindPassword}
+                    onChange={(e) => setBindPassword(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleBindAccount();
+                      }
+                    }}
+                    placeholder="粘贴应用专用密码或授权码"
+                    className="w-full rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-[12.5px] text-[#18181B] outline-none focus:border-[#18181B]"
+                  />
                 </div>
-              </div>
-            )}
 
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setBindModalOpen(false)}
-                className="cursor-pointer rounded-full border-0 bg-[#F4F4F5] px-4 py-1.5 text-[12px] font-medium text-[#3F3F46]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={bindLoading || !bindEmail.trim() || !bindPassword.trim()}
-                onClick={() => void handleBindAccount()}
-                className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-4 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
-              >
-                {bindLoading && <Loader2 size={12} className="animate-spin" />}
-                <span>{bindLoading ? "验证连接中…" : "验证并绑定"}</span>
-              </button>
+                {isCustom ? (
+                  <>
+                    {serverFields}
+                    <div>
+                      <label className="mb-1 block text-[11px] text-[#71717A]">备注名称（可选）</label>
+                      <input
+                        value={bindLabel}
+                        onChange={(e) => setBindLabel(e.target.value)}
+                        placeholder="例如：工作邮箱 / 个人主号"
+                        className="w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none focus:border-[#18181B]"
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex flex-col gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setBindAdvancedOpen((v) => !v)}
+                      className="inline-flex w-fit cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[11.5px] text-[#71717A] transition-colors hover:text-[#18181B]"
+                    >
+                      <span>高级设置 {bindAdvancedOpen ? "▴" : "▾"}</span>
+                    </button>
+                    {bindAdvancedOpen ? (
+                      <div className="flex flex-col gap-2.5 rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] p-3">
+                        <div>
+                          <label className="mb-1 block text-[11px] text-[#71717A]">备注名称（可选）</label>
+                          <input
+                            value={bindLabel}
+                            onChange={(e) => setBindLabel(e.target.value)}
+                            placeholder="例如：工作邮箱 / 个人主号"
+                            className="w-full rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-[12px] text-[#18181B] outline-none focus:border-[#18181B]"
+                          />
+                        </div>
+                        {serverFields}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+
+              {bindError && (
+                <div className="mt-3 rounded-lg bg-[#FEF2F2] px-3 py-2 text-[11.5px] text-[#B91C1C]">
+                  {bindError}
+                </div>
+              )}
+
+              {/* Existing bound IMAP accounts */}
+              {boundAccounts.length > 0 && (
+                <div className="mt-4 border-t border-[#F4F4F5] pt-3">
+                  <div className="mb-1.5 text-[11px] font-medium text-[#71717A]">
+                    已连接邮箱
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    {boundAccounts.map((acc) => (
+                      <div
+                        key={acc.id}
+                        className="flex items-center justify-between rounded-lg bg-[#FAFAFA] px-2.5 py-1.5 text-[12px]"
+                      >
+                        <span className="truncate font-medium text-[#18181B]">{acc.email}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveAccount(acc.id)}
+                          className="cursor-pointer border-0 bg-transparent text-[11px] text-[#EF4444]"
+                        >
+                          解绑
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBindModalOpen(false)}
+                  className="cursor-pointer rounded-full border-0 bg-[#F4F4F5] px-4 py-1.5 text-[12px] font-medium text-[#3F3F46]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={bindLoading || !bindEmail.trim() || !bindPassword.trim() || (isCustom && !bindImapHost.trim())}
+                  onClick={() => void handleBindAccount()}
+                  className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-4 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+                >
+                  {bindLoading && <Loader2 size={12} className="animate-spin" />}
+                  <span>{bindLoading ? "验证连接中…" : "验证并绑定"}</span>
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ================================================================== */}
       {/* Full-Size Email Reader Modal (Comfortable Newsletter/Receipt View) */}

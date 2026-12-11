@@ -6279,6 +6279,17 @@ export function settleLinkedLiveTaskCardMessagesInDraft(
   return settled;
 }
 
+const SILENT_SENTINEL_RE = /^\[?\s*(?:SILENT|NO_REPLY|SKIP)\s*\]?$/i;
+const BARE_ACK_RE = /^(?:收到|好的|好|明白|了解|知道了|嗯|嗯嗯|ok|okay|ack|noted)[。！!.,，~～]*$/i;
+
+export function isSilentSuppressedOutput(text: string): boolean {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed) return true;
+  if (SILENT_SENTINEL_RE.test(trimmed)) return true;
+  if (trimmed.length <= 6 && BARE_ACK_RE.test(trimmed)) return true;
+  return false;
+}
+
 function isEmptyFinalizedBotMessage(msg: Message): boolean {
   return (
     msg.role === "bot" &&
@@ -6574,6 +6585,8 @@ export interface StartThreadAiRunParams {
   /** Immediately create & persist a running liveTaskCard on the placeholder bubble so switching threads never loses the hot bubble */
   immediateLiveTaskCard?: boolean;
   omitReplyTo?: boolean;
+  /** Allow silent suppression when a background proactive/heartbeat wakeup returns `[SILENT]`, empty text, or a bare ack */
+  allowSilentSuppression?: boolean;
   workflowSnapshot?: TurnWorkflowSnapshot;
   /** Explicit physical CLI read-only override for this turn (used by 「获准再动手」 greenlight state machine) */
   readOnly?: boolean;
@@ -6830,6 +6843,12 @@ export function startThreadAiRun(
   params = { ...params, contextCapsule: capsuleScope.legacy };
   const basePromptIn = params.promptText ?? params.userMsg.text;
   const isSystemAutomatedTurn = params.userMsg?.role === "system" || Boolean(params.isWorkflowDeliveryTurn);
+  const allowSilentSuppression =
+    params.allowSilentSuppression ??
+    (params.userMsg?.id === "" &&
+      (params.userMsg?.role === "system" ||
+        Boolean(params.omitReplyTo) ||
+        params.trackTaskLine === false));
   const steer =
     isFrontSession || params.allowConcurrentInThread || isSystemAutomatedTurn
       ? { steered: false, mergedPrompt: basePromptIn, previousPartial: "", previousCapsuleMessages: [] as Message[] }
@@ -8512,7 +8531,17 @@ export function startThreadAiRun(
         }
 
         // Standard completion OR Final Delivery Turn completion
-        let resolvedText = output;
+        const rawFinalForSilentCheck = (
+          finalOutput ||
+          streamed ||
+          preToolNarrationSegments.join("\n\n")
+        ).trim();
+        const silentSuppressed =
+          allowSilentSuppression &&
+          !isFailure &&
+          !run.controller.signal.aborted &&
+          isSilentSuppressedOutput(rawFinalForSilentCheck);
+        let resolvedText = silentSuppressed ? "" : output;
         let emittedDeliveryMessage = false;
         let completedTaskCardForP2p: Message | null = null;
 
@@ -8660,7 +8689,28 @@ export function startThreadAiRun(
               ? structuredClone(ownTl.liveTaskCard)
               : null;
           const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
-          if (existingMsg) {
+          if (silentSuppressed) {
+            const list = snap.messagesByThread[params.threadId];
+            if (list) {
+              const idx = list.findIndex((m) => m.id === placeholder.id);
+              if (idx >= 0) {
+                list.splice(idx, 1);
+              }
+            }
+            const thread = snap.threads.find((t) => t.id === params.threadId);
+            if (thread) {
+              const remaining = snap.messagesByThread[params.threadId] ?? [];
+              const lastMsg = remaining[remaining.length - 1];
+              if (lastMsg) {
+                thread.lastMessagePreview = (lastMsg.text || "").slice(0, 120);
+                thread.lastMessageAt = lastMsg.createdAt;
+              } else {
+                thread.lastMessagePreview = "";
+              }
+            }
+            resolvedText = "";
+            emittedDeliveryMessage = false;
+          } else if (existingMsg) {
             markRunningToolCallsDone(run.toolCalls);
             attachToolCallsSnapshot(existingMsg, run.toolCalls);
             attachDocRefsSnapshot(existingMsg, run.docRefs);
@@ -8812,7 +8862,9 @@ export function startThreadAiRun(
             ? `[turn:aborted] elapsed=${elapsedSec.toFixed(1)}s`
             : isFailure
               ? `[turn:error] elapsed=${elapsedSec.toFixed(1)}s ${terminalError ?? "failed"}`
-              : `[turn:done] elapsed=${elapsedSec.toFixed(1)}s phase=${terminalPhase}`,
+              : silentSuppressed
+                ? `[turn:silent_suppressed] elapsed=${elapsedSec.toFixed(1)}s`
+                : `[turn:done] elapsed=${elapsedSec.toFixed(1)}s phase=${terminalPhase}`,
         );
 
         if (emittedDeliveryMessage) {

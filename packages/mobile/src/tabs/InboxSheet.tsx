@@ -12,7 +12,6 @@ import {
   Bell,
   Check,
   Code2,
-  Filter,
   Loader2,
   Lock,
   Mail,
@@ -504,7 +503,6 @@ export function InboxSheet({
   // null = root list, "3pace-system" = system notifications, or senderEmail
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [accountFilter, setAccountFilter] = useState<"all" | "gmail">("all");
-  const [streamFilter, setStreamFilter] = useState<"all" | "mail_only">("all");
   const [search, setSearch] = useState("");
   const [scanning, setScanning] = useState(false);
 
@@ -762,7 +760,6 @@ export function InboxSheet({
         }
         pushCollab(created);
         setComposerText("");
-        if (streamFilter === "mail_only") setStreamFilter("all");
         return;
       }
 
@@ -839,121 +836,142 @@ export function InboxSheet({
             flexDirection: "column",
           }}
         >
-          {/* Header */}
+          {/* Floating Frosted Glass Capsule Header (1:1 with ChatDetailScreen) */}
           <div
             className="tp-safe-top"
             style={{
-              paddingLeft: 14,
-              paddingRight: 14,
-              paddingBottom: 10,
-              background: "var(--m-bg, #ffffff)",
-              borderBottom: "0.5px solid var(--edge-hairline, rgba(15,23,42,0.08))",
+              position: "sticky",
+              top: 0,
+              zIndex: 25,
+              flexShrink: 0,
+              background: "transparent",
+              pointerEvents: "none",
             }}
           >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                minHeight: 42,
-              }}
-            >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-              <button
-                type="button"
-                onClick={() => setActiveKey(null)}
-                className="tp-tap"
+            <div style={{ padding: "6px 12px 4px", pointerEvents: "auto" }}>
+              <div
                 style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 999,
-                  border: "none",
-                  background: "var(--m-subtle, #f4f4f5)",
-                  color: "var(--m-ink)",
-                  display: "inline-flex",
+                  width: "100%",
+                  height: 54,
+                  borderRadius: 20,
+                  background: "rgba(255,255,255,0.86)",
+                  backdropFilter: "blur(26px) saturate(180%)",
+                  WebkitBackdropFilter: "blur(26px) saturate(180%)",
+                  border: "0.5px solid rgba(15,23,42,0.08)",
+                  boxShadow: "0 8px 24px rgba(0,0,0,0.08)",
+                  padding: "0 8px",
+                  display: "flex",
                   alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
+                  gap: 8,
+                  boxSizing: "border-box",
                 }}
               >
-                <ArrowLeft size={15} />
-              </button>
-              {isSystem ? (
-                <ThreePaceMark size={26} />
-              ) : (
-                <SenderAvatar
-                  email={activeConversation?.senderEmail || activeKey}
-                  name={activeConversation?.senderName || activeKey}
-                  size={26}
-                />
-              )}
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {isSystem ? "3pace 系统通知" : activeConversation?.senderEmail || activeKey}
-                </div>
-                <div style={{ fontSize: 10.5, color: "var(--m-ink-3)" }}>
-                  {isSystem ? "仅内部协作 · 不对外发邮件" : "托管邮箱 · Gmail"}
-                </div>
-              </div>
-            </div>
-
-            {!isSystem && (
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle, #f4f4f5)" }}>
-                  {(
-                    [
-                      { id: "reader" as const, label: "正文" },
-                      { id: "html" as const, label: "HTML" },
-                    ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => {
-                        setMailRenderMode(m.id);
-                        setForcePlain({});
-                      }}
-                      style={{
-                        height: 24,
-                        padding: "0 9px",
-                        borderRadius: 999,
-                        border: "none",
-                        background: mailRenderMode === m.id ? "#FFFFFF" : "transparent",
-                        color: mailRenderMode === m.id ? "#18181B" : "#71717A",
-                        fontSize: 11,
-                        fontWeight: mailRenderMode === m.id ? 650 : 500,
-                        boxShadow: mailRenderMode === m.id ? "0 1px 2px rgba(15,23,42,0.08)" : "none",
-                        cursor: "pointer",
-                      }}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
                 <button
                   type="button"
-                  onClick={() => setStreamFilter((f) => (f === "all" ? "mail_only" : "all"))}
+                  onClick={() => setActiveKey(null)}
+                  aria-label="返回收件箱"
+                  className="tp-tap"
                   style={{
+                    width: 36,
+                    minWidth: 36,
+                    height: 36,
+                    minHeight: 36,
+                    borderRadius: 12,
+                    border: "none",
+                    background: "transparent",
+                    color: "var(--m-ink, #18181b)",
                     display: "inline-flex",
                     alignItems: "center",
-                    gap: 3,
-                    height: 28,
-                    padding: "0 9px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: streamFilter === "mail_only" ? "#18181b" : "var(--m-subtle, #f4f4f5)",
-                    color: streamFilter === "mail_only" ? "#ffffff" : "var(--m-ink-2)",
-                    fontSize: 11,
-                    fontWeight: 600,
+                    justifyContent: "center",
+                    flexShrink: 0,
                     cursor: "pointer",
                   }}
                 >
-                  <Filter size={10} />
-                  <span>{streamFilter === "mail_only" ? "仅邮件" : "全部"}</span>
+                  <ArrowLeft size={19.5} strokeWidth={2.1} />
                 </button>
+
+                <div
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 6,
+                  }}
+                >
+                  {isSystem ? (
+                    <ThreePaceMark size={24} />
+                  ) : (
+                    <SenderAvatar
+                      email={activeConversation?.senderEmail || activeKey}
+                      name={activeConversation?.senderName || activeKey}
+                      size={24}
+                    />
+                  )}
+                  <span
+                    style={{
+                      fontSize: 14.5,
+                      fontWeight: 650,
+                      letterSpacing: "-0.015em",
+                      color: "#18181B",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                    }}
+                  >
+                    {isSystem
+                      ? "3pace 系统通知"
+                      : activeConversation?.senderName || activeConversation?.senderEmail || activeKey}
+                  </span>
+                </div>
+
+                {!isSystem ? (
+                  <div
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      padding: 2,
+                      borderRadius: 999,
+                      background: "var(--m-subtle, #f4f4f5)",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {(
+                      [
+                        { id: "reader" as const, label: "正文" },
+                        { id: "html" as const, label: "HTML" },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          setMailRenderMode(m.id);
+                          setForcePlain({});
+                        }}
+                        style={{
+                          height: 26,
+                          padding: "0 9px",
+                          borderRadius: 999,
+                          border: "none",
+                          background: mailRenderMode === m.id ? "#FFFFFF" : "transparent",
+                          color: mailRenderMode === m.id ? "#18181B" : "#71717A",
+                          fontSize: 11.5,
+                          fontWeight: mailRenderMode === m.id ? 650 : 500,
+                          boxShadow: mailRenderMode === m.id ? "0 1px 2px rgba(15,23,42,0.08)" : "none",
+                          cursor: "pointer",
+                        }}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ width: 36, flexShrink: 0 }} />
+                )}
               </div>
-            )}
             </div>
           </div>
 
@@ -1139,7 +1157,6 @@ export function InboxSheet({
                   </div>
                 );
               }
-              if (streamFilter === "mail_only" && !isSystem) return null;
 
               if (entry.kind === "user_note") {
                 return (

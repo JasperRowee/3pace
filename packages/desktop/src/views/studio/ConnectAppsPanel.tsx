@@ -63,6 +63,7 @@ interface MailProviderPreset {
   smtpTls: "SSL/TLS" | "STARTTLS";
   placeholder: string;
   hint: string;
+  helpUrl?: string;
 }
 
 const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
@@ -81,6 +82,7 @@ const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpTls: "SSL/TLS",
     placeholder: "name@gmail.com",
     hint: "需开启 Google 两步验证并生成 16 位应用专用密码 (App Password)",
+    helpUrl: "https://myaccount.google.com/apppasswords",
   },
   {
     id: "outlook",
@@ -97,6 +99,7 @@ const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpTls: "STARTTLS",
     placeholder: "name@outlook.com",
     hint: "支持 Outlook.com / Microsoft 365 账号密码或应用密码",
+    helpUrl: "https://account.live.com/proofs/manage/additional",
   },
   {
     id: "icloud",
@@ -113,6 +116,7 @@ const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpTls: "STARTTLS",
     placeholder: "name@icloud.com",
     hint: "前往 appleid.apple.com → 登录与安全 → 生成 App 专用密码",
+    helpUrl: "https://account.apple.com/account/manage",
   },
   {
     id: "qq",
@@ -129,6 +133,7 @@ const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpTls: "SSL/TLS",
     placeholder: "123456@qq.com",
     hint: "QQ 邮箱设置 → 账户 → 开启 POP3/IMAP 并生成 16 位授权码",
+    helpUrl: "https://service.mail.qq.com/detail/0/75",
   },
   {
     id: "163",
@@ -144,6 +149,7 @@ const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpTls: "SSL/TLS",
     placeholder: "name@163.com",
     hint: "163 邮箱设置 → POP3/SMTP/IMAP → 开启并获取客户端授权密码",
+    helpUrl: "https://help.mail.163.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac2a5feb28b66796d3b",
   },
   {
     id: "custom",
@@ -397,6 +403,7 @@ export function ConnectAppsPanel() {
   const [mailError, setMailError] = useState<string | null>(null);
   const [mailNotice, setMailNotice] = useState<string | null>(null);
   const [mailDeletingId, setMailDeletingId] = useState<string | null>(null);
+  const [mailAdvancedOpen, setMailAdvancedOpen] = useState(false);
 
   const applyMailPreset = (presetId: MailProviderId) => {
     const preset = MAIL_PROVIDER_PRESETS.find((p) => p.id === presetId) ?? MAIL_PROVIDER_PRESETS[0]!;
@@ -414,6 +421,7 @@ export function ConnectAppsPanel() {
     setMailPassword("");
     setMailLabel("");
     setMailError(null);
+    setMailAdvancedOpen(false);
     setMailModalOpen(true);
   };
 
@@ -2047,9 +2055,11 @@ export function ConnectAppsPanel() {
           if (mailSubmitting) return;
           setMailModalOpen(false);
           setMailError(null);
+          setMailAdvancedOpen(false);
         }}
-        title={`配置 ${activeMailPreset.cardTitle} 直连（IMAP / SMTP）`}
-        subtitle="直连官方邮局服务器收发邮件，凭证仅以本机文件保存，无需任何云端中转。"
+        icon={renderMailProviderIcon(activeMailPreset)}
+        title={activeMailPreset.id === "custom" ? "连接自定义邮箱" : `连接 ${activeMailPreset.cardTitle}`}
+        subtitle="凭证仅保存在本机，无需任何云端中转"
         footer={
           <>
             <Button
@@ -2058,6 +2068,7 @@ export function ConnectAppsPanel() {
               onClick={() => {
                 setMailModalOpen(false);
                 setMailError(null);
+                setMailAdvancedOpen(false);
               }}
             >
               取消
@@ -2081,7 +2092,59 @@ export function ConnectAppsPanel() {
       >
         {(() => {
           const activePreset = activeMailPreset;
+          const isCustom = activePreset.id === "custom";
           const boundMailAccounts = mailAccountsByProvider[activePreset.id];
+          const serverFields = (
+            <div className="grid grid-cols-3 gap-2.5">
+              <label className="col-span-2 flex flex-col gap-1">
+                <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>IMAP 服务器</span>
+                <input
+                  type="text"
+                  value={mailImapHost}
+                  disabled={mailSubmitting}
+                  onChange={(e) => setMailImapHost(e.target.value)}
+                  placeholder="imap.example.com"
+                  className="tp-input font-mono-code"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                  IMAP 端口 · {activePreset.imapTls}
+                </span>
+                <input
+                  type="number"
+                  value={mailImapPort}
+                  disabled={mailSubmitting}
+                  onChange={(e) => setMailImapPort(e.target.value)}
+                  className="tp-input font-mono-code"
+                />
+              </label>
+              <label className="col-span-2 flex flex-col gap-1">
+                <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>SMTP 服务器</span>
+                <input
+                  type="text"
+                  value={mailSmtpHost}
+                  disabled={mailSubmitting}
+                  onChange={(e) => setMailSmtpHost(e.target.value)}
+                  placeholder="smtp.example.com"
+                  className="tp-input font-mono-code"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                  SMTP 端口 · {activePreset.smtpTls}
+                </span>
+                <input
+                  type="number"
+                  value={mailSmtpPort}
+                  disabled={mailSubmitting}
+                  onChange={(e) => setMailSmtpPort(e.target.value)}
+                  className="tp-input font-mono-code"
+                />
+              </label>
+            </div>
+          );
+
           return (
             <div className="flex flex-col gap-3.5">
               {boundMailAccounts.length > 0 ? (
@@ -2126,63 +2189,48 @@ export function ConnectAppsPanel() {
                   </div>
                 </div>
               ) : null}
-              <div className="flex flex-col gap-1.5">
-                <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>选择邮箱服务商</span>
-                <div className="flex flex-wrap gap-1.5">
-                  {MAIL_PROVIDER_PRESETS.map((preset) => {
-                    const active = mailProvider === preset.id;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        disabled={mailSubmitting}
-                        onClick={() => applyMailPreset(preset.id)}
-                        className="tp-press rounded-full px-3 py-1 transition-colors cursor-pointer"
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: active ? 600 : 450,
-                          background: active ? "var(--ink-primary)" : "var(--bg-subtle)",
-                          color: active ? "var(--bg-canvas)" : "var(--ink-secondary)",
-                          border: active ? "none" : "0.5px solid var(--edge-hairline)",
-                        }}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{activePreset.hint}</span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1.5">
-                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>邮箱地址</span>
-                  <input
-                    autoFocus
-                    type="email"
-                    value={mailEmail}
-                    disabled={mailSubmitting}
-                    onChange={(e) => setMailEmail(e.target.value)}
-                    placeholder={activePreset.placeholder}
-                    className="tp-input"
-                  />
-                </label>
-                <label className="flex flex-col gap-1.5">
-                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>备注名称（可选）</span>
-                  <input
-                    type="text"
-                    value={mailLabel}
-                    disabled={mailSubmitting}
-                    onChange={(e) => setMailLabel(e.target.value)}
-                    placeholder="例如：工作邮箱 / 个人主号"
-                    className="tp-input"
-                  />
-                </label>
-              </div>
 
               <label className="flex flex-col gap-1.5">
-                <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>授权码 / 应用专用密码</span>
+                <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>邮箱地址</span>
                 <input
+                  autoFocus
+                  type="email"
+                  value={mailEmail}
+                  disabled={mailSubmitting}
+                  onChange={(e) => setMailEmail(e.target.value)}
+                  placeholder={activePreset.placeholder}
+                  className="tp-input"
+                />
+              </label>
+
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="mail-connect-password" style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                    应用专用密码 / 授权码
+                  </label>
+                  {activePreset.helpUrl ? (
+                    <a
+                      href={activePreset.helpUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        window.open(activePreset.helpUrl!, "_blank", "noopener,noreferrer");
+                      }}
+                      className="inline-flex items-center gap-0.5 transition-opacity hover:opacity-75"
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 500,
+                        color: "var(--ink-secondary)",
+                        textDecoration: "none",
+                      }}
+                    >
+                      如何获取 ↗
+                    </a>
+                  ) : null}
+                </div>
+                <input
+                  id="mail-connect-password"
                   type="password"
                   value={mailPassword}
                   disabled={mailSubmitting}
@@ -2193,59 +2241,60 @@ export function ConnectAppsPanel() {
                       void handleSubmitMailAccount();
                     }
                   }}
-                  placeholder="粘贴 IMAP / SMTP 授权码或应用密码"
+                  placeholder="粘贴应用专用密码或授权码"
                   className="tp-input font-mono-code"
                 />
-              </label>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <label className="col-span-2 flex flex-col gap-1">
-                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>IMAP 服务器</span>
-                  <input
-                    type="text"
-                    value={mailImapHost}
-                    disabled={mailSubmitting}
-                    onChange={(e) => setMailImapHost(e.target.value)}
-                    placeholder="imap.example.com"
-                    className="tp-input font-mono-code"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                    IMAP 端口 · {activePreset.imapTls}
-                  </span>
-                  <input
-                    type="number"
-                    value={mailImapPort}
-                    disabled={mailSubmitting}
-                    onChange={(e) => setMailImapPort(e.target.value)}
-                    className="tp-input font-mono-code"
-                  />
-                </label>
-                <label className="col-span-2 flex flex-col gap-1">
-                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>SMTP 服务器</span>
-                  <input
-                    type="text"
-                    value={mailSmtpHost}
-                    disabled={mailSubmitting}
-                    onChange={(e) => setMailSmtpHost(e.target.value)}
-                    placeholder="smtp.example.com"
-                    className="tp-input font-mono-code"
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                    SMTP 端口 · {activePreset.smtpTls}
-                  </span>
-                  <input
-                    type="number"
-                    value={mailSmtpPort}
-                    disabled={mailSubmitting}
-                    onChange={(e) => setMailSmtpPort(e.target.value)}
-                    className="tp-input font-mono-code"
-                  />
-                </label>
               </div>
+
+              {isCustom ? (
+                <>
+                  {serverFields}
+                  <label className="flex flex-col gap-1.5">
+                    <span style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>备注名称（可选）</span>
+                    <input
+                      type="text"
+                      value={mailLabel}
+                      disabled={mailSubmitting}
+                      onChange={(e) => setMailLabel(e.target.value)}
+                      placeholder="例如：工作邮箱 / 个人主号"
+                      className="tp-input"
+                    />
+                  </label>
+                </>
+              ) : (
+                <div className="flex flex-col gap-2.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setMailAdvancedOpen((v) => !v)}
+                    className="inline-flex w-fit items-center gap-1 border-0 bg-transparent p-0 transition-colors hover:text-[var(--ink-primary)] cursor-pointer"
+                    style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                  >
+                    <span>高级设置 {mailAdvancedOpen ? "▴" : "▾"}</span>
+                  </button>
+                  {mailAdvancedOpen ? (
+                    <div
+                      className="flex flex-col gap-3 rounded-[10px] p-3"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <label className="flex flex-col gap-1">
+                        <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>备注名称（可选）</span>
+                        <input
+                          type="text"
+                          value={mailLabel}
+                          disabled={mailSubmitting}
+                          onChange={(e) => setMailLabel(e.target.value)}
+                          placeholder="例如：工作邮箱 / 个人主号"
+                          className="tp-input"
+                        />
+                      </label>
+                      {serverFields}
+                    </div>
+                  ) : null}
+                </div>
+              )}
 
               {mailError ? (
                 <div

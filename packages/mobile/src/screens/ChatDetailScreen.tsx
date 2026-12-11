@@ -640,6 +640,15 @@ export function ChatDetailScreen({
     [selectedHeaderBotId, botMap],
   );
 
+  const activeRecipientBot = useMemo<Bot | null>(() => {
+    if (thread.kind === "friend_dm") return null;
+    if (thread.kind === "bot_dm") return targetBot ?? null;
+    if (targetGroup) {
+      return groupBots[0] ?? null;
+    }
+    return null;
+  }, [thread.kind, targetBot, targetGroup, groupBots]);
+
   const isRemovedGroup = Boolean(targetGroup?.removedByPeer);
   const isRemovedFriend = Boolean(targetFriend?.removedByPeer);
   const isRemovedByPeer = isRemovedGroup || isRemovedFriend;
@@ -2280,10 +2289,9 @@ export function ChatDetailScreen({
                   background: "transparent",
                   padding: "0 4px",
                   display: "flex",
-                  flexDirection: "column",
+                  flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "center",
-                  gap: 2,
                   cursor: "pointer",
                   textAlign: "center",
                 }}
@@ -2293,23 +2301,41 @@ export function ChatDetailScreen({
                     display: "inline-flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    gap: 7,
+                    gap: 6,
                     maxWidth: "100%",
                     minWidth: 0,
                   }}
                 >
-                  <span style={{ display: "inline-flex", flexShrink: 0 }}>
+                  <span style={{ position: "relative", display: "inline-flex", flexShrink: 0 }}>
                     {targetFriend ? (
-                      <PersonAvatar
-                        name={targetFriend.name}
-                        avatarUrl={resolveAuthedAvatarUrl(targetFriend.avatarUrl, normalizedApiBase)}
-                        size={26}
-                        online={targetFriend.status === "online"}
-                      />
+                      <>
+                        <PersonAvatar
+                          name={targetFriend.name}
+                          avatarUrl={resolveAuthedAvatarUrl(targetFriend.avatarUrl, normalizedApiBase)}
+                          size={24}
+                          online={false}
+                        />
+                        {targetFriend.status === "online" && (
+                          <span
+                            aria-label="在线"
+                            style={{
+                              position: "absolute",
+                              right: -1,
+                              bottom: -1,
+                              width: 6,
+                              height: 6,
+                              borderRadius: 999,
+                              background: "#16A34A",
+                              border: "1.5px solid #FFFFFF",
+                              boxSizing: "content-box",
+                            }}
+                          />
+                        )}
+                      </>
                     ) : targetBot ? (
-                      <BotAvatar bot={targetBot} size={26} showBusyDot={!isBusyElsewhere(targetBot)} />
+                      <BotAvatar bot={targetBot} size={24} showBusyDot={!isBusyElsewhere(targetBot)} />
                     ) : targetGroup ? (
-                      <GroupAvatar members={groupBots} size={26} label={thread.title} />
+                      <GroupAvatar members={groupBots} size={24} label={thread.title} />
                     ) : null}
                   </span>
                   <span
@@ -2326,70 +2352,36 @@ export function ChatDetailScreen({
                   >
                     {thread.title}
                   </span>
-                </span>
-                {liveMemberStatus ? (
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4.5,
-                      fontSize: 11,
-                      fontWeight: 500,
-                      color: liveMemberStatus.dotColor,
-                      lineHeight: 1.15,
-                      maxWidth: "100%",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
+                  {targetGroup && (
                     <span
+                      className="tp-tabular"
                       style={{
-                        width: 5.5,
-                        height: 5.5,
+                        fontSize: 13,
+                        fontWeight: 500,
+                        color: "#71717A",
+                        lineHeight: 1.2,
+                        flexShrink: 0,
+                      }}
+                    >
+                      ({headerBots.length + (targetGroup.memberFriendIds?.length ?? 0) + 1})
+                    </span>
+                  )}
+                  {liveMemberStatus && (
+                    <span
+                      title={liveMemberStatus.text}
+                      style={{
+                        width: 6,
+                        height: 6,
                         borderRadius: 999,
                         background: liveMemberStatus.dotColor,
                         flexShrink: 0,
                       }}
                     />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {liveMemberStatus.text}
-                    </span>
-                  </span>
-                ) : thread.kind === "friend_dm" ? (
-                  <span
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 500,
-                      color: targetFriend?.status === "online" ? "#16A34A" : "var(--m-ink-3)",
-                      lineHeight: 1.15,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      maxWidth: "100%",
-                    }}
-                  >
-                    {targetFriend?.status === "online"
-                      ? "在线"
-                      : targetFriend?.lastSeenAt
-                        ? `离线 · 最后在线 ${formatShortTime(targetFriend.lastSeenAt)}`
-                        : "离线"}
-                  </span>
-                ) : targetGroup ? (
-                  <span
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 450,
-                      color: "var(--m-ink-3)",
-                      lineHeight: 1.15,
-                    }}
-                  >
-                    {headerBots.length + (targetGroup.memberFriendIds?.length ?? 0) + 1} 位成员
-                  </span>
-                ) : null}
+                  )}
+                </span>
               </button>
 
-              {/* RIGHT: Member Avatar Stack + Optional Remote Terminal + Settings */}
+              {/* RIGHT: Member Avatar Stack (Group Only) + Optional Remote Terminal + Settings */}
               <div
                 style={{
                   display: "inline-flex",
@@ -2401,154 +2393,117 @@ export function ChatDetailScreen({
                   pointerEvents: "auto",
                 }}
               >
-                {headerBots.length > 0 ? (
-                  <div
-                    className="tp-no-scrollbar"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      maxWidth: 144,
-                      overflowX: "auto",
-                      overflowY: "hidden",
-                      padding: "2px 2px",
-                    }}
-                  >
-                    {headerBots.slice(0, 5).map((bot, idx) => {
-                      const busyElsewhere = isBusyElsewhere(bot);
-                      const botBusyHere = Boolean(
-                        (isBotTurnActive(bot) && !busyElsewhere) || streamingBotIds.has(bot.id),
-                      );
-                      const botPhaseLabel = getBotTurnPhaseLabel(bot);
-                      const botDotColor = getBotTurnPhaseDotColor(bot);
-                      return (
+                {Boolean(targetGroup) ? (
+                  headerBots.length > 0 ? (
+                    <div
+                      className="tp-no-scrollbar"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        maxWidth: 144,
+                        overflowX: "auto",
+                        overflowY: "hidden",
+                        padding: "2px 2px",
+                      }}
+                    >
+                      {headerBots.slice(0, 5).map((bot, idx) => {
+                        const busyElsewhere = isBusyElsewhere(bot);
+                        const botBusyHere = Boolean(
+                          (isBotTurnActive(bot) && !busyElsewhere) || streamingBotIds.has(bot.id),
+                        );
+                        const botDotColor = getBotTurnPhaseDotColor(bot);
+                        const isSelected = selectedHeaderBotId === bot.id;
+                        return (
+                          <button
+                            key={bot.id}
+                            type="button"
+                            aria-label={`选择 ${bot.name} 模型与操作`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedHeaderBotId((prev) => (prev === bot.id ? null : bot.id));
+                            }}
+                            style={{
+                              position: "relative",
+                              zIndex: isSelected ? 20 : 10 + idx,
+                              pointerEvents: "auto",
+                              marginLeft: idx === 0 ? 0 : -7,
+                              width: 32,
+                              height: 32,
+                              borderRadius: 999,
+                              padding: 0,
+                              border: isSelected
+                                ? "1.5px solid #18181B"
+                                : botBusyHere
+                                  ? `1.5px solid ${botDotColor}`
+                                  : "1.5px solid var(--m-canvas)",
+                              background: "var(--m-canvas)",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              flexShrink: 0,
+                              opacity: busyElsewhere ? 0.55 : 1,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <span style={{ display: "inline-flex", pointerEvents: "none" }}>
+                              <BotAvatar bot={bot} size={28} showBusyDot={!busyElsewhere} />
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {headerBots.length > 5 && (
                         <button
-                          key={bot.id}
                           type="button"
-                          aria-label={
-                            targetGroup
-                              ? `@${bot.name}`
-                              : `查看 ${bot.name} 资料${busyElsewhere ? "（在别处忙碌）" : botBusyHere ? `（${botPhaseLabel}）` : ""}`
-                          }
+                          aria-label="查看全部成员"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (targetGroup) {
-                              setInsertMentionSignal({ name: bot.name, nonce: Date.now() + Math.random() });
-                              return;
-                            }
-                            setSelectedHeaderBotId(null);
-                            setProfileFriendId(null);
-                            setProfileBotId(bot.id);
+                            setInspectorOpen(true);
                           }}
                           style={{
                             position: "relative",
-                            zIndex: 10 + idx,
-                            pointerEvents: "auto",
-                            marginLeft: idx === 0 ? 0 : -7,
-                            width: 32,
-                            height: 32,
+                            zIndex: 16,
+                            marginLeft: -6,
+                            width: 28,
+                            height: 28,
                             borderRadius: 999,
-                            padding: 0,
-                            border: botBusyHere
-                              ? `1.5px solid ${botDotColor}`
-                              : "1.5px solid var(--m-canvas)",
-                            background: "var(--m-canvas)",
+                            border: "1.5px solid var(--m-canvas)",
+                            background: "var(--m-subtle)",
+                            color: "var(--m-ink-2)",
+                            fontSize: 10,
+                            fontWeight: 600,
                             display: "inline-flex",
                             alignItems: "center",
                             justifyContent: "center",
-                            flexShrink: 0,
-                            opacity: busyElsewhere ? 0.55 : 1,
                             cursor: "pointer",
+                            flexShrink: 0,
                           }}
                         >
-                          <BotAvatar bot={bot} size={28} showBusyDot={!busyElsewhere} />
+                          +{headerBots.length - 5}
                         </button>
-                      );
-                    })}
-                    {headerBots.length > 5 && (
-                      <button
-                        type="button"
-                        aria-label="查看全部成员"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setInspectorOpen(true);
-                        }}
-                        style={{
-                          position: "relative",
-                          zIndex: 16,
-                          marginLeft: -6,
-                          width: 28,
-                          height: 28,
-                          borderRadius: 999,
-                          border: "1.5px solid var(--m-canvas)",
-                          background: "var(--m-subtle)",
-                          color: "var(--m-ink-2)",
-                          fontSize: 10,
-                          fontWeight: 600,
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          cursor: "pointer",
-                          flexShrink: 0,
-                        }}
-                      >
-                        +{headerBots.length - 5}
-                      </button>
-                    )}
-                  </div>
-                ) : targetFriend ? (
-                  <button
-                    type="button"
-                    aria-label={`查看 ${targetFriend.name} 资料`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setProfileBotId(null);
-                      setProfileFriendId(targetFriend.id);
-                    }}
-                    style={{
-                      position: "relative",
-                      zIndex: 10,
-                      pointerEvents: "auto",
-                      width: 34,
-                      height: 34,
-                      borderRadius: 999,
-                      padding: 0,
-                      border: "none",
-                      background: "transparent",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      cursor: "pointer",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <PersonAvatar
-                      name={targetFriend.name}
-                      avatarUrl={resolveAuthedAvatarUrl(targetFriend.avatarUrl, normalizedApiBase)}
-                      size={30}
-                      online={targetFriend.status === "online"}
-                    />
-                  </button>
-                ) : thread.kind === "group" ? (
-                  <button
-                    type="button"
-                    aria-label="查看群成员"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setInspectorOpen(true);
-                    }}
-                    style={{
-                      position: "relative",
-                      zIndex: 10,
-                      pointerEvents: "auto",
-                      border: "none",
-                      background: "transparent",
-                      padding: 0,
-                      display: "inline-flex",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <GroupAvatar members={groupBots} size={30} label={thread.title} />
-                  </button>
+                      )}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label="查看群成员"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setInspectorOpen(true);
+                      }}
+                      style={{
+                        position: "relative",
+                        zIndex: 10,
+                        pointerEvents: "auto",
+                        border: "none",
+                        background: "transparent",
+                        padding: 0,
+                        display: "inline-flex",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <GroupAvatar members={groupBots} size={30} label={thread.title} />
+                    </button>
+                  )
                 ) : null}
 
                 {targetBot?.isRemoteFriendBot && (
@@ -2991,6 +2946,80 @@ export function ChatDetailScreen({
                         </div>
                       </div>
                     )}
+
+                  {/* Footer Row: @Ta + 进入主页 */}
+                  <div
+                    className="tp-hairline-t"
+                    style={{
+                      padding: "9px 12px 10px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      disabled={isRemovedByPeer || isBusyElsewhere(selectedHeaderBot)}
+                      onClick={() => {
+                        if (isRemovedByPeer || isBusyElsewhere(selectedHeaderBot)) return;
+                        setInsertMentionSignal({ name: selectedHeaderBot.name, nonce: Date.now() });
+                        setSelectedHeaderBotId(null);
+                      }}
+                      className="tp-tap"
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        height: 32,
+                        minHeight: 32,
+                        padding: "0 12px",
+                        borderRadius: 999,
+                        border: "none",
+                        background: "#18181B",
+                        color: "#FFFFFF",
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 4,
+                        opacity: isRemovedByPeer || isBusyElsewhere(selectedHeaderBot) ? 0.45 : 1,
+                        cursor: isRemovedByPeer || isBusyElsewhere(selectedHeaderBot) ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        @ {selectedHeaderBot.name}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const botId = selectedHeaderBot.id;
+                        setSelectedHeaderBotId(null);
+                        setProfileFriendId(null);
+                        setProfileBotId(botId);
+                      }}
+                      className="tp-tap"
+                      style={{
+                        height: 32,
+                        minHeight: 32,
+                        padding: "0 12px",
+                        borderRadius: 999,
+                        border: "0.5px solid #E4E4E7",
+                        background: "#F4F4F5",
+                        color: "#18181B",
+                        fontSize: 12,
+                        fontWeight: 500,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                        cursor: "pointer",
+                      }}
+                    >
+                      进入主页
+                    </button>
+                  </div>
                 </div>
               );
             })()}
@@ -4494,6 +4523,73 @@ export function ChatDetailScreen({
               }}
             />
             <span>{peerTyping.userName} 正在输入中…</span>
+          </div>
+        )}
+        {/* Recipient + Quick Model Bar (desktop parity) */}
+        {activeRecipientBot && thread.kind !== "friend_dm" && !isRemovedByPeer && (
+          <div
+            style={{
+              padding: "0 14px 4px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <span
+              style={{
+                fontSize: 11.5,
+                color: "#71717A",
+                lineHeight: 1.3,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                minWidth: 0,
+              }}
+            >
+              将发给{" "}
+              <strong style={{ fontWeight: 600, color: "#18181B" }}>
+                {targetGroup && effectiveGroupRouting === "mention_only"
+                  ? "群内成员"
+                  : activeRecipientBot.name}
+              </strong>
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelectedHeaderBotId(activeRecipientBot.id);
+              }}
+              className="tp-tap"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+                height: 22,
+                minHeight: 22,
+                padding: "0 8px",
+                borderRadius: 999,
+                border: "0.5px solid #E4E4E7",
+                background: "#FAFAFA",
+                color: "#52525B",
+                fontSize: 11,
+                fontWeight: 500,
+                flexShrink: 0,
+                maxWidth: "54%",
+                cursor: "pointer",
+              }}
+            >
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {activeRecipientBot.model || activeRecipientBot.engine}
+              </span>
+              <span style={{ fontSize: 10, color: "#A1A1AA", flexShrink: 0 }}>▾</span>
+            </button>
           </div>
         )}
         {/* Keyboard-Tight Floating Composer (clean input bar — routing/workflow settings live in ChatInspectorSheet) */}

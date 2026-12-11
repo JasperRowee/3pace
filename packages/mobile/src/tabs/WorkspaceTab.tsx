@@ -169,15 +169,6 @@ type ExtendedDoc = DocItem & {
   deletedAt?: number | null;
 };
 
-interface LocalThinkingPreset {
-  id: string;
-  name: string;
-  description?: string;
-  slotSkillMap?: Record<string, string | null>;
-  isBuiltIn?: boolean;
-  updatedAt?: number;
-}
-
 interface WorkflowNetNodeItem {
   id: string;
   type?: string;
@@ -429,15 +420,6 @@ export function WorkspaceTab({
   const [miniAppSubmitting, setMiniAppSubmitting] = useState(false);
   const [miniAppFeedback, setMiniAppFeedback] = useState<string | null>(null);
 
-  const [localPresetsOverride, setLocalPresetsOverride] = useState<LocalThinkingPreset[] | null>(null);
-  const [localActivePresetId, setLocalActivePresetId] = useState<string | null | undefined>(undefined);
-  const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
-  const [draftPresetName, setDraftPresetName] = useState("");
-  const [draftPresetDesc, setDraftPresetDesc] = useState("");
-  const [draftSlotMap, setDraftSlotMap] = useState<Record<string, string>>({});
-  const [newSlotName, setNewSlotName] = useState("");
-  const [slotPickerKey, setSlotPickerKey] = useState<string | null>(null);
-  const [slotPickerQuery, setSlotPickerQuery] = useState("");
   const [skillNotice, setSkillNotice] = useState<string | null>(null);
 
   // GitHub URL + NVIDIA Security Scan state
@@ -514,77 +496,6 @@ export function WorkspaceTab({
     }
     return merged;
   }, [localAddedSkills, snapExt.skills, skillEdits, deletedSkillIds]);
-  const thinkingPresets: LocalThinkingPreset[] = localPresetsOverride ?? (snapshot.thinkingPresets ?? []);
-  const activePresetId =
-    localActivePresetId !== undefined
-      ? localActivePresetId
-      : (snapshot.activeThinkingPresetId ?? thinkingPresets[0]?.id ?? null);
-
-  const persistThinkingPresets = async (
-    nextPresets: LocalThinkingPreset[],
-    nextActiveId: string | null,
-    notice: string,
-  ) => {
-    setLocalPresetsOverride(nextPresets);
-    setLocalActivePresetId(nextActiveId);
-    flashSkillNotice(notice);
-    try {
-      await fetch(`${apiBase}/api/thinking-presets`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-        body: JSON.stringify({ thinkingPresets: nextPresets, activeThinkingPresetId: nextActiveId }),
-      });
-    } catch {
-      // keep optimistic
-    }
-  };
-
-  const startEditPreset = (preset: LocalThinkingPreset) => {
-    setEditingPresetId(preset.id);
-    setDraftPresetName(preset.name);
-    setDraftPresetDesc(preset.description ?? "");
-    const cleanSlots: Record<string, string> = {};
-    for (const [k, v] of Object.entries(preset.slotSkillMap ?? {})) {
-      cleanSlots[k] = v ?? "";
-    }
-    setDraftSlotMap(cleanSlots);
-    setNewSlotName("");
-  };
-
-  const handleCreatePreset = () => {
-    const baseSlots: Record<string, string | null> = thinkingPresets[0]?.slotSkillMap ?? { 前端: "", 后端: "", 排查调试: "" };
-    const created: LocalThinkingPreset = {
-      id: `preset_custom_${Date.now()}`,
-      name: `自定义模块 ${thinkingPresets.length + 1}`,
-      description: "移动端自定义思考模块预设",
-      slotSkillMap: { ...baseSlots },
-      isBuiltIn: false,
-      updatedAt: Date.now(),
-    };
-    const next = [...thinkingPresets, created];
-    void persistThinkingPresets(next, created.id, "已新建思考模块");
-    startEditPreset(created);
-  };
-
-  const handleSavePresetDraft = () => {
-    if (!editingPresetId) return;
-    const trimmed = draftPresetName.trim();
-    if (!trimmed) return;
-    const next = thinkingPresets.map((p) =>
-      p.id === editingPresetId
-        ? { ...p, name: trimmed, description: draftPresetDesc.trim(), slotSkillMap: { ...draftSlotMap } }
-        : p,
-    );
-    void persistThinkingPresets(next, activePresetId, "思考模块已保存");
-    setEditingPresetId(null);
-  };
-
-  const handleDeletePreset = (presetId: string) => {
-    const next = thinkingPresets.filter((p) => p.id !== presetId);
-    const nextActive = activePresetId === presetId ? (next[0]?.id ?? null) : activePresetId;
-    if (editingPresetId === presetId) setEditingPresetId(null);
-    void persistThinkingPresets(next, nextActive, "已删除预设");
-  };
 
   const handleSaveSkillEdit = async (skillId: string) => {
     const name = editSkillName.trim();
@@ -1453,9 +1364,9 @@ export function WorkspaceTab({
             </button>
           </div>
 
-          {/* ROW 2: Three Crafted Editorial Cards (104px tall, layered monochrome micro-graphics + live status badges) */}
+          {/* ROW 2: Three Crafted Editorial Mist Cards (104px tall, low-saturation mist gradients + micro-graphics) */}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
-            {/* Card 3: Thinking Modules */}
+            {/* Card 3: Skills */}
             <button
               type="button"
               onClick={() => setSubView("skills")}
@@ -1467,8 +1378,8 @@ export function WorkspaceTab({
                 padding: "12px 11px 11px",
                 borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #FFFFFF 0%, #F4F4F5 100%)",
-                boxShadow: "0 8px 18px -12px rgba(15,23,42,0.14), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                background: "linear-gradient(155deg, #F3FAF6 0%, #E5F3EB 100%)",
+                boxShadow: "0 4px 14px -8px rgba(20,83,45,0.14), inset 0 0 0 0.5px rgba(20,83,45,0.12)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
@@ -1479,16 +1390,16 @@ export function WorkspaceTab({
             >
               {/* Layered stacked SKILL.md deck micro-graphic */}
               <div style={{ pointerEvents: "none", position: "absolute", top: 7, right: 6, width: 42, height: 42 }}>
-                <div style={{ position: "absolute", top: 6, right: 12, width: 24, height: 28, borderRadius: 7, background: "rgba(24,24,27,0.05)", border: "0.5px solid rgba(24,24,27,0.08)", transform: "rotate(-12deg)" }} />
-                <div style={{ position: "absolute", top: 3, right: 6, width: 24, height: 28, borderRadius: 7, background: "rgba(255,255,255,0.75)", border: "0.5px solid rgba(24,24,27,0.1)", transform: "rotate(-3deg)" }} />
-                <div style={{ position: "absolute", top: 1, right: 1, width: 25, height: 29, borderRadius: 7, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.14)", boxShadow: "0 3px 8px rgba(15,23,42,0.06)", transform: "rotate(6deg)", padding: "5px 4.5px", display: "flex", flexDirection: "column", gap: 3 }}>
+                <div style={{ position: "absolute", top: 6, right: 12, width: 24, height: 28, borderRadius: 7, background: "rgba(22,101,52,0.08)", border: "0.5px solid rgba(22,101,52,0.14)", transform: "rotate(-12deg)" }} />
+                <div style={{ position: "absolute", top: 3, right: 6, width: 24, height: 28, borderRadius: 7, background: "rgba(255,255,255,0.82)", border: "0.5px solid rgba(22,101,52,0.14)", transform: "rotate(-3deg)" }} />
+                <div style={{ position: "absolute", top: 1, right: 1, width: 25, height: 29, borderRadius: 7, background: "#FFFFFF", border: "0.5px solid rgba(22,101,52,0.18)", boxShadow: "0 3px 8px rgba(20,83,45,0.08)", transform: "rotate(6deg)", padding: "5px 4.5px", display: "flex", flexDirection: "column", gap: 3 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 2.5 }}>
-                    <span style={{ width: 4, height: 4, borderRadius: 99, background: "#18181B" }} />
-                    <span style={{ height: 2.2, width: 10, borderRadius: 99, background: "#18181B" }} />
+                    <span style={{ width: 4, height: 4, borderRadius: 99, background: "#166534" }} />
+                    <span style={{ height: 2.2, width: 10, borderRadius: 99, background: "#166534" }} />
                   </div>
-                  <span style={{ height: 2, width: 14, borderRadius: 99, background: "#D4D4D8" }} />
-                  <span style={{ height: 2, width: 11, borderRadius: 99, background: "#E4E4E7" }} />
-                  <span style={{ height: 5, width: "100%", borderRadius: 3, background: "#F4F4F5", marginTop: "auto" }} />
+                  <span style={{ height: 2, width: 14, borderRadius: 99, background: "rgba(22,101,52,0.28)" }} />
+                  <span style={{ height: 2, width: 11, borderRadius: 99, background: "rgba(22,101,52,0.16)" }} />
+                  <span style={{ height: 5, width: "100%", borderRadius: 3, background: "rgba(22,101,52,0.10)", marginTop: "auto" }} />
                 </div>
               </div>
               <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
@@ -1500,22 +1411,22 @@ export function WorkspaceTab({
                     gap: 4,
                     fontSize: 9.5,
                     fontWeight: 650,
-                    color: "#3F3F46",
-                    background: "rgba(24,24,27,0.055)",
+                    color: "#166534",
+                    background: "rgba(22,101,52,0.14)",
                     padding: "2px 6.5px",
                     borderRadius: 999,
                   }}
                 >
-                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#18181B" }} />
+                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#166534" }} />
                   {allSkills.filter((s) => s.installed !== false).length} 启用
                 </span>
               </div>
               <div style={{ position: "relative", zIndex: 2 }}>
                 <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
-                  思考模块
+                  技能
                 </div>
-                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
-                  技能与安全扫描
+                <div style={{ fontSize: 10, color: "#52525B", marginTop: 3, letterSpacing: "-0.01em" }}>
+                  技能工具箱
                 </div>
               </div>
             </button>
@@ -1532,8 +1443,8 @@ export function WorkspaceTab({
                 padding: "12px 11px 11px",
                 borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #FFFFFF 0%, #F4F4F5 100%)",
-                boxShadow: "0 8px 18px -12px rgba(15,23,42,0.14), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                background: "linear-gradient(155deg, #FEF9F2 0%, #F7EBDC 100%)",
+                boxShadow: "0 4px 14px -8px rgba(120,53,15,0.14), inset 0 0 0 0.5px rgba(120,53,15,0.12)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
@@ -1547,10 +1458,10 @@ export function WorkspaceTab({
                 viewBox="0 0 46 38"
                 style={{ pointerEvents: "none", position: "absolute", top: 7, right: 6, width: 42, height: 35 }}
               >
-                <line x1="12" y1="19" x2="34" y2="19" stroke="#18181B" strokeOpacity="0.14" strokeWidth="1.2" strokeDasharray="2 2" />
-                <circle cx="13" cy="19" r="9" fill="#FFFFFF" stroke="#18181B" strokeOpacity="0.16" strokeWidth="1.1" />
-                <circle cx="31" cy="19" r="9" fill="rgba(24,24,27,0.06)" stroke="#18181B" strokeOpacity="0.26" strokeWidth="1.1" />
-                <rect x="18" y="13.5" width="8" height="11" rx="3" fill="#18181B" />
+                <line x1="12" y1="19" x2="34" y2="19" stroke="#92400E" strokeOpacity="0.22" strokeWidth="1.2" strokeDasharray="2 2" />
+                <circle cx="13" cy="19" r="9" fill="#FFFFFF" stroke="#92400E" strokeOpacity="0.24" strokeWidth="1.1" />
+                <circle cx="31" cy="19" r="9" fill="rgba(146,64,14,0.14)" stroke="#92400E" strokeOpacity="0.3" strokeWidth="1.1" />
+                <rect x="18" y="13.5" width="8" height="11" rx="3" fill="#92400E" />
                 <circle cx="22" cy="19" r="1.8" fill="#FFFFFF" />
               </svg>
               <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
@@ -1562,13 +1473,13 @@ export function WorkspaceTab({
                     gap: 4,
                     fontSize: 9.5,
                     fontWeight: 650,
-                    color: "#3F3F46",
-                    background: "rgba(24,24,27,0.055)",
+                    color: "#92400E",
+                    background: "rgba(146,64,14,0.14)",
                     padding: "2px 6.5px",
                     borderRadius: 999,
                   }}
                 >
-                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#18181B" }} />
+                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#92400E" }} />
                   {mcpServers.filter((m) => m.enabled !== false).length || mcpServers.length || 2} 在线
                 </span>
               </div>
@@ -1576,7 +1487,7 @@ export function WorkspaceTab({
                 <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
                   MCP
                 </div>
-                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
+                <div style={{ fontSize: 10, color: "#52525B", marginTop: 3, letterSpacing: "-0.01em" }}>
                   工具与邮箱直连
                 </div>
               </div>
@@ -1594,8 +1505,8 @@ export function WorkspaceTab({
                 padding: "12px 11px 11px",
                 borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #FFFFFF 0%, #F4F4F5 100%)",
-                boxShadow: "0 8px 18px -12px rgba(15,23,42,0.14), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                background: "linear-gradient(155deg, #F3F7FD 0%, #E4EEFA 100%)",
+                boxShadow: "0 4px 14px -8px rgba(30,58,138,0.14), inset 0 0 0 0.5px rgba(30,58,138,0.12)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
@@ -1613,20 +1524,20 @@ export function WorkspaceTab({
                   right: 7,
                   padding: 4,
                   borderRadius: 9,
-                  background: "rgba(24,24,27,0.04)",
-                  border: "0.5px solid rgba(24,24,27,0.08)",
+                  background: "rgba(30,64,175,0.08)",
+                  border: "0.5px solid rgba(30,64,175,0.14)",
                   display: "grid",
                   gridTemplateColumns: "12px 12px",
                   gap: 3.5,
                   transform: "rotate(6deg)",
                 }}
               >
-                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#18181B", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#1E40AF", display: "flex", alignItems: "center", justifyContent: "center" }}>
                   <span style={{ width: 4, height: 4, borderRadius: 99, background: "#FFFFFF" }} />
                 </span>
-                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.16)" }} />
-                <span style={{ width: 12, height: 12, borderRadius: 4, background: "rgba(24,24,27,0.14)" }} />
-                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.16)" }} />
+                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#FFFFFF", border: "0.5px solid rgba(30,64,175,0.22)" }} />
+                <span style={{ width: 12, height: 12, borderRadius: 4, background: "rgba(30,64,175,0.22)" }} />
+                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#FFFFFF", border: "0.5px solid rgba(30,64,175,0.22)" }} />
               </div>
               <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
                 <span
@@ -1637,13 +1548,13 @@ export function WorkspaceTab({
                     gap: 4,
                     fontSize: 9.5,
                     fontWeight: 650,
-                    color: "#3F3F46",
-                    background: "rgba(24,24,27,0.055)",
+                    color: "#1E40AF",
+                    background: "rgba(30,64,175,0.14)",
                     padding: "2px 6.5px",
                     borderRadius: 999,
                   }}
                 >
-                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: miniApps.length > 0 ? "#18181B" : "#A1A1AA" }} />
+                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: miniApps.length > 0 ? "#1E40AF" : "rgba(30,64,175,0.45)" }} />
                   {miniApps.length} 应用
                 </span>
               </div>
@@ -1651,7 +1562,7 @@ export function WorkspaceTab({
                 <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
                   小程序
                 </div>
-                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
+                <div style={{ fontSize: 10, color: "#52525B", marginTop: 3, letterSpacing: "-0.01em" }}>
                   轻应用与巡检
                 </div>
               </div>
@@ -2923,11 +2834,11 @@ export function WorkspaceTab({
         )}
 
       {/* ================================================================== */}
-      {/* SUB-VIEW 4: THINKING MODULES & SKILLS + QUICK ADD                  */}
+      {/* SUB-VIEW 4: SKILLS TOOLBOX + GITHUB IMPORT & NVIDIA SCAN           */}
       {/* ================================================================== */}
       {subView === "skills" &&
         renderDedicatedSubView(
-          "思考模块与技能",
+          "技能",
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             {/* GitHub Skill Import + NVIDIA Security Scan (Matches Desktop!) */}
             <div style={{ padding: "12px 13px", borderRadius: 16, background: "#FAFAFB", border: "0.5px solid #EAEAEF", display: "flex", flexDirection: "column", gap: 8 }}>
@@ -2975,241 +2886,19 @@ export function WorkspaceTab({
               )}
             </div>
 
-            {/* Thinking Module Presets (Full Edit + Switch + Slot Mapping) */}
+            {/* Desktop-Aligned Skill Toolbox: Enable/Disable Toggle + Bot Mount Chips + SKILL.md Editor */}
             <div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontSize: 12, fontWeight: 650, color: "#71717A" }}>思考模块预设 ({thinkingPresets.length})</span>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <span style={{ fontSize: 12, fontWeight: 650, color: "#71717A" }}>
+                    技能工具箱 ({allSkills.length})
+                  </span>
                   {skillNotice && (
                     <span style={{ fontSize: 11, fontWeight: 600, color: "#059669", display: "inline-flex", alignItems: "center", gap: 2 }}>
                       <Check size={11} /> {skillNotice}
                     </span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={handleCreatePreset}
-                  style={{
-                    height: 24,
-                    padding: "0 9px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: "#18181B",
-                    color: "#FFFFFF",
-                    fontSize: 11,
-                    fontWeight: 600,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 3,
-                    cursor: "pointer",
-                  }}
-                >
-                  <Plus size={11} /> 新建预设
-                </button>
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {thinkingPresets.map((preset) => {
-                  const active = preset.id === activePresetId;
-                  const isEditing = editingPresetId === preset.id;
-                  const slotEntries = Object.entries(preset.slotSkillMap ?? {});
-                  return (
-                    <div
-                      key={preset.id}
-                      style={{
-                        padding: "12px 13px",
-                        borderRadius: 15,
-                        background: isEditing ? "#FFFFFF" : active ? "#18181B" : "#F5F6F8",
-                        color: isEditing ? "#18181B" : active ? "#FFFFFF" : "#18181B",
-                        border: isEditing ? "1px solid #18181B" : "0.5px solid transparent",
-                      }}
-                    >
-                      {isEditing ? (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                            <span style={{ fontSize: 12, fontWeight: 700 }}>编辑思考模块</span>
-                            <div style={{ display: "inline-flex", gap: 6 }}>
-                              {!preset.isBuiltIn && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeletePreset(preset.id)}
-                                  style={{ height: 26, padding: "0 8px", borderRadius: 8, border: "none", background: "#FEE2E2", color: "#DC2626", fontSize: 11, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, cursor: "pointer" }}
-                                >
-                                  <Trash2 size={11} /> 删除
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => setEditingPresetId(null)}
-                                style={{ height: 26, padding: "0 9px", borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
-                              >
-                                取消
-                              </button>
-                              <button
-                                type="button"
-                                onClick={handleSavePresetDraft}
-                                style={{ height: 26, padding: "0 10px", borderRadius: 8, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
-                              >
-                                保存
-                              </button>
-                            </div>
-                          </div>
-
-                          <input
-                            value={draftPresetName}
-                            onChange={(e) => setDraftPresetName(e.target.value)}
-                            placeholder="预设名称"
-                            style={{ height: 34, padding: "0 10px", borderRadius: 9, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 13, fontWeight: 600, outline: "none" }}
-                          />
-                          <input
-                            value={draftPresetDesc}
-                            onChange={(e) => setDraftPresetDesc(e.target.value)}
-                            placeholder="简短说明…"
-                            style={{ height: 32, padding: "0 10px", borderRadius: 9, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 12, outline: "none" }}
-                          />
-
-                          {/* Slot -> Skill Bindings (Custom 3pace Picker Trigger, ZERO native <select>!) */}
-                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                            <span style={{ fontSize: 11, fontWeight: 600, color: "#71717A" }}>
-                              槽位技能挂载 ({Object.keys(draftSlotMap).length})
-                            </span>
-                            {Object.entries(draftSlotMap).map(([slotKey, skillId]) => {
-                              const boundSkill = allSkills.find((sk) => sk.id === skillId);
-                              return (
-                                <div key={slotKey} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                  <span style={{ width: 68, fontSize: 11.5, fontWeight: 600, color: "#3F3F46", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 0 }}>
-                                    {slotKey}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setSlotPickerQuery("");
-                                      setSlotPickerKey(slotKey);
-                                    }}
-                                    style={{
-                                      flex: 1,
-                                      minWidth: 0,
-                                      height: 32,
-                                      padding: "0 10px",
-                                      borderRadius: 9,
-                                      border: "0.5px solid #E4E4E7",
-                                      background: "#FFFFFF",
-                                      color: boundSkill ? "#18181B" : "#A1A1AA",
-                                      fontSize: 12,
-                                      fontWeight: boundSkill ? 550 : 400,
-                                      display: "flex",
-                                      alignItems: "center",
-                                      justifyContent: "space-between",
-                                      gap: 6,
-                                      cursor: "pointer",
-                                    }}
-                                  >
-                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                      {boundSkill ? boundSkill.name : "点击选择挂载技能…"}
-                                    </span>
-                                    <ChevronRight size={12.5} style={{ color: "#A1A1AA", flexShrink: 0 }} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setDraftSlotMap((prev) => {
-                                        const copy = { ...prev };
-                                        delete copy[slotKey];
-                                        return copy;
-                                      })
-                                    }
-                                    style={{ width: 26, height: 26, borderRadius: 8, border: "none", background: "#F4F4F5", color: "#71717A", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
-                                  >
-                                    <X size={11.5} />
-                                  </button>
-                                </div>
-                              );
-                            })}
-
-                            {/* Add New Slot */}
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
-                              <input
-                                value={newSlotName}
-                                onChange={(e) => setNewSlotName(e.target.value)}
-                                placeholder="新增槽位名（如：安全审计）"
-                                style={{ flex: 1, minWidth: 0, height: 30, padding: "0 9px", borderRadius: 8, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 11.5, outline: "none" }}
-                              />
-                              <button
-                                type="button"
-                                disabled={!newSlotName.trim()}
-                                onClick={() => {
-                                  const key = newSlotName.trim();
-                                  if (!key) return;
-                                  setDraftSlotMap((prev) => ({ ...prev, [key]: allSkills[0]?.id ?? "" }));
-                                  setNewSlotName("");
-                                }}
-                                style={{ height: 30, padding: "0 10px", borderRadius: 8, border: "none", background: newSlotName.trim() ? "#18181B" : "#E4E4E7", color: "#FFFFFF", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
-                              >
-                                + 槽位
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                              <span style={{ fontSize: 13.5, fontWeight: 650, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                {preset.name}
-                              </span>
-                              <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 999, background: active ? "rgba(255,255,255,0.16)" : "#E4E4E7", color: active ? "#FFFFFF" : "#52525B", flexShrink: 0 }}>
-                                {slotEntries.length} 槽位
-                              </span>
-                            </div>
-                            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                              {!active && (
-                                <button
-                                  type="button"
-                                  onClick={() => void persistThinkingPresets(thinkingPresets, preset.id, `已启用「${preset.name}」`)}
-                                  style={{ height: 24, padding: "0 8px", borderRadius: 999, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 10.5, fontWeight: 600, cursor: "pointer" }}
-                                >
-                                  启用
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => startEditPreset(preset)}
-                                style={{
-                                  height: 24,
-                                  padding: "0 8px",
-                                  borderRadius: 999,
-                                  border: "none",
-                                  background: active ? "rgba(255,255,255,0.16)" : "#FFFFFF",
-                                  color: active ? "#FFFFFF" : "#18181B",
-                                  fontSize: 10.5,
-                                  fontWeight: 600,
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 3,
-                                  cursor: "pointer",
-                                }}
-                              >
-                                <Pencil size={10.5} /> 编辑
-                              </button>
-                            </div>
-                          </div>
-                          {preset.description && (
-                            <div style={{ fontSize: 11.5, opacity: 0.72, marginTop: 4, lineHeight: 1.4 }}>{preset.description}</div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Desktop-Aligned Skill Toolbox: Enable/Disable Toggle + Bot Mount Chips + SKILL.md Editor */}
-            <div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
-                <span style={{ fontSize: 12, fontWeight: 650, color: "#71717A" }}>
-                  技能工具箱 ({allSkills.length})
-                </span>
                 <input
                   value={skillQuery}
                   onChange={(e) => setSkillQuery(e.target.value)}
@@ -3552,121 +3241,6 @@ export function WorkspaceTab({
                   })}
               </div>
             </div>
-
-            {/* Custom 3pace Bottom Sheet Skill Picker (Zero Native Select!) */}
-            {slotPickerKey && (
-              <div
-                onClick={() => setSlotPickerKey(null)}
-                style={{
-                  position: "fixed",
-                  inset: 0,
-                  zIndex: 95,
-                  background: "rgba(15, 23, 42, 0.34)",
-                  display: "flex",
-                  alignItems: "flex-end",
-                }}
-              >
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  style={{
-                    width: "100%",
-                    maxHeight: "72%",
-                    borderTopLeftRadius: 22,
-                    borderTopRightRadius: 22,
-                    background: "#FFFFFF",
-                    display: "flex",
-                    flexDirection: "column",
-                    overflow: "hidden",
-                    paddingBottom: "max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 16px)",
-                  }}
-                >
-                  <div style={{ padding: "14px 16px 10px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "0.5px solid #F0F0F2" }}>
-                    <span style={{ fontSize: 14.5, fontWeight: 700, color: "#18181B" }}>
-                      为「{slotPickerKey}」选择技能
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setSlotPickerKey(null)}
-                      style={{ width: 28, height: 28, borderRadius: 999, border: "none", background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center" }}
-                    >
-                      <X size={14} />
-                    </button>
-                  </div>
-                  <div style={{ padding: "10px 16px 8px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, height: 36, padding: "0 11px", borderRadius: 10, background: "#F4F4F5" }}>
-                      <Search size={14} color="#A1A1AA" />
-                      <input
-                        value={slotPickerQuery}
-                        onChange={(e) => setSlotPickerQuery(e.target.value)}
-                        placeholder="搜索技能…"
-                        style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 13 }}
-                      />
-                    </div>
-                  </div>
-                  <div style={{ flex: 1, overflowY: "auto", padding: "0 16px 12px" }}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDraftSlotMap((prev) => ({ ...prev, [slotPickerKey]: "" }));
-                        setSlotPickerKey(null);
-                      }}
-                      style={{
-                        width: "100%",
-                        padding: "11px 8px",
-                        border: "none",
-                        borderBottom: "0.5px solid #F4F4F5",
-                        background: "transparent",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        fontSize: 13,
-                        color: "#71717A",
-                      }}
-                    >
-                      <span>不挂载（留空）</span>
-                      {!draftSlotMap[slotPickerKey] && <Check size={14} color="#18181B" />}
-                    </button>
-                    {allSkills
-                      .filter((sk) => !slotPickerQuery.trim() || `${sk.name} ${sk.description || ""}`.toLowerCase().includes(slotPickerQuery.toLowerCase()))
-                      .map((sk) => {
-                        const selected = draftSlotMap[slotPickerKey] === sk.id;
-                        return (
-                          <button
-                            key={sk.id}
-                            type="button"
-                            onClick={() => {
-                              setDraftSlotMap((prev) => ({ ...prev, [slotPickerKey]: sk.id }));
-                              setSlotPickerKey(null);
-                            }}
-                            style={{
-                              width: "100%",
-                              padding: "11px 8px",
-                              border: "none",
-                              borderBottom: "0.5px solid #F4F4F5",
-                              background: "transparent",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 10,
-                              textAlign: "left",
-                            }}
-                          >
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 13.5, fontWeight: selected ? 650 : 500, color: "#18181B" }}>{sk.name}</div>
-                              {sk.description && (
-                                <div style={{ fontSize: 11, color: "#A1A1AA", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                  {sk.description}
-                                </div>
-                              )}
-                            </div>
-                            {selected && <Check size={14} color="#18181B" style={{ flexShrink: 0 }} />}
-                          </button>
-                        );
-                      })}
-                  </div>
-                </div>
-              </div>
-            )}
           </div>,
         )}
 

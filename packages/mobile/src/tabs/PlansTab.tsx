@@ -900,7 +900,7 @@ export function PlansTab({
               </div>
 
               {/* Weekday Row (Full 7 columns, no left week rail) */}
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 5, textAlign: "center", margin: "0 -4px" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 6, textAlign: "center", margin: 0 }}>
                 {WEEKDAYS.map((w) => (
                   <span key={w} style={{ fontSize: 11, fontWeight: 500, color: "#A1A1AA" }}>
                     {w}
@@ -908,12 +908,12 @@ export function PlansTab({
                 ))}
               </div>
 
-              {/* Week Rows: 7 Larger Independent White-on-White Flip Cells */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 5, margin: "0 -4px" }}>
+              {/* Week Rows: 7 Balanced Square-ish Rhythm Flip Cells */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, margin: 0 }}>
                 {weekRows.map((row, rIdx) => (
-                  <div key={rIdx} style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 5, alignItems: "stretch" }}>
+                  <div key={rIdx} style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 6, alignItems: "stretch" }}>
                     {row.map((date, cIdx) => {
-                      if (!date) return <div key={`e_${rIdx}_${cIdx}`} style={{ width: "100%", aspectRatio: "1 / 1.06" }} />;
+                      if (!date) return <div key={`e_${rIdx}_${cIdx}`} style={{ width: "100%", aspectRatio: "1 / 0.96" }} />;
                       const key = toDateKey(date);
                       const isToday = key === todayKey;
                       const isFlippingThis = flipSession && toDateKey(flipSession.date) === key;
@@ -927,13 +927,13 @@ export function PlansTab({
                           style={{
                             position: "relative",
                             width: "100%",
-                            aspectRatio: "1 / 1.06",
-                            borderRadius: 15,
+                            aspectRatio: "1 / 0.96",
+                            borderRadius: 14,
                             border: "none",
                             background: isToday ? "#FAFAFA" : "#FFFFFF",
                             boxShadow: isToday
-                              ? "0 1px 4px rgba(15,23,42,0.06), inset 0 0 0 1.5px #18181B"
-                              : "0 1px 3px rgba(15,23,42,0.03), inset 0 0 0 0.5px rgba(15,23,42,0.07)",
+                              ? "0 1px 4px rgba(15,23,42,0.06), inset 0 0 0 1.25px #18181B"
+                              : "0 1px 3px rgba(15,23,42,0.03), inset 0 0 0 0.5px #E8E8EC",
                             opacity: isFlippingThis ? 0 : 1,
                             display: "flex",
                             flexDirection: "column",
@@ -943,12 +943,12 @@ export function PlansTab({
                             cursor: "pointer",
                           }}
                         >
-                          <span className="tp-tabular" style={{ fontSize: 18, fontWeight: isToday ? 700 : 550, color: "#18181B", lineHeight: 1 }}>
+                          <span className="tp-tabular" style={{ fontSize: 15.5, fontWeight: isToday ? 700 : 500, color: "#18181B", lineHeight: 1 }}>
                             {date.getDate()}
                           </span>
-                          <div style={{ position: "absolute", bottom: 6, left: 0, right: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 2.5 }}>
+                          <div style={{ position: "absolute", bottom: 5, left: 0, right: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 2.5 }}>
                             {dots.map((color, i) => (
-                              <span key={i} style={{ width: 4.5, height: 4.5, borderRadius: 999, background: color }} />
+                              <span key={i} style={{ width: 4, height: 4, borderRadius: 999, background: color }} />
                             ))}
                           </div>
                         </button>
@@ -1051,12 +1051,12 @@ export function PlansTab({
                     flexShrink: 0,
                   }}
                 >
-                  <span className="tp-tabular" style={{ fontSize: 18, fontWeight: isFlipToday ? 700 : 550, color: "#18181B", lineHeight: 1 }}>
+                  <span className="tp-tabular" style={{ fontSize: 15.5, fontWeight: isFlipToday ? 700 : 500, color: "#18181B", lineHeight: 1 }}>
                     {flipSession.date.getDate()}
                   </span>
-                  <div style={{ position: "absolute", bottom: 6, left: 0, right: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 2.5 }}>
+                  <div style={{ position: "absolute", bottom: 5, left: 0, right: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 2.5 }}>
                     {flipDots.map((color, i) => (
-                      <span key={i} style={{ width: 4.5, height: 4.5, borderRadius: 999, background: color }} />
+                      <span key={i} style={{ width: 4, height: 4, borderRadius: 999, background: color }} />
                     ))}
                   </div>
                 </div>

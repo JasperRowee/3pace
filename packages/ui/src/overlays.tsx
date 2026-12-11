@@ -9,12 +9,13 @@ export interface ModalProps {
   onClose: () => void;
   title: string;
   subtitle?: string;
+  icon?: ReactNode;
   widthClass?: string;
   footer?: ReactNode;
   children: ReactNode;
 }
 
-export function Modal({ open, onClose, title, subtitle, widthClass, footer, children }: ModalProps) {
+export function Modal({ open, onClose, title, subtitle, icon, widthClass, footer, children }: ModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -52,13 +53,16 @@ export function Modal({ open, onClose, title, subtitle, widthClass, footer, chil
             padding: "22px 24px 6px",
           }}
         >
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 18, fontWeight: 600, letterSpacing: "-0.02em", color: "var(--ink-primary)" }}>
-              {title}
+          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+            {icon ? <div style={{ flexShrink: 0 }}>{icon}</div> : null}
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 18, fontWeight: 600, letterSpacing: "-0.02em", color: "var(--ink-primary)" }}>
+                {title}
+              </div>
+              {subtitle ? (
+                <div style={{ marginTop: 4, fontSize: 13, color: "var(--ink-tertiary)", lineHeight: 1.5 }}>{subtitle}</div>
+              ) : null}
             </div>
-            {subtitle ? (
-              <div style={{ marginTop: 5, fontSize: 13, color: "var(--ink-tertiary)", lineHeight: 1.55 }}>{subtitle}</div>
-            ) : null}
           </div>
           <IconButton label="关闭" size="sm" onClick={onClose}>
             <X size={14} />

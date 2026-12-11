@@ -1457,41 +1457,27 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
           }}
         />
       )}
-      {/* Always-visible iPadOS-style frosted glass pointer dot */}
+      {/* Always-visible ultra-delicate pointer dot */}
       <div
         style={{
           position: "absolute",
           left: `${cursor.x * 100}%`,
           top: `${cursor.y * 100}%`,
-          width: 14,
-          height: 14,
-          marginLeft: -7,
-          marginTop: -7,
+          width: 7,
+          height: 7,
+          marginLeft: -3.5,
+          marginTop: -3.5,
           borderRadius: 999,
-          background: "rgba(255,255,255,0.72)",
-          backdropFilter: "blur(4px)",
-          WebkitBackdropFilter: "blur(4px)",
-          border: "1.5px solid rgba(24,24,27,0.65)",
-          boxShadow: "0 2px 6px rgba(0,0,0,0.28)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
+          background: "rgba(255,255,255,0.92)",
+          border: "1px solid rgba(24,24,27,0.55)",
+          boxShadow: "0 1px 3px rgba(0,0,0,0.35)",
           pointerEvents: "none",
-          transform: clickPulse ? "scale(0.8)" : isDraggingCursor ? "scale(1.18)" : "scale(1)",
+          transform: clickPulse || isDraggingCursor ? "scale(1.45)" : "scale(1)",
           transition: "transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1)",
           willChange: "left, top, transform",
+          boxSizing: "border-box",
         }}
-      >
-        <div
-          style={{
-            width: 3.5,
-            height: 3.5,
-            borderRadius: 999,
-            background: "#18181B",
-            pointerEvents: "none",
-          }}
-        />
-      </div>
+      />
     </>
   );
 

@@ -5704,7 +5704,9 @@ export function ChatMessageItem({
           alignSelf: "flex-end",
         }}
       >
-        <BotAvatar bot={senderBot} size={28} showBusyDot={isUnifiedHot} />
+        <span style={{ display: "inline-flex", pointerEvents: "none" }}>
+          <BotAvatar bot={senderBot} size={28} showBusyDot={isUnifiedHot} />
+        </span>
       </button>
 
       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>

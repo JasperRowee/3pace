@@ -12,7 +12,7 @@ import {
   runAssistantHeartbeatOnce,
   saveAssistantHeartbeatConfig,
 } from "../runtime/assistant-heartbeat.ts";
-import { buildSystemContext } from "../ai/runner.ts";
+import { buildSystemContext, isSilentSuppressedOutput, startThreadAiRun } from "../ai/runner.ts";
 
 function seedAssistant(store: ThreePaceStore): { bot: Bot; dmThreadId: string } {
   const now = Date.now();
@@ -238,6 +238,7 @@ describe("Calm Muse-Style Personal Assistant Proactive Mode", () => {
     expect(prompt).toContain("legal needs final sign-off on clause 4.2");
     expect(prompt).toContain("1–2 个可一键拍板的落地方案");
     expect(prompt).toContain("严禁播报任何已被过滤/忽略的邮件");
+    expect(prompt).toContain("[SILENT]");
   });
 
   it("updates proactiveMode and toneStyle via manage_heartbeat and reflects toneStyle in assistant system prompt", () => {
@@ -269,5 +270,90 @@ describe("Calm Muse-Style Personal Assistant Proactive Mode", () => {
     expect(staticCtx).toContain("[Personal Assistant Partner Style & Proactive Triage]");
     expect(staticCtx).toContain("简洁干脆，直接给选项");
     expect(staticCtx).toContain("100% silent filtering");
+  });
+
+  it("suppresses [SILENT], empty output, and bare acks like 收到。 on silent-allowed proactive wakeups without bumping unreadCount", async () => {
+    const { bot, dmThreadId } = seedAssistant(store);
+    const prevAt = Date.now() - 60_000;
+
+    // Seed one prior message so we can verify lastMessagePreview / lastMessageAt are preserved cleanly
+    store.mutate("seed_prev_msg", (snap) => {
+      snap.messagesByThread[dmThreadId]!.push({
+        id: "msg_prev_1",
+        threadId: dmThreadId,
+        role: "user",
+        kind: "text",
+        text: "早安",
+        createdAt: prevAt,
+      });
+      const thr = snap.threads.find((t) => t.id === dmThreadId)!;
+      thr.lastMessagePreview = "早安";
+      thr.lastMessageAt = prevAt;
+      thr.unreadCount = 0;
+    });
+
+    // Unit-check sentinel & bare ack matcher
+    expect(isSilentSuppressedOutput("[SILENT]")).toBe(true);
+    expect(isSilentSuppressedOutput("  [ NO_REPLY ] ")).toBe(true);
+    expect(isSilentSuppressedOutput("SKIP")).toBe(true);
+    expect(isSilentSuppressedOutput("")).toBe(true);
+    expect(isSilentSuppressedOutput("收到。")).toBe(true);
+    expect(isSilentSuppressedOutput("好的。")).toBe(true);
+    expect(isSilentSuppressedOutput("OK")).toBe(true);
+    expect(isSilentSuppressedOutput("Jordan 发来紧急合同审批，建议立即确认。")).toBe(false);
+
+    const runSilentCase = async (replyText: string, explicitFlag?: boolean) =>
+      new Promise<{ finalText: string; aborted: boolean }>((resolve) => {
+        startThreadAiRun(store, {
+          threadId: dmThreadId,
+          bot,
+          isGroup: false,
+          userMsg: {
+            id: "",
+            threadId: dmThreadId,
+            role: "user",
+            kind: "text",
+            text: "主动巡检汇报",
+            createdAt: Date.now(),
+          },
+          promptText: "主动巡检汇报",
+          omitReplyTo: true,
+          trackTaskLine: false,
+          ...(explicitFlag !== undefined ? { allowSilentSuppression: explicitFlag } : {}),
+          customRunner: async ({ onDelta }) => {
+            if (replyText) onDelta(replyText);
+            return replyText;
+          },
+          onTurnComplete: (info) => {
+            resolve({ finalText: info.finalText, aborted: info.aborted });
+          },
+        });
+      });
+
+    // 1. Explicit allowSilentSuppression + "[SILENT]"
+    const r1 = await runSilentCase("[SILENT]", true);
+    expect(r1).toEqual({ finalText: "", aborted: false });
+    let snap = store.getSnapshot();
+    expect(snap.messagesByThread[dmThreadId]!.map((m) => m.id)).toEqual(["msg_prev_1"]);
+    expect(snap.threads.find((t) => t.id === dmThreadId)!.unreadCount).toBe(0);
+    expect(snap.threads.find((t) => t.id === dmThreadId)!.lastMessagePreview).toBe("早安");
+    expect(snap.threads.find((t) => t.id === dmThreadId)!.lastMessageAt).toBe(prevAt);
+
+    // 2. Implicit default (userMsg.id === "" + omitReplyTo) + bare ack "收到。"
+    const r2 = await runSilentCase("收到。");
+    expect(r2).toEqual({ finalText: "", aborted: false });
+    snap = store.getSnapshot();
+    expect(snap.messagesByThread[dmThreadId]!.map((m) => m.id)).toEqual(["msg_prev_1"]);
+    expect(snap.threads.find((t) => t.id === dmThreadId)!.unreadCount).toBe(0);
+    expect(snap.threads.find((t) => t.id === dmThreadId)!.lastMessagePreview).toBe("早安");
+
+    // 3. Substantive proactive message IS delivered normally
+    const r3 = await runSilentCase("Jordan 发来紧急合同，今天 17:00 截止，建议直接回复确认。", true);
+    expect(r3.aborted).toBe(false);
+    expect(r3.finalText).toContain("Jordan 发来紧急合同");
+    snap = store.getSnapshot();
+    expect(snap.messagesByThread[dmThreadId]!).toHaveLength(2);
+    expect(snap.threads.find((t) => t.id === dmThreadId)!.unreadCount).toBe(1);
+    expect(snap.threads.find((t) => t.id === dmThreadId)!.lastMessagePreview).toContain("Jordan 发来紧急合同");
   });
 });

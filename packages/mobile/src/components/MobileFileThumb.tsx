@@ -8,6 +8,7 @@ export type ExtendedThumbDoc = DocItem & {
   fileSizeBytes?: number;
   fileMime?: string;
   pdfUrl?: string;
+  pdfAttachmentId?: string | null;
   pdfSizeBytes?: number;
   deletedAt?: number | null;
 };
@@ -18,26 +19,89 @@ type CachedPreview =
   | { kind: "canvas"; shapes: Array<{ x: number; y: number; w: number; h: number; fill: string }> }
   | { kind: "empty" };
 
-const THUMB_CACHE_NAME = "3pace-file-thumbs-v1";
+interface ThumbIdbRecord {
+  key: string;
+  blob: Blob;
+  savedAt: number;
+}
+
+const THUMB_IDB_NAME = "3pace-file-thumbs-idb";
+const THUMB_IDB_STORE = "thumbs";
+const THUMB_IDB_VERSION = 1;
 const previewCache = new Map<string, CachedPreview>();
 const inflightMap = new Map<string, Promise<CachedPreview>>();
 
 // WeChat-style persistent local thumbnail cache:
 // Layer 1: Synchronous in-memory Map (0ms render on tab switches / re-renders)
-// Layer 2: Browser Cache API ("3pace-file-thumbs-v1", persists across app restarts)
+// Layer 2: IndexedDB persistent blob store ("3pace-file-thumbs-idb", works on iOS WKWebView threepace:// & file://)
 const thumbObjectUrlCache = new Map<string, string>();
 const thumbInflightMap = new Map<string, Promise<string | null>>();
 const thumbFailedSet = new Set<string>();
-let thumbCachePromise: Promise<Cache | null> | null = null;
+let thumbIdbPromise: Promise<IDBDatabase | null> | null = null;
 
-function openThumbCache(): Promise<Cache | null> {
-  if (thumbCachePromise) return thumbCachePromise;
-  if (typeof caches === "undefined" || typeof caches.open !== "function") {
-    thumbCachePromise = Promise.resolve(null);
-    return thumbCachePromise;
+function openThumbIdb(): Promise<IDBDatabase | null> {
+  if (thumbIdbPromise) return thumbIdbPromise;
+  if (typeof indexedDB === "undefined" || typeof indexedDB.open !== "function") {
+    thumbIdbPromise = Promise.resolve(null);
+    return thumbIdbPromise;
   }
-  thumbCachePromise = caches.open(THUMB_CACHE_NAME).catch(() => null);
-  return thumbCachePromise;
+  thumbIdbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const req = indexedDB.open(THUMB_IDB_NAME, THUMB_IDB_VERSION);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(THUMB_IDB_STORE)) {
+            db.createObjectStore(THUMB_IDB_STORE, { keyPath: "key" });
+          }
+        } catch {
+          // ignore upgrade error
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return thumbIdbPromise;
+}
+
+function idbGetThumbBlob(db: IDBDatabase, key: string): Promise<Blob | null> {
+  return new Promise<Blob | null>((resolve) => {
+    try {
+      const tx = db.transaction(THUMB_IDB_STORE, "readonly");
+      const store = tx.objectStore(THUMB_IDB_STORE);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        const rec = req.result as ThumbIdbRecord | undefined;
+        if (rec && rec.blob instanceof Blob && rec.blob.size > 0) {
+          resolve(rec.blob);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function idbPutThumbBlob(db: IDBDatabase, key: string, blob: Blob): Promise<void> {
+  return new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(THUMB_IDB_STORE, "readwrite");
+      const store = tx.objectStore(THUMB_IDB_STORE);
+      const record: ThumbIdbRecord = { key, blob, savedAt: Date.now() };
+      const req = store.put(record);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 
 function normalizeThumbKeyUrl(rawUrl: string): string {
@@ -58,16 +122,11 @@ function makeThumbMemKey(rawUrl: string, updatedAt: number): string {
   return `${normalizeThumbKeyUrl(rawUrl)}::${updatedAt}`;
 }
 
-function makeThumbCacheRequestUrl(rawUrl: string, updatedAt: number): string {
-  const norm = normalizeThumbKeyUrl(rawUrl);
-  return `https://thumbs.3pace.local/thumb?u=${encodeURIComponent(norm)}&v=${updatedAt}`;
-}
-
 function getThumbMediaUrl(doc: ExtendedThumbDoc, apiBase: string): string | null {
   if (isImageDoc(doc)) {
     return doc.fileUrl ? resolveAuthedMediaUrl(doc.fileUrl, apiBase) || doc.fileUrl : null;
   }
-  return extractAttachmentThumbUrl(doc.pdfUrl || doc.fileUrl, apiBase);
+  return extractAttachmentThumbUrl(doc.pdfUrl || doc.fileUrl, apiBase, doc.pdfAttachmentId);
 }
 
 async function loadCachedThumbObjectUrl(
@@ -84,29 +143,21 @@ async function loadCachedThumbObjectUrl(
   if (existingInflight) return existingInflight;
 
   const task = (async (): Promise<string | null> => {
-    const cacheKeyUrl = makeThumbCacheRequestUrl(mediaUrl, updatedAt);
-    const cache = await openThumbCache();
+    const db = await openThumbIdb();
 
-    // 1. Check persistent Cache API first
-    if (cache) {
-      try {
-        const cachedResp = await cache.match(cacheKeyUrl);
-        if (cachedResp) {
-          const blob = await cachedResp.blob();
-          if (blob.size > 0) {
-            const objUrl = URL.createObjectURL(blob);
-            thumbObjectUrlCache.set(memKey, objUrl);
-            return objUrl;
-          }
-        }
-      } catch {
-        // graceful fallback
+    // 1. Check persistent IndexedDB blob store first
+    if (db) {
+      const cachedBlob = await idbGetThumbBlob(db, memKey);
+      if (cachedBlob) {
+        const objUrl = URL.createObjectURL(cachedBlob);
+        thumbObjectUrlCache.set(memKey, objUrl);
+        return objUrl;
       }
     }
 
     if (options?.cacheOnly) return null;
 
-    // 2. Network fetch on cache miss -> persist blob into Cache API
+    // 2. Network fetch on cache miss -> persist blob into IndexedDB
     try {
       const resp = await fetch(mediaUrl, { headers: getAuthHeaders() });
       if (!resp.ok) {
@@ -118,18 +169,8 @@ async function loadCachedThumbObjectUrl(
         thumbFailedSet.add(memKey);
         return null;
       }
-      if (cache) {
-        try {
-          await cache.put(
-            cacheKeyUrl,
-            new Response(blob, {
-              status: 200,
-              headers: { "Content-Type": blob.type || "image/jpeg" },
-            }),
-          );
-        } catch {
-          // quota / private-mode fallback: in-memory Map still works
-        }
+      if (db) {
+        await idbPutThumbBlob(db, memKey, blob);
       }
       const objUrl = URL.createObjectURL(blob);
       thumbObjectUrlCache.set(memKey, objUrl);
@@ -163,7 +204,11 @@ export async function prefetchWorkspaceThumbs(
       const mediaUrl = getThumbMediaUrl(d, apiBase);
       if (!mediaUrl) return null;
       const isRoot = !d.parentId;
-      const isPdfOrImg = isImageDoc(d) || d.kind === "pdf" || /\.pdf$/i.test(d.fileName || d.title || "");
+      const isPdfOrImg =
+        isImageDoc(d) ||
+        d.kind === "pdf" ||
+        Boolean(d.pdfAttachmentId) ||
+        /\.pdf$/i.test(d.fileName || d.title || "");
       if (!isPdfOrImg) return null;
       return {
         mediaUrl,
@@ -180,25 +225,18 @@ export async function prefetchWorkspaceThumbs(
 
   if (candidates.length === 0) return;
 
-  const cache = await openThumbCache();
+  const db = await openThumbIdb();
   const queue: Array<{ mediaUrl: string; updatedAt: number }> = [];
 
   for (const item of candidates) {
     const memKey = makeThumbMemKey(item.mediaUrl, item.updatedAt);
     if (thumbObjectUrlCache.has(memKey) || thumbFailedSet.has(memKey)) continue;
-    if (cache) {
-      try {
-        const hit = await cache.match(makeThumbCacheRequestUrl(item.mediaUrl, item.updatedAt));
-        if (hit) {
-          // Warm into memory object URL for instant 0ms mount
-          const blob = await hit.blob();
-          if (blob.size > 0) {
-            thumbObjectUrlCache.set(memKey, URL.createObjectURL(blob));
-            continue;
-          }
-        }
-      } catch {
-        // ignore cache probe error
+    if (db) {
+      const cachedBlob = await idbGetThumbBlob(db, memKey);
+      if (cachedBlob) {
+        // Warm into memory object URL for instant 0ms mount
+        thumbObjectUrlCache.set(memKey, URL.createObjectURL(cachedBlob));
+        continue;
       }
     }
     queue.push({ mediaUrl: item.mediaUrl, updatedAt: item.updatedAt });
@@ -222,13 +260,29 @@ export async function prefetchWorkspaceThumbs(
   );
 }
 
-function extractAttachmentThumbUrl(rawUrl: string | undefined, apiBase: string): string | null {
+function extractAttachmentThumbUrl(
+  rawUrl: string | undefined,
+  apiBase: string,
+  pdfAttachmentId?: string | null,
+): string | null {
+  const cleanBase = apiBase.replace(/\/+$/, "");
+  if (pdfAttachmentId && pdfAttachmentId.trim()) {
+    const thumbPath = `/api/attachments/${encodeURIComponent(pdfAttachmentId.trim())}/thumb`;
+    return resolveAuthedMediaUrl(thumbPath, apiBase) || `${cleanBase}${thumbPath}`;
+  }
   if (!rawUrl) return null;
   const m = rawUrl.match(/\/api\/attachments\/([^/?#]+)(?:\/[^?#]*)?/);
   if (!m?.[1]) return null;
   // Exclude avatar filenames which are plain /api/attachments/avatar-xxx.jpg
   if (/\.(png|jpe?g|webp|gif|svg)$/i.test(m[1])) return null;
-  return resolveAuthedMediaUrl(`/api/attachments/${m[1]}/thumb`, apiBase);
+  let attachmentId = m[1];
+  try {
+    attachmentId = decodeURIComponent(m[1]);
+  } catch {
+    // keep raw segment
+  }
+  const thumbPath = `/api/attachments/${encodeURIComponent(attachmentId)}/thumb`;
+  return resolveAuthedMediaUrl(thumbPath, apiBase) || `${cleanBase}${thumbPath}`;
 }
 
 function isImageDoc(doc: ExtendedThumbDoc): boolean {
@@ -376,9 +430,9 @@ export function MobileFileThumb({
   const [preview, setPreview] = useState<CachedPreview | null>(() => previewCache.get(cacheKey) ?? null);
 
   const isImg = isImageDoc(item);
-  const isPdf = item.kind === "pdf" || /\.pdf$/i.test(item.fileName || item.title || "");
+  const isPdf = item.kind === "pdf" || Boolean(item.pdfAttachmentId) || /\.pdf$/i.test(item.fileName || item.title || "");
   const serverThumbUrl = !isImg
-    ? extractAttachmentThumbUrl(item.pdfUrl || item.fileUrl, apiBase)
+    ? extractAttachmentThumbUrl(item.pdfUrl || item.fileUrl, apiBase, item.pdfAttachmentId)
     : null;
   const directImgUrl = isImg && item.fileUrl
     ? resolveAuthedMediaUrl(item.fileUrl, apiBase) || item.fileUrl
@@ -582,16 +636,396 @@ export function MobileFileThumb({
     );
   }
 
-  // 5. Real Document text excerpt OR crisp minimal paper fallback
+  // 5. Folder editorial fallback: miniature folder tab + paper sheets inside
+  if (item.kind === "folder") {
+    return (
+      <div
+        ref={hostRef}
+        style={{
+          height,
+          borderRadius: 10,
+          background: "#F4F4F5",
+          padding: "10px 10px 8px",
+          display: "flex",
+          alignItems: "flex-end",
+          justifyContent: "center",
+          overflow: "hidden",
+        }}
+      >
+        <div style={{ position: "relative", width: "100%", height: "100%", maxWidth: 112 }}>
+          {/* Folder back + tab */}
+          <div
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "40%",
+              height: 11,
+              borderRadius: "5px 5px 0 0",
+              background: "#D4D4D8",
+            }}
+          />
+          <div
+            style={{
+              position: "absolute",
+              top: 7,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              borderRadius: "0 7px 7px 7px",
+              background: "#E4E4E7",
+            }}
+          />
+          {/* Paper sheet 1 peeking out */}
+          <div
+            style={{
+              position: "absolute",
+              top: 11,
+              left: 8,
+              right: 12,
+              bottom: 12,
+              borderRadius: 4,
+              background: "#FAFAFA",
+              border: "0.5px solid #D4D4D8",
+              transform: "rotate(-1.5deg)",
+            }}
+          />
+          {/* Paper sheet 2 peeking out with subtle lines */}
+          <div
+            style={{
+              position: "absolute",
+              top: 13,
+              left: 11,
+              right: 8,
+              bottom: 10,
+              borderRadius: 4,
+              background: "#FFFFFF",
+              border: "0.5px solid #D4D4D8",
+              padding: "4px 5px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 2.5,
+            }}
+          >
+            <div style={{ height: 2, width: "68%", borderRadius: 99, background: "#D4D4D8" }} />
+            <div style={{ height: 2, width: "48%", borderRadius: 99, background: "#E4E4E7" }} />
+          </div>
+          {/* Front folder flap */}
+          <div
+            style={{
+              position: "absolute",
+              top: 24,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              borderRadius: 7,
+              background: "linear-gradient(180deg, #FFFFFF 0%, #F4F4F5 100%)",
+              border: "0.5px solid #D4D4D8",
+              boxShadow: "0 2px 6px rgba(24,24,27,0.06)",
+              padding: "6px 7px",
+              display: "flex",
+              alignItems: "flex-end",
+              justifyContent: "space-between",
+            }}
+          >
+            <div style={{ height: 2.5, width: 22, borderRadius: 99, background: "#D4D4D8" }} />
+            <span style={{ fontSize: 7.5, fontWeight: 700, letterSpacing: "0.04em", color: "#71717A" }}>
+              FOLDER
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 6. Sheet editorial fallback: crisp 3x3 spreadsheet grid
+  if (item.kind === "sheet") {
+    return (
+      <div
+        ref={hostRef}
+        style={{
+          height,
+          borderRadius: 10,
+          background: "#F4F4F5",
+          padding: "7px 7px 0",
+          display: "flex",
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            flex: 1,
+            borderRadius: "6px 6px 0 0",
+            background: "#FFFFFF",
+            border: "0.5px solid #E4E4E7",
+            borderBottom: "none",
+            padding: 5,
+            display: "flex",
+            flexDirection: "column",
+            gap: 3,
+            overflow: "hidden",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span style={{ fontSize: 7.5, fontWeight: 700, letterSpacing: "0.03em", color: "#18181B" }}>
+              表格
+            </span>
+            <span style={{ fontSize: 7, fontWeight: 600, color: "#A1A1AA" }}>3×3</span>
+          </div>
+          <div
+            style={{
+              flex: 1,
+              display: "grid",
+              gridTemplateColumns: "1fr 1fr 1fr",
+              gridTemplateRows: "repeat(3, 1fr)",
+              gap: 2,
+            }}
+          >
+            {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((idx) => {
+              const isHeader = idx < 3;
+              const isFirstCol = idx % 3 === 0;
+              return (
+                <div
+                  key={idx}
+                  style={{
+                    borderRadius: 2.5,
+                    background: isHeader ? "#F4F4F5" : "#FAFAFA",
+                    border: "0.5px solid #E4E4E7",
+                    display: "flex",
+                    alignItems: "center",
+                    padding: "0 3px",
+                  }}
+                >
+                  <div
+                    style={{
+                      height: 2,
+                      width: isHeader ? "65%" : isFirstCol ? "55%" : "45%",
+                      borderRadius: 99,
+                      background: isHeader ? "#71717A" : "#D4D4D8",
+                    }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 7. Slide editorial fallback: crisp 16:9 miniature presentation slide
+  if (item.kind === "slide") {
+    return (
+      <div
+        ref={hostRef}
+        style={{
+          height,
+          borderRadius: 10,
+          background: "#F4F4F5",
+          padding: 7,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            borderRadius: 6,
+            background: "#FFFFFF",
+            border: "0.5px solid #E4E4E7",
+            boxShadow: "0 2px 6px rgba(24,24,27,0.05)",
+            padding: "6px 7px",
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "space-between",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <div style={{ height: 3.5, width: "54%", borderRadius: 99, background: "#18181B" }} />
+            <span style={{ fontSize: 7, fontWeight: 700, color: "#A1A1AA" }}>01</span>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1.1fr 0.9fr", gap: 5, flex: 1, marginTop: 6 }}>
+            <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 3 }}>
+              <div style={{ height: 2, width: "92%", borderRadius: 99, background: "#D4D4D8" }} />
+              <div style={{ height: 2, width: "78%", borderRadius: 99, background: "#E4E4E7" }} />
+              <div style={{ height: 2, width: "60%", borderRadius: 99, background: "#E4E4E7" }} />
+            </div>
+            <div
+              style={{
+                borderRadius: 4,
+                background: "#FAFAFA",
+                border: "0.5px solid #E4E4E7",
+                padding: 4,
+                display: "flex",
+                alignItems: "flex-end",
+                justifyContent: "space-around",
+                gap: 2,
+              }}
+            >
+              <div style={{ width: 4, height: "42%", borderRadius: 1.5, background: "#D4D4D8" }} />
+              <div style={{ width: 4, height: "75%", borderRadius: 1.5, background: "#71717A" }} />
+              <div style={{ width: 4, height: "58%", borderRadius: 1.5, background: "#18181B" }} />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 8. Code editorial fallback: miniature monochrome editor with gutter + indented tokens
+  if (item.kind === "code") {
+    return (
+      <div
+        ref={hostRef}
+        style={{
+          height,
+          borderRadius: 10,
+          background: "#F4F4F5",
+          padding: "7px 7px 0",
+          display: "flex",
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            flex: 1,
+            borderRadius: "6px 6px 0 0",
+            background: "#FFFFFF",
+            border: "0.5px solid #E4E4E7",
+            borderBottom: "none",
+            padding: "5px 6px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingBottom: 3, borderBottom: "0.5px solid #F4F4F5" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 2.5 }}>
+              <span style={{ width: 4, height: 4, borderRadius: 99, background: "#D4D4D8" }} />
+              <span style={{ width: 4, height: 4, borderRadius: 99, background: "#E4E4E7" }} />
+              <span style={{ width: 4, height: 4, borderRadius: 99, background: "#E4E4E7" }} />
+            </div>
+            <span style={{ fontSize: 7, fontWeight: 700, letterSpacing: "0.04em", color: "#71717A" }}>
+              CODE
+            </span>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3.5 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <span style={{ fontSize: 6.5, color: "#A1A1AA", width: 7 }}>1</span>
+              <div style={{ height: 2.5, width: "26%", borderRadius: 99, background: "#18181B" }} />
+              <div style={{ height: 2.5, width: "38%", borderRadius: 99, background: "#D4D4D8" }} />
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <span style={{ fontSize: 6.5, color: "#A1A1AA", width: 7 }}>2</span>
+              <div style={{ width: 6 }} />
+              <div style={{ height: 2.5, width: "44%", borderRadius: 99, background: "#71717A" }} />
+              <div style={{ height: 2.5, width: "20%", borderRadius: 99, background: "#E4E4E7" }} />
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <span style={{ fontSize: 6.5, color: "#A1A1AA", width: 7 }}>3</span>
+              <div style={{ width: 6 }} />
+              <div style={{ height: 2.5, width: "52%", borderRadius: 99, background: "#D4D4D8" }} />
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <span style={{ fontSize: 6.5, color: "#A1A1AA", width: 7 }}>4</span>
+              <div style={{ height: 2.5, width: "18%", borderRadius: 99, background: "#18181B" }} />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 9. Design / Board empty fallback: dot-grid canvas + monochrome wireframe nodes
+  if (item.kind === "design" || item.kind === "board") {
+    return (
+      <div
+        ref={hostRef}
+        style={{
+          height,
+          borderRadius: 10,
+          backgroundColor: "#FAFAFA",
+          backgroundImage: "radial-gradient(#D4D4D8 0.75px, transparent 0.75px)",
+          backgroundSize: "8px 8px",
+          border: "0.5px solid #E4E4E7",
+          position: "relative",
+          padding: 7,
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            position: "absolute",
+            top: 12,
+            left: 10,
+            width: "42%",
+            height: 24,
+            borderRadius: 5,
+            background: "#FFFFFF",
+            border: "0.5px solid #D4D4D8",
+            boxShadow: "0 1px 4px rgba(24,24,27,0.05)",
+            padding: "4px 5px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 2.5,
+          }}
+        >
+          <div style={{ height: 2, width: "70%", borderRadius: 99, background: "#18181B" }} />
+          <div style={{ height: 2, width: "48%", borderRadius: 99, background: "#D4D4D8" }} />
+        </div>
+        <div
+          style={{
+            position: "absolute",
+            bottom: 11,
+            right: 10,
+            width: "46%",
+            height: 26,
+            borderRadius: 5,
+            background: "#FFFFFF",
+            border: "0.5px solid #D4D4D8",
+            boxShadow: "0 1px 4px rgba(24,24,27,0.05)",
+            padding: "4px 5px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 2.5,
+          }}
+        >
+          <div style={{ height: 2, width: "62%", borderRadius: 99, background: "#71717A" }} />
+          <div style={{ height: 2, width: "84%", borderRadius: 99, background: "#E4E4E7" }} />
+        </div>
+        <span
+          style={{
+            position: "absolute",
+            top: 5,
+            right: 6,
+            fontSize: 7.5,
+            fontWeight: 700,
+            color: "#71717A",
+            background: "rgba(255,255,255,0.88)",
+            padding: "1px 4px",
+            borderRadius: 4,
+          }}
+        >
+          {item.kind === "design" ? "UI 画布" : "白板"}
+        </span>
+      </div>
+    );
+  }
+
+  // 10. Real Document text excerpt OR crisp miniature text-line paper fallback
   return (
     <div
       ref={hostRef}
       style={{
         height,
         borderRadius: 10,
-        background: "#F5F5F7",
-        padding: "7px 7px 0",
+        background: "#F4F4F5",
+        padding: "7px 8px 0",
         display: "flex",
+        overflow: "hidden",
       }}
     >
       <div
@@ -599,22 +1033,37 @@ export function MobileFileThumb({
           flex: 1,
           borderRadius: "6px 6px 0 0",
           background: "#FFFFFF",
-          padding: 6,
-          boxShadow: "0 2px 8px rgba(15,23,42,0.05)",
+          border: "0.5px solid #E4E4E7",
+          borderBottom: "none",
+          padding: "6px 7px",
+          boxShadow: "0 2px 8px rgba(24,24,27,0.05)",
           display: "flex",
           flexDirection: "column",
           justifyContent: "space-between",
           overflow: "hidden",
         }}
       >
-        <span style={{ fontSize: 8.5, fontWeight: 700, color: isPdf ? "#DC2626" : item.kind === "sheet" ? "#059669" : "#71717A" }}>
-          {isPdf ? "PDF" : item.kind === "design" ? "UI 画布" : item.kind === "board" ? "白板" : item.kind === "sheet" ? "表格" : "文档"}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+          <span
+            style={{
+              fontSize: 8,
+              fontWeight: 700,
+              letterSpacing: "0.02em",
+              color: isPdf ? "#18181B" : "#71717A",
+              background: isPdf ? "#F4F4F5" : "transparent",
+              padding: isPdf ? "1px 4px" : 0,
+              borderRadius: 3,
+            }}
+          >
+            {isPdf ? "PDF" : "文档"}
+          </span>
+          <div style={{ height: 2, width: 16, borderRadius: 99, background: "#E4E4E7" }} />
+        </div>
         {preview?.kind === "text" ? (
           <div
             style={{
               fontSize: 7.5,
-              lineHeight: 1.35,
+              lineHeight: 1.38,
               color: "#3F3F46",
               display: "-webkit-box",
               WebkitLineClamp: 4,
@@ -625,10 +1074,11 @@ export function MobileFileThumb({
             {preview.snippet}
           </div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 3, paddingBottom: 4 }}>
-            <div style={{ height: 2.5, width: "82%", borderRadius: 99, background: "#ECECEF" }} />
-            <div style={{ height: 2.5, width: "64%", borderRadius: 99, background: "#F4F4F5" }} />
-            <div style={{ height: 2.5, width: "46%", borderRadius: 99, background: "#F4F4F5" }} />
+          <div style={{ display: "flex", flexDirection: "column", gap: 3.5, paddingBottom: 5 }}>
+            <div style={{ height: 3, width: "62%", borderRadius: 99, background: "#18181B", marginBottom: 1 }} />
+            <div style={{ height: 2.2, width: "92%", borderRadius: 99, background: "#D4D4D8" }} />
+            <div style={{ height: 2.2, width: "80%", borderRadius: 99, background: "#E4E4E7" }} />
+            <div style={{ height: 2.2, width: "56%", borderRadius: 99, background: "#F4F4F5" }} />
           </div>
         )}
       </div>

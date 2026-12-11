@@ -323,7 +323,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     return false;
   };
 
-  const isShortAckOrRoutingMessage = (threadId: string, text: string): boolean => {
+  const isShortAckOrRoutingMessage = (
+    threadId: string,
+    text: string,
+    msg?: Message | { deliveryKind?: string } | null,
+  ): boolean => {
+    const deliveryKind = (msg as (Message & { deliveryKind?: string }) | null | undefined)?.deliveryKind;
+    if (deliveryKind === "ack") return true;
+    if (deliveryKind) return false;
     const clean = text.replace(/\s+/g, " ").trim();
     if (!clean) return true;
     if (hasActiveTaskInThread(threadId) && clean.length <= 120) return true;
@@ -626,10 +633,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           });
           const viewingDoneNow = isViewingThreadNow(ev.threadId);
           const cleanDoneText = ev.text.replace(/\s+/g, " ").trim();
+          const doneMsgMeta =
+            (ev as { deliveryKind?: string }).deliveryKind
+              ? (ev as { deliveryKind?: string })
+              : (snapshotRef.current.messagesByThread[ev.threadId] ?? []).find((m) => m.id === ev.messageId);
           if (
             !viewingDoneNow &&
             cleanDoneText &&
-            !isShortAckOrRoutingMessage(ev.threadId, cleanDoneText) &&
+            !isShortAckOrRoutingMessage(ev.threadId, cleanDoneText, doneMsgMeta) &&
             canNotifyThread(ev.threadId) &&
             markNotifiedOnce(`msg:${ev.messageId}`)
           ) {
@@ -786,7 +797,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                   ? `[文件] ${incoming.attachments[0]!.name}`
                   : "";
               const preview = rawText || attText;
-              const suppressAck = !attText && isShortAckOrRoutingMessage(evThreadId, rawText);
+              const suppressAck = !attText && isShortAckOrRoutingMessage(evThreadId, rawText, incoming);
               if (preview && !suppressAck && canNotifyThread(evThreadId) && markNotifiedOnce(`msg:${incoming.id}`)) {
                 recordThreadNotified(evThreadId);
                 const th = snapshotRef.current.threads.find((t) => t.id === evThreadId);

@@ -3504,22 +3504,47 @@ export function buildDynamicTurnContext(
 }
 
 const AUTO_MATCH_STOPWORDS = new Set([
+  "is", "it", "in", "on", "at", "to", "of", "by", "as", "be", "do", "or", "an", "if", "we", "my",
+  "so", "up", "no", "me", "he", "us", "am",
   "the", "and", "for", "with", "that", "this", "from", "into", "your", "when", "before", "after",
   "about", "using", "used", "use", "make", "code", "skill", "skills", "task", "tasks", "help",
   "work", "mode", "tool", "tools", "auto", "best", "all", "any", "are", "was", "were", "will",
   "can", "should", "must", "have", "has", "not", "but", "you", "our", "out", "new", "run",
 ]);
 
-const AUTO_MATCH_CJK_STOPWORDS = new Set([
-  "讨论", "邮件", "会议", "消息", "聊天", "对话", "工作", "任务", "处理", "管理",
-  "工具", "技能", "助手", "系统", "内容", "信息", "文档", "文件", "数据", "使用",
-  "支持", "功能", "服务", "自动", "快速", "帮助", "进行", "通过", "可以", "需要",
-  "查看", "获取", "创建", "更新", "删除", "编辑", "发送", "读取", "写入", "列表",
-  "查询", "搜索", "分析", "生成", "整理", "总结", "检查", "问题", "方案", "建议",
-]);
+const NON_VENDOR_SLUG_PREFIXES = new Set(["builtin", "skill", "3pace"]);
 
-const LARK_SKILL_PLATFORM_RE = /(?:^|[-_])(?:lark|feishu)(?:[-_]|$)|飞书|多维表格/i;
-const LARK_PROMPT_PLATFORM_RE = /(?:飞书|lark|feishu|bitable|多维表格)/i;
+function escapeRegExpForSkillMatch(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hasAsciiWordToken(haystackLower: string, tokenLower: string): boolean {
+  if (!tokenLower) return false;
+  return new RegExp(`(?:^|[^a-z0-9])${escapeRegExpForSkillMatch(tokenLower)}(?:$|[^a-z0-9])`, "i").test(
+    haystackLower,
+  );
+}
+
+function extractVendorSlugPrefix(
+  slugLower: string,
+  idLower: string,
+  skill: SkillItem,
+): string | null {
+  if (!slugLower) return null;
+  if (
+    skill.isSuperpowerPreset ||
+    BUILTIN_SKILL_SEMANTIC_HINTS.some((hint) => hint.ids.includes(idLower) || hint.ids.includes(slugLower))
+  ) {
+    return null;
+  }
+  const match = /^([a-z0-9]+)-[a-z0-9-]+$/.exec(slugLower);
+  if (!match) return null;
+  const prefix = match[1]!;
+  if (prefix.length < 2 || NON_VENDOR_SLUG_PREFIXES.has(prefix)) {
+    return null;
+  }
+  return prefix;
+}
 
 const BUILTIN_SKILL_SEMANTIC_HINTS: Array<{ ids: string[]; pattern: RegExp; weight: number }> = [
   {
@@ -3561,7 +3586,9 @@ function extractSkillKeywords(raw: string): { enTokens: string[]; cjkTerms: stri
   const text = raw.toLowerCase();
   const enTokens = Array.from(
     new Set(
-      (text.match(/[a-z][a-z0-9]{2,}/g) ?? []).filter((t) => !AUTO_MATCH_STOPWORDS.has(t)),
+      (text.match(/[a-z][a-z0-9]{1,}/g) ?? []).filter(
+        (t) => t.length >= 2 && !AUTO_MATCH_STOPWORDS.has(t),
+      ),
     ),
   );
   const cjkRaw = raw.match(/[\u4e00-\u9fff]{2,8}/g) ?? [];
@@ -3569,15 +3596,15 @@ function extractSkillKeywords(raw: string): { enTokens: string[]; cjkTerms: stri
   const seenCjk = new Set<string>();
   for (const seg of cjkRaw) {
     if (seg.length <= 4) {
-      if (!AUTO_MATCH_CJK_STOPWORDS.has(seg) && !seenCjk.has(seg)) {
+      if (!seenCjk.has(seg)) {
         seenCjk.add(seg);
         cjkTerms.push(seg);
       }
     } else {
-      // Split longer Chinese phrases into overlapping 2-char bigrams for lightweight recall
+      // Split longer Chinese phrases into 2-char bigrams for lightweight recall
       for (let i = 0; i <= seg.length - 2; i += 2) {
         const sub = seg.slice(i, i + 2);
-        if (!AUTO_MATCH_CJK_STOPWORDS.has(sub) && !seenCjk.has(sub)) {
+        if (!seenCjk.has(sub)) {
           seenCjk.add(sub);
           cjkTerms.push(sub);
         }
@@ -3588,7 +3615,7 @@ function extractSkillKeywords(raw: string): { enTokens: string[]; cjkTerms: stri
 }
 
 /**
- * Fast, lightweight keyword matcher that selects up to `maxCount` relevant installed skills
+ * Fast, lightweight, product-agnostic keyword matcher that selects up to `maxCount` relevant installed skills
  * from the Open Skill Toolbox based on `name`, `slug`, `category`, and `description`.
  */
 export function autoMatchRelevantSkills(
@@ -3604,7 +3631,6 @@ export function autoMatchRelevantSkills(
     return [];
   }
   const promptLower = promptTrimmed.toLowerCase();
-  const promptMentionsLark = LARK_PROMPT_PLATFORM_RE.test(promptTrimmed);
   const scored: Array<{ skill: SkillItem; score: number }> = [];
 
   for (const skill of allInstalledSkills) {
@@ -3620,31 +3646,29 @@ export function autoMatchRelevantSkills(
     const categoryLower = categoryTrimmed.toLowerCase();
     const descTrimmed = (skill.description ?? "").trim();
 
-    // Platform gate: Lark/Feishu skills require explicit platform keywords in the prompt
-    const isLarkSkill =
-      LARK_SKILL_PLATFORM_RE.test(slugLower) ||
-      LARK_SKILL_PLATFORM_RE.test(idLower) ||
-      LARK_SKILL_PLATFORM_RE.test(nameTrimmed) ||
-      LARK_SKILL_PLATFORM_RE.test(categoryTrimmed);
-    if (isLarkSkill && !promptMentionsLark) {
+    const explicitNameMatched = Boolean(
+      nameLower &&
+        nameLower.length >= 2 &&
+        !AUTO_MATCH_STOPWORDS.has(nameLower) &&
+        promptLower.includes(nameLower),
+    );
+
+    // Generic vendor/integration prefix gate: hyphenated `<vendor>-<action>` slugs (excluding builtin/skill/3pace
+    // and built-in methodology presets) require the `<vendor>` token or the skill's explicit name in the prompt.
+    const vendorPrefix = extractVendorSlugPrefix(slugLower, idLower, skill);
+    if (vendorPrefix && !hasAsciiWordToken(promptLower, vendorPrefix) && !explicitNameMatched) {
       continue;
     }
 
-    // 1. Direct slug or skill name match
+    // 1. Direct exact slug or skill title match
     if (slugLower && slugLower.length >= 2) {
-      const escapedSlug = slugLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const escapedSlug = escapeRegExpForSkillMatch(slugLower);
       if (new RegExp(`(?:^|[\\s/.,:;()\\[\\]])${escapedSlug}(?:$|[\\s/.,:;()\\[\\]])`, "i").test(promptLower)) {
         score += 12;
         hasStrongMatch = true;
       }
     }
-    if (
-      nameLower &&
-      nameLower.length >= 2 &&
-      !AUTO_MATCH_STOPWORDS.has(nameLower) &&
-      !AUTO_MATCH_CJK_STOPWORDS.has(nameTrimmed) &&
-      promptLower.includes(nameLower)
-    ) {
+    if (explicitNameMatched) {
       score += 9;
       hasStrongMatch = true;
     }
@@ -3657,56 +3681,64 @@ export function autoMatchRelevantSkills(
       }
     }
 
-    // 3. Tokenized keyword matching across slug, name, category, description
+    // 3. Distinct meaningful keyword matching (length >= 2) across slug, name, category, description
+    const matchedKeywords = new Set<string>();
+
     const titleKw = extractSkillKeywords(`${nameTrimmed} ${slugLower.replace(/[-_]+/g, " ")}`);
     let titleHits = 0;
     for (const tok of titleKw.enTokens) {
-      if (promptLower.includes(tok)) {
+      if (hasAsciiWordToken(promptLower, tok)) {
+        matchedKeywords.add(tok);
         titleHits += 1;
         if (titleHits >= 3) break;
       }
     }
     for (const term of titleKw.cjkTerms) {
       if (promptTrimmed.includes(term)) {
+        matchedKeywords.add(term);
         titleHits += 1;
         if (titleHits >= 3) break;
       }
     }
     score += titleHits * 4;
 
-    let categoryHits = 0;
     if (categoryTrimmed) {
       if (
         categoryLower.length >= 2 &&
         !AUTO_MATCH_STOPWORDS.has(categoryLower) &&
-        !AUTO_MATCH_CJK_STOPWORDS.has(categoryTrimmed) &&
-        promptLower.includes(categoryLower)
+        (/^[a-z0-9]+$/.test(categoryLower)
+          ? hasAsciiWordToken(promptLower, categoryLower)
+          : promptLower.includes(categoryLower))
       ) {
+        matchedKeywords.add(categoryLower);
         score += 4;
-        categoryHits = 1;
       } else {
         const catKw = extractSkillKeywords(categoryTrimmed);
-        if (
-          catKw.enTokens.some((t) => promptLower.includes(t)) ||
-          catKw.cjkTerms.some((t) => promptTrimmed.includes(t))
-        ) {
+        const matchedCatEn = catKw.enTokens.find((t) => hasAsciiWordToken(promptLower, t));
+        const matchedCatCjk = catKw.cjkTerms.find((t) => promptTrimmed.includes(t));
+        if (matchedCatEn) {
+          matchedKeywords.add(matchedCatEn);
           score += 3;
-          categoryHits = 1;
+        } else if (matchedCatCjk) {
+          matchedKeywords.add(matchedCatCjk);
+          score += 3;
         }
       }
     }
 
-    let descHits = 0;
     if (descTrimmed) {
       const descKw = extractSkillKeywords(descTrimmed);
+      let descHits = 0;
       for (const tok of descKw.enTokens) {
-        if (promptLower.includes(tok)) {
+        if (hasAsciiWordToken(promptLower, tok)) {
+          matchedKeywords.add(tok);
           descHits += 1;
           if (descHits >= 3) break;
         }
       }
       for (const term of descKw.cjkTerms) {
         if (promptTrimmed.includes(term)) {
+          matchedKeywords.add(term);
           descHits += 1;
           if (descHits >= 3) break;
         }
@@ -3714,8 +3746,7 @@ export function autoMatchRelevantSkills(
       score += descHits * 2;
     }
 
-    const totalKeywordHits = titleHits + categoryHits + descHits;
-    if (hasStrongMatch || (totalKeywordHits >= 2 && score >= 4)) {
+    if (hasStrongMatch || (matchedKeywords.size >= 2 && score >= 4)) {
       scored.push({ skill, score });
     }
   }
@@ -6471,6 +6502,8 @@ export interface StartThreadAiRunParams {
   autoApprove?: boolean;
   /** Dual-session role: "worker" (default single-threaded execution) vs "front" (concurrent fast front-desk reply) */
   sessionRole?: "worker" | "front";
+  /** Optional structured delivery semantics for the created placeholder/reply message */
+  deliveryKind?: Message["deliveryKind"];
   /** For "front" sessions: indicates whether the user's message was queued as a steering note for the active Worker */
   steeringQueuedForWorker?: boolean;
   needsStartApproval?: boolean;
@@ -6742,17 +6775,24 @@ export function startThreadAiRun(
   const rawUserRequest = extractRawUserRequest(params.userMsg.text, effectivePrompt);
 
   const startedAt = Date.now();
+  const effectiveDeliveryKind = params.deliveryKind ?? (isFrontSession ? "ack" : undefined);
   const placeholder: Message = {
     id: makeId("msg"), threadId: params.threadId, role: "bot", senderBotId: params.bot.id,
     senderName: params.bot.name, kind: "text", text: "",
     replyToId: params.omitReplyTo || !params.userMsg.id ? null : params.userMsg.id,
     contextCapsule: params.contextCapsule ?? null,
+    ...(effectiveDeliveryKind ? { deliveryKind: effectiveDeliveryKind } : {}),
     ...(params.needsStartApproval ? { needsStartApproval: true } : {}),
     ...(params.triggeredByUserId ? { triggeredByUserId: params.triggeredByUserId } : {}),
     createdAt: startedAt,
   };
 
   const startState = store.mutate("ai_run_started", (snap, helpers) => {
+    const isRealMembersOnlyAssistantStart = Boolean(
+      snap.me.assistantBotId &&
+        params.bot.id === snap.me.assistantBotId &&
+        params.bot.dispatchScope === "real_members_only",
+    );
     let rawWfSnap =
       params.workflowSnapshot ??
       resolveTurnWorkflowSnapshot(
@@ -6760,7 +6800,15 @@ export function startThreadAiRun(
         params.threadId,
         params.permissionMode ? { permissionMode: params.permissionMode } : undefined,
       );
-    if (params.permissionMode === "discuss") {
+    if (isRealMembersOnlyAssistantStart) {
+      rawWfSnap = {
+        ...rawWfSnap,
+        mode: "solo",
+        specSplit: "off",
+        approvalMode: "off",
+        workflowTopMode: "none",
+      };
+    } else if (params.permissionMode === "discuss") {
       rawWfSnap = {
         ...rawWfSnap,
         workflowTopMode: "discuss",
@@ -6782,6 +6830,7 @@ export function startThreadAiRun(
     const isDeliveryTurn = Boolean(params.isWorkflowDeliveryTurn);
     const isPlainReadOnlyTurn =
       isFrontSession ||
+      isRealMembersOnlyAssistantStart ||
       (!isDeliveryTurn &&
         params.permissionMode !== "review_each" &&
         isReadOnlyQueryPrompt(rawUserRequest) &&
@@ -6792,7 +6841,11 @@ export function startThreadAiRun(
         : rawWfSnap;
     const wfMode = wfSnap.mode;
     const isApprovalOn = wfSnap.approvalMode === "on";
-    const wfTurn = !isFrontSession && !isDeliveryTurn && isWorkflowOrchestratedTurn(wfSnap);
+    const wfTurn =
+      !isFrontSession &&
+      !isDeliveryTurn &&
+      !isRealMembersOnlyAssistantStart &&
+      isWorkflowOrchestratedTurn(wfSnap);
     const blindOrch = wfTurn && wfMode === "blind";
     const planOrch =
       wfTurn &&
@@ -6822,7 +6875,7 @@ export function startThreadAiRun(
             ? `正在规划拆解任务：${cleanUserTitle.slice(0, 24)}`
             : null;
     }
-    if (!isFrontSession && params.trackTaskLine !== false) {
+    if (!isFrontSession && !isRealMembersOnlyAssistantStart && params.trackTaskLine !== false) {
       snap.taskLines ??= [];
       const existingTl = params.taskLineId
         ? snap.taskLines.find((t) => t.id === params.taskLineId)

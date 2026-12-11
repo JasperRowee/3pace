@@ -788,7 +788,7 @@ const TOOLS = [
         },
         targetGroup: {
           type: "string",
-          description: "Optional target group room name or ID (e.g. 'Bit2Go') to post the handoff into and wake the target bot inside that group.",
+          description: "Optional target group room name or ID (e.g. 'Product Ops') to post the handoff into and wake the target bot inside that group.",
         },
         groupName: {
           type: "string",
@@ -1263,9 +1263,9 @@ const TOOLS = [
     },
   },
   {
-    name: "celine_watchlist_read",
+    name: "assistant_watchlist_read",
     description:
-      "Read Celine's persistent Watchlist / Pending Ledger (celine-watchlist.json) to inspect open pending items or deduplicate news/alerts across turns.",
+      "Read the Personal Assistant's persistent Watchlist / Pending Ledger (assistant-watchlist.json) to inspect open pending items or deduplicate news/alerts across turns.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -1283,9 +1283,9 @@ const TOOLS = [
     },
   },
   {
-    name: "celine_watchlist_upsert",
+    name: "assistant_watchlist_upsert",
     description:
-      "Create or update an item in Celine's persistent Watchlist / Pending Ledger (celine-watchlist.json), deduplicated by `key`.",
+      "Create or update an item in the Personal Assistant's persistent Watchlist / Pending Ledger (assistant-watchlist.json), deduplicated by `key`.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -2807,7 +2807,7 @@ async function handleToolCall(name, args = {}) {
     return await callServer("GET", `/api/internal/skills/${encodeURIComponent(skillId)}`);
   }
 
-  if (name === "celine_watchlist_read" || name === "celine_watchlist_upsert") {
+  if (name === "assistant_watchlist_read" || name === "assistant_watchlist_upsert") {
     return await callServer("POST", "/api/tools/invoke", {
       tool: name,
       botId: DEFAULT_BOT_ID || "bot_assistant",

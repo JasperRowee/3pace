@@ -31,7 +31,7 @@ function buildDemoSnapshot(): AppBootstrapSnapshot {
       irohNodeId: "iroh-demo-local-workspace-node",
       deviceName: "MacBook Pro",
       p2pOnline: true,
-      assistantBotId: "demo_bot_celine",
+      assistantBotId: "demo_bot_assistant",
       onboardedAt: now - 86400_000,
       pairedDevices: [
         { id: "dev_mac", name: "Alex's MacBook Pro", platform: "mac", online: true, lastSeenAt: now },
@@ -55,7 +55,7 @@ function buildDemoSnapshot(): AppBootstrapSnapshot {
         description: "Multi-agent product release workspace",
         sharedMarkdown: "# 3pace Launch\nLocal-first multi-agent workspace.",
         memberFriendIds: ["demo_friend_1"],
-        botIds: ["demo_bot_celine", "demo_bot_clover"],
+        botIds: ["demo_bot_assistant", "demo_bot_clover"],
         contentPolicy: {
           allowMemberDocEdit: true,
           allowMemberSheetWrite: true,
@@ -69,7 +69,7 @@ function buildDemoSnapshot(): AppBootstrapSnapshot {
     ],
     bots: [
       {
-        id: "demo_bot_celine",
+        id: "demo_bot_assistant",
         name: "Celine",
         title: "个人主助理",
         ownerId: "demo_user",
@@ -131,7 +131,7 @@ function buildDemoSnapshot(): AppBootstrapSnapshot {
         name: "产品发布群",
         projectId: "demo_proj_1",
         memberFriendIds: ["demo_friend_1"],
-        memberBotIds: ["demo_bot_celine", "demo_bot_clover"],
+        memberBotIds: ["demo_bot_assistant", "demo_bot_clover"],
         defaultResponder: { kind: "auto" },
         recipientRouting: "auto",
         workflowMode: "chat",
@@ -143,7 +143,7 @@ function buildDemoSnapshot(): AppBootstrapSnapshot {
       {
         id: "demo_thread_celine",
         kind: "bot_dm",
-        targetId: "demo_bot_celine",
+        targetId: "demo_bot_assistant",
         title: "Celine",
         pinned: true,
         hidden: false,
@@ -182,7 +182,7 @@ function buildDemoSnapshot(): AppBootstrapSnapshot {
           id: "demo_m1",
           threadId: "demo_thread_celine",
           role: "bot",
-          senderBotId: "demo_bot_celine",
+          senderBotId: "demo_bot_assistant",
           senderName: "Celine",
           kind: "text",
           text: "欢迎体验 3pace 移动工作台！当前为本地演示模式，你可以在「我的 → 切换电脑宿主机地址」中扫码连接你的 Mac。",

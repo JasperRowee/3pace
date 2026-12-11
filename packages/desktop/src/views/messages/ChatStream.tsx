@@ -2181,17 +2181,27 @@ export function ChatStream({
         continue;
       }
       // Hide internal bot-to-bot / workflow dispatch & completion relay messages
-      const mFlags = m as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean };
-      const isHiddenDispatch = mFlags.hiddenDispatch === true || mFlags.internalBotComm === true;
-      const trimmedText = typeof m.text === "string" ? m.text.trim() : "";
-      const isLegacyAssignmentRelay =
-        m.role === "system" && /^-\s+\S+（已完成）[:：]/.test(trimmedText);
-      if (
-        isHiddenDispatch ||
-        isLegacyAssignmentRelay ||
-        (trimmedText.length > 0 && /^@\S+\s+\[工作流「/.test(trimmedText))
-      ) {
+      const mFlags = m as Message & {
+        visibility?: "public" | "internal";
+        hiddenDispatch?: boolean;
+        internalBotComm?: boolean;
+      };
+      if (mFlags.visibility === "internal") {
         continue;
+      }
+      if (mFlags.visibility !== "public") {
+        // Legacy fallback for persisted records without structured `visibility`
+        const isHiddenDispatch = mFlags.hiddenDispatch === true || mFlags.internalBotComm === true;
+        const trimmedText = typeof m.text === "string" ? m.text.trim() : "";
+        const isLegacyAssignmentRelay =
+          m.role === "system" && /^-\s+\S+（已完成）[:：]/.test(trimmedText);
+        if (
+          isHiddenDispatch ||
+          isLegacyAssignmentRelay ||
+          (trimmedText.length > 0 && /^@\S+\s+\[工作流「/.test(trimmedText))
+        ) {
+          continue;
+        }
       }
       const diffsCount = reviewDiffsByMessageId.get(m.id)?.length ?? 0;
       if (isUnconfirmedPendingMessage(m, diffsCount)) {

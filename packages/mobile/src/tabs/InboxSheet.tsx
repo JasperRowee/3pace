@@ -176,7 +176,7 @@ function synthesizeGithubHtmlIfMatched(fromEmail: string, subject: string, plain
   const wfMatch = plainText.match(/Workflow:\s*([^\n]+?)(?:\s+Duration:|$)/i);
   const durMatch = plainText.match(/Duration:\s*([^\n]+?)(?:\s+Finished:|$)/i);
   const isFailed = /failed|error/i.test(`${subject} ${plainText}`);
-  const repo = repoMatch?.[1] || "JasperRowee/3pace";
+  const repo = repoMatch?.[1] || "owner/repo";
   const workflow = wfMatch?.[1]?.trim() || "Release";
   const duration = durMatch?.[1]?.trim() || "20.0 seconds";
   const titleText = subject.replace(/^\[[^\]]+\]\s*/, "");
@@ -557,11 +557,13 @@ export function InboxSheet({
 
   const primaryBot = useMemo(
     () =>
-      snapshot.bots.find((b) => b.name.toLowerCase() === "celine") ??
-      snapshot.bots.find((b) => b.name.toLowerCase() === "luna") ??
+      (snapshot.me?.assistantBotId
+        ? snapshot.bots.find((b) => b.id === snapshot.me?.assistantBotId)
+        : null) ??
+      snapshot.bots.find((b) => !b.isRemoteFriendBot) ??
       snapshot.bots[0] ??
       null,
-    [snapshot.bots],
+    [snapshot.bots, snapshot.me?.assistantBotId],
   );
 
   const systemItems = useMemo(() => {
@@ -679,7 +681,7 @@ export function InboxSheet({
     try {
       if (activeKey === "3pace-system" || composerMode === "collab" || forceDraft) {
         const now = Date.now();
-        const botName = primaryBot?.name || "Celine";
+        const botName = primaryBot?.name || "AI 助手";
         const created: MobileCollabEntry[] = [];
         if (text) {
           created.push({
@@ -709,7 +711,7 @@ export function InboxSheet({
             draft: {
               to: activeConversation.senderEmail,
               subject: cleanSubject,
-              body: `Hi ${activeConversation.senderName},\n\n感谢来信（关于「${activeConversation.latestSubject}」）。我们已收到并正在跟进处理，稍后会同步具体进展。\n\nBest regards,\nJasper`,
+              body: `Hi ${activeConversation.senderName},\n\n感谢来信（关于「${activeConversation.latestSubject}」）。我们已收到并正在跟进处理，稍后会同步具体进展。\n\nBest regards,\n${snapshot.me?.name || "Me"}`,
               status: "draft",
             },
           });
@@ -1135,7 +1137,7 @@ export function InboxSheet({
                   >
                     <div style={{ padding: "8px 12px", background: "var(--m-subtle, #f4f4f5)", display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11 }}>
                       <span style={{ fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <Sparkles size={11} /> {entry.botName || "Celine"} 拟好的草稿
+                        <Sparkles size={11} /> {entry.botName || "AI 助手"} 拟好的草稿
                       </span>
                       <span style={{ color: "var(--m-ink-3)" }}>可修改后发送</span>
                     </div>
@@ -1214,7 +1216,7 @@ export function InboxSheet({
                     }}
                   >
                     <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--m-ink-3)", marginBottom: 3 }}>
-                      {entry.botName || "Celine"} · 内部协作
+                      {entry.botName || "AI 助手"} · 内部协作
                     </div>
                     <div>{entry.content}</div>
                   </div>
@@ -1339,7 +1341,7 @@ export function InboxSheet({
                 }}
                 placeholder={
                   isSystem || composerMode === "collab"
-                    ? `@${primaryBot?.name || "Celine"} 内部讨论…（不对外发送）`
+                    ? `@${primaryBot?.name || "AI 助手"} 内部讨论…（不对外发送）`
                     : `直接回复邮件给 ${activeConversation?.senderEmail}…`
                 }
                 style={{
@@ -1497,7 +1499,7 @@ export function InboxSheet({
           flexDirection: "column",
         }}
       >
-        {/* Pinned Top Hero Card: 3pace System Notifications (Matches Celine Card in ChatsTab 1:1) */}
+        {/* Pinned Top Hero Card: 3pace System Notifications (Matches Assistant Card in ChatsTab 1:1) */}
         <div className="tp-hairline-b" style={{ padding: "10px 16px 14px", background: "var(--m-canvas)" }}>
           <button
             type="button"

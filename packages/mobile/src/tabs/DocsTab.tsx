@@ -438,8 +438,10 @@ export function DocsTab({
   const hubActivity = useMemo(() => {
     const bots = snapshot.bots ?? [];
     const primaryBot =
-      bots.find((b) => b.name.toLowerCase() === "luna") ??
-      bots.find((b) => b.name.toLowerCase() === "celine") ??
+      (snapshot.me?.assistantBotId
+        ? bots.find((b) => b.id === snapshot.me?.assistantBotId)
+        : null) ??
+      bots.find((b) => !b.isRemoteFriendBot) ??
       bots[0] ??
       null;
 
@@ -477,7 +479,7 @@ export function DocsTab({
       totalFiles: nonFolders.length,
       folderCount,
     };
-  }, [effectiveDocs, snapshot.bots]);
+  }, [effectiveDocs, snapshot.bots, snapshot.me?.assistantBotId]);
 
   const trimmedQuery = query.trim().toLowerCase();
 

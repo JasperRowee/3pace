@@ -1,25 +1,28 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export const CELINE_WATCHLIST_FILENAME = "celine-watchlist.json";
-export const CELINE_SENT_SYNC_FILENAME = "celine-sent-sync.json";
+export const ASSISTANT_WATCHLIST_FILENAME = "assistant-watchlist.json";
+export const ASSISTANT_SENT_SYNC_FILENAME = "assistant-sent-sync.json";
 
-export type CelineWatchlistCategory =
+const LEGACY_WATCHLIST_FILENAME = "celine-watchlist.json";
+const LEGACY_SENT_SYNC_FILENAME = "celine-sent-sync.json";
+
+export type AssistantWatchlistCategory =
   | "pending_task"
   | "news_dedupe"
   | "email_thread"
   | "alert"
   | "note";
 
-export type CelineWatchlistStatus = "open" | "waiting" | "done" | "dismissed";
+export type AssistantWatchlistStatus = "open" | "waiting" | "done" | "dismissed";
 
-export interface CelineWatchlistItem {
+export interface AssistantWatchlistItem {
   id: string;
   /** Stable deduplication key (e.g. email threadId, news URL/hash, task slug) */
   key: string;
-  category: CelineWatchlistCategory;
+  category: AssistantWatchlistCategory;
   title: string;
-  status: CelineWatchlistStatus;
+  status: AssistantWatchlistStatus;
   summary?: string;
   metadata?: Record<string, unknown>;
   createdAt: number;
@@ -27,32 +30,44 @@ export interface CelineWatchlistItem {
   expiresAt?: number | null;
 }
 
-export interface CelineWatchlistData {
+export interface AssistantWatchlistData {
   version: 1;
   updatedAt: number;
-  items: CelineWatchlistItem[];
+  items: AssistantWatchlistItem[];
 }
 
 const MAX_WATCHLIST_ITEMS = 500;
 
 function watchlistPath(dataDir: string): string {
-  return path.join(path.resolve(dataDir), CELINE_WATCHLIST_FILENAME);
+  return path.join(path.resolve(dataDir), ASSISTANT_WATCHLIST_FILENAME);
 }
 
-export function loadCelineWatchlist(
+function legacyWatchlistPath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), LEGACY_WATCHLIST_FILENAME);
+}
+
+function resolveReadableWatchlistPath(dataDir: string): string | null {
+  const primary = watchlistPath(dataDir);
+  if (fs.existsSync(primary)) return primary;
+  const legacy = legacyWatchlistPath(dataDir);
+  if (fs.existsSync(legacy)) return legacy;
+  return null;
+}
+
+export function loadAssistantWatchlist(
   dataDir: string,
   opts?: {
-    category?: CelineWatchlistCategory;
-    status?: CelineWatchlistStatus;
+    category?: AssistantWatchlistCategory;
+    status?: AssistantWatchlistStatus;
     includeExpired?: boolean;
     nowMs?: number;
   },
-): CelineWatchlistItem[] {
-  const filePath = watchlistPath(dataDir);
-  if (!fs.existsSync(filePath)) return [];
+): AssistantWatchlistItem[] {
+  const filePath = resolveReadableWatchlistPath(dataDir);
+  if (!filePath) return [];
   try {
     const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<CelineWatchlistData> | CelineWatchlistItem[];
+    const parsed = JSON.parse(raw) as Partial<AssistantWatchlistData> | AssistantWatchlistItem[];
     const items = Array.isArray(parsed)
       ? parsed
       : Array.isArray(parsed?.items)
@@ -73,11 +88,11 @@ export function loadCelineWatchlist(
   }
 }
 
-export function saveCelineWatchlist(dataDir: string, items: CelineWatchlistItem[]): void {
+export function saveAssistantWatchlist(dataDir: string, items: AssistantWatchlistItem[]): void {
   const dir = path.resolve(dataDir);
   fs.mkdirSync(dir, { recursive: true });
   const bounded = items.slice(0, MAX_WATCHLIST_ITEMS);
-  const payload: CelineWatchlistData = {
+  const payload: AssistantWatchlistData = {
     version: 1,
     updatedAt: Date.now(),
     items: bounded,
@@ -85,35 +100,35 @@ export function saveCelineWatchlist(dataDir: string, items: CelineWatchlistItem[
   fs.writeFileSync(watchlistPath(dataDir), JSON.stringify(payload, null, 2), "utf8");
 }
 
-export interface UpsertCelineWatchlistInput {
+export interface UpsertAssistantWatchlistInput {
   id?: string;
   key: string;
-  category?: CelineWatchlistCategory;
+  category?: AssistantWatchlistCategory;
   title: string;
-  status?: CelineWatchlistStatus;
+  status?: AssistantWatchlistStatus;
   summary?: string;
   metadata?: Record<string, unknown>;
   expiresAt?: number | null;
 }
 
-export function upsertCelineWatchlistItem(
+export function upsertAssistantWatchlistItem(
   dataDir: string,
-  input: UpsertCelineWatchlistInput,
-): { item: CelineWatchlistItem; created: boolean } {
+  input: UpsertAssistantWatchlistInput,
+): { item: AssistantWatchlistItem; created: boolean } {
   const key = String(input.key ?? "").trim();
   const title = String(input.title ?? "").trim() || key;
   if (!key) {
-    throw new Error("Celine watchlist item key is required");
+    throw new Error("Assistant watchlist item key is required");
   }
   const now = Date.now();
-  const existing = loadCelineWatchlist(dataDir, { includeExpired: true });
+  const existing = loadAssistantWatchlist(dataDir, { includeExpired: true });
   const matchIdx = existing.findIndex(
     (it) => it.key === key || (input.id && it.id === input.id),
   );
 
   if (matchIdx >= 0) {
     const prev = existing[matchIdx]!;
-    const updated: CelineWatchlistItem = {
+    const updated: AssistantWatchlistItem = {
       ...prev,
       key,
       title,
@@ -128,12 +143,12 @@ export function upsertCelineWatchlistItem(
     };
     existing.splice(matchIdx, 1);
     existing.unshift(updated);
-    saveCelineWatchlist(dataDir, existing);
+    saveAssistantWatchlist(dataDir, existing);
     return { item: updated, created: false };
   }
 
-  const createdItem: CelineWatchlistItem = {
-    id: input.id?.trim() || `cwl_${now}_${Math.random().toString(36).slice(2, 7)}`,
+  const createdItem: AssistantWatchlistItem = {
+    id: input.id?.trim() || `awl_${now}_${Math.random().toString(36).slice(2, 7)}`,
     key,
     category: input.category ?? "pending_task",
     title,
@@ -145,14 +160,14 @@ export function upsertCelineWatchlistItem(
     updatedAt: now,
   };
   existing.unshift(createdItem);
-  saveCelineWatchlist(dataDir, existing);
+  saveAssistantWatchlist(dataDir, existing);
   return { item: createdItem, created: true };
 }
 
-export function hasCelineWatchlistKey(dataDir: string, key: string, nowMs = Date.now()): boolean {
+export function hasAssistantWatchlistKey(dataDir: string, key: string, nowMs = Date.now()): boolean {
   const cleanKey = String(key ?? "").trim();
   if (!cleanKey) return false;
-  return loadCelineWatchlist(dataDir, { nowMs }).some((it) => it.key === cleanKey);
+  return loadAssistantWatchlist(dataDir, { nowMs }).some((it) => it.key === cleanKey);
 }
 
 export interface SentMailSyncRecord {
@@ -165,9 +180,18 @@ export interface SentMailSyncRecord {
   sentAt: number;
 }
 
+function resolveReadableSentSyncPath(dataDir: string): string | null {
+  const dir = path.resolve(dataDir);
+  const primary = path.join(dir, ASSISTANT_SENT_SYNC_FILENAME);
+  if (fs.existsSync(primary)) return primary;
+  const legacy = path.join(dir, LEGACY_SENT_SYNC_FILENAME);
+  if (fs.existsSync(legacy)) return legacy;
+  return null;
+}
+
 export function loadSentMailSync(dataDir: string): SentMailSyncRecord[] {
-  const filePath = path.join(path.resolve(dataDir), CELINE_SENT_SYNC_FILENAME);
-  if (!fs.existsSync(filePath)) return [];
+  const filePath = resolveReadableSentSyncPath(dataDir);
+  if (!filePath) return [];
   try {
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw);
@@ -189,56 +213,37 @@ export function saveSentMailSync(dataDir: string, records: SentMailSyncRecord[])
     if (deduped.length >= 100) break;
   }
   fs.writeFileSync(
-    path.join(dir, CELINE_SENT_SYNC_FILENAME),
+    path.join(dir, ASSISTANT_SENT_SYNC_FILENAME),
     JSON.stringify(deduped, null, 2),
     "utf8",
   );
 }
 
-export const BIT2GO_EMAIL_SIGNATURE = [
-  "Best regards,",
-  "Bit2Go Team",
-  "Bit2go Fintech Limited",
-  "Unit 1603, 16th Floor, The L. Plaza, 367-375 Queen's Road Central, Sheung Wan, Hong Kong",
-].join("\n");
-
-export const DECBANK_EMAIL_SIGNATURE = [
-  "Best regards,",
-  "DecBank Team",
-].join("\n");
-
 /**
- * Resolves the official brand email signature for a given sender mailbox / account identifier.
- * - `service@bit2go.io` (or Bit2Go account) -> Bit2Go Team + Bit2go Fintech Limited address
- * - `decbankofficialservice@gmail.com` (or DecBank account) -> DecBank Team
+ * Resolves an optional user-configured email signature for a given sender mailbox / account.
+ * Returns null unless an explicit signature is provided (no hardcoded brand/company signatures).
  */
-export function resolveBrandEmailSignature(senderOrAccount?: string | null): string | null {
-  const lower = String(senderOrAccount ?? "").trim().toLowerCase();
-  if (!lower) return null;
-  if (lower.includes("service@bit2go.io") || lower.includes("bit2go")) {
-    return BIT2GO_EMAIL_SIGNATURE;
-  }
-  if (lower.includes("decbankofficialservice@gmail.com") || lower.includes("decbank")) {
-    return DECBANK_EMAIL_SIGNATURE;
-  }
-  return null;
+export function resolveEmailBrandSignature(
+  _senderOrAccount?: string | null,
+  customSignature?: string | null,
+): string | null {
+  const sig = typeof customSignature === "string" ? customSignature.trim() : "";
+  return sig || null;
 }
 
 /**
- * Appends the brand email signature to a drafted email body if a known brand mailbox matches
- * and the signature is not already present in the body.
+ * Appends a user-configured email signature to a drafted email body when provided
+ * and not already present at the end of the body. Pass-through when no signature is configured.
  */
-export function appendBrandEmailSignature(
+export function appendEmailBrandSignature(
   body: string,
   senderOrAccount?: string | null,
+  customSignature?: string | null,
 ): string {
-  const sig = resolveBrandEmailSignature(senderOrAccount);
+  const sig = resolveEmailBrandSignature(senderOrAccount, customSignature);
   if (!sig) return body;
   const trimmed = body.trimEnd();
-  if (
-    (sig === BIT2GO_EMAIL_SIGNATURE && /bit2go\s+team/i.test(trimmed)) ||
-    (sig === DECBANK_EMAIL_SIGNATURE && /decbank\s+team/i.test(trimmed))
-  ) {
+  if (trimmed.includes(sig)) {
     return body;
   }
   return trimmed ? `${trimmed}\n\n--\n${sig}` : sig;

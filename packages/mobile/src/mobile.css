@@ -446,7 +446,7 @@ html[data-keyboard-open="1"] .tp-mobile-root.tp-duo-wide .tp-chat-header-row {
   -webkit-tap-highlight-color: transparent;
 }
 
-/* Capsule Segmented Filter Strip (3dtrading style) */
+/* Capsule Segmented Filter Strip */
 .tp-capsule-strip {
   display: inline-flex;
   align-items: center;

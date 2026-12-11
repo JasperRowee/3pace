@@ -39,32 +39,6 @@ const DEFAULT_PROFILE_LIST: BrowserProfileInfo[] = [
   { id: "default", name: "默认", builtIn: true },
 ];
 
-const STRICT_OAUTH_HOSTS = new Set([
-  "accounts.google.com",
-  "login.microsoftonline.com",
-  "appleid.apple.com",
-]);
-
-function isStrictOAuthUrl(rawUrl?: string | null): boolean {
-  if (!rawUrl) return false;
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
-    if (STRICT_OAUTH_HOSTS.has(host) || host.startsWith("accounts.google.")) {
-      return true;
-    }
-    if (
-      (host === "google.com" || host.endsWith(".google.com")) &&
-      parsed.pathname.toLowerCase().startsWith("/signin")
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 const SPECIAL_KEYS = new Set([
   "Enter",
   "Backspace",
@@ -338,6 +312,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   const [syncingCookies, setSyncingCookies] = useState(false);
   const [headedLoginActive, setHeadedLoginActive] = useState(false);
   const [requiresHeadedLogin, setRequiresHeadedLogin] = useState(false);
+  const [loadErrorOccurred, setLoadErrorOccurred] = useState(false);
   const [headedLoginTip, setHeadedLoginTip] = useState<string | null>(null);
   const [dismissedOAuthUrl, setDismissedOAuthUrl] = useState<string | null>(null);
   const [oauthStatusNotice, setOauthStatusNotice] = useState<string | null>(null);
@@ -407,10 +382,10 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     return `persist:browser-${safeId}`;
   }, [activeProfileId]);
 
-  const isOnStrictOAuth = useMemo(() => isStrictOAuthUrl(currentUrl), [currentUrl]);
   const showOAuthBanner =
     headedLoginActive ||
-    ((isOnStrictOAuth || requiresHeadedLogin) && dismissedOAuthUrl !== (currentUrl || "__oauth__"));
+    ((requiresHeadedLogin || loadErrorOccurred) &&
+      dismissedOAuthUrl !== (currentUrl || "__oauth__"));
 
   const isLoadingActive = isElectronWebview ? Boolean(activeWebviewTab?.loading) : launching;
   const canGoBack = isElectronWebview ? Boolean(activeWebviewTab?.canGoBack) : running;
@@ -433,6 +408,9 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       );
       if (tabId === activeWebviewTabIdRef.current) {
         if (patch.url) {
+          if (patch.url !== currentUrlRef.current) {
+            setLoadErrorOccurred(false);
+          }
           setCurrentUrl(patch.url);
           if (!urlFocusedRef.current) {
             setUrlInput(patch.url);
@@ -449,6 +427,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
   const handleWebviewFailLoad = useCallback((tabId: string, message: string) => {
     if (tabId === activeWebviewTabIdRef.current) {
       setError(message);
+      setLoadErrorOccurred(true);
     }
   }, []);
 
@@ -459,6 +438,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     setCurrentUrl(tab.url);
     setCurrentTitle(tab.title);
     setError(null);
+    setLoadErrorOccurred(false);
     if (!urlFocusedRef.current) {
       setUrlInput(tab.url);
     }
@@ -572,6 +552,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
     setCreatingProfileOpen(false);
     setHeadedLoginActive(false);
     setRequiresHeadedLogin(false);
+    setLoadErrorOccurred(false);
     setHeadedLoginTip(null);
     setDismissedOAuthUrl(null);
     setOauthStatusNotice(null);
@@ -931,6 +912,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
       }
       setHeadedLoginActive(false);
       setRequiresHeadedLogin(false);
+      setLoadErrorOccurred(false);
       setHeadedLoginTip(null);
       setOauthStatusNotice(`已同步 ${importedCount} 条 Cookie，正在刷新页面…`);
 
@@ -1461,6 +1443,7 @@ export function BrowserSplitPane({ roomId, initialUrl, onClose }: BrowserSplitPa
               onClick={() => {
                 setDismissedOAuthUrl(currentUrl || "__oauth__");
                 setHeadedLoginActive(false);
+                setLoadErrorOccurred(false);
                 setHeadedLoginTip(null);
               }}
               aria-label="关闭登录提示"

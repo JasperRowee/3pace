@@ -535,6 +535,18 @@ function inferEngineForModelSlug(rawSlug: string, fallbackEngine: Bot["engine"])
   return fallbackEngine;
 }
 
+function isRealMembersOnlyAssistantBot(
+  snap: Pick<AppBootstrapSnapshot, "me">,
+  bot?: Bot | null,
+): boolean {
+  return Boolean(
+    bot &&
+      snap.me.assistantBotId &&
+      bot.id === snap.me.assistantBotId &&
+      bot.dispatchScope === "real_members_only",
+  );
+}
+
 export function pickRespondingBot(
   snap: AppBootstrapSnapshot,
   threadId: string,
@@ -604,7 +616,16 @@ export function pickRespondingBot(
     return null;
   }
 
-  const idleGroupBots = groupBots.filter((b) => !isBotOccupiedForAutoRoute(snap, threadId, b));
+  // In group chat automatic responder selection (no explicit @mention), deprioritize/skip
+  // personal assistants with dispatchScope === "real_members_only" when other local specialist bots exist.
+  const localSpecialistGroupBots = groupBots.filter(
+    (b) => !isRealMembersOnlyAssistantBot(snap, b) && b.isRemoteFriendBot !== true,
+  );
+  const autoGroupBots =
+    localSpecialistGroupBots.length > 0
+      ? groupBots.filter((b) => !isRealMembersOnlyAssistantBot(snap, b))
+      : groupBots;
+  const idleGroupBots = autoGroupBots.filter((b) => !isBotOccupiedForAutoRoute(snap, threadId, b));
   const effectiveRouting: GroupRecipientRouting =
     opts?.recipientRouting ??
     group.recipientRouting ??
@@ -621,7 +642,9 @@ export function pickRespondingBot(
   // Priority 4 (Explicit group routing): orchestrated workflow lead, model:<slug>, or by_member defaultResponder
   if (opts?.workflowFirstBotId && !effectiveRouting.startsWith("model:")) {
     const wfBot = snap.bots.find((b) => b.id === opts.workflowFirstBotId);
-    if (wfBot) return wfBot;
+    if (wfBot && !(localSpecialistGroupBots.length > 0 && isRealMembersOnlyAssistantBot(snap, wfBot))) {
+      return wfBot;
+    }
   }
 
   if (effectiveRouting.startsWith("model:")) {
@@ -644,7 +667,7 @@ export function pickRespondingBot(
     };
     const exactIdle = idleGroupBots.find(matchesSlug);
     if (exactIdle) return exactIdle;
-    const exactAny = groupBots.find(matchesSlug);
+    const exactAny = autoGroupBots.find(matchesSlug) ?? groupBots.find(matchesSlug);
     if (exactAny) return exactAny;
 
     // Fallback to compatible engine family inside group if exact model slug isn't bound yet
@@ -663,13 +686,14 @@ export function pickRespondingBot(
       if (/(minimax|hailuo)/.test(slugLower)) return bot.engine === "minimax";
       return false;
     };
-    const compatBot = idleGroupBots.find(compatMatch) ?? groupBots.find(compatMatch);
+    const compatBot =
+      idleGroupBots.find(compatMatch) ?? autoGroupBots.find(compatMatch) ?? groupBots.find(compatMatch);
     if (compatBot) {
       return rawSlug ? { ...compatBot, model: rawSlug } : compatBot;
     }
     // No group bot matches that model/engine: do NOT silently run an unrelated model.
     // Pick the first available local/group bot and override its model & inferred engine cleanly.
-    const fallbackBot = idleGroupBots[0] ?? groupBots[0] ?? null;
+    const fallbackBot = idleGroupBots[0] ?? autoGroupBots[0] ?? groupBots[0] ?? null;
     if (!fallbackBot) return null;
     if (!rawSlug) return fallbackBot;
     return {
@@ -687,12 +711,19 @@ export function pickRespondingBot(
     }
     const responder = group.defaultResponder;
     if (responder.kind === "bot") {
-      return snap.bots.find((b) => b.id === responder.botId) ?? idleGroupBots[0] ?? groupBots[0] ?? null;
+      const configuredBot = snap.bots.find((b) => b.id === responder.botId) ?? null;
+      if (
+        configuredBot &&
+        !(localSpecialistGroupBots.length > 0 && isRealMembersOnlyAssistantBot(snap, configuredBot))
+      ) {
+        return configuredBot;
+      }
+      return idleGroupBots[0] ?? autoGroupBots[0] ?? groupBots[0] ?? null;
     }
     if (responder.kind === "mention_only") {
       return null;
     }
-    return idleGroupBots[0] ?? groupBots[0] ?? null;
+    return idleGroupBots[0] ?? autoGroupBots[0] ?? groupBots[0] ?? null;
   }
 
   // Rule C (Multi-human shared group anti-hijack): in auto mode with human friends present,
@@ -705,12 +736,12 @@ export function pickRespondingBot(
   const candidateGroup: Group =
     idleGroupBots.length > 0
       ? { ...group, memberBotIds: idleGroupBots.map((b) => b.id) }
-      : group;
+      : { ...group, memberBotIds: autoGroupBots.map((b) => b.id) };
   const domainPreferred = pickBotByDomainPrefs(snap, candidateGroup, text);
   if (domainPreferred) return domainPreferred;
   const routed = pickBotByModuleRouting(snap, candidateGroup, text);
   if (routed) return routed;
-  return idleGroupBots[0] ?? groupBots[0] ?? snap.bots[0] ?? null;
+  return idleGroupBots[0] ?? autoGroupBots[0] ?? groupBots[0] ?? snap.bots[0] ?? null;
 }
 
 // Per-Bot FIFO Turn Queue (respects per-bot maxConcurrency; primary assistant is unlimited)
@@ -871,7 +902,7 @@ export function enqueueBotTurn(
     };
   },
 ): { queued: boolean; queueLength: number } {
-  // Personal Assistant (Celine) runs with unlimited concurrency across all threads and follow-ups
+  // Personal Assistant runs with unlimited concurrency across all threads and follow-ups
   if (!options?.queueKey && isPrimaryAssistantBot(store, botId)) {
     void Promise.resolve()
       .then(() => task())
@@ -1162,7 +1193,7 @@ function isDuplicateOfPrecedingBotMessage(msgs: readonly Message[], idx: number)
     const prev = msgs[i];
     if (!prev) continue;
     const flags = prev as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean };
-    if (flags.hiddenDispatch === true || flags.internalBotComm === true) continue;
+    if (prev.visibility === "internal" || flags.hiddenDispatch === true || flags.internalBotComm === true) continue;
     if (prev.role !== "bot" || prev.senderBotId !== cur.senderBotId) return false;
     const prevAt = prev.createdAt ?? 0;
     if (Math.abs(curAt - prevAt) > 15_000) return false;
@@ -1343,6 +1374,7 @@ registerAssignmentTurnScheduler((store, params) => {
       isGroup: params.isGroup,
       allowConcurrentInThread: true,
       sessionRole: "front",
+      deliveryKind: "ack",
       readOnly: params.readOnly ?? true,
       taskLineId: params.taskLineId,
       omitReplyTo: params.omitReplyTo,
@@ -2654,6 +2686,7 @@ export function dispatchBotToThread(
       createdAt: now,
     };
     if (workMode === "dispatch") {
+      dispatchedMsg.visibility = "internal";
       (dispatchedMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).internalBotComm = true;
       (dispatchedMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).hiddenDispatch = true;
     }
@@ -2838,6 +2871,7 @@ export function dispatchBotToThread(
           isGroup: item.isGroup,
           allowConcurrentInThread: true,
           sessionRole: "front",
+          deliveryKind: "ack",
           readOnly: true,
           ...(item.workflowSnapshot ? { workflowSnapshot: item.workflowSnapshot } : {}),
           customRunner: boundCustomRunner,
@@ -2884,6 +2918,7 @@ function scheduleBotTurnWithHandoff(
     allowConcurrentInThread: boolean;
     taskLineId?: string | null;
     taskStepId?: string | null;
+    trackTaskLine?: boolean;
     promptText?: string;
     workflowSnapshot?: TurnWorkflowSnapshot;
     readOnly?: boolean;
@@ -2932,6 +2967,7 @@ function scheduleBotTurnWithHandoff(
           allowConcurrentInThread: allowConcurrent,
           taskLineId: runOpts.taskLineId ?? null,
           taskStepId: runOpts.taskStepId ?? null,
+          ...(runOpts.trackTaskLine !== undefined ? { trackTaskLine: runOpts.trackTaskLine } : {}),
           workflowSnapshot: runOpts.workflowSnapshot,
           readOnly: runOpts.readOnly,
           permissionMode: runOpts.permissionMode,
@@ -3148,6 +3184,7 @@ function handleBotTurnCompleteHandoff(
           createdAt: Date.now(),
         };
         if (dir.kind === "dispatch") {
+          sysMsg.visibility = "internal";
           (sysMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).internalBotComm = true;
           (sysMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).hiddenDispatch = true;
         }
@@ -4268,6 +4305,7 @@ export function postThreadMessage(
     }
 
     const isPrimaryAssistant = Boolean(snap.me.assistantBotId && bot.id === snap.me.assistantBotId);
+    const isRealMembersOnlyTarget = isRealMembersOnlyAssistantBot(snap, bot);
     const busyElsewhere = !isPrimaryAssistant && Boolean(bot.busy && bot.activeThreadId && bot.activeThreadId !== threadId);
     const isGroup = thread.kind === "group";
     const project = thread.projectId ? snap.projects.find((p) => p.id === thread.projectId) : undefined;
@@ -4420,7 +4458,7 @@ export function postThreadMessage(
     }
 
     let createdTaskLine: TaskLineItem | null = null;
-    if (activeWorkflow) {
+    if (activeWorkflow && !isRealMembersOnlyTarget) {
       const firstStep = activeWorkflow.steps[0]!;
       createdTaskLine = {
         id: makeId("tl"),
@@ -4504,23 +4542,38 @@ export function postThreadMessage(
       recordSkillUsage(store, invokedSkills.map((s) => s.id));
     }
 
-    // Capture per-turn workflow snapshot at message dispatch time so later room mode switches never corrupt in-flight turns
-    const turnWorkflowSnapshot: TurnWorkflowSnapshot = resolveTurnWorkflowSnapshot(snap, threadId, {
-      workflowTopMode: effectiveTopMode,
-      discussion: effectiveDiscussion,
-      workflowMode: body.workflowMode,
-      designFirst: explicitDesignFirst,
-      rhythm: isWorkflowNone ? null : activeRhythm,
-      workflow: isWorkflowNone ? undefined : activeWorkflow,
+    // Capture per-turn workflow snapshot at message dispatch time so later room mode switches never corrupt in-flight turns.
+    // When target is a personal assistant with dispatchScope === "real_members_only", bypass server-side task_card /
+    // orchestrator / workflow-net spawning so it runs directly as a lightweight read-only coordination turn.
+    const baseTurnWorkflowSnapshot: TurnWorkflowSnapshot = resolveTurnWorkflowSnapshot(snap, threadId, {
+      workflowTopMode: isRealMembersOnlyTarget ? "none" : effectiveTopMode,
+      discussion: isRealMembersOnlyTarget ? null : effectiveDiscussion,
+      workflowMode: isRealMembersOnlyTarget ? "chat" : body.workflowMode,
+      designFirst: isRealMembersOnlyTarget ? undefined : explicitDesignFirst,
+      rhythm: isWorkflowNone || isRealMembersOnlyTarget ? null : activeRhythm,
+      workflow: isWorkflowNone || isRealMembersOnlyTarget ? undefined : activeWorkflow,
       domain: detectPromptScoreboardDomain(body.text),
       permissionMode: explicitPermissionMode,
     });
+    const turnWorkflowSnapshot: TurnWorkflowSnapshot = isRealMembersOnlyTarget
+      ? {
+          ...baseTurnWorkflowSnapshot,
+          mode: "solo",
+          specSplit: "off",
+          approvalMode: "off",
+          workflowTopMode: "none",
+        }
+      : baseTurnWorkflowSnapshot;
 
     const isWorkflowOrchestrated =
-      !isReadOnlyDiscussion && !isWorkflowNone && isWorkflowOrchestratedTurn(turnWorkflowSnapshot);
+      !isReadOnlyDiscussion &&
+      !isWorkflowNone &&
+      !isRealMembersOnlyTarget &&
+      isWorkflowOrchestratedTurn(turnWorkflowSnapshot);
     const isDispatchMode =
       !isReadOnlyDiscussion &&
       !isWorkflowNone &&
+      !isRealMembersOnlyTarget &&
       (activeRhythm?.workMode === "dispatch" ||
         activeRhythm?.workMode === "parallel" ||
         activeRhythm?.workMode === "self_claim" ||
@@ -4542,9 +4595,9 @@ export function postThreadMessage(
     );
 
     const promptPrefixes: string[] = [];
-    if (isReadOnlyDiscussion) {
+    if (isReadOnlyDiscussion && !isRealMembersOnlyTarget) {
       promptPrefixes.push(buildDiscussionDirective(effectiveDiscussion ?? { enabled: true, style: "free" }));
-    } else if (!isWorkflowNone && activeRhythm) {
+    } else if (!isWorkflowNone && !isRealMembersOnlyTarget && activeRhythm) {
       promptPrefixes.push(buildCoreRhythmDirective(activeRhythm, explicitDesignFirst));
       if (isLeadDispatchMode && isGroup && group && group.memberBotIds.length >= 2 && !isNarrowSoloDocEdit) {
         const peerBots = snap.bots.filter(
@@ -4563,7 +4616,7 @@ export function postThreadMessage(
         }
       }
     }
-    if (!isWorkflowNone) {
+    if (!isWorkflowNone && !isRealMembersOnlyTarget) {
       const thinkingDiscipline = buildThinkingDisciplineDirective(snap, threadId, turnWorkflowSnapshot);
       if (thinkingDiscipline) {
         promptPrefixes.push(thinkingDiscipline);
@@ -4589,6 +4642,7 @@ export function postThreadMessage(
           group.memberBotIds.includes(b.id) &&
           b.id !== bot.id &&
           b.isRemoteFriendBot !== true &&
+          !isRealMembersOnlyAssistantBot(snap, b) &&
           !(b.id !== snap.me.assistantBotId && b.busy && b.activeThreadId && b.activeThreadId !== threadId),
       );
       const sortedPeers = [
@@ -4647,6 +4701,7 @@ export function postThreadMessage(
       process.env.THREE_PACE_TEST_MODE !== "1" &&
       !execOpts?.customRunner &&
       !isReadOnlyDiscussion &&
+      !isRealMembersOnlyTarget &&
       !bot.isRemoteFriendBot &&
       !activeWorkflow &&
       !createdTaskLine
@@ -4719,7 +4774,8 @@ export function postThreadMessage(
               : createdTaskLine && idx === 0
                 ? (createdTaskLine.steps[0]?.id ?? null)
                 : null;
-          const rbReadOnly = perBotReadOnly.get(rb.id) ?? turnReadOnly;
+          const rbIsRealMembersOnly = isRealMembersOnlyAssistantBot(snap, rb);
+          const rbReadOnly = rbIsRealMembersOnly ? true : (perBotReadOnly.get(rb.id) ?? turnReadOnly);
           return {
             bot: structuredClone(rb),
             userMsg,
@@ -4730,24 +4786,25 @@ export function postThreadMessage(
               isGroup ||
               rb.id === snap.me.assistantBotId ||
               (typeof rb.maxConcurrency === "number" && rb.maxConcurrency > 1),
-            taskLineId: createdTaskLine?.id ?? null,
-            taskStepId: assignedStepId,
+            taskLineId: rbIsRealMembersOnly ? null : (createdTaskLine?.id ?? null),
+            taskStepId: rbIsRealMembersOnly ? null : assignedStepId,
+            trackTaskLine: rbIsRealMembersOnly ? false : undefined,
             senderUserId,
-            isDispatchMode,
-            isWorkflowOrchestrated,
-            legacyWorkflowId: activeWorkflow?.id ?? null,
-            legacyWorkflowStepIndex: activeWorkflow ? 0 : undefined,
+            isDispatchMode: rbIsRealMembersOnly ? false : isDispatchMode,
+            isWorkflowOrchestrated: rbIsRealMembersOnly ? false : isWorkflowOrchestrated,
+            legacyWorkflowId: rbIsRealMembersOnly ? null : (activeWorkflow?.id ?? null),
+            legacyWorkflowStepIndex: rbIsRealMembersOnly ? undefined : (activeWorkflow ? 0 : undefined),
             dispatchStrategy,
             leadBotId: bot.id,
             initialVisitedIds,
             workflowSnapshot: turnWorkflowSnapshot,
             readOnly: rbReadOnly,
             permissionMode: explicitPermissionMode,
-            autoApprove: turnAutoApprove,
-            needsStartApproval: rbReadOnly ? true : undefined,
-            triggeredByUserId: rbReadOnly ? senderUserId : undefined,
+            autoApprove: rbIsRealMembersOnly ? false : turnAutoApprove,
+            needsStartApproval: !rbIsRealMembersOnly && rbReadOnly ? true : undefined,
+            triggeredByUserId: !rbIsRealMembersOnly && rbReadOnly ? senderUserId : undefined,
             relockGreenlightAfterTurn: false,
-            loopEnabled: effectiveLoopEnabled && idx === 0,
+            loopEnabled: !rbIsRealMembersOnly && effectiveLoopEnabled && idx === 0,
             loopMaxRounds: effectiveLoopMaxRounds,
           };
         }),
@@ -4915,6 +4972,7 @@ export function postThreadMessage(
       contextCapsule: body.contextCapsule ?? null,
       allowConcurrentInThread: true,
       sessionRole: "front",
+      deliveryKind: "ack",
       readOnly: true,
       trackTaskLine: false,
       steeringQueuedForWorker: front.steeringQueuedForWorker,
@@ -4975,6 +5033,7 @@ export function postThreadMessage(
         allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup || canAcceptConcurrentInDm,
         taskLineId: runTaskLineId,
         taskStepId: deferred.taskStepId,
+        trackTaskLine: deferred.trackTaskLine,
         promptText: runPrompt,
         workflowSnapshot: deferred.workflowSnapshot,
         readOnly: deferred.readOnly,
@@ -5027,6 +5086,7 @@ export function postThreadMessage(
         contextCapsule: body.contextCapsule ?? null,
         allowConcurrentInThread: true,
         sessionRole: "front",
+        deliveryKind: "ack",
         readOnly: true,
         trackTaskLine: false,
         steeringQueuedForWorker: true,

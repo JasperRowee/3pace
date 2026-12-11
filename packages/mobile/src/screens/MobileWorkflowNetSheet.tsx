@@ -298,7 +298,7 @@ export function MobileWorkflowNetSheet({
                     void handleGenerate();
                   }
                 }}
-                placeholder="一句话生成：如收到 Bit2Go 邮件交给 Simon 分析"
+                placeholder="一句话生成：如收到重要客户邮件自动整理摘要并提醒我"
                 style={{
                   flex: 1,
                   minWidth: 0,

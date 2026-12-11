@@ -557,8 +557,10 @@ export function FilesHubShell({
   const botActivity = useMemo(() => {
     const bots = snapshot.bots ?? [];
     const primaryBot =
-      bots.find((b) => b.name.toLowerCase() === "luna") ??
-      bots.find((b) => b.name.toLowerCase() === "celine") ??
+      (snapshot.me.assistantBotId
+        ? bots.find((b) => b.id === snapshot.me.assistantBotId)
+        : null) ??
+      bots.find((b) => !b.isRemoteFriendBot) ??
       bots[0] ??
       null;
 
@@ -587,7 +589,7 @@ export function FilesHubShell({
       totalFiles: nonFolders.length,
       folderCount,
     };
-  }, [allDocs, childrenByParent, snapshot.bots, snapshot.mountedFolders]);
+  }, [allDocs, childrenByParent, snapshot.bots, snapshot.me.assistantBotId, snapshot.mountedFolders]);
 
   const visibleMountedFolders = useMemo<MountedFolder[]>(() => {
     if (currentFolderId || kindScope === "file" || sharedOnly || pinnedOnly || typeFilter !== "all") {

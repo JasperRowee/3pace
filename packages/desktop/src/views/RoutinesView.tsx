@@ -209,8 +209,8 @@ export function RoutinesView() {
     if (snapshot.me.assistantBotId && snapshot.bots.some((b) => b.id === snapshot.me.assistantBotId)) {
       return snapshot.me.assistantBotId;
     }
-    const celine = snapshot.bots.find((b) => b.name.trim().toLowerCase() === "celine");
-    return celine?.id ?? snapshot.bots[0]?.id ?? "";
+    const firstLocal = snapshot.bots.find((b) => !b.isRemoteFriendBot);
+    return firstLocal?.id ?? snapshot.bots[0]?.id ?? "";
   }, [snapshot.bots, snapshot.me.assistantBotId]);
 
   useEffect(() => {

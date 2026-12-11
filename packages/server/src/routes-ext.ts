@@ -93,7 +93,7 @@ import { getCachedAccountsRiskCheck, runAccountsRiskCheck } from "./runtime/acco
 import { listArenaSolveChallenges, verifyArenaSolveSubmission } from "./runtime/arena-solve.ts";
 import { handleMailHubApi } from "./runtime/mail-hub.ts";
 import { connectDirectApp, disconnectDirectApp, listDirectApps } from "./runtime/direct-apps.ts";
-import { loadSentMailSync } from "./runtime/celine-watchlist.ts";
+import { loadSentMailSync } from "./runtime/assistant-watchlist.ts";
 import {
   addHeartbeatFeedbackRule,
   loadAssistantHeartbeatConfig,
@@ -1360,7 +1360,17 @@ export async function handleExtendedGetRoute(
     return { handled: true, status: 200, payload: { ok: true, engines: getEngineStatuses(store.dataDir, store) } };
   }
   if (cleanPath && (cleanPath.startsWith("/_mail-lab/") || cleanPath.startsWith("/api/mail-hub/"))) {
-    return handleMailHubApi(store.dataDir, "GET", cleanPath, {});
+    const snap = store.getSnapshot();
+    const assistantBot =
+      (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+      snap.bots.find((b) => !b.isRemoteFriendBot) ??
+      snap.bots[0] ??
+      null;
+    return handleMailHubApi(store.dataDir, "GET", cleanPath, {}, {
+      botId: assistantBot?.id ?? snap.me.assistantBotId,
+      botName: assistantBot?.name,
+      userName: snap.me.name,
+    });
   }
   if (cleanPath === "/api/direct-apps") {
     const composioCfg = loadComposioConfig(store);
@@ -2110,7 +2120,17 @@ export async function handleExtendedMutationRoute(
   }
 
   if (pathname.startsWith("/_mail-lab/") || pathname.startsWith("/api/mail-hub/")) {
-    return handleMailHubApi(store.dataDir, method, pathname, body);
+    const snap = store.getSnapshot();
+    const assistantBot =
+      (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+      snap.bots.find((b) => !b.isRemoteFriendBot) ??
+      snap.bots[0] ??
+      null;
+    return handleMailHubApi(store.dataDir, method, pathname, body, {
+      botId: assistantBot?.id ?? snap.me.assistantBotId,
+      botName: assistantBot?.name,
+      userName: snap.me.name,
+    });
   }
 
   const directConnectMatch =
@@ -4220,7 +4240,6 @@ export async function handleExtendedMutationRoute(
 
     const assistantBot =
       (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
-      snap.bots.find((b) => !b.isRemoteFriendBot && b.name.trim().toLowerCase() === "celine") ??
       snap.bots.find((b) => !b.isRemoteFriendBot) ??
       snap.bots[0] ??
       null;

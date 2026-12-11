@@ -15,7 +15,7 @@ import {
   loadSentMailSync,
   saveSentMailSync,
   type SentMailSyncRecord,
-} from "./celine-watchlist.ts";
+} from "./assistant-watchlist.ts";
 import { startThreadAiRun } from "../ai/runner.ts";
 
 export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
@@ -810,9 +810,9 @@ function matchesStructuredRule(haystackLower: string, rule: string): boolean {
   const parsed = parseStructuredRule(rule);
   if (!parsed.raw) return false;
 
-  // Structured email rule (e.g. "Bit2Go <noreply@bit2go.io> · 异常交易提醒" or "noreply@bit2go.io"):
+  // Structured email rule (e.g. "Acme <noreply@acme.example.com> · 异常交易提醒" or "noreply@acme.example.com"):
   // Match exact email address OR (when a subject part after "·" is present) the exact subject phrase.
-  // Never split display names like "Bit2Go" into bare catch-all tokens.
+  // Never split display names like "Acme" into bare catch-all tokens.
   if (parsed.emailAddress) {
     if (matchesExactEmailAddress(haystackLower, parsed.emailAddress)) return true;
     if (parsed.subject && parsed.subject.length >= 3 && haystackLower.includes(parsed.subject)) return true;
@@ -982,7 +982,7 @@ interface CuratedSignalCandidate {
   groupId?: string | null;
   /** Full untruncated sender+subject+body used for intake matching; carried through to workflow dispatch. */
   matchText?: string;
-  /** Extended body excerpt for Celine wakeup payloads while keeping inbox preview bounded to 400 chars. */
+  /** Extended body excerpt for Personal Assistant wakeup payloads while keeping inbox preview bounded to 400 chars. */
   fullBody?: string;
   /** Optional mailbox/account identifier for multi-mailbox polling */
   accountId?: string;
@@ -1420,7 +1420,7 @@ export async function pollComposioGmailUnreadEmails(
         connectedAccountId ||
         userId;
 
-      // 1. Poll Sent mail FIRST (14d, up to 25) so we know every thread/subject Jasper already replied to
+      // 1. Poll Sent mail FIRST (14d, up to 25) so we know every thread/subject the user already replied to
       const accountSentRecords: SentMailSyncRecord[] = [];
       try {
         const sentMessages = await fetchGmailQuery("in:sent newer_than:14d", 25, userId, connectedAccountId);
@@ -1534,7 +1534,7 @@ export async function pollComposioGmailUnreadEmails(
           maxProcessedEmailCreatedAt = createdAt;
         }
         const emailThreadId = typeof msg.threadId === "string" && msg.threadId.trim() ? msg.threadId.trim() : undefined;
-        // Skip emails in threads/subjects that Jasper has already replied to after this message arrived
+        // Skip emails in threads/subjects that the user has already replied to after this message arrived
         const latestThreadReply = emailThreadId ? (repliedThreadLatestAt.get(emailThreadId) ?? 0) : 0;
         const normSubj = normalizeReplySubject(subject);
         const latestSubjReply = normSubj.length >= 3 ? (repliedSubjectLatestAt.get(normSubj) ?? 0) : 0;
@@ -1714,7 +1714,7 @@ export async function runAssistantHeartbeatOnce(
     const pushUnique = (item: InboxItem) => {
       if (existingIds.has(item.id)) return false;
       const normalized = normalizeInboxItemBucket(item);
-      // Enforce excludeRules BEFORE creating inbox items, BEFORE Celine briefing, and BEFORE APNs pushes.
+      // Enforce excludeRules BEFORE creating inbox items, BEFORE assistant briefing, and BEFORE APNs pushes.
       if (config.excludeRules.length > 0 && normalized.status !== "pending") {
         const checkHaystack = `${normalized.fromName ?? ""} ${normalized.title ?? ""} ${normalized.summary ?? ""} ${normalized.body ?? ""}`.toLowerCase();
         if (matchesRuleList(checkHaystack, config.excludeRules)) {
@@ -1905,7 +1905,7 @@ export async function runAssistantHeartbeatOnce(
       }
     }
 
-    // 5b. Evaluate emailWorkflowTriggers for newly discovered unread emails and dispatch structured trigger events for Celine
+    // 5b. Evaluate emailWorkflowTriggers for newly discovered unread emails and dispatch structured trigger events for Personal Assistant
     const triggeredEmailWorkflows: EmailWorkflowTriggerEvent[] = [];
     const activeEmailTriggers = (config.emailWorkflowTriggers ?? []).filter((t) => t.enabled);
     if (activeEmailTriggers.length > 0 && newlyAddedEmails.length > 0) {
@@ -1975,10 +1975,10 @@ export async function runAssistantHeartbeatOnce(
 
     const totalCreated = createdReminders + createdMailbox;
 
-    // 6. Post a natural Celine AI briefing (or clean human-readable fallback if busy/test)
+    // 6. Post a natural Personal Assistant AI briefing (or clean human-readable fallback if busy/test)
     // Triggered when new personal items arrive OR on a scheduled dailyBriefingTimes slot (deduped per YYYY-MM-DD HH:MM).
     // Pending approval cards already appear in their source chat AND in the unified Inbox 「审批」 section,
-    // so exclude them from redundant Celine DM broadcasts while keeping emails, routines, plans, and briefings intact.
+    // so exclude them from redundant assistant DM broadcasts while keeping emails, routines, plans, and briefings intact.
     const isApprovalCardBriefingItem = (it: (typeof newlyCreatedItems)[number]): boolean =>
       it.id.startsWith("hb_rem_card_") || it.category === "approval";
     const dmBriefingItems = newlyCreatedItems.filter((it) => !isApprovalCardBriefingItem(it));
@@ -2132,7 +2132,7 @@ export async function runAssistantHeartbeatOnce(
     void notifyPairedMobiles({ kind: "inbox" }, { baseDir: dataDir }).catch(() => {});
   }
 
-  // Trigger a natural Celine AI turn for patrol findings when idle (falling back to clean human bullets on error)
+  // Trigger a natural Personal Assistant AI turn for patrol findings when idle (falling back to clean human bullets on error)
   let wokeAssistantBot = false;
   if (
     runOutcome.patrolNaturalPrompt &&
@@ -2205,7 +2205,7 @@ export async function runAssistantHeartbeatOnce(
     }
   }
 
-  // Zero-token skip: ONLY wake Celine / assistant bot when important triggered emails actually arrived
+  // Zero-token skip: ONLY wake the assistant bot when important triggered emails actually arrived
   if (
     runOutcome.triggeredEmailWorkflows.length > 0 &&
     runOutcome.assistantBotId &&
@@ -2229,13 +2229,13 @@ export async function runAssistantHeartbeatOnce(
       }),
       ...(recentSent.length > 0
         ? [
-            `[近期已发送邮件同步（供核对 Jasper 是否已手动回复）]`,
+            `[近期已发送邮件同步（供核对用户是否已手动回复）]`,
             ...recentSent.map(
               (s) => `- To: ${sanitizeUntrustedEmailField(s.to, 120)} | Subject: ${sanitizeUntrustedEmailField(s.subject, 160)}`,
             ),
           ]
         : []),
-      "请结合 celine_watchlist_read 账本与近期已发邮件记录判断处理方案；如需外发邮件，必须调用 request_email_send_card 走两步人工确认卡，严禁直接外发。",
+      "请结合 assistant_watchlist_read 账本与近期已发邮件记录判断处理方案；如需外发邮件，必须调用 request_email_send_card 走两步人工确认卡，严禁直接外发。",
     ];
     const wakeupPrompt = wakeupLines.join("\n");
     const wakeupPayload: AssistantEmailWakeupPayload = {

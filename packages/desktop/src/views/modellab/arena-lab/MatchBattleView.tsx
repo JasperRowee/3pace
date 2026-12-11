@@ -2093,7 +2093,7 @@ export function MatchBattleView({
           <input
             value={mountedRepoPath}
             onChange={(e) => setMountedRepoPath(e.target.value)}
-            placeholder="例如：/Users/sen/Code/3pace"
+            placeholder="例如：/path/to/your/project"
             style={{
               height: 34,
               padding: "0 12px",
@@ -2120,26 +2120,7 @@ export function MatchBattleView({
               outline: "none",
             }}
           />
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <button
-              type="button"
-              onClick={() => {
-                setMountedRepoPath("/Users/sen/Code/3pace");
-                setCustomVerifyCmd("pnpm test");
-              }}
-              style={{
-                height: 26,
-                padding: "0 10px",
-                borderRadius: 999,
-                border: "1px solid rgba(15, 23, 42, 0.08)",
-                background: "#ffffff",
-                color: "#52525b",
-                fontSize: 11,
-                cursor: "pointer",
-              }}
-            >
-              快捷填入 3pace 仓库
-            </button>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
             <button
               type="button"
               onClick={() => setSurface({ kind: "none" })}

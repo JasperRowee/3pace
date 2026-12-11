@@ -500,7 +500,7 @@ const FALLBACK_ROUTING: TierRoutingConfig = {
 };
 
 const FALLBACK_BOTS: LiveBot[] = [
-  { id: "fb_celine", name: "Celine", avatarShape: "blob", avatarColor: "magenta" },
+  { id: "fb_assistant", name: "Nova", avatarShape: "blob", avatarColor: "magenta" },
   { id: "fb_lumi", name: "Lumi", avatarShape: "pebble", avatarColor: "cyan" },
   { id: "fb_juno", name: "Juno", avatarShape: "pebble", avatarColor: "teal" },
   { id: "fb_luna", name: "Luna", avatarShape: "hex", avatarColor: "violet" },

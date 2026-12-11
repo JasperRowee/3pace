@@ -52,12 +52,12 @@ import {
 import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "./chat-engine.ts";
 import { recordDocRefsForActiveRun } from "./ai/runner.ts";
 import {
-  appendBrandEmailSignature,
-  loadCelineWatchlist,
-  upsertCelineWatchlistItem,
-  type CelineWatchlistCategory,
-  type CelineWatchlistStatus,
-} from "./runtime/celine-watchlist.ts";
+  appendEmailBrandSignature,
+  loadAssistantWatchlist,
+  upsertAssistantWatchlistItem,
+  type AssistantWatchlistCategory,
+  type AssistantWatchlistStatus,
+} from "./runtime/assistant-watchlist.ts";
 import type { StoreHelpers, ThreePaceStore } from "./db.ts";
 import { getP2pSyncCoordinator } from "./p2p/sync.ts";
 import {
@@ -280,8 +280,8 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "contact_member", category: "automation", description: "向房间/工作区内的指定成员 Bot（按 botName 或 botId）发送定向交接或协作提问并记录派单", surface: "read" },
   { name: "manage_heartbeat", category: "automation", description: "查看或管理个人助理主动巡检配置（频率、免打扰时段、关注/忽略规则、每日简报时间、自定义巡检项）或触发即时状态简报", surface: "read" },
   { name: "request_email_send_card", category: "im", description: "生成邮件发送确认卡 (email_send_confirm)，展示收件人、抄送、主题与正文草稿，待用户确认或编辑后再通过 Gmail 发送", surface: "read" },
-  { name: "celine_watchlist_read", category: "automation", description: "读取 Celine 持久化待办与新闻/告警去重账本 (celine-watchlist.json)", surface: "read" },
-  { name: "celine_watchlist_upsert", category: "automation", description: "新增或更新 Celine 持久化待办与去重账本条目 (celine-watchlist.json)", surface: "read" },
+  { name: "assistant_watchlist_read", category: "automation", description: "读取个人助理持久化待办与新闻/告警去重账本 (assistant-watchlist.json)", surface: "read" },
+  { name: "assistant_watchlist_upsert", category: "automation", description: "新增或更新个人助理持久化待办与去重账本条目 (assistant-watchlist.json)", surface: "read" },
   { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，让用户在安全表单中填写账号/密码/邮箱验证码，凭据仅在内存中透传绝不落盘", surface: "read" },
   { name: "render_pdf_template", category: "docs", description: "从 PDF 模板文档（支持多页按 pageName/pageIndex/allPages 选择与 overrides 覆盖字段）渲染矢量 A4 PDF 并可选直接发送到当前会话", surface: "read" },
   { name: "import_local_files_to_docs", category: "docs", description: "批量导入本地文件或文件夹（支持 .pdf/.zip/.docx/.xlsx/.pptx/.md/.txt/.csv/.json，目录最多递归 3 层）到 3pace 文档库（支持自定义分类、自动去重）或挂载目录到工作区", surface: "read" },
@@ -454,7 +454,7 @@ export interface CreateEmailSendCardInput {
   body?: string;
   attachments?: string[];
   accountId?: string;
-  /** Optional sender mailbox address (e.g. service@bit2go.io) for automatic brand signature */
+  /** Optional sender mailbox address (e.g. support@example.com) for email signature */
   from?: string;
   /** Internal-only AI judgement reason shown on the approval card — NEVER sent in the customer email body */
   reason?: string;
@@ -480,7 +480,7 @@ export function createEmailSendConfirmCard(
     : undefined;
   const accountId = typeof input.accountId === "string" && input.accountId.trim() ? input.accountId.trim() : undefined;
   const fromHint = typeof input.from === "string" && input.from.trim() ? input.from.trim() : accountId;
-  const body = appendBrandEmailSignature(rawBody, fromHint);
+  const body = appendEmailBrandSignature(rawBody, fromHint);
   const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : undefined;
   const replyToThreadId =
     typeof input.replyToThreadId === "string" && input.replyToThreadId.trim()
@@ -765,19 +765,19 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     };
   }
 
-  if (input.tool === "celine_watchlist_read") {
+  if (input.tool === "assistant_watchlist_read") {
     const args = input.args ?? {};
     const category =
       typeof args.category === "string" &&
       ["pending_task", "news_dedupe", "email_thread", "alert", "note"].includes(args.category)
-        ? (args.category as CelineWatchlistCategory)
+        ? (args.category as AssistantWatchlistCategory)
         : undefined;
     const status =
       typeof args.status === "string" &&
       ["open", "waiting", "done", "dismissed"].includes(args.status)
-        ? (args.status as CelineWatchlistStatus)
+        ? (args.status as AssistantWatchlistStatus)
         : undefined;
-    const items = loadCelineWatchlist(store.dataDir, {
+    const items = loadAssistantWatchlist(store.dataDir, {
       category,
       status,
       includeExpired: args.includeExpired === true,
@@ -785,7 +785,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     return { ok: true, status: "executed", code: "OK", data: { count: items.length, items } };
   }
 
-  if (input.tool === "celine_watchlist_upsert") {
+  if (input.tool === "assistant_watchlist_upsert") {
     const args = input.args ?? {};
     const key = typeof args.key === "string" ? args.key.trim() : "";
     if (!key) {
@@ -794,14 +794,14 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     const category =
       typeof args.category === "string" &&
       ["pending_task", "news_dedupe", "email_thread", "alert", "note"].includes(args.category)
-        ? (args.category as CelineWatchlistCategory)
+        ? (args.category as AssistantWatchlistCategory)
         : undefined;
     const status =
       typeof args.status === "string" &&
       ["open", "waiting", "done", "dismissed"].includes(args.status)
-        ? (args.status as CelineWatchlistStatus)
+        ? (args.status as AssistantWatchlistStatus)
         : undefined;
-    const res = upsertCelineWatchlistItem(store.dataDir, {
+    const res = upsertAssistantWatchlistItem(store.dataDir, {
       id: typeof args.id === "string" ? args.id : undefined,
       key,
       title: typeof args.title === "string" && args.title.trim() ? args.title.trim() : key,

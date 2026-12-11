@@ -1193,7 +1193,7 @@ const CollabBubbleItem = memo(function CollabBubbleItem({
         <div className="min-w-0 max-w-[650px] flex-1">
           <div className="mb-1 flex items-center gap-1.5 px-1">
             <span className="text-[11.5px] font-semibold text-[#18181B]">
-              {entry.botName || botObj?.name || "Celine"}
+              {entry.botName || botObj?.name || "个人助理"}
             </span>
             <span className="inline-flex items-center gap-1 rounded-full bg-[#F4F4F5] px-2 py-0.5 text-[10px] font-medium text-[#52525B]">
               <Sparkles size={9.5} />
@@ -1297,7 +1297,7 @@ const CollabBubbleItem = memo(function CollabBubbleItem({
       <div className="min-w-0 max-w-[640px] flex-1">
         <div className="mb-1 flex items-center gap-1.5 px-1">
           <span className="text-[11.5px] font-semibold text-[#18181B]">
-            {entry.botName || botObj?.name || "Celine"}
+            {entry.botName || botObj?.name || "个人助理"}
           </span>
           <span className="rounded-full bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] text-[#71717A]">
             内部协作 · 不对外发送
@@ -1457,7 +1457,7 @@ const MailComposer = memo(function MailComposer({
                   void triggerSend(false);
                 }
               }}
-              placeholder={`在系统通知流里 @${activeBot?.name ?? "Celine"} 讨论或安排处理…（仅内部聊天，无外部回复）`}
+              placeholder={`在系统通知流里 @${activeBot?.name ?? "个人助理"} 讨论或安排处理…（仅内部聊天，无外部回复）`}
               className="w-full resize-none border-0 bg-transparent text-[13.5px] leading-[1.6] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
             />
 
@@ -1469,7 +1469,7 @@ const MailComposer = memo(function MailComposer({
                   className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
                   style={{ border: "none" }}
                 >
-                  <span>@ {activeBot?.name ?? "Celine"}</span>
+                  <span>@ {activeBot?.name ?? "个人助理"}</span>
                 </button>
                 <span className="text-[11px] text-[var(--ink-muted)]">
                   系统通知区仅限内部协作
@@ -1606,7 +1606,7 @@ const MailComposer = memo(function MailComposer({
             }}
             placeholder={
               composerMode === "collab"
-                ? `@${activeBot?.name ?? "Celine"} 讨论这封邮件，或让他帮你拟回复草稿…（仅内部协作，不会发给 ${senderEmail ?? ""}）`
+                ? `@${activeBot?.name ?? "个人助理"} 讨论这封邮件，或让他帮你拟回复草稿…（仅内部协作，不会发给 ${senderEmail ?? ""}）`
                 : `直接回复邮件给 ${senderEmail ?? ""}…`
             }
             className="w-full resize-none border-0 bg-transparent text-[13.5px] leading-[1.6] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
@@ -1653,7 +1653,7 @@ const MailComposer = memo(function MailComposer({
                     onClick={() => setMentionOpen((v) => !v)}
                     className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 text-[11px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7]"
                   >
-                    @ {activeBot?.name ?? "Celine"}
+                    @ {activeBot?.name ?? "个人助理"}
                   </button>
                   <button
                     type="button"
@@ -1858,11 +1858,13 @@ export function ChatMailShell() {
   const availableBots = useMemo(() => snapshot.bots ?? [], [snapshot.bots]);
   const defaultBot = useMemo(
     () =>
-      availableBots.find((b) => b.name.toLowerCase() === "celine") ??
-      availableBots.find((b) => b.name.toLowerCase() === "luna") ??
+      (snapshot.me.assistantBotId
+        ? availableBots.find((b) => b.id === snapshot.me.assistantBotId)
+        : null) ??
+      availableBots.find((b) => !b.isRemoteFriendBot) ??
       availableBots[0] ??
       null,
-    [availableBots],
+    [availableBots, snapshot.me.assistantBotId],
   );
 
   // Load mail-hub backend state (accounts, imap messages, collab entries, signatures)
@@ -2621,8 +2623,8 @@ export function ChatMailShell() {
               conversationKey: selectedKey,
               text,
               forceDraft,
-              botId: targetBot?.id ?? "bot_celine",
-              botName: targetBot?.name ?? "Celine",
+              botId: targetBot?.id ?? snapshot.me.assistantBotId ?? "",
+              botName: targetBot?.name ?? "个人助理",
               senderEmail: conv?.senderEmail ?? "3pace",
               senderName: conv?.senderName ?? "3pace",
               latestSubject: conv?.latestSubject ?? "",
@@ -2669,6 +2671,7 @@ export function ChatMailShell() {
       selectedKey,
       availableBots,
       defaultBot,
+      snapshot.me.assistantBotId,
       boundAccounts,
       streamFilter,
       loadHubState,
@@ -2884,7 +2887,7 @@ export function ChatMailShell() {
           ) : null}
 
           <div className="flex-1 overflow-y-auto px-3 pb-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            {/* Pinned Centered Card: 3pace (Matches AppSidebar Celine Hero Card) */}
+            {/* Pinned Centered Card: 3pace (Matches AppSidebar Assistant Hero Card) */}
             <div className="flex justify-center pt-1 pb-4">
               <button
                 type="button"

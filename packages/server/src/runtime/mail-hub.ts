@@ -618,15 +618,22 @@ function buildBotCollabResponse(params: {
   latestSubject: string;
   latestBody: string;
   fromAccount: string;
+  signoffName?: string;
 }): { kind: "bot_reply" | "bot_draft"; content: string; draft?: CollabEntry["draft"] } {
-  const { botName, userText, forceDraft, conversationKey, senderEmail, senderName, latestSubject, latestBody, fromAccount } =
+  const { botName, userText, forceDraft, conversationKey, senderEmail, senderName, latestSubject, latestBody, fromAccount, signoffName } =
     params;
 
   // System notifications channel NEVER generates external email drafts
   if (conversationKey === "3pace-system") {
+    const queryTopic = userText.replace(/@\S+/g, "").trim() || "系统通知状态";
+    const subjectSummary = latestSubject
+      ? `最新系统通知主题为「${latestSubject}」`
+      : "当前暂无新的系统通知记录";
+    const bodyPreview = (latestBody || "").replace(/\s+/g, " ").trim().slice(0, 140);
+    const detailSuffix = bodyPreview ? `（摘要：${bodyPreview}${bodyPreview.length >= 140 ? "…" : ""}）` : "";
     return {
       kind: "bot_reply",
-      content: `收到，我已查看 3pace 系统通知流中的最新记录。\n\n- 针对你提到的「${userText.replace(/@\S+/g, "").trim() || "系统巡检状态"}」，当前主要是 **Bit2Go 脚本巡检** 相关提醒（含 1 条 \`MINIAPP_BRIDGE_TIMEOUT\` 异常和 1 条每日 08:00 正常巡检简报）。\n- 如需我帮你排查脚本超时原因或重新跑一次巡检任务，直接在这里继续 @我即可（此会话仅限内部协作，不会对外发邮件）。`,
+      content: `收到，我已查看 3pace 系统通知流中的最新记录。\n\n- 针对你提到的「${queryTopic}」，${subjectSummary}${detailSuffix}。\n- 如需我帮你排查异常原因或重新执行相关巡检任务，直接在这里继续 @我即可（此会话仅限内部协作，不会对外发邮件）。`,
     };
   }
 
@@ -653,7 +660,7 @@ function buildBotCollabResponse(params: {
       "如有其他需要补充的信息，欢迎随时直接回复本邮件。",
       "",
       "Best regards,",
-      "Jasper",
+      ...(signoffName ? [signoffName] : []),
     ].join("\n");
 
     return {
@@ -695,11 +702,18 @@ export interface MailHubRouteResult {
   payload: unknown;
 }
 
+export interface MailHubAssistantDefaults {
+  botId?: string | null;
+  botName?: string | null;
+  userName?: string | null;
+}
+
 export async function handleMailHubApi(
   dataDir: string,
   methodRaw: string,
   pathnameRaw: string,
   body: Record<string, unknown>,
+  assistantDefaults?: MailHubAssistantDefaults,
 ): Promise<MailHubRouteResult> {
   const normalizedPath = pathnameRaw.startsWith("/api/mail-hub/")
     ? `/_mail-lab/${pathnameRaw.slice("/api/mail-hub/".length)}`
@@ -928,8 +942,9 @@ export async function handleMailHubApi(
     if (pathname === "/_mail-lab/collab/message" && method === "POST") {
       const conversationKey = String(body.conversationKey || "").trim();
       const userText = String(body.text || "").trim();
-      const botId = String(body.botId || "bot_celine").trim();
-      const botName = String(body.botName || "Celine").trim();
+      const botId = String(body.botId || assistantDefaults?.botId || "bot_assistant").trim();
+      const botName = String(body.botName || assistantDefaults?.botName || "个人助理").trim();
+      const signoffName = assistantDefaults?.userName?.trim() || undefined;
       const forceDraft = Boolean(body.forceDraft);
       const senderEmail = String(body.senderEmail || conversationKey).trim();
       const senderName = String(body.senderName || senderEmail).trim();
@@ -967,6 +982,7 @@ export async function handleMailHubApi(
         latestSubject,
         latestBody,
         fromAccount,
+        signoffName,
       });
 
       const botEntry: CollabEntry = {

@@ -1038,6 +1038,10 @@ export interface Message {
   notifierBadge?: string | null;
   /** Optional accent color for a notifier badge/avatar */
   notifierColor?: string | null;
+  /** Message visibility: "public" (default, user-facing) or "internal" (bot-to-bot dispatch/relay) */
+  visibility?: "public" | "internal";
+  /** Structured delivery semantics for bot/system messages */
+  deliveryKind?: "ack" | "progress" | "final" | "approval";
   permissionMode?: PermissionMode;
   createdAt: number;
 }

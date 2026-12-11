@@ -2775,8 +2775,8 @@ export function registerP2pAndMiniAppRoutes(
     const requestedBotId = explicitBotId ?? plan.linkedBotId ?? snap.me.assistantBotId ?? null;
     const targetBot =
       (requestedBotId ? snap.bots.find((b) => b.id === requestedBotId) : undefined) ??
-      snap.bots.find((b) => b.id === snap.me.assistantBotId) ??
-      snap.bots.find((b) => b.name.trim().toLowerCase() === "celine") ??
+      (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : undefined) ??
+      snap.bots.find((b) => !b.isRemoteFriendBot) ??
       snap.bots[0];
 
     const explicitThreadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : null;

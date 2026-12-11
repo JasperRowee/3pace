@@ -90,6 +90,16 @@ import {
 import { loadUserSettings } from "./runtime/settings-store.ts";
 import { listWorkflowNetRuns, startEphemeralWorkflowNetRun } from "./runtime/workflow-net.ts";
 import { startProposedWorkflow } from "./runtime/workflow-compiler.ts";
+import {
+  type TurnPolicy,
+  buildTurnPolicyDirective,
+  detectActionableBuildIntent,
+  isApprovalTierPermissionMode,
+  isBotGreenlightUnlocked as isPolicyBotGreenlightUnlocked,
+  isNaturalWorkflowGreenlight,
+  isNonDiscussPermissionMode,
+  resolveTurnPolicy,
+} from "./chat/turn-policy.ts";
 
 const TERMINAL_TASK_CARD_PHASES = new Set(["completed", "failed", "cancelled"]);
 
@@ -1705,19 +1715,6 @@ registerLoopRoundDispatcher((store, input) => {
   );
 });
 
-const DISCUSSION_STYLE_GUIDES: Record<DiscussionChannelState["style"], string> = {
-  auto: "自动选择最匹配的讨论推进方式，给出清晰结论与方案权衡。",
-  listen_collect: "倾听收集模式：只读倾听用户的想法与碎片信息，帮你整理要点、提炼结构、记录待办，不急于下结论、不擅自修改文件或派发任务，等待你进一步指示。",
-  free: "自由讨论：围绕议题敞开分析可行方案、边界条件与风险取舍。",
-  listen: "倾听收集模式：只读倾听用户的想法与碎片信息，帮你整理要点、提炼结构、记录待办，不急于下结论、不擅自修改文件或派发任务，等待你进一步指示。",
-  research_first: "先调研后发言：先基于现有代码、文档与事实上下文核实依据，再输出分析结论。",
-  parallel: "多视角并行评审：独立给出你的专业判断、潜在盲点与建议，不迎合或重复他人观点。",
-  interview: "访谈对齐：每次提出 1–3 个决定架构或业务走向的关键问题，协助用户收敛决策。",
-};
-
-const DISCUSS_WRITE_INTENT_RE =
-  /(帮我改|修改代码|改一下代码|改代码|写代码|帮我写|实现这个|实现一下|重构|创建文件|新建文件|删除文件|运行命令|执行命令|执行脚本|部署到|修复\s*bug|改\s*bug|提交\s*pr|提交代码|git\s+(?:commit|push|merge)|edit\s+(?:the\s+)?file|write\s+(?:the\s+)?code|implement\s+|refactor\s+|create\s+(?:a\s+)?file|delete\s+(?:the\s+)?file|run\s+(?:the\s+)?(?:command|tests|script)|deploy\s+to|fix\s+(?:the\s+)?bug)/i;
-
 const GREENLIGHT_CAVEAT_ZH_RE =
   /(?:但是|不过|但|还有|另外|顺便|顺带|再加|再改|再看|再查|还要|需要改|需要看|先讨论|讨论一下|聊一下|先别|别动手|别改|先不|暂缓|等等|稍等|如果|除非|怎么处理|好不好|行不行|能不能|可以吗|吗$|呢$)/u;
 
@@ -1805,14 +1802,7 @@ export function isBotGreenlightUnlocked(
   discussion: ScopedDiscussionChannelState | null | undefined,
   botId?: string,
 ): boolean {
-  if (!discussion?.enabled) return false;
-  const scoped = Array.isArray(discussion.unlockedBotIds)
-    ? discussion.unlockedBotIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-    : [];
-  if (scoped.length > 0) {
-    return botId ? scoped.includes(botId) : true;
-  }
-  return discussion.oneShotWriteUnlocked === true;
+  return isPolicyBotGreenlightUnlocked(discussion, botId);
 }
 
 export function unlockThreadOneShotGreenlight(
@@ -1930,20 +1920,20 @@ export function relockThreadOneShotGreenlight(
 }
 
 export function detectWriteIntentInDiscussMode(text: string): boolean {
-  const trimmed = String(text ?? "").trim();
-  if (!trimmed) return false;
-  return DISCUSS_WRITE_INTENT_RE.test(trimmed);
+  return detectActionableBuildIntent(text);
 }
 
-export function buildDiscussionDirective(discussion: DiscussionChannelState): string {
-  const styleGuide = DISCUSSION_STYLE_GUIDES[discussion.style] ?? DISCUSSION_STYLE_GUIDES.free;
-  return [
-    `[Read-Only Turn Mode · 只读模式 (${discussion.style})]`,
-    "当前房间处于「获准再动手」只读讨论阶段：请充分调研、分析、回答疑问并给出清晰方案，等待用户明确说「开工/去改吧」或点击「确认开工」后再修改代码或执行写入操作。",
-    "【本轮模式 vs 真实能力】本轮处于「只读模式」，本条回复中请勿修改代码文件、写入文档/表格或执行具有写副作用的终端命令，仅做只读分析与讨论。",
-    "你依然保留你本机/项目的真实读写与执行能力；本轮仅处于「只读模式」暂不动手修改。如果用户询问你「能不能写入/有没有权限做某事」，必须按你的真实底层能力如实回答（例如：可以，切到可写/执行模式即可立即动手），绝不可谎称自己没有权限！",
-    `讨论风格：${styleGuide}`,
-  ].join("\n");
+export function buildDiscussionDirective(
+  discussion: DiscussionChannelState,
+  userText?: string,
+): string {
+  return buildTurnPolicyDirective(
+    resolveTurnPolicy({
+      permissionMode: "discuss",
+      discussion,
+      userText,
+    }),
+  );
 }
 
 function buildCoreRhythmDirective(
@@ -2129,6 +2119,7 @@ export interface PostThreadExecOptions {
     autoApprove?: boolean;
     permissionMode?: TurnPermissionMode;
     sessionRole?: "worker" | "front";
+    onSpawnPid?: (pid: number | null) => void;
   }) => Promise<string>;
 }
 
@@ -2555,11 +2546,14 @@ export function dispatchIncomingPeerMessageToLocalBots(
       ? safePeerRunContext.discussionState
       : (group.discussionState ?? null);
   const isGreenlightedByPeer = Boolean(effectiveDiscussion?.enabled && effectiveDiscussion.oneShotWriteUnlocked === true);
-  const isReadOnlyDiscussion = Boolean(effectiveDiscussion?.enabled) && !isGreenlightedByPeer;
-  const turnReadOnly = isReadOnlyDiscussion;
-  const discussionDirective = isReadOnlyDiscussion && effectiveDiscussion
-    ? buildDiscussionDirective(effectiveDiscussion)
-    : "";
+  const peerTurnPolicy = resolveTurnPolicy({
+    userText: rawText,
+    discussion: effectiveDiscussion,
+    oneShotGreenlightGranted: isGreenlightedByPeer,
+  });
+  const isReadOnlyDiscussion = peerTurnPolicy.collaborationMode === "discuss";
+  const turnReadOnly = peerTurnPolicy.readOnly;
+  const discussionDirective = isReadOnlyDiscussion ? buildTurnPolicyDirective(peerTurnPolicy) : "";
   const rhythmDirective = safePeerRunContext?.rhythm
     ? buildCoreRhythmDirective(safePeerRunContext.rhythm)
     : "";
@@ -3113,6 +3107,7 @@ function scheduleBotTurnWithHandoff(
         autoApprove?: boolean;
         permissionMode?: TurnPermissionMode;
         sessionRole?: "worker" | "front";
+        onSpawnPid?: (pid: number | null) => void;
       }) => chain.customRunner!({ ...ctx, bot, threadId })
     : undefined;
   const allowConcurrent =
@@ -4131,15 +4126,8 @@ export function postThreadMessage(
       body.permissionMode === "full_auto"
         ? body.permissionMode
         : undefined;
-    const isExplicitNonDiscuss =
-      explicitPermissionMode === "review_each" ||
-      explicitPermissionMode === "default" ||
-      explicitPermissionMode === "approval" ||
-      explicitPermissionMode === "full_auto";
-    const isExplicitApprovalTier =
-      explicitPermissionMode === "review_each" ||
-      explicitPermissionMode === "default" ||
-      explicitPermissionMode === "approval";
+    const isExplicitNonDiscuss = isNonDiscussPermissionMode(explicitPermissionMode);
+    const isExplicitApprovalTier = isApprovalTierPermissionMode(explicitPermissionMode);
 
     if (group) {
       const prevDisc = group.discussionState as ScopedDiscussionChannelState | null | undefined;
@@ -4175,6 +4163,9 @@ export function postThreadMessage(
         } else {
           group.discussionState = null;
         }
+      }
+      if (isExplicitNonDiscuss && group.workflowTopMode === "discuss") {
+        group.workflowTopMode = "execute";
       }
       if (body.rhythmId !== undefined) group.activeRhythmId = body.rhythmId;
       if (typeof body.loopEnabled === "boolean") group.loopEnabled = body.loopEnabled;
@@ -4228,6 +4219,9 @@ export function postThreadMessage(
             : {}),
         }
       : null;
+    if (!group && isExplicitNonDiscuss && kvDiscussion?.enabled) {
+      setThreadKvDiscussionState(store, threadId, dmEffectiveDiscussion);
+    }
     const effectiveDiscussion: ScopedDiscussionChannelState | null =
       group ? ((group.discussionState as ScopedDiscussionChannelState | null) ?? null) : dmEffectiveDiscussion;
     const effectiveRhythmId =
@@ -4287,32 +4281,36 @@ export function postThreadMessage(
       }
     };
 
+    const turnPolicy: TurnPolicy = resolveTurnPolicy({
+      userText: body.text,
+      permissionMode: explicitPermissionMode,
+      workflowTopMode:
+        isExplicitNonDiscuss && body.workflowTopMode === "discuss" ? undefined : body.workflowTopMode,
+      groupWorkflowTopMode: group?.workflowTopMode ?? null,
+      discussion: effectiveDiscussion,
+      groupDiscussion: (group?.discussionState as ScopedDiscussionChannelState | null) ?? null,
+      groupApprovalPolicy: group?.approvalPolicy ?? null,
+      ephemeral: Boolean(thread.ephemeral),
+      threadReadOnly: Boolean(thread.readOnly),
+      oneShotGreenlightGranted,
+    });
     const effectiveTopMode: WorkflowTopMode = oneShotGreenlightGranted
       ? "execute"
       : resolveEffectiveWorkflowTopMode(group, {
-          workflowTopMode: body.workflowTopMode,
+          workflowTopMode:
+            isExplicitNonDiscuss && body.workflowTopMode === "discuss" ? undefined : body.workflowTopMode,
           discussion: effectiveDiscussion,
           workflowMode: body.workflowMode,
           designFirst: explicitDesignFirst,
           rhythm: body.rhythmId !== undefined ? (activeRhythm ?? null) : undefined,
           permissionMode: explicitPermissionMode,
         });
-    const isReadOnlyDiscussion = oneShotGreenlightGranted ? false : effectiveTopMode === "discuss";
-    const turnReadOnly: boolean =
-      explicitPermissionMode === "discuss"
-        ? true
-        : isExplicitNonDiscuss
-          ? false
-          : isReadOnlyDiscussion;
-    const turnAutoApprove: boolean | undefined =
-      explicitPermissionMode === "full_auto"
-        ? true
-        : explicitPermissionMode === "discuss" || isExplicitApprovalTier
-          ? false
-          : undefined;
+    const isReadOnlyDiscussion = turnPolicy.collaborationMode === "discuss";
+    const turnReadOnly: boolean = turnPolicy.readOnly;
+    const turnAutoApprove: boolean | undefined = turnPolicy.autoApproveOverride;
     const isWorkflowNone = effectiveTopMode === "none";
     const suggestedSingleTurnUpgrade: "execute" | undefined =
-      isReadOnlyDiscussion && detectWriteIntentInDiscussMode(body.text) ? "execute" : undefined;
+      isReadOnlyDiscussion && turnPolicy.actionableBuildIntent ? "execute" : undefined;
 
     const effectiveLoopEnabled =
       !isReadOnlyDiscussion &&
@@ -4441,13 +4439,8 @@ export function postThreadMessage(
     (snap.messagesByThread[threadId] ??= []).push(userMsg);
     helpers.emitMessage(userMsg);
 
-    // Natural-language greenlight for pending proposed workflow cards (e.g. "开工" / "开始" / "按这个执行")
-    const cleanedStartIntent = body.text.trim().replace(/[！!。.~～]+$/g, "").trim();
-    const isNaturalProposedStart =
-      /^(开始|开工|确认开工|按这个执行|按这个开工|就按这个来|执行吧|可以[，,、\s]*(开始|开工|执行))$/i.test(
-        cleanedStartIntent,
-      );
-    if (isNaturalProposedStart) {
+    // Natural-language greenlight for pending proposed workflow cards (e.g. "开工" / "做吧" / "批准执行" / "按这个做")
+    if (isNaturalWorkflowGreenlight(body.text)) {
       const pendingProposedTl = (snap.taskLines ?? []).find(
         (tl) => tl.threadId === threadId && tl.liveTaskCard?.phase === "proposed",
       );
@@ -4768,7 +4761,7 @@ export function postThreadMessage(
 
     const promptPrefixes: string[] = [];
     if (isReadOnlyDiscussion && !isRealMembersOnlyTarget) {
-      promptPrefixes.push(buildDiscussionDirective(effectiveDiscussion ?? { enabled: true, style: "free" }));
+      promptPrefixes.push(buildTurnPolicyDirective(turnPolicy));
     } else if (!isWorkflowNone && !isRealMembersOnlyTarget && activeRhythm) {
       promptPrefixes.push(buildCoreRhythmDirective(activeRhythm, explicitDesignFirst));
       if (isLeadDispatchMode && isGroup && group && group.memberBotIds.length >= 2 && !isNarrowSoloDocEdit) {
@@ -4912,16 +4905,24 @@ export function postThreadMessage(
       // Compute per-bot readOnly BEFORE consuming scoped greenlight so Bot A's unlock never leaks to Bot B.
       const perBotReadOnly = new Map<string, boolean>();
       for (const rb of respondingBots) {
-        if (explicitPermissionMode === "discuss") {
-          perBotReadOnly.set(rb.id, true);
-        } else if (isExplicitNonDiscuss) {
-          perBotReadOnly.set(rb.id, false);
-        } else if (!isDiscussionApprovalMode) {
-          perBotReadOnly.set(rb.id, turnReadOnly);
-        } else {
-          const rbUnlocked = explicitGreenlightPhrase || isBotGreenlightUnlocked(effectiveDiscussion, rb.id);
-          perBotReadOnly.set(rb.id, rbUnlocked ? false : true);
-        }
+        const rbPolicy = resolveTurnPolicy({
+          userText: body.text,
+          permissionMode: explicitPermissionMode,
+          workflowTopMode:
+            isExplicitNonDiscuss && body.workflowTopMode === "discuss" ? undefined : body.workflowTopMode,
+          groupWorkflowTopMode: group?.workflowTopMode ?? null,
+          discussion: effectiveDiscussion,
+          groupDiscussion: (group?.discussionState as ScopedDiscussionChannelState | null) ?? null,
+          ephemeral: Boolean(thread.ephemeral),
+          threadReadOnly: Boolean(thread.readOnly),
+          botId: rb.id,
+          oneShotGreenlightGranted:
+            explicitPermissionMode !== "discuss" &&
+            isDiscussionApprovalMode &&
+            (explicitGreenlightPhrase || isBotGreenlightUnlocked(effectiveDiscussion, rb.id)),
+          realMembersOnly: isRealMembersOnlyAssistantBot(snap, rb),
+        });
+        perBotReadOnly.set(rb.id, rbPolicy.readOnly);
       }
       // Synchronously consume one-shot greenlight before releasing store.mutate so a concurrent
       // second message sent while this turn is running cannot also escape read-only mode.
@@ -5133,6 +5134,7 @@ export function postThreadMessage(
           dynamicContext?: string;
           readOnly?: boolean;
           sessionRole?: "worker" | "front";
+          onSpawnPid?: (pid: number | null) => void;
         }) => execOpts.customRunner!({ ...ctx, bot: front.bot, threadId })
       : undefined;
     const frontPlaceholder = startThreadAiRun(store, {

@@ -18,6 +18,7 @@ import {
   Play,
   Plus,
   Sparkles,
+  Trash2,
   X,
   Zap,
 } from "lucide-react";
@@ -25,7 +26,7 @@ import { useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import type { UnifiedWorkflowDraft } from "./UnifiedWorkflowEditor.tsx";
-import { WorkflowNetEditorModal } from "./WorkflowNetEditorModal.tsx";
+import { WorkflowBlockStudioModal } from "./WorkflowBlockStudioModal.tsx";
 
 export const THREAD_DISCUSSION_SYNC_EVENT = "3pace:thread-discussion-sync";
 export const ATTACH_WORKFLOW_EVENT = "3pace:attach-workflow";
@@ -188,6 +189,7 @@ export interface RoomWorkflowPanelProps {
 
 export function RoomWorkflowPanel({
   threadId,
+  group,
   project,
   memberBots,
 }: RoomWorkflowPanelProps) {
@@ -200,6 +202,7 @@ export function RoomWorkflowPanel({
     null,
   );
   const [busyRunId, setBusyRunId] = useState<string | null>(null);
+  const [deletingNetId, setDeletingNetId] = useState<string | null>(null);
   const [standingOpen, setStandingOpen] = useState(false);
   const [editorState, setEditorState] = useState<{
     open: boolean;
@@ -357,6 +360,23 @@ export function RoomWorkflowPanel({
     });
   };
 
+  const handleDeleteNet = async (tpl: WorkflowNetDefinition) => {
+    if (deletingNetId) return;
+    setDeletingNetId(tpl.id);
+    setNetFeedback(null);
+    try {
+      const res = await desktopApi.deleteWorkflowNet(tpl.id);
+      if (!res.ok) {
+        setNetFeedback({ kind: "error", text: res.error ?? "删除失败" });
+        return;
+      }
+      await refreshSnapshot();
+      setNetFeedback({ kind: "ok", text: `已删除「${tpl.name}」` });
+    } finally {
+      setDeletingNetId(null);
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto px-3 py-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       {/* Section 1: 工作流预设列表 */}
@@ -373,42 +393,6 @@ export function RoomWorkflowPanel({
               className="tp-press inline-flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
             >
               {createPanelOpen ? <X size={11} /> : <Sparkles size={11} />}
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setEditorState({
-                  open: true,
-                  net: null,
-                  defaultKind: "run",
-                  activeRun: null,
-                  ephemeralMode: true,
-                  initialDraft: null,
-                })
-              }
-              title="临时拼装一次工作流，仅本次执行，不保存到预设"
-              className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-0.5 whitespace-nowrap rounded-[6px] bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <Zap size={10.5} />
-              <span>临时拼一次</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setEditorState({
-                  open: true,
-                  net: null,
-                  defaultKind: "run",
-                  activeRun: null,
-                  ephemeralMode: false,
-                  initialDraft: null,
-                })
-              }
-              className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-0.5 whitespace-nowrap rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-            >
-              <Plus size={11} />
-              <span>新建工作流</span>
             </button>
           </div>
         </div>
@@ -500,7 +484,24 @@ export function RoomWorkflowPanel({
               const status = runStatusMeta(run.status);
               const linkedNet = netById.get(run.netId) ?? null;
               const busy = busyRunId === run.id;
-              return (
+              const handleDeleteNet = async (tpl: WorkflowNetDefinition) => {
+    if (deletingNetId) return;
+    setDeletingNetId(tpl.id);
+    setNetFeedback(null);
+    try {
+      const res = await desktopApi.deleteWorkflowNet(tpl.id);
+      if (!res.ok) {
+        setNetFeedback({ kind: "error", text: res.error ?? "删除失败" });
+        return;
+      }
+      await refreshSnapshot();
+      setNetFeedback({ kind: "ok", text: `已删除「${tpl.name}」` });
+    } finally {
+      setDeletingNetId(null);
+    }
+  };
+
+  return (
                 <div
                   key={run.id}
                   className="flex items-center justify-between gap-2 py-1.5"
@@ -617,6 +618,20 @@ export function RoomWorkflowPanel({
                       className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
                     >
                       <Pencil size={11.5} strokeWidth={1.8} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingNetId === tpl.id}
+                      onClick={() => void handleDeleteNet(tpl)}
+                      title="删除工作流"
+                      aria-label={`删除 ${tpl.name}`}
+                      className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-muted)] hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
+                    >
+                      {deletingNetId === tpl.id ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <Trash2 size={11.5} strokeWidth={1.8} />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -736,6 +751,20 @@ export function RoomWorkflowPanel({
                       >
                         <Pencil size={11} strokeWidth={1.8} />
                       </button>
+                      <button
+                        type="button"
+                        disabled={deletingNetId === tpl.id}
+                        onClick={() => void handleDeleteNet(tpl)}
+                        title="删除工作流"
+                        aria-label={`删除 ${tpl.name}`}
+                        className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-muted)] hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
+                      >
+                        {deletingNetId === tpl.id ? (
+                          <Loader2 size={10.5} className="animate-spin" />
+                        ) : (
+                          <Trash2 size={11} strokeWidth={1.8} />
+                        )}
+                      </button>
                     </div>
                   </div>
                 ))}
@@ -745,30 +774,55 @@ export function RoomWorkflowPanel({
         ) : null}
       </section>
 
-      {/* Section 2: 工作流编辑器入口 */}
+      {/* Section 2: 底部操作区（临时拼一次 + 新建工作流） */}
       <section
-        className="pt-2.5"
+        className="flex items-center gap-1.5 pt-2.5"
         style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
       >
         <button
           type="button"
-          onClick={handleOpenMasterGraph}
-          className="tp-press flex h-[32px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] bg-transparent px-3 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+          onClick={() =>
+            setEditorState({
+              open: true,
+              net: null,
+              defaultKind: "run",
+              activeRun: null,
+              ephemeralMode: true,
+              initialDraft: null,
+            })
+          }
+          title="临时拼装一次工作流，仅本次执行，不保存到预设"
+          className="tp-press flex h-[32px] flex-1 cursor-pointer items-center justify-center gap-1 rounded-[8px] bg-transparent px-2.5 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
           style={{ border: "0.5px solid var(--edge-hairline)" }}
         >
-          <GitBranch size={13} strokeWidth={1.8} />
-          <span>打开工作流编辑器</span>
+          <Zap size={12.5} strokeWidth={1.8} />
+          <span>临时拼一次</span>
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            setEditorState({
+              open: true,
+              net: null,
+              defaultKind: "run",
+              activeRun: null,
+              ephemeralMode: false,
+              initialDraft: null,
+            })
+          }
+          className="tp-press flex h-[32px] flex-1 cursor-pointer items-center justify-center gap-1 rounded-[8px] border-0 bg-[var(--ink-primary)] px-2.5 text-[12px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
+        >
+          <Plus size={13} strokeWidth={2} />
+          <span>新建工作流</span>
         </button>
       </section>
 
-      {/* Unified Minimalist Workflow Editor Modal */}
-      <WorkflowNetEditorModal
+      {/* Centered Workflow Block Studio Modal */}
+      <WorkflowBlockStudioModal
         open={editorState.open}
         net={editorState.net}
-        defaultKind={editorState.defaultKind}
-        activeRun={editorState.activeRun}
         ephemeralMode={editorState.ephemeralMode}
-        initialDraft={editorState.initialDraft}
+        roomName={group?.name}
         roomBots={memberBots}
         threadId={threadId}
         projectId={project?.id ?? null}

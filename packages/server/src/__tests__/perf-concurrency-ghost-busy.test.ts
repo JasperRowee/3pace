@@ -242,4 +242,72 @@ describe("Server perf, specialist concurrency default, Case A removal & ghost-bu
       reopened.close();
     }
   });
+
+  it("4. protects locally-owned bot avatars from being overwritten by stale incoming P2P botProfile sync", () => {
+    const store = new ThreePaceStore(makeTempDir());
+    try {
+      const { assistant } = seedAssistantAndSpecialist(store);
+      store.patchBotEntityFast(assistant.id, (b) => {
+        b.avatarShape = "clover";
+        b.avatarColor = "coral";
+        b.avatarUrl = "https://local.example/custom-avatar.png";
+        b.avatarCrop = "circle";
+        b.mascotExpression = "happy";
+      });
+
+      const p2pSync = new P2pSyncCoordinator(store);
+      const staleProfile = {
+        id: assistant.id,
+        name: "StaleRemoteName",
+        title: "Stale Title",
+        engine: "codex" as const,
+        model: "gpt-5.4",
+        ownerNodeId: "peer_node_stale_123",
+        ownerName: "RemotePeer",
+        avatarShape: "squircle",
+        avatarColor: "teal",
+        avatarUrl: "https://stale.example/old-avatar.png",
+        mascotExpression: "idle" as const,
+      };
+
+      // 1) mergeRemoteBotProfileIntoSnapshot (used by reconcile / group sync / incoming envelope)
+      const changed = store.mutate("test_stale_p2p_bot_profile_merge", (draft) => {
+        return (
+          p2pSync as unknown as {
+            mergeRemoteBotProfileIntoSnapshot: (
+              snap: typeof draft,
+              profile: typeof staleProfile,
+              ownerNodeId?: string | null,
+              ownerName?: string,
+            ) => boolean;
+          }
+        ).mergeRemoteBotProfileIntoSnapshot(draft, staleProfile, "peer_node_stale_123", "RemotePeer");
+      });
+      expect(changed).toBe(false);
+
+      const afterMerge = store.getSnapshotReadOnly().bots.find((b) => b.id === assistant.id)!;
+      expect(afterMerge.avatarShape).toBe("clover");
+      expect(afterMerge.avatarColor).toBe("coral");
+      expect(afterMerge.avatarUrl).toBe("https://local.example/custom-avatar.png");
+      expect(afterMerge.avatarCrop).toBe("circle");
+      expect(afterMerge.mascotExpression).toBe("happy");
+
+      // 2) handleIncomingBotProfileUpdate must also refuse overwriting a local bot
+      const updateRes = p2pSync.handleIncomingBotProfileUpdate({
+        fromNodeId: "peer_node_stale_123",
+        botProfile: staleProfile,
+      });
+      expect(updateRes.ok).toBe(true);
+      expect(updateRes.updated).toBe(false);
+
+      const afterUpdate = store.getSnapshotReadOnly().bots.find((b) => b.id === assistant.id)!;
+      expect(afterUpdate.avatarShape).toBe("clover");
+      expect(afterUpdate.avatarColor).toBe("coral");
+      expect(afterUpdate.avatarUrl).toBe("https://local.example/custom-avatar.png");
+      expect(afterUpdate.avatarCrop).toBe("circle");
+      expect(afterUpdate.mascotExpression).toBe("happy");
+    } finally {
+      store.close();
+    }
+  });
 });

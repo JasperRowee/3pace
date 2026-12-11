@@ -1,9 +1,12 @@
 import {
   compileSkillForModel,
   type AiEngineId,
+  type AppBootstrapSnapshot,
   type Bot,
   type InboxItem,
+  type LiveTaskApprovalGate,
   type LiveTaskCardPayload,
+  type LiveTaskReviewGate,
   type Message,
   type ProposedWorkflowBlindDecisionMode,
   type ProposedWorkflowExecuteMode,
@@ -29,8 +32,10 @@ import {
 } from "../ai/runner.ts";
 import {
   createAssignments,
+  removeTaskNeedsYouInDraft,
   spawnWorkers,
   stopTaskLineById,
+  upsertTaskNeedsYouInDraft,
   type LeadDeliveryCustomRunner,
   type WorkerCustomRunner,
 } from "./assignments.ts";
@@ -101,6 +106,10 @@ function parseVerifyMode(v: unknown): ProposedWorkflowVerifyMode | undefined {
   return v === "self" || v === "independent" ? v : undefined;
 }
 
+function parseStepAssigneeKind(v: unknown): ProposedWorkflowStepSpec["assigneeKind"] {
+  return v === "bot" || v === "temp_worker" || v === "human" ? v : undefined;
+}
+
 function parseMaxRetries(v: unknown): number | undefined {
   if (typeof v === "number" && Number.isFinite(v)) {
     return Math.max(0, Math.min(20, Math.floor(v)));
@@ -163,20 +172,31 @@ function parseSingleWorkflowStep(
   const verifyBotName =
     typeof s.verifyBotName === "string" && s.verifyBotName.trim() ? s.verifyBotName.trim() : undefined;
   const maxRetries = parseMaxRetries(s.maxRetries);
+  const targetBotId =
+    typeof s.targetBotId === "string" && s.targetBotId.trim() ? s.targetBotId.trim() : undefined;
+  const targetBotName =
+    typeof s.targetBotName === "string" && s.targetBotName.trim() ? s.targetBotName.trim() : undefined;
+  const assigneeKind = parseStepAssigneeKind(s.assigneeKind);
+  const assigneeName =
+    typeof s.assigneeName === "string" && s.assigneeName.trim() ? s.assigneeName.trim() : undefined;
+  const description =
+    typeof s.description === "string" && s.description.trim() ? s.description.trim() : undefined;
 
   return {
     id: typeof s.id === "string" && s.id.trim() ? s.id.trim() : makeId("st"),
     title: stepTitle,
     ...(typeof s.role === "string" && s.role.trim() ? { role: s.role.trim() } : {}),
     instruction,
+    ...(description ? { description } : {}),
     ...(thinkingModules ? { thinkingModules } : {}),
     ...(skills ? { skills } : {}),
     ...(rawEngine ? { engine: rawEngine } : {}),
     ...(typeof s.model === "string" && s.model.trim() ? { model: s.model.trim() } : {}),
     ...(rawEffort ? { effort: rawEffort } : {}),
-    ...(typeof s.targetBotName === "string" && s.targetBotName.trim()
-      ? { targetBotName: s.targetBotName.trim() }
-      : {}),
+    ...(targetBotId ? { targetBotId } : {}),
+    ...(targetBotName ? { targetBotName } : {}),
+    ...(assigneeKind ? { assigneeKind } : {}),
+    ...(assigneeName ? { assigneeName } : {}),
     ...(nodeKind ? { nodeKind } : {}),
     ...(blindDecisionMode ? { blindDecisionMode } : {}),
     ...(planMode ? { planMode } : {}),
@@ -303,6 +323,16 @@ export function normalizeProposedWorkflowSpec(
       ? obj.verifyBotName.trim()
       : undefined;
   const maxRetries = parseMaxRetries(obj.maxRetries);
+  const approvalRequired =
+    typeof obj.approvalRequired === "boolean" ? obj.approvalRequired : undefined;
+  const approvalPrompt =
+    typeof obj.approvalPrompt === "string" && obj.approvalPrompt.trim()
+      ? obj.approvalPrompt.trim()
+      : undefined;
+  const scopeSummary =
+    typeof obj.scopeSummary === "string" && obj.scopeSummary.trim()
+      ? obj.scopeSummary.trim()
+      : undefined;
   const skills = parseStringList(obj.skills);
   const thinkingModules = parseStringList(obj.thinkingModules);
   const preservedWaves: ProposedWorkflowWaveSpec[] | undefined = normalizedWaves
@@ -329,6 +359,9 @@ export function normalizeProposedWorkflowSpec(
       ...(verifyModel ? { verifyModel } : {}),
       ...(verifyBotName ? { verifyBotName } : {}),
       ...(maxRetries !== undefined ? { maxRetries } : {}),
+      ...(approvalRequired !== undefined ? { approvalRequired } : {}),
+      ...(approvalPrompt ? { approvalPrompt } : {}),
+      ...(scopeSummary ? { scopeSummary } : {}),
       ...(skills ? { skills } : {}),
       ...(thinkingModules ? { thinkingModules } : {}),
     },
@@ -337,11 +370,12 @@ export function normalizeProposedWorkflowSpec(
 }
 
 function resolveLeadBot(store: ThreePaceStore, threadId: string, botId?: string): Bot | undefined {
-  const snap = store.getSnapshot();
+  const snap = store.getSnapshotReadOnly();
   if (botId?.trim()) {
-    const needle = botId.trim().toLowerCase();
+    const cleanId = botId.trim();
+    const needle = cleanId.replace(/^@+/, "").toLowerCase();
     const byId = snap.bots.find(
-      (b) => b.id === botId.trim() || b.name.trim().toLowerCase() === needle,
+      (b) => b.id === cleanId || b.name.trim().toLowerCase() === needle,
     );
     if (byId) return byId;
   }
@@ -367,6 +401,322 @@ function resolveLeadBot(store: ThreePaceStore, threadId: string, botId?: string)
     if (assistant) return assistant;
   }
   return snap.bots[0];
+}
+
+function findBotInRoomOrStore(
+  snap: Readonly<AppBootstrapSnapshot>,
+  threadId: string,
+  query: { botId?: string | null; botName?: string | null },
+): Bot | undefined {
+  const idNeedle = typeof query.botId === "string" ? query.botId.trim() : "";
+  const rawName = typeof query.botName === "string" ? query.botName.trim().replace(/^@+/, "") : "";
+  const nameLower = rawName.toLowerCase();
+  if (!idNeedle && !nameLower) return undefined;
+
+  const matchesBot = (b: Bot): boolean => {
+    if (idNeedle && (b.id === idNeedle || b.name.trim().toLowerCase() === idNeedle.toLowerCase())) {
+      return true;
+    }
+    if (nameLower && (b.id.toLowerCase() === nameLower || b.name.trim().toLowerCase() === nameLower)) {
+      return true;
+    }
+    return false;
+  };
+
+  const thread = snap.threads.find((t) => t.id === threadId);
+  const group = snap.groups.find(
+    (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
+  );
+  if (group) {
+    const inRoom = snap.bots.find((b) => group.memberBotIds.includes(b.id) && matchesBot(b));
+    if (inRoom) return inRoom;
+  } else if (thread?.kind === "bot_dm") {
+    const dmBot = snap.bots.find((b) => b.id === thread.targetId && matchesBot(b));
+    if (dmBot) return dmBot;
+  }
+  return snap.bots.find(matchesBot);
+}
+
+type EnrichedCardStep = NonNullable<LiveTaskCardPayload["steps"]>[number];
+
+function buildNormalizedWorkflowCardSteps(
+  snap: Readonly<AppBootstrapSnapshot>,
+  params: {
+    threadId: string;
+    leadBot?: Bot;
+    fallbackLeadBotId: string;
+    fallbackLeadBotName: string;
+    mode: ProposedWorkflowMode;
+    steps: ProposedWorkflowStepSpec[];
+    initialRunningStepIds?: ReadonlySet<string>;
+    markInitialRunning?: boolean;
+    now: number;
+  },
+): EnrichedCardStep[] {
+  let tempWorkerIndex = 0;
+  const allGateSteps = params.steps.every((s) => s.nodeKind === "approval_gate");
+
+  return params.steps.map((s, idx) => {
+    const stepId = s.id ?? makeId("st");
+    let assigneeKind: "bot" | "temp_worker" | "human";
+    let assigneeBotId: string | null = null;
+    let assigneeName: string | null = null;
+    let model: string | null = s.model ?? null;
+    let effort: string | null = s.effort ?? null;
+
+    const matchedBot =
+      s.assigneeKind === "human"
+        ? undefined
+        : findBotInRoomOrStore(snap, params.threadId, {
+            botId: s.targetBotId,
+            botName: s.targetBotName ?? (s.assigneeKind === "bot" ? s.assigneeName : undefined),
+          });
+
+    if (s.assigneeKind === "human") {
+      assigneeKind = "human";
+      assigneeBotId = null;
+      assigneeName = s.assigneeName?.trim() || snap.me?.name || "你";
+    } else if (matchedBot) {
+      assigneeKind = "bot";
+      assigneeBotId = matchedBot.id;
+      assigneeName = s.assigneeName?.trim() || matchedBot.name;
+      model = model ?? matchedBot.model ?? null;
+      effort = effort ?? matchedBot.effortLevel ?? null;
+    } else if (s.targetBotId?.trim() || s.targetBotName?.trim()) {
+      assigneeKind = s.assigneeKind ?? "bot";
+      assigneeBotId = s.targetBotId?.trim() || null;
+      assigneeName =
+        s.assigneeName?.trim() ||
+        s.targetBotName?.trim().replace(/^@+/, "") ||
+        params.fallbackLeadBotName;
+      model = model ?? params.leadBot?.model ?? null;
+      effort = effort ?? params.leadBot?.effortLevel ?? null;
+    } else if (s.nodeKind === "approval_gate" && !s.assigneeKind) {
+      assigneeKind = "human";
+      assigneeBotId = null;
+      assigneeName = s.assigneeName?.trim() || snap.me?.name || "你";
+    } else if (
+      s.assigneeKind === "temp_worker" ||
+      (s.assigneeKind !== "bot" &&
+        (params.mode === "parallel" ||
+          params.mode === "self_claim" ||
+          params.mode === "blind_arena"))
+    ) {
+      tempWorkerIndex += 1;
+      assigneeKind = "temp_worker";
+      assigneeBotId = null;
+      assigneeName = s.assigneeName?.trim() || `临时工 #${tempWorkerIndex}`;
+      model = model ?? params.leadBot?.model ?? null;
+      effort = effort ?? params.leadBot?.effortLevel ?? null;
+    } else {
+      assigneeKind = "bot";
+      assigneeBotId = params.leadBot?.id ?? params.fallbackLeadBotId;
+      assigneeName = s.assigneeName?.trim() || params.leadBot?.name || params.fallbackLeadBotName;
+      model = model ?? params.leadBot?.model ?? null;
+      effort = effort ?? params.leadBot?.effortLevel ?? null;
+    }
+
+    const description = s.description?.trim() || s.instruction;
+    const eligibleToStart = allGateSteps || s.nodeKind !== "approval_gate";
+    const isInitialRunning =
+      params.markInitialRunning === true &&
+      eligibleToStart &&
+      (params.initialRunningStepIds && params.initialRunningStepIds.size > 0
+        ? params.initialRunningStepIds.has(stepId)
+        : idx === 0);
+
+    return {
+      id: stepId,
+      title: s.title,
+      prompt: s.instruction,
+      description,
+      assigneeKind,
+      assigneeBotId,
+      assigneeName,
+      model,
+      effort,
+      status: isInitialRunning ? "running" : "pending",
+      ...(isInitialRunning ? { startedAt: params.now } : {}),
+    };
+  });
+}
+
+function buildWorkflowReviewGate(
+  snap: Readonly<AppBootstrapSnapshot>,
+  params: {
+    threadId: string;
+    spec: ProposedWorkflowSpec;
+    leadBot?: Bot;
+    fallbackLeadBotId: string;
+    fallbackLeadBotName: string;
+  },
+): LiveTaskReviewGate | null {
+  const verifyMode =
+    params.spec.verifyMode ?? params.spec.steps.find((s) => s.verifyMode)?.verifyMode;
+  if (verifyMode !== "independent" && verifyMode !== "self") {
+    return null;
+  }
+  const verifyBotName =
+    params.spec.verifyBotName ?? params.spec.steps.find((s) => s.verifyBotName)?.verifyBotName;
+  const verifyModel =
+    params.spec.verifyModel ?? params.spec.steps.find((s) => s.verifyModel)?.verifyModel;
+  const maxRetries =
+    params.spec.maxRetries ??
+    params.spec.steps.find((s) => s.maxRetries !== undefined)?.maxRetries;
+  const matchedReviewer = verifyBotName
+    ? findBotInRoomOrStore(snap, params.threadId, { botName: verifyBotName })
+    : undefined;
+
+  if (verifyMode === "independent") {
+    return {
+      mode: "independent",
+      reviewerBotId: matchedReviewer?.id ?? null,
+      reviewerName: matchedReviewer?.name ?? verifyBotName ?? null,
+      reviewerModel: verifyModel ?? matchedReviewer?.model ?? params.leadBot?.model ?? null,
+      ...(maxRetries !== undefined ? { maxRetries } : {}),
+      retryCount: 0,
+      status: "pending",
+      summary: null,
+    };
+  }
+
+  return {
+    mode: "self",
+    reviewerBotId: matchedReviewer?.id ?? params.leadBot?.id ?? (params.fallbackLeadBotId || null),
+    reviewerName:
+      matchedReviewer?.name ??
+      verifyBotName ??
+      params.leadBot?.name ??
+      (params.fallbackLeadBotName || null),
+    reviewerModel: verifyModel ?? matchedReviewer?.model ?? params.leadBot?.model ?? null,
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
+    retryCount: 0,
+    status: "pending",
+    summary: null,
+  };
+}
+
+function buildWorkflowApprovalGate(spec: ProposedWorkflowSpec): LiveTaskApprovalGate | null {
+  const hasApprovalGateStep = spec.steps.some((s) => s.nodeKind === "approval_gate");
+  const isRequired =
+    spec.approvalRequired === true ||
+    hasApprovalGateStep ||
+    (spec.approvalRequired !== false && Boolean(spec.approvalPrompt?.trim()));
+  if (!isRequired) {
+    return null;
+  }
+  return {
+    required: true,
+    label: spec.approvalPrompt?.trim() || "交付前需你审批确认",
+    approverUserId: null,
+    status: "pending",
+    decidedAt: null,
+    feedback: null,
+  };
+}
+
+function deriveWorkflowScopeSummary(
+  spec: ProposedWorkflowSpec,
+  cardSteps: EnrichedCardStep[],
+  waves?: NormalizedWorkflowWave[],
+): string {
+  if (spec.scopeSummary?.trim()) {
+    return spec.scopeSummary.trim();
+  }
+  const nonGateSteps = cardSteps.filter((_, idx) => spec.steps[idx]?.nodeKind !== "approval_gate");
+  const execSteps = nonGateSteps.length > 0 ? nonGateSteps : cardSteps;
+  const distinctBots = new Set(
+    execSteps
+      .filter((s) => s.assigneeKind === "bot")
+      .map((s) => s.assigneeBotId || s.assigneeName)
+      .filter(Boolean),
+  );
+  const tempWorkerCount = execSteps.filter((s) => s.assigneeKind === "temp_worker").length;
+
+  switch (spec.mode) {
+    case "blind_arena":
+      return `${Math.max(2, execSteps.length)} 路盲选`;
+    case "self_claim":
+      return `${execSteps.length} 项自领任务池`;
+    case "multi_bot": {
+      if (distinctBots.size >= 2) {
+        return `派给 ${distinctBots.size} 位成员`;
+      }
+      const singleName = execSteps.find((s) => s.assigneeKind === "bot")?.assigneeName;
+      return singleName ? `派给 ${singleName}` : `派给 ${execSteps.length} 位成员`;
+    }
+    case "parallel": {
+      if (waves && waves.length > 1) {
+        return `${waves.length} 波次 · ${execSteps.length} 步协同`;
+      }
+      if (distinctBots.size >= 2 && tempWorkerCount === 0) {
+        return `派给 ${distinctBots.size} 位成员`;
+      }
+      return `${Math.max(1, tempWorkerCount || execSteps.length)} 路并行`;
+    }
+    case "pipeline": {
+      if (distinctBots.size >= 2) {
+        return `派给 ${distinctBots.size} 位成员`;
+      }
+      return execSteps.length > 1 ? `${execSteps.length} 步串联推进` : "单人推进";
+    }
+    case "solo":
+    default: {
+      if (distinctBots.size >= 2) {
+        return `派给 ${distinctBots.size} 位成员`;
+      }
+      return "单人推进";
+    }
+  }
+}
+
+const HOT_BUBBLE_ATTACH_LOOKBACK_MS = 30 * 60_000;
+
+function isTransientPlaceholderLiveTaskCard(card: LiveTaskCardPayload | null | undefined): boolean {
+  if (!card) return false;
+  if (card.phase !== "running" && card.phase !== "dispatching") return false;
+  if (card.proposedWorkflow) return false;
+  if ((card.steps ?? []).some((s) => s.status === "done")) return false;
+  if (Array.isArray(card.workers) && card.workers.length > 0) return false;
+  if (Array.isArray(card.claimPool?.tasks) && card.claimPool.tasks.length > 0) return false;
+  return true;
+}
+
+function findEligibleHotBubbleAttachTarget(
+  threadMsgs: Message[],
+  leadBotId: string,
+  now: number,
+): Message | undefined {
+  // 1. Prefer an actively streaming bubble from leadBotId (within 30m or currently streaming)
+  for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+    const m = threadMsgs[i]!;
+    const isStreaming = (m as Message & { streaming?: boolean }).streaming === true;
+    if (!isStreaming && now - m.createdAt > HOT_BUBBLE_ATTACH_LOOKBACK_MS) break;
+    if (
+      isStreaming &&
+      m.role === "bot" &&
+      m.senderBotId === leadBotId &&
+      m.visibility !== "internal" &&
+      !m.actionCard &&
+      (!m.liveTaskCard || isTransientPlaceholderLiveTaskCard(m.liveTaskCard))
+    ) {
+      return m;
+    }
+  }
+
+  // 2. Otherwise attach to the latest recent reply bubble from leadBotId after the last user message
+  for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+    const m = threadMsgs[i]!;
+    if (now - m.createdAt > HOT_BUBBLE_ATTACH_LOOKBACK_MS) break;
+    if (m.role === "user") break;
+    if (m.role === "bot" && m.senderBotId === leadBotId && m.visibility !== "internal") {
+      if (!m.actionCard && (!m.liveTaskCard || isTransientPlaceholderLiveTaskCard(m.liveTaskCard))) {
+        return m;
+      }
+      break;
+    }
+  }
+  return undefined;
 }
 
 const MAX_INJECTED_SKILL_CHARS = 4000;
@@ -399,7 +749,7 @@ export function resolveSkillPromptBlocks(
   engine?: AiEngineId | null,
 ): string {
   if (!skillKeys.length) return "";
-  const allSkills = store ? (store.getSnapshot().skills ?? []) : [];
+  const allSkills = store ? (store.getSnapshotReadOnly().skills ?? []) : [];
   const matchedBlocks: string[] = [];
   const seenSkillIds = new Set<string>();
   const unresolved: string[] = [];
@@ -646,7 +996,7 @@ export function proposeWorkflow(
   if (!threadId) {
     return { ok: false, status: 400, error: "threadId 不能为空" };
   }
-  const snap = store.getSnapshot();
+  const snap = store.getSnapshotReadOnly();
   const thread = snap.threads.find((t) => t.id === threadId);
   if (!thread) {
     return { ok: false, status: 404, error: `Thread not found: ${threadId}` };
@@ -666,22 +1016,40 @@ export function proposeWorkflow(
   let cardMessageId = makeId("msg");
   const cardMode = mapProposedModeToCardMode(spec.mode);
 
+  const cardSteps = buildNormalizedWorkflowCardSteps(snap, {
+    threadId,
+    leadBot,
+    fallbackLeadBotId: leadBotId,
+    fallbackLeadBotName: leadBotName,
+    mode: spec.mode,
+    steps: spec.steps,
+    markInitialRunning: false,
+    now,
+  });
+  const reviewGate = buildWorkflowReviewGate(snap, {
+    threadId,
+    spec,
+    leadBot,
+    fallbackLeadBotId: leadBotId,
+    fallbackLeadBotName: leadBotName,
+  });
+  const approvalGate = buildWorkflowApprovalGate(spec);
+  const scopeSummary = deriveWorkflowScopeSummary(spec, cardSteps, normalized.waves);
+
   const liveTaskCard: LiveTaskCardPayload = {
     taskLineId,
     mode: cardMode,
     specEnabled: true,
-    approvalRequired: false,
+    approvalRequired: Boolean(approvalGate?.required),
     phase: "proposed",
     leadBotId,
     title: spec.title,
     startedAt: now,
     updatedAt: now,
-    steps: spec.steps.map((s) => ({
-      id: s.id ?? makeId("st"),
-      title: s.title,
-      prompt: s.instruction,
-      status: "pending",
-    })),
+    scopeSummary,
+    steps: cardSteps,
+    reviewGate,
+    approvalGate,
     proposedWorkflow: spec,
   };
 
@@ -695,26 +1063,23 @@ export function proposeWorkflow(
     draft.taskLines ??= [];
     const threadMsgs = (draft.messagesByThread[threadId] ??= []);
 
-    // Single-Bubble Discussion Proposal: attach liveTaskCard onto lead bot's just-created reply bubble (within 90s)
-    let attachTarget: Message | undefined;
-    for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
-      const m = threadMsgs[i]!;
-      if (now - m.createdAt > 90_000) break;
-      if (
-        m.role === "bot" &&
-        m.senderBotId === leadBotId &&
-        !m.liveTaskCard &&
-        !m.actionCard
-      ) {
-        attachTarget = m;
-        break;
-      }
-    }
+    // Single-Bubble HotBubble Proposal: look back up to 30m for streaming or recent unfinalized lead-bot bubble
+    const attachTarget = findEligibleHotBubbleAttachTarget(threadMsgs, leadBotId, now);
 
     if (attachTarget) {
+      const transientTlId = isTransientPlaceholderLiveTaskCard(attachTarget.liveTaskCard)
+        ? attachTarget.liveTaskCard?.taskLineId
+        : undefined;
+      if (transientTlId && transientTlId !== taskLineId) {
+        draft.taskLines = draft.taskLines.filter((t) => t.id !== transientTlId);
+      }
+      const isAttachStreaming = (attachTarget as Message & { streaming?: boolean }).streaming === true;
+      if (isAttachStreaming && attachTarget.kind === "task_card") {
+        attachTarget.kind = "text";
+      }
       cardMessageId = attachTarget.id;
       attachTarget.liveTaskCard = structuredClone(liveTaskCard);
-      if (!attachTarget.text.trim()) {
+      if (!isAttachStreaming && !attachTarget.text.trim()) {
         attachTarget.text = fallbackProposalText;
       }
       helpers.emitMessage(attachTarget);
@@ -748,14 +1113,14 @@ export function proposeWorkflow(
       title: spec.title,
       status: "waiting_user",
       leadBotId,
-      steps: liveTaskCard.steps!.map((s) => ({
+      steps: cardSteps.map((s) => ({
         id: s.id,
         title: s.title,
         status: "pending",
-        assigneeName: leadBotName,
+        assigneeName: s.assigneeName ?? leadBotName,
       })),
       subagents: [],
-      liveTaskCard,
+      liveTaskCard: structuredClone(liveTaskCard),
       cardMessageId,
       createdAt: now,
       updatedAt: now,
@@ -791,7 +1156,7 @@ export function patchProposedWorkflow(
   taskLineId: string,
   patch: Record<string, unknown>,
 ): PatchProposedWorkflowResult {
-  const preSnap = store.getSnapshot();
+  const preSnap = store.getSnapshotReadOnly();
   const existingTl = (preSnap.taskLines ?? []).find((t) => t.id === taskLineId);
   if (!existingTl) {
     return { ok: false, status: 404, error: `Proposed workflow not found: ${taskLineId}` };
@@ -812,6 +1177,12 @@ export function patchProposedWorkflow(
       id: s.id,
       title: s.title,
       instruction: s.prompt ?? s.title,
+      ...(s.description ? { description: s.description } : {}),
+      ...(s.assigneeKind ? { assigneeKind: s.assigneeKind } : {}),
+      ...(s.assigneeName ? { assigneeName: s.assigneeName } : {}),
+      ...(s.assigneeBotId ? { targetBotId: s.assigneeBotId } : {}),
+      ...(s.model ? { model: s.model } : {}),
+      ...(s.effort ? { effort: s.effort } : {}),
     })),
   };
 
@@ -843,6 +1214,14 @@ export function patchProposedWorkflow(
     verifyBotName:
       sourceObj.verifyBotName !== undefined ? sourceObj.verifyBotName : baseSpec.verifyBotName,
     maxRetries: sourceObj.maxRetries !== undefined ? sourceObj.maxRetries : baseSpec.maxRetries,
+    approvalRequired:
+      sourceObj.approvalRequired !== undefined
+        ? sourceObj.approvalRequired
+        : baseSpec.approvalRequired,
+    approvalPrompt:
+      sourceObj.approvalPrompt !== undefined ? sourceObj.approvalPrompt : baseSpec.approvalPrompt,
+    scopeSummary:
+      sourceObj.scopeSummary !== undefined ? sourceObj.scopeSummary : baseSpec.scopeSummary,
     skills: sourceObj.skills !== undefined ? sourceObj.skills : baseSpec.skills,
     thinkingModules:
       sourceObj.thinkingModules !== undefined
@@ -866,13 +1245,27 @@ export function patchProposedWorkflow(
     const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
     if (!tl || !tl.liveTaskCard) return;
     threadId = tl.threadId;
-    const leadBotName = draft.bots.find((b) => b.id === tl.leadBotId)?.name ?? "AI";
-    const nextCardSteps: NonNullable<LiveTaskCardPayload["steps"]> = nextSpec.steps.map((s) => ({
-      id: s.id ?? makeId("st"),
-      title: s.title,
-      prompt: s.instruction,
-      status: "pending",
-    }));
+    const leadBot = draft.bots.find((b) => b.id === tl.leadBotId);
+    const leadBotName = leadBot?.name ?? "AI";
+    const nextCardSteps = buildNormalizedWorkflowCardSteps(draft, {
+      threadId: tl.threadId,
+      leadBot,
+      fallbackLeadBotId: tl.leadBotId,
+      fallbackLeadBotName: leadBotName,
+      mode: nextSpec.mode,
+      steps: nextSpec.steps,
+      markInitialRunning: false,
+      now,
+    });
+    const reviewGate = buildWorkflowReviewGate(draft, {
+      threadId: tl.threadId,
+      spec: nextSpec,
+      leadBot,
+      fallbackLeadBotId: tl.leadBotId,
+      fallbackLeadBotName: leadBotName,
+    });
+    const approvalGate = buildWorkflowApprovalGate(nextSpec);
+    const scopeSummary = deriveWorkflowScopeSummary(nextSpec, nextCardSteps, normalized.waves);
 
     tl.title = nextSpec.title;
     tl.updatedAt = now;
@@ -880,13 +1273,17 @@ export function patchProposedWorkflow(
       id: s.id,
       title: s.title,
       status: "pending",
-      assigneeName: leadBotName,
+      assigneeName: s.assigneeName ?? leadBotName,
     }));
     tl.liveTaskCard = {
       ...tl.liveTaskCard,
       mode: nextCardMode,
+      approvalRequired: Boolean(approvalGate?.required),
       title: nextSpec.title,
+      scopeSummary,
       steps: nextCardSteps,
+      reviewGate,
+      approvalGate,
       proposedWorkflow: nextSpec,
       updatedAt: now,
     };
@@ -897,7 +1294,8 @@ export function patchProposedWorkflow(
       (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
       msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
     if (cardMsg) {
-      if (cardMsg.kind === "task_card" || !cardMsg.text.trim()) {
+      const isStreaming = (cardMsg as Message & { streaming?: boolean }).streaming === true;
+      if (!isStreaming && (cardMsg.kind === "task_card" || !cardMsg.text.trim())) {
         cardMsg.text = nextSpec.summary
           ? `${nextSpec.title} — ${nextSpec.summary}`
           : `待开工工作流：${nextSpec.title}`;
@@ -933,6 +1331,220 @@ export interface CompileAndDispatchInput {
   leadCustomRunner?: LeadDeliveryCustomRunner;
 }
 
+function reconcileHotBubbleAfterSpawnWorkers(
+  store: ThreePaceStore,
+  params: {
+    threadId: string;
+    taskLineId: string;
+    anchorCardMessageId: string;
+    baseCard: LiveTaskCardPayload;
+  },
+): LiveTaskCardPayload | undefined {
+  let mergedCardOut: LiveTaskCardPayload | undefined;
+  const updatedMsg = store.mutate("workflow_spawn_card_reconciled", (draft, helpers) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
+    if (!tl) return null;
+    const currentCard = tl.liveTaskCard;
+    const mergedCard: LiveTaskCardPayload = {
+      ...params.baseCard,
+      ...(currentCard ?? {}),
+      mode: currentCard?.mode ?? params.baseCard.mode,
+      specEnabled: true,
+      approvalRequired: params.baseCard.approvalRequired,
+      phase: "running",
+      title: params.baseCard.title,
+      scopeSummary: params.baseCard.scopeSummary ?? currentCard?.scopeSummary ?? null,
+      steps: params.baseCard.steps ?? currentCard?.steps,
+      reviewGate: params.baseCard.reviewGate ?? currentCard?.reviewGate ?? null,
+      approvalGate: params.baseCard.approvalGate ?? currentCard?.approvalGate ?? null,
+      proposedWorkflow: params.baseCard.proposedWorkflow ?? currentCard?.proposedWorkflow,
+      updatedAt: Date.now(),
+    };
+    tl.liveTaskCard = structuredClone(mergedCard);
+    mergedCardOut = structuredClone(mergedCard);
+
+    const list = (draft.messagesByThread[params.threadId] ??= []);
+    const anchorMsg = params.anchorCardMessageId
+      ? list.find((m) => m.id === params.anchorCardMessageId)
+      : undefined;
+
+    if (anchorMsg) {
+      draft.messagesByThread[params.threadId] = list.filter(
+        (m) =>
+          m.id === anchorMsg.id ||
+          !(m.kind === "task_card" && m.liveTaskCard?.taskLineId === params.taskLineId),
+      );
+      tl.cardMessageId = anchorMsg.id;
+      anchorMsg.liveTaskCard = structuredClone(mergedCard);
+      helpers.emitMessage(anchorMsg);
+      return structuredClone(anchorMsg);
+    }
+
+    const fallbackMsg = list.find((m) => m.liveTaskCard?.taskLineId === params.taskLineId);
+    if (fallbackMsg) {
+      tl.cardMessageId = fallbackMsg.id;
+      fallbackMsg.liveTaskCard = structuredClone(mergedCard);
+      helpers.emitMessage(fallbackMsg);
+      return structuredClone(fallbackMsg);
+    }
+    return null;
+  });
+
+  if (updatedMsg) {
+    pushMessageToP2pIfRegistered(store, params.threadId, updatedMsg);
+  }
+  return mergedCardOut;
+}
+
+function settleWorkflowExecutionOutcome(
+  store: ThreePaceStore,
+  params: {
+    threadId: string;
+    taskLineId: string;
+    anchorCardMessageId?: string;
+    spec: ProposedWorkflowSpec;
+    leadBot: Bot;
+    aborted: boolean;
+    finalText: string;
+  },
+): { pausedForApproval: boolean; updatedMessage: Message | null } {
+  const doneAt = Date.now();
+  const isErr = params.aborted || /^\s*\[(error|failed)\]/i.test(params.finalText);
+  let pausedForApproval = false;
+
+  const updatedMsg = store.mutate("workflow_compiled_settled", (draft, helpers) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === params.taskLineId);
+    if (!tl) return null;
+
+    const approvalGate = tl.liveTaskCard?.approvalGate;
+    const requiresHumanApproval =
+      !isErr && Boolean(approvalGate?.required) && approvalGate?.status !== "approved";
+
+    const gateStepIds = new Set(
+      params.spec.steps
+        .filter((s) => s.nodeKind === "approval_gate")
+        .map((s) => s.id)
+        .filter((id): id is string => Boolean(id)),
+    );
+
+    if (requiresHumanApproval && tl.liveTaskCard) {
+      pausedForApproval = true;
+      tl.status = "waiting_user";
+      tl.completedAt = null;
+      tl.updatedAt = doneAt;
+
+      for (const st of tl.steps ?? []) {
+        if (gateStepIds.has(st.id)) {
+          st.status = "pending";
+        } else if (st.status === "pending" || st.status === "running") {
+          st.status = "done";
+        }
+      }
+      const total = tl.steps?.length ?? 0;
+      if (total > 0) {
+        const doneCount = tl.steps.filter((s) => s.status === "done").length;
+        tl.progressPct = Math.round((doneCount / total) * 100);
+      }
+
+      tl.liveTaskCard.phase = "awaiting_approval";
+      tl.liveTaskCard.approvalRequired = true;
+      tl.liveTaskCard.updatedAt = doneAt;
+      tl.liveTaskCard.approvalGate = {
+        ...tl.liveTaskCard.approvalGate!,
+        required: true,
+        status: "waiting",
+      };
+      if (tl.liveTaskCard.reviewGate) {
+        tl.liveTaskCard.reviewGate = {
+          ...tl.liveTaskCard.reviewGate,
+          status: "passed",
+        };
+      }
+      for (const cs of tl.liveTaskCard.steps ?? []) {
+        if (gateStepIds.has(cs.id)) {
+          cs.status = "pending";
+        } else if (cs.status === "pending" || cs.status === "running") {
+          cs.status = "done";
+          cs.completedAt = cs.completedAt ?? doneAt;
+        }
+      }
+
+      upsertTaskNeedsYouInDraft(draft, {
+        taskLineId: params.taskLineId,
+        kind: "approval",
+        threadId: params.threadId,
+        botId: params.leadBot.id,
+        botName: params.leadBot.name,
+        title: tl.liveTaskCard.title || tl.title,
+        createdAt: doneAt,
+      });
+    } else {
+      removeTaskNeedsYouInDraft(draft, params.taskLineId);
+      tl.status = isErr ? "failed" : "done";
+      tl.progressPct = 100;
+      tl.completedAt = doneAt;
+      tl.updatedAt = doneAt;
+      for (const st of tl.steps ?? []) {
+        if (st.status === "pending" || st.status === "running") {
+          st.status = isErr ? "blocked" : "done";
+        }
+      }
+      if (tl.liveTaskCard) {
+        tl.liveTaskCard.phase = params.aborted ? "cancelled" : "completed";
+        tl.liveTaskCard.updatedAt = doneAt;
+        if (tl.liveTaskCard.reviewGate) {
+          tl.liveTaskCard.reviewGate = {
+            ...tl.liveTaskCard.reviewGate,
+            status: isErr ? "failed" : "passed",
+          };
+        }
+        for (const cs of tl.liveTaskCard.steps ?? []) {
+          if (cs.status === "pending" || cs.status === "running") {
+            cs.status = isErr ? "failed" : "done";
+            cs.completedAt = cs.completedAt ?? doneAt;
+          }
+        }
+      }
+    }
+
+    const msgs = draft.messagesByThread[params.threadId] ?? [];
+    const primaryCardMsg =
+      (params.anchorCardMessageId
+        ? msgs.find((m) => m.id === params.anchorCardMessageId)
+        : undefined) ??
+      (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+      msgs.find((m) => m.liveTaskCard?.taskLineId === params.taskLineId);
+
+    if (primaryCardMsg && tl.liveTaskCard) {
+      for (const m of msgs) {
+        if (m.id !== primaryCardMsg.id && m.liveTaskCard?.taskLineId === params.taskLineId) {
+          delete m.liveTaskCard;
+          helpers.emitMessage(m);
+        }
+      }
+      tl.cardMessageId = primaryCardMsg.id;
+      primaryCardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+      helpers.emitMessage(primaryCardMsg);
+      return structuredClone(primaryCardMsg);
+    }
+    return null;
+  });
+
+  if (updatedMsg) {
+    pushMessageToP2pIfRegistered(store, params.threadId, updatedMsg);
+  }
+  if (!pausedForApproval && !params.aborted && !isErr) {
+    emitWorkflowCompletionNotifications(
+      store,
+      params.spec,
+      params.threadId,
+      params.leadBot,
+      params.finalText,
+    );
+  }
+  return { pausedForApproval, updatedMessage: updatedMsg };
+}
+
 function updateWaveStepsInTaskCard(
   store: ThreePaceStore,
   threadId: string,
@@ -940,7 +1552,7 @@ function updateWaveStepsInTaskCard(
   stepStatuses: Map<string, "pending" | "running" | "done" | "blocked">,
 ): void {
   const now = Date.now();
-  const updatedCardMsg = store.mutate("workflow_wave_steps_updated", (draft) => {
+  const updatedCardMsg = store.mutate("workflow_wave_steps_updated", (draft, helpers) => {
     const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
     if (!tl) return null;
     for (const s of tl.steps ?? []) {
@@ -970,6 +1582,7 @@ function updateWaveStepsInTaskCard(
       msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
     if (cardMsg && tl.liveTaskCard) {
       cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+      helpers.emitMessage(cardMsg);
       return structuredClone(cardMsg);
     }
     return null;
@@ -985,6 +1598,8 @@ function dispatchWorkflowWavesSequentially(
     threadId: string;
     leadBot: Bot;
     taskLineId: string;
+    anchorCardMessageId: string;
+    baseCard: LiveTaskCardPayload;
     spec: ProposedWorkflowSpec;
     waves: NormalizedWorkflowWave[];
     triggerAsync?: boolean;
@@ -996,6 +1611,8 @@ function dispatchWorkflowWavesSequentially(
     threadId,
     leadBot,
     taskLineId,
+    anchorCardMessageId,
+    baseCard,
     spec,
     waves,
     triggerAsync,
@@ -1004,9 +1621,10 @@ function dispatchWorkflowWavesSequentially(
   } = params;
 
   const accumulatedWaveSummaries: string[] = [];
+  const hasApprovalGate = Boolean(baseCard.approvalGate?.required);
 
   const isTaskCancelledOrDone = (): boolean => {
-    const tl = (store.getSnapshot().taskLines ?? []).find((t) => t.id === taskLineId);
+    const tl = (store.getSnapshotReadOnly().taskLines ?? []).find((t) => t.id === taskLineId);
     if (!tl) return true;
     return (
       tl.status === "failed" ||
@@ -1038,6 +1656,31 @@ function dispatchWorkflowWavesSequentially(
     return parts.join("\n\n");
   };
 
+  const finalizeFinalWave = (allFailed: boolean): void => {
+    const summaryText = accumulatedWaveSummaries.join("\n").slice(0, 400);
+    if (hasApprovalGate) {
+      settleWorkflowExecutionOutcome(store, {
+        threadId,
+        taskLineId,
+        anchorCardMessageId,
+        spec,
+        leadBot,
+        aborted: allFailed,
+        finalText: summaryText,
+      });
+      return;
+    }
+    if (baseCard.reviewGate) {
+      store.mutate("workflow_wave_review_passed", (draft) => {
+        const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+        if (tl?.liveTaskCard?.reviewGate) {
+          tl.liveTaskCard.reviewGate.status = allFailed ? "failed" : "passed";
+        }
+      });
+    }
+    emitWorkflowCompletionNotifications(store, spec, threadId, leadBot, summaryText);
+  };
+
   const runUnit = (waveIdx: number, seqStepIdx: number): void => {
     if (waveIdx >= waves.length || isTaskCancelledOrDone()) return;
     const wave = waves[waveIdx]!;
@@ -1047,6 +1690,16 @@ function dispatchWorkflowWavesSequentially(
       const step = wave.steps[seqStepIdx];
       if (!step) {
         runUnit(waveIdx + 1, 0);
+        return;
+      }
+      if (step.nodeKind === "approval_gate") {
+        if (isFinalWave && seqStepIdx === wave.steps.length - 1) {
+          finalizeFinalWave(false);
+        } else if (seqStepIdx + 1 < wave.steps.length) {
+          runUnit(waveIdx, seqStepIdx + 1);
+        } else {
+          runUnit(waveIdx + 1, 0);
+        }
         return;
       }
       const isVeryLastUnit = isFinalWave && seqStepIdx === wave.steps.length - 1;
@@ -1071,7 +1724,7 @@ function dispatchWorkflowWavesSequentially(
         triggerAsync,
         customWorkerRunner,
         leadCustomRunner,
-        suppressLeadResume: !isVeryLastUnit,
+        suppressLeadResume: !isVeryLastUnit || hasApprovalGate,
         onBatchComplete: (outcomes) => {
           const outcome = outcomes[0];
           const nextStatus = outcome?.status === "failed" ? "blocked" : "done";
@@ -1082,13 +1735,7 @@ function dispatchWorkflowWavesSequentially(
             );
           }
           if (isVeryLastUnit) {
-            emitWorkflowCompletionNotifications(
-              store,
-              spec,
-              threadId,
-              leadBot,
-              accumulatedWaveSummaries.join("\n").slice(0, 400),
-            );
+            finalizeFinalWave(outcome?.status === "failed");
           } else if (seqStepIdx + 1 < wave.steps.length) {
             runUnit(waveIdx, seqStepIdx + 1);
           } else {
@@ -1096,12 +1743,27 @@ function dispatchWorkflowWavesSequentially(
           }
         },
       });
+      reconcileHotBubbleAfterSpawnWorkers(store, {
+        threadId,
+        taskLineId,
+        anchorCardMessageId,
+        baseCard,
+      });
       return;
     }
 
-    // Parallel wave: run all steps in this wave concurrently, then advance to next wave
+    // Parallel wave: run all non-gate steps in this wave concurrently, then advance to next wave
+    const execWaveSteps = wave.steps.filter((s) => s.nodeKind !== "approval_gate");
+    if (execWaveSteps.length === 0) {
+      if (isFinalWave) {
+        finalizeFinalWave(false);
+      } else {
+        runUnit(waveIdx + 1, 0);
+      }
+      return;
+    }
     const startMap = new Map<string, "running">();
-    for (const s of wave.steps) {
+    for (const s of execWaveSteps) {
       startMap.set(s.id, "running");
     }
     updateWaveStepsInTaskCard(store, threadId, taskLineId, startMap);
@@ -1114,7 +1776,7 @@ function dispatchWorkflowWavesSequentially(
       taskLineId,
       approved: true,
       approvalRequired: false,
-      workers: wave.steps.map((s) => ({
+      workers: execWaveSteps.map((s) => ({
         role: s.role || s.title,
         ...(s.engine ? { engine: s.engine } : {}),
         model: s.model,
@@ -1124,11 +1786,11 @@ function dispatchWorkflowWavesSequentially(
       triggerAsync,
       customWorkerRunner,
       leadCustomRunner,
-      suppressLeadResume: !isFinalWave,
+      suppressLeadResume: !isFinalWave || hasApprovalGate,
       onBatchComplete: (outcomes) => {
         const doneMap = new Map<string, "done" | "blocked">();
-        for (let i = 0; i < wave.steps.length; i += 1) {
-          const st = wave.steps[i]!;
+        for (let i = 0; i < execWaveSteps.length; i += 1) {
+          const st = execWaveSteps[i]!;
           const out = outcomes[i];
           doneMap.set(st.id, out?.status === "failed" ? "blocked" : "done");
           if (out) {
@@ -1139,17 +1801,19 @@ function dispatchWorkflowWavesSequentially(
         }
         updateWaveStepsInTaskCard(store, threadId, taskLineId, doneMap);
         if (isFinalWave) {
-          emitWorkflowCompletionNotifications(
-            store,
-            spec,
-            threadId,
-            leadBot,
-            accumulatedWaveSummaries.join("\n").slice(0, 400),
-          );
+          const allFailed =
+            outcomes.length > 0 && outcomes.every((o) => o.status === "failed");
+          finalizeFinalWave(allFailed);
         } else {
           runUnit(waveIdx + 1, 0);
         }
       },
+    });
+    reconcileHotBubbleAfterSpawnWorkers(store, {
+      threadId,
+      taskLineId,
+      anchorCardMessageId,
+      baseCard,
     });
   };
 
@@ -1175,14 +1839,14 @@ export function compileAndDispatchWorkflow(
   if (!threadId) {
     return { ok: false, status: 400, error: "threadId 不能为空" };
   }
-  const snap = store.getSnapshot();
+  const snap = store.getSnapshotReadOnly();
   const thread = snap.threads.find((t) => t.id === threadId);
   if (!thread) {
     return { ok: false, status: 404, error: `Thread not found: ${threadId}` };
   }
 
   // Hard Discuss-Mode Guard
-  const wfSnap = resolveTurnWorkflowSnapshot(snap, threadId);
+  const wfSnap = resolveTurnWorkflowSnapshot(snap as AppBootstrapSnapshot, threadId);
   if (wfSnap.workflowTopMode === "discuss" && input.forceExecute !== true) {
     return {
       ok: false,
@@ -1206,21 +1870,28 @@ export function compileAndDispatchWorkflow(
 
   const now = Date.now();
   const cardMode = waves && waves.length > 0 ? "parallel" : mapProposedModeToCardMode(spec.mode);
-  const hasApprovalGate = spec.steps.some((s) => s.nodeKind === "approval_gate");
   const taskLineId = input.existingTaskLineId?.trim() || makeId("tl");
 
   const initialRunningStepIds = new Set<string>();
   if (waves && waves.length > 0) {
     const firstWave = waves[0]!;
     if (firstWave.mode === "sequential") {
-      if (firstWave.steps[0]) initialRunningStepIds.add(firstWave.steps[0].id);
+      const firstExec = firstWave.steps.find((st) => st.nodeKind !== "approval_gate") ?? firstWave.steps[0];
+      if (firstExec) initialRunningStepIds.add(firstExec.id);
     } else {
       for (const st of firstWave.steps) {
-        initialRunningStepIds.add(st.id);
+        if (st.nodeKind !== "approval_gate") initialRunningStepIds.add(st.id);
       }
     }
-  } else if (spec.steps[0]?.id) {
-    initialRunningStepIds.add(spec.steps[0].id);
+  } else if (spec.mode === "parallel" || spec.mode === "blind_arena") {
+    for (const st of spec.steps) {
+      if (st.id && st.nodeKind !== "approval_gate") initialRunningStepIds.add(st.id);
+    }
+  } else {
+    const firstExec = spec.steps.find((st) => st.nodeKind !== "approval_gate") ?? spec.steps[0];
+    if (firstExec?.id) {
+      initialRunningStepIds.add(firstExec.id);
+    }
   }
 
   let cardMessageId = "";
@@ -1232,31 +1903,88 @@ export function compileAndDispatchWorkflow(
     const existingTl = input.existingTaskLineId
       ? draft.taskLines.find((t) => t.id === taskLineId)
       : undefined;
+    const prevCard = existingTl?.liveTaskCard;
 
-    const cardSteps: NonNullable<LiveTaskCardPayload["steps"]> = spec.steps.map((s, idx) => {
-      const stepId = s.id ?? makeId("st");
-      const isInitialRunning =
-        initialRunningStepIds.size > 0 ? initialRunningStepIds.has(stepId) : idx === 0;
+    const computedSteps = buildNormalizedWorkflowCardSteps(draft, {
+      threadId,
+      leadBot,
+      fallbackLeadBotId: leadBot.id,
+      fallbackLeadBotName: leadBot.name,
+      mode: spec.mode,
+      steps: spec.steps,
+      initialRunningStepIds,
+      markInitialRunning: true,
+      now,
+    });
+
+    const prevStepsById = new Map((prevCard?.steps ?? []).map((s) => [s.id, s]));
+    const cardSteps: EnrichedCardStep[] = computedSteps.map((cs) => {
+      const prevStep = prevStepsById.get(cs.id);
+      if (!prevStep) return cs;
       return {
-        id: stepId,
-        title: s.title,
-        prompt: s.instruction,
-        status: isInitialRunning ? "running" : "pending",
-        ...(isInitialRunning ? { startedAt: now } : {}),
+        ...cs,
+        description: cs.description ?? prevStep.description,
+        assigneeKind: cs.assigneeKind ?? prevStep.assigneeKind,
+        assigneeBotId: cs.assigneeBotId ?? prevStep.assigneeBotId ?? null,
+        assigneeName: cs.assigneeName ?? prevStep.assigneeName ?? null,
+        model: cs.model ?? prevStep.model ?? null,
+        effort: cs.effort ?? prevStep.effort ?? null,
       };
     });
 
+    const computedReviewGate = buildWorkflowReviewGate(draft, {
+      threadId,
+      spec,
+      leadBot,
+      fallbackLeadBotId: leadBot.id,
+      fallbackLeadBotName: leadBot.name,
+    });
+    const reviewGate: LiveTaskReviewGate | null = computedReviewGate
+      ? {
+          ...computedReviewGate,
+          retryCount: prevCard?.reviewGate?.retryCount ?? 0,
+          status: "pending",
+        }
+      : prevCard?.reviewGate
+        ? {
+            ...structuredClone(prevCard.reviewGate),
+            status: "pending",
+          }
+        : null;
+
+    const computedApprovalGate = buildWorkflowApprovalGate(spec);
+    const approvalGate: LiveTaskApprovalGate | null = computedApprovalGate
+      ? {
+          ...computedApprovalGate,
+          status: "pending",
+        }
+      : prevCard?.approvalGate?.required
+        ? {
+            ...structuredClone(prevCard.approvalGate),
+            status: "pending",
+          }
+        : null;
+
+    const scopeSummary =
+      (spec.scopeSummary?.trim() ? spec.scopeSummary.trim() : undefined) ??
+      prevCard?.scopeSummary ??
+      deriveWorkflowScopeSummary(spec, cardSteps, waves);
+
     const liveTaskCard: LiveTaskCardPayload = {
+      ...(prevCard ?? {}),
       taskLineId,
       mode: cardMode,
       specEnabled: true,
-      approvalRequired: hasApprovalGate,
+      approvalRequired: Boolean(approvalGate?.required),
       phase: "running",
       leadBotId: leadBot.id,
       title: spec.title,
-      startedAt: existingTl?.liveTaskCard?.startedAt ?? now,
+      startedAt: prevCard?.startedAt ?? now,
       updatedAt: now,
+      scopeSummary,
       steps: cardSteps,
+      reviewGate,
+      approvalGate,
       proposedWorkflow: spec,
     };
     finalCard = structuredClone(liveTaskCard);
@@ -1265,15 +1993,16 @@ export function compileAndDispatchWorkflow(
       id: s.id,
       title: s.title,
       status: s.status === "running" ? ("running" as const) : ("pending" as const),
-      assigneeName: leadBot.name,
+      assigneeName: s.assigneeName ?? leadBot.name,
     }));
 
     if (existingTl) {
       existingTl.title = spec.title;
       existingTl.status = "running";
+      existingTl.completedAt = null;
       existingTl.leadBotId = leadBot.id;
       existingTl.steps = tlSteps;
-      existingTl.liveTaskCard = liveTaskCard;
+      existingTl.liveTaskCard = structuredClone(liveTaskCard);
       existingTl.updatedAt = now;
 
       const msgs = draft.messagesByThread[threadId] ?? [];
@@ -1281,13 +2010,58 @@ export function compileAndDispatchWorkflow(
         (existingTl.cardMessageId ? msgs.find((m) => m.id === existingTl.cardMessageId) : undefined) ??
         msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
       if (existingMsg) {
-        if (existingMsg.kind === "task_card" || !existingMsg.text.trim()) {
+        const isStreaming = (existingMsg as Message & { streaming?: boolean }).streaming === true;
+        if (!isStreaming && (existingMsg.kind === "task_card" || !existingMsg.text.trim())) {
           existingMsg.text = spec.summary ? `${spec.title} — ${spec.summary}` : spec.title;
         }
         existingMsg.liveTaskCard = structuredClone(liveTaskCard);
+        existingTl.cardMessageId = existingMsg.id;
         helpers.emitMessage(existingMsg);
         cardMessageId = existingMsg.id;
         createdCardMsg = structuredClone(existingMsg);
+      }
+    } else {
+      // Also attach in-place onto an actively streaming HotBubble if leadBot is currently streaming
+      const threadMsgs = (draft.messagesByThread[threadId] ??= []);
+      for (let i = threadMsgs.length - 1; i >= 0; i -= 1) {
+        const m = threadMsgs[i]!;
+        const isStreaming = (m as Message & { streaming?: boolean }).streaming === true;
+        if (!isStreaming) continue;
+        if (
+          m.role === "bot" &&
+          m.senderBotId === leadBot.id &&
+          m.visibility !== "internal" &&
+          !m.actionCard &&
+          (!m.liveTaskCard || isTransientPlaceholderLiveTaskCard(m.liveTaskCard))
+        ) {
+          const transientTlId = isTransientPlaceholderLiveTaskCard(m.liveTaskCard)
+            ? m.liveTaskCard?.taskLineId
+            : undefined;
+          if (transientTlId && transientTlId !== taskLineId) {
+            draft.taskLines = draft.taskLines.filter((t) => t.id !== transientTlId);
+          }
+          if (m.kind === "task_card") {
+            m.kind = "text";
+          }
+          m.liveTaskCard = structuredClone(liveTaskCard);
+          cardMessageId = m.id;
+          helpers.emitMessage(m);
+          createdCardMsg = structuredClone(m);
+          draft.taskLines.unshift({
+            id: taskLineId,
+            threadId,
+            title: spec.title,
+            status: "running",
+            leadBotId: leadBot.id,
+            steps: tlSteps,
+            subagents: [],
+            liveTaskCard: structuredClone(liveTaskCard),
+            cardMessageId,
+            createdAt: now,
+            updatedAt: now,
+          });
+          break;
+        }
       }
     }
 
@@ -1325,7 +2099,7 @@ export function compileAndDispatchWorkflow(
           leadBotId: leadBot.id,
           steps: tlSteps,
           subagents: [],
-          liveTaskCard,
+          liveTaskCard: structuredClone(liveTaskCard),
           cardMessageId,
           createdAt: now,
           updatedAt: now,
@@ -1342,59 +2116,18 @@ export function compileAndDispatchWorkflow(
     input.triggerAsync === true ||
     (input.triggerAsync !== false && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
 
-  const settleCompiledSoloCompletion = (
-    aborted: boolean,
-    finalText: string,
-  ): void => {
-    const doneAt = Date.now();
-    const isErr = aborted || /^\s*\[(error|failed)\]/i.test(finalText);
-    const updatedMsg = store.mutate("workflow_compiled_completed", (draft, helpers) => {
-      const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
-      if (!tl) return null;
-      tl.status = isErr ? "failed" : "done";
-      tl.progressPct = 100;
-      tl.completedAt = doneAt;
-      tl.updatedAt = doneAt;
-      for (const st of tl.steps ?? []) {
-        if (st.status === "pending" || st.status === "running") {
-          st.status = isErr ? "blocked" : "done";
-        }
-      }
-      if (tl.liveTaskCard) {
-        tl.liveTaskCard.phase = aborted ? "cancelled" : "completed";
-        tl.liveTaskCard.updatedAt = doneAt;
-        for (const cs of tl.liveTaskCard.steps ?? []) {
-          if (cs.status === "pending" || cs.status === "running") {
-            cs.status = isErr ? "failed" : "done";
-            cs.completedAt = cs.completedAt ?? doneAt;
-          }
-        }
-      }
-      const msgs = draft.messagesByThread[threadId] ?? [];
-      const cardMsg =
-        (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
-        msgs.find((m) => m.liveTaskCard?.taskLineId === taskLineId);
-      if (cardMsg && tl.liveTaskCard) {
-        cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
-        helpers.emitMessage(cardMsg);
-        return structuredClone(cardMsg);
-      }
-      return null;
-    });
-    if (updatedMsg) {
-      pushMessageToP2pIfRegistered(store, threadId, updatedMsg);
-    }
-  };
-
-  if (shouldRunAsync && createdCardMsg) {
+  if (shouldRunAsync && createdCardMsg && finalCard) {
     const compiledPrompt = buildCompiledWorkflowPrompt(spec, store, leadBot);
     const isGroup = thread.kind === "group";
+    const hasApprovalGate = Boolean(finalCard.approvalGate?.required);
 
     if (waves && waves.length > 0) {
       dispatchWorkflowWavesSequentially(store, {
         threadId,
         leadBot,
         taskLineId,
+        anchorCardMessageId: cardMessageId,
+        baseCard: finalCard,
         spec,
         waves,
         triggerAsync: input.triggerAsync,
@@ -1402,6 +2135,30 @@ export function compileAndDispatchWorkflow(
         leadCustomRunner: input.leadCustomRunner,
       });
     } else if (spec.mode === "parallel" || spec.mode === "self_claim" || spec.mode === "blind_arena") {
+      const nonGateSteps = spec.steps.filter((s) => s.nodeKind !== "approval_gate");
+      const workerSourceSteps = nonGateSteps.length > 0 ? nonGateSteps : spec.steps;
+      const wrappedSelfClaimLeadRunner: LeadDeliveryCustomRunner | undefined =
+        spec.mode === "self_claim" && hasApprovalGate && input.leadCustomRunner
+          ? input.leadCustomRunner
+          : input.leadCustomRunner;
+
+      if (spec.mode === "self_claim" && hasApprovalGate) {
+        const unsub = store.subscribe((ev) => {
+          if (ev.type === "snapshot_updated" && ev.reason === "live_task_card_completed") {
+            unsub();
+            settleWorkflowExecutionOutcome(store, {
+              threadId,
+              taskLineId,
+              anchorCardMessageId: cardMessageId,
+              spec,
+              leadBot,
+              aborted: false,
+              finalText: spec.title,
+            });
+          }
+        });
+      }
+
       spawnWorkers(store, {
         parentThreadId: threadId,
         fromBotId: leadBot.id,
@@ -1410,7 +2167,7 @@ export function compileAndDispatchWorkflow(
         taskLineId,
         approved: true,
         approvalRequired: false,
-        workers: spec.steps.map((s) => {
+        workers: workerSourceSteps.map((s) => {
           const workerParts: string[] = [];
           const directives = buildExecutionLifecycleDirectives(spec, s);
           if (directives.length > 0) workerParts.push(directives.join("\n"));
@@ -1431,7 +2188,7 @@ export function compileAndDispatchWorkflow(
         }),
         ...(spec.mode === "self_claim"
           ? {
-              claimTasks: spec.steps.map((s) => ({
+              claimTasks: workerSourceSteps.map((s) => ({
                 title: s.title,
                 prompt: s.instruction,
               })),
@@ -1439,11 +2196,53 @@ export function compileAndDispatchWorkflow(
           : {}),
         triggerAsync: input.triggerAsync,
         customWorkerRunner: input.customWorkerRunner,
-        leadCustomRunner: input.leadCustomRunner,
+        leadCustomRunner: wrappedSelfClaimLeadRunner,
+        suppressLeadResume: spec.mode !== "self_claim" && hasApprovalGate,
+        onBatchComplete: (outcomes) => {
+          const doneMap = new Map<string, "done" | "blocked">();
+          for (let i = 0; i < workerSourceSteps.length; i += 1) {
+            const st = workerSourceSteps[i]!;
+            if (!st.id) continue;
+            const out = outcomes[i];
+            doneMap.set(st.id, out?.status === "failed" ? "blocked" : "done");
+          }
+          if (doneMap.size > 0) {
+            updateWaveStepsInTaskCard(store, threadId, taskLineId, doneMap);
+          }
+          const allFailed =
+            outcomes.length > 0 && outcomes.every((o) => o.status === "failed");
+          if (hasApprovalGate) {
+            settleWorkflowExecutionOutcome(store, {
+              threadId,
+              taskLineId,
+              anchorCardMessageId: cardMessageId,
+              spec,
+              leadBot,
+              aborted: allFailed,
+              finalText: outcomes.map((o) => o.output).join("\n").slice(0, 400),
+            });
+          } else if (finalCard?.reviewGate) {
+            store.mutate("workflow_parallel_review_passed", (draft) => {
+              const tl = (draft.taskLines ?? []).find((t) => t.id === taskLineId);
+              if (tl?.liveTaskCard?.reviewGate) {
+                tl.liveTaskCard.reviewGate.status = allFailed ? "failed" : "passed";
+              }
+            });
+          }
+        },
       });
+      const reconciled = reconcileHotBubbleAfterSpawnWorkers(store, {
+        threadId,
+        taskLineId,
+        anchorCardMessageId: cardMessageId,
+        baseCard: finalCard,
+      });
+      if (reconciled) {
+        finalCard = reconciled;
+      }
     } else if (spec.mode === "multi_bot") {
       const targetBotNames = spec.steps
-        .map((s) => s.targetBotName?.trim())
+        .map((s) => s.targetBotId?.trim() || s.targetBotName?.trim())
         .filter((x): x is string => Boolean(x));
       if (targetBotNames.length > 0) {
         createAssignments(store, {
@@ -1458,18 +2257,31 @@ export function compileAndDispatchWorkflow(
         startThreadAiRun(store, {
           threadId,
           bot: leadBot,
-          userMsg: createdCardMsg,
+          userMsg: {
+            id: makeId("wftrig"),
+            threadId,
+            role: "system",
+            kind: "text",
+            text: compiledPrompt,
+            createdAt: Date.now(),
+          },
           promptText: compiledPrompt,
           isGroup,
+          omitReplyTo: true,
           allowConcurrentInThread: true,
           sessionRole: "worker",
           taskLineId,
           customRunner: input.leadCustomRunner,
           onTurnComplete: (info) => {
-            settleCompiledSoloCompletion(info.aborted, info.finalText);
-            if (!info.aborted) {
-              emitWorkflowCompletionNotifications(store, spec, threadId, leadBot, info.finalText);
-            }
+            settleWorkflowExecutionOutcome(store, {
+              threadId,
+              taskLineId,
+              anchorCardMessageId: cardMessageId,
+              spec,
+              leadBot,
+              aborted: info.aborted,
+              finalText: info.finalText,
+            });
           },
         });
       }
@@ -1477,18 +2289,31 @@ export function compileAndDispatchWorkflow(
       startThreadAiRun(store, {
         threadId,
         bot: leadBot,
-        userMsg: createdCardMsg,
+        userMsg: {
+          id: makeId("wftrig"),
+          threadId,
+          role: "system",
+          kind: "text",
+          text: compiledPrompt,
+          createdAt: Date.now(),
+        },
         promptText: compiledPrompt,
         isGroup,
+        omitReplyTo: true,
         allowConcurrentInThread: true,
         sessionRole: "worker",
         taskLineId,
         customRunner: input.leadCustomRunner,
         onTurnComplete: (info) => {
-          settleCompiledSoloCompletion(info.aborted, info.finalText);
-          if (!info.aborted) {
-            emitWorkflowCompletionNotifications(store, spec, threadId, leadBot, info.finalText);
-          }
+          settleWorkflowExecutionOutcome(store, {
+            threadId,
+            taskLineId,
+            anchorCardMessageId: cardMessageId,
+            spec,
+            leadBot,
+            aborted: info.aborted,
+            finalText: info.finalText,
+          });
         },
       });
     }
@@ -1513,7 +2338,7 @@ export function startProposedWorkflow(
     leadCustomRunner?: LeadDeliveryCustomRunner;
   },
 ): CompileAndDispatchResult {
-  const snap = store.getSnapshot();
+  const snap = store.getSnapshotReadOnly();
   const tl = (snap.taskLines ?? []).find((t) => t.id === taskLineId);
   if (!tl) {
     return { ok: false, status: 404, error: `Proposed workflow not found: ${taskLineId}` };
@@ -1529,10 +2354,19 @@ export function startProposedWorkflow(
   const spec: ProposedWorkflowSpec = card.proposedWorkflow ?? {
     mode: "solo",
     title: card.title,
+    ...(card.scopeSummary ? { scopeSummary: card.scopeSummary } : {}),
+    ...(card.approvalGate?.required ? { approvalRequired: true } : {}),
+    ...(card.approvalGate?.label ? { approvalPrompt: card.approvalGate.label } : {}),
     steps: (card.steps ?? []).map((s) => ({
       id: s.id,
       title: s.title,
       instruction: s.prompt ?? s.title,
+      ...(s.description ? { description: s.description } : {}),
+      ...(s.assigneeKind ? { assigneeKind: s.assigneeKind } : {}),
+      ...(s.assigneeName ? { assigneeName: s.assigneeName } : {}),
+      ...(s.assigneeBotId ? { targetBotId: s.assigneeBotId } : {}),
+      ...(s.model ? { model: s.model } : {}),
+      ...(s.effort ? { effort: s.effort } : {}),
     })),
   };
 
@@ -1546,6 +2380,333 @@ export function startProposedWorkflow(
     customWorkerRunner: opts?.customWorkerRunner,
     leadCustomRunner: opts?.leadCustomRunner,
   });
+}
+
+export interface ResolveWorkflowApprovalGateInput {
+  decision: "approve" | "rework";
+  feedback?: string;
+  actorUserId?: string;
+  triggerAsync?: boolean;
+  customWorkerRunner?: WorkerCustomRunner;
+  leadCustomRunner?: LeadDeliveryCustomRunner;
+}
+
+export interface ResolveWorkflowApprovalGateResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  taskLineId?: string;
+  cardMessageId?: string;
+  decision?: "approve" | "rework";
+  liveTaskCard?: LiveTaskCardPayload;
+}
+
+export function resolveWorkflowApprovalGate(
+  store: ThreePaceStore,
+  taskLineId: string,
+  input: ResolveWorkflowApprovalGateInput,
+): ResolveWorkflowApprovalGateResult {
+  const cleanTaskLineId = String(taskLineId ?? "").trim();
+  if (!cleanTaskLineId) {
+    return { ok: false, status: 400, error: "taskLineId 不能为空" };
+  }
+  if (!input || (input.decision !== "approve" && input.decision !== "rework")) {
+    return { ok: false, status: 400, error: 'decision 必须为 "approve" 或 "rework"' };
+  }
+
+  const snap = store.getSnapshotReadOnly();
+  const existingTl = (snap.taskLines ?? []).find((t) => t.id === cleanTaskLineId);
+  if (!existingTl) {
+    return { ok: false, status: 404, error: `Workflow not found: ${cleanTaskLineId}` };
+  }
+  const existingCard = existingTl.liveTaskCard;
+  if (!existingCard) {
+    return { ok: false, status: 400, error: "该任务未关联工作流卡片" };
+  }
+  if (existingCard.phase === "proposed") {
+    return { ok: false, status: 400, error: "工作流尚未开工，无法执行审批确认" };
+  }
+  if (existingCard.phase === "completed" || existingCard.phase === "cancelled") {
+    return {
+      ok: false,
+      status: 400,
+      error: `工作流已处于终态 (${existingCard.phase})，无需重复审批`,
+    };
+  }
+
+  const threadId = existingTl.threadId;
+  const thread = snap.threads.find((t) => t.id === threadId);
+  const leadBot = resolveLeadBot(store, threadId, existingTl.leadBotId);
+  const now = Date.now();
+  const cleanFeedback = typeof input.feedback === "string" ? input.feedback.trim() : "";
+  const feedbackOrNull: string | null = cleanFeedback.length > 0 ? cleanFeedback : null;
+
+  if (input.decision === "approve") {
+    let approvedCard: LiveTaskCardPayload | undefined;
+    let updatedMsg: Message | undefined;
+    let resolvedCardMessageId = existingTl.cardMessageId ?? undefined;
+
+    store.mutate("workflow_approval_gate_approved", (draft, helpers) => {
+      const tl = (draft.taskLines ?? []).find((t) => t.id === cleanTaskLineId);
+      if (!tl || !tl.liveTaskCard) return;
+
+      removeTaskNeedsYouInDraft(draft, cleanTaskLineId);
+      tl.status = "done";
+      tl.progressPct = 100;
+      tl.completedAt = now;
+      tl.updatedAt = now;
+      for (const st of tl.steps ?? []) {
+        if (st.status === "pending" || st.status === "running") {
+          st.status = "done";
+        }
+      }
+
+      tl.liveTaskCard.phase = "completed";
+      tl.liveTaskCard.updatedAt = now;
+      tl.liveTaskCard.approvalGate = {
+        ...(tl.liveTaskCard.approvalGate ?? {
+          required: true,
+          label: "交付前需你审批确认",
+        }),
+        required: true,
+        status: "approved",
+        decidedAt: now,
+        ...(input.actorUserId ? { approverUserId: input.actorUserId } : {}),
+        ...(feedbackOrNull !== null
+          ? { feedback: feedbackOrNull }
+          : { feedback: tl.liveTaskCard.approvalGate?.feedback ?? null }),
+      };
+      if (
+        tl.liveTaskCard.reviewGate &&
+        (tl.liveTaskCard.reviewGate.status === "pending" ||
+          tl.liveTaskCard.reviewGate.status === "running")
+      ) {
+        tl.liveTaskCard.reviewGate = {
+          ...tl.liveTaskCard.reviewGate,
+          status: "passed",
+        };
+      }
+      for (const cs of tl.liveTaskCard.steps ?? []) {
+        if (cs.status === "pending" || cs.status === "running") {
+          cs.status = "done";
+          cs.completedAt = cs.completedAt ?? now;
+        }
+      }
+      approvedCard = structuredClone(tl.liveTaskCard);
+
+      const msgs = draft.messagesByThread[threadId] ?? [];
+      const cardMsg =
+        (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+        msgs.find((m) => m.liveTaskCard?.taskLineId === cleanTaskLineId);
+      if (cardMsg) {
+        tl.cardMessageId = cardMsg.id;
+        resolvedCardMessageId = cardMsg.id;
+        cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+        helpers.emitMessage(cardMsg);
+        updatedMsg = structuredClone(cardMsg);
+      }
+    });
+
+    if (updatedMsg) {
+      pushMessageToP2pIfRegistered(store, threadId, updatedMsg);
+    }
+    if (existingCard.proposedWorkflow && leadBot) {
+      emitWorkflowCompletionNotifications(
+        store,
+        existingCard.proposedWorkflow,
+        threadId,
+        leadBot,
+        existingCard.title,
+      );
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      taskLineId: cleanTaskLineId,
+      cardMessageId: resolvedCardMessageId,
+      decision: "approve",
+      liveTaskCard: approvedCard,
+    };
+  }
+
+  // decision === "rework"
+  const reworkInstruction = feedbackOrNull
+    ? `审批打回返工：${feedbackOrNull}`
+    : "审批打回返工：请根据交付要求检查并修正当前产出";
+  let reworkedCard: LiveTaskCardPayload | undefined;
+  let updatedMsg: Message | undefined;
+  let resolvedCardMessageId = existingTl.cardMessageId ?? undefined;
+
+  store.mutate("workflow_approval_gate_rework", (draft, helpers) => {
+    const tl = (draft.taskLines ?? []).find((t) => t.id === cleanTaskLineId);
+    if (!tl || !tl.liveTaskCard) return;
+
+    removeTaskNeedsYouInDraft(draft, cleanTaskLineId);
+    const botInDraft = draft.bots.find((b) => b.id === tl.leadBotId);
+    const botName = botInDraft?.name ?? leadBot?.name ?? "AI";
+    const specInCard = tl.liveTaskCard.proposedWorkflow;
+    const gateStepIds = new Set(
+      (specInCard?.steps ?? [])
+        .filter((s) => s.nodeKind === "approval_gate")
+        .map((s) => s.id)
+        .filter((id): id is string => Boolean(id)),
+    );
+
+    const reworkStepId = makeId("st");
+    const reworkTitle = feedbackOrNull
+      ? `返工修正：${feedbackOrNull.slice(0, 36)}`
+      : "返工修正";
+
+    for (const st of tl.steps ?? []) {
+      if (gateStepIds.has(st.id)) {
+        st.status = "pending";
+      }
+    }
+    tl.steps.push({
+      id: reworkStepId,
+      title: reworkTitle,
+      status: "running",
+      assigneeName: botName,
+    });
+    const totalSteps = tl.steps.length;
+    const doneSteps = tl.steps.filter((s) => s.status === "done").length;
+    tl.progressPct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 50;
+    tl.status = "running";
+    tl.completedAt = null;
+    tl.updatedAt = now;
+
+    tl.liveTaskCard.phase = "running";
+    tl.liveTaskCard.updatedAt = now;
+    tl.liveTaskCard.approvalGate = {
+      ...(tl.liveTaskCard.approvalGate ?? {
+        required: true,
+        label: "交付前需你审批确认",
+      }),
+      required: true,
+      status: "rework_requested",
+      decidedAt: now,
+      feedback: feedbackOrNull,
+      ...(input.actorUserId ? { approverUserId: input.actorUserId } : {}),
+    };
+    if (tl.liveTaskCard.reviewGate) {
+      tl.liveTaskCard.reviewGate = {
+        ...tl.liveTaskCard.reviewGate,
+        status: "pending",
+        retryCount: (tl.liveTaskCard.reviewGate.retryCount ?? 0) + 1,
+      };
+    }
+
+    const nextCardSteps: EnrichedCardStep[] = (tl.liveTaskCard.steps ?? []).map((cs) => {
+      if (gateStepIds.has(cs.id)) {
+        const copy = { ...cs, status: "pending" as const };
+        delete copy.completedAt;
+        return copy;
+      }
+      return cs;
+    });
+    nextCardSteps.push({
+      id: reworkStepId,
+      title: reworkTitle,
+      prompt: reworkInstruction,
+      description: reworkInstruction,
+      assigneeKind: "bot",
+      assigneeBotId: botInDraft?.id ?? tl.leadBotId,
+      assigneeName: botName,
+      model: botInDraft?.model ?? leadBot?.model ?? null,
+      effort: botInDraft?.effortLevel ?? leadBot?.effortLevel ?? null,
+      status: "running",
+      startedAt: now,
+    });
+    tl.liveTaskCard.steps = nextCardSteps;
+    reworkedCard = structuredClone(tl.liveTaskCard);
+
+    const msgs = draft.messagesByThread[threadId] ?? [];
+    const cardMsg =
+      (tl.cardMessageId ? msgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
+      msgs.find((m) => m.liveTaskCard?.taskLineId === cleanTaskLineId);
+    if (cardMsg) {
+      tl.cardMessageId = cardMsg.id;
+      resolvedCardMessageId = cardMsg.id;
+      cardMsg.liveTaskCard = structuredClone(tl.liveTaskCard);
+      helpers.emitMessage(cardMsg);
+      updatedMsg = structuredClone(cardMsg);
+    }
+  });
+
+  if (updatedMsg) {
+    pushMessageToP2pIfRegistered(store, threadId, updatedMsg);
+  }
+
+  // Steer if an active worker run is still alive; otherwise re-dispatch rework turn in-place
+  const steerRes = steerThreadAiRun(store, threadId, reworkInstruction, {
+    taskLineId: cleanTaskLineId,
+    botId: existingTl.leadBotId,
+    skipFront: true,
+  });
+
+  const shouldRunAsync =
+    input.triggerAsync === true ||
+    (input.triggerAsync !== false && process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
+
+  if (!steerRes.steered && shouldRunAsync && leadBot && updatedMsg) {
+    const baseSpec: ProposedWorkflowSpec = existingCard.proposedWorkflow ?? {
+      mode: "solo",
+      title: existingCard.title,
+      approvalRequired: true,
+      steps: (existingCard.steps ?? []).map((s) => ({
+        id: s.id,
+        title: s.title,
+        instruction: s.prompt ?? s.title,
+      })),
+    };
+    const reworkPrompt = [
+      buildCompiledWorkflowPrompt(baseSpec, store, leadBot),
+      "",
+      "[Approval Gate Rework Feedback]",
+      reworkInstruction,
+    ].join("\n");
+
+    startThreadAiRun(store, {
+      threadId,
+      bot: leadBot,
+      userMsg: {
+        id: makeId("wftrig"),
+        threadId,
+        role: "system",
+        kind: "text",
+        text: reworkPrompt,
+        createdAt: Date.now(),
+      },
+      promptText: reworkPrompt,
+      isGroup: thread?.kind === "group",
+      omitReplyTo: true,
+      allowConcurrentInThread: true,
+      sessionRole: "worker",
+      taskLineId: cleanTaskLineId,
+      customRunner: input.leadCustomRunner,
+      onTurnComplete: (info) => {
+        settleWorkflowExecutionOutcome(store, {
+          threadId,
+          taskLineId: cleanTaskLineId,
+          anchorCardMessageId: resolvedCardMessageId,
+          spec: baseSpec,
+          leadBot,
+          aborted: info.aborted,
+          finalText: info.finalText,
+        });
+      },
+    });
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    taskLineId: cleanTaskLineId,
+    cardMessageId: resolvedCardMessageId,
+    decision: "rework",
+    liveTaskCard: reworkedCard,
+  };
 }
 
 export interface SteerWorkflowInput {
@@ -1705,7 +2866,7 @@ export function stopWorkflow(
 
   let targetTaskLineId = taskLineId;
   if (!targetTaskLineId && threadId) {
-    const snap = store.getSnapshot();
+    const snap = store.getSnapshotReadOnly();
     const activeTl = (snap.taskLines ?? []).find(
       (t) =>
         t.threadId === threadId &&

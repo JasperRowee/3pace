@@ -109,7 +109,7 @@ import {
   filterConcreteBotActivity,
   isBotMessageHot,
 } from "./MessageBubbleRow.tsx";
-import { WorkflowNetEditorModal } from "./WorkflowNetEditorModal.tsx";
+import { WorkflowBlockStudioModal } from "./WorkflowBlockStudioModal.tsx";
 import {
   buildLiveModelOptions,
   formatModelLabel,
@@ -5069,10 +5069,11 @@ export function ChatStream({
           handleExitMultiSelect();
         }}
       />
-      <WorkflowNetEditorModal
+      <WorkflowBlockStudioModal
         open={workflowEditorModal.open}
         net={workflowEditorModal.net}
         ephemeralMode={workflowEditorModal.ephemeralMode}
+        roomName={thread.title}
         threadId={thread.id}
         projectId={resolvedProjectId}
         onClose={() => setWorkflowEditorModal((prev) => ({ ...prev, open: false }))}

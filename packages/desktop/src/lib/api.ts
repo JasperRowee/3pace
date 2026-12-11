@@ -840,6 +840,28 @@ export const desktopApi = {
     };
   },
 
+  async resolveWorkflowGate(
+    taskLineId: string,
+    payload: { decision: "approve" | "rework"; feedback?: string },
+  ): Promise<{ ok: boolean; card?: LiveTaskCardPayload; error?: string }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      card?: LiveTaskCardPayload;
+      liveTaskCard?: LiveTaskCardPayload;
+      error?: string;
+    }>(`/api/workflows/${encodeURIComponent(taskLineId)}/resolve-gate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return {
+      ok: Boolean(res.ok && (res.data?.ok ?? true)),
+      card: res.data?.card ?? res.data?.liveTaskCard,
+      error:
+        res.data?.error ??
+        (!res.ok ? `处理工作流审批失败 (HTTP ${res.status})` : undefined),
+    };
+  },
+
   async rewriteTaskCardPrompt(
     taskLineId: string,
     body: { draft: string; context?: string; botId?: string },

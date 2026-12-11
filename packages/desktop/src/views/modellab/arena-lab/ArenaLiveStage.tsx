@@ -875,10 +875,10 @@ export function ArenaLiveStage({
             const isDropHighlight = dropCardId === c.id && dragCardId && dragCardId !== c.id;
 
             const bubbleClass = isApproval
-              ? "tp-bot-bubble-approval"
+              ? "arena-bot-bubble-approval"
               : isRunning
-                ? "tp-bot-bubble-live"
-                : `tp-bot-bubble ${isWinner || pickedRank === 1 ? "is-winner" : ""}`;
+                ? "arena-bot-bubble-live"
+                : `arena-bot-bubble ${isWinner || pickedRank === 1 ? "is-winner" : ""}`;
 
             return (
               <div

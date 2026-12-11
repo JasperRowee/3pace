@@ -581,6 +581,10 @@ export interface ProposedWorkflowStepSpec {
   model?: string;
   effort?: string;
   targetBotName?: string;
+  targetBotId?: string;
+  assigneeKind?: "bot" | "temp_worker" | "human";
+  assigneeName?: string;
+  description?: string;
   nodeKind?: ProposedWorkflowNodeKind;
   blindDecisionMode?: ProposedWorkflowBlindDecisionMode;
   planMode?: ProposedWorkflowPlanMode;
@@ -619,8 +623,31 @@ export interface ProposedWorkflowSpec {
   verifyModel?: string;
   verifyBotName?: string;
   maxRetries?: number;
+  approvalRequired?: boolean;
+  approvalPrompt?: string;
+  scopeSummary?: string;
   skills?: string[];
   thinkingModules?: string[];
+}
+
+export interface LiveTaskReviewGate {
+  mode: "none" | "self" | "independent";
+  reviewerBotId?: string | null;
+  reviewerName?: string | null;
+  reviewerModel?: string | null;
+  maxRetries?: number;
+  retryCount?: number;
+  status: "pending" | "running" | "passed" | "failed" | "skipped";
+  summary?: string | null;
+}
+
+export interface LiveTaskApprovalGate {
+  required: boolean;
+  label?: string | null;
+  approverUserId?: string | null;
+  status: "not_required" | "pending" | "waiting" | "approved" | "rework_requested";
+  decidedAt?: number | null;
+  feedback?: string | null;
 }
 
 export interface LiveTaskWorkerSlot {
@@ -765,16 +792,26 @@ export interface LiveTaskCardPayload {
   startedAt: number;
   updatedAt: number;
   toolCallCount?: number;
+  scopeSummary?: string | null;
+  activityHeartbeat?: string | null;
   steps?: Array<{
     id: string;
     title: string;
     prompt?: string;
+    description?: string;
+    assigneeKind?: "bot" | "temp_worker" | "human";
+    assigneeBotId?: string | null;
+    assigneeName?: string | null;
+    model?: string | null;
+    effort?: string | null;
     status: "pending" | "running" | "done" | "blocked" | "failed";
     startedAt?: number;
     completedAt?: number;
     toolCalls?: Array<{ id: string; name: string; summary?: string; status: "running" | "done" }>;
   }>;
   workers?: LiveTaskWorkerSlot[];
+  reviewGate?: LiveTaskReviewGate | null;
+  approvalGate?: LiveTaskApprovalGate | null;
   claimPool?: {
     tasks: LiveTaskClaimItem[];
     workers: Array<{

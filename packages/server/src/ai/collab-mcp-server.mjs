@@ -17,6 +17,30 @@ const DEFAULT_BOT_ID = readEnvOrFallback("THREEPACE_BOT_ID", "");
 const DEFAULT_BOT_NAME = readEnvOrFallback("THREEPACE_BOT_NAME", "");
 const MCP_SESSION_TOKEN = readEnvOrFallback("THREEPACE_MCP_SESSION_TOKEN", "");
 const DISPATCH_SCOPE = readEnvOrFallback("THREEPACE_DISPATCH_SCOPE", "");
+const TURN_READ_ONLY = readEnvOrFallback("THREE_PACE_TURN_READ_ONLY", "");
+
+const DEPRECATED_HIDDEN_TOOLS = new Set([
+  "propose_execution_plan",
+]);
+
+const READ_ONLY_BLOCKED_MCP_TOOLS = new Set([
+  "compile_and_dispatch_workflow",
+  "spawn_workers",
+  "dispatch_parallel_tasks",
+  "run_ephemeral_workflow",
+  "start_task_loop",
+  "create_workflow_net",
+  "run_workflow_net",
+  "propose_execution_plan",
+  "doc_apply_ops",
+  "sheet_apply_ops",
+  "board_apply_ops",
+  "slide_apply_ops",
+  "design_apply_ops",
+  "media_apply_ops",
+  "update_doc",
+  "create_doc",
+]);
 
 const REAL_MEMBERS_ONLY_BLOCKED_TOOLS = new Set([
   "spawn_workers",
@@ -26,6 +50,7 @@ const REAL_MEMBERS_ONLY_BLOCKED_TOOLS = new Set([
   "dispatch_parallel_tasks",
   "start_task_loop",
   "propose_workflow",
+  "propose_execution_plan",
   "compile_and_dispatch_workflow",
   "coordinate_bots",
   "start_blind_review",
@@ -39,6 +64,90 @@ function isRealMembersOnlyActive() {
     DISPATCH_SCOPE === "real_members_only" ||
     readEnvOrFallback("THREEPACE_DISPATCH_SCOPE", "") === "real_members_only"
   );
+}
+
+function isTurnReadOnlyActive() {
+  return (
+    TURN_READ_ONLY === "1" ||
+    readEnvOrFallback("THREE_PACE_TURN_READ_ONLY", "") === "1"
+  );
+}
+
+function adaptLegacyExecutionPlanArgs(safeArgs) {
+  const rawSteps = Array.isArray(safeArgs.steps) ? safeArgs.steps : [];
+  const rawDispatches = Array.isArray(safeArgs.dispatches) ? safeArgs.dispatches : [];
+  const mappedSteps = [];
+
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    const item = rawSteps[i];
+    if (typeof item === "string") {
+      const clean = item.trim();
+      if (clean) {
+        mappedSteps.push({
+          title: clean.slice(0, 72),
+          instruction: clean,
+        });
+      }
+    } else if (item && typeof item === "object") {
+      mappedSteps.push({ ...item });
+    }
+  }
+
+  if (rawDispatches.length > 0) {
+    if (mappedSteps.length === 0) {
+      for (let i = 0; i < rawDispatches.length; i += 1) {
+        const d = rawDispatches[i];
+        if (!d || typeof d !== "object") continue;
+        const botName = typeof d.botName === "string" && d.botName.trim() ? d.botName.trim() : "";
+        const task = typeof d.task === "string" && d.task.trim() ? d.task.trim() : `步骤 ${i + 1}`;
+        mappedSteps.push({
+          title: botName ? `@${botName} · ${task.slice(0, 48)}` : task.slice(0, 64),
+          instruction: task,
+          ...(botName ? { targetBotName: botName, role: botName } : {}),
+          ...(typeof d.model === "string" && d.model.trim() ? { model: d.model.trim() } : {}),
+        });
+      }
+    } else if (mappedSteps.length === rawDispatches.length) {
+      for (let i = 0; i < mappedSteps.length; i += 1) {
+        const d = rawDispatches[i];
+        if (!d || typeof d !== "object") continue;
+        if (!mappedSteps[i].targetBotName && typeof d.botName === "string" && d.botName.trim()) {
+          mappedSteps[i].targetBotName = d.botName.trim();
+        }
+        if (!mappedSteps[i].model && typeof d.model === "string" && d.model.trim()) {
+          mappedSteps[i].model = d.model.trim();
+        }
+      }
+    }
+  }
+
+  const title =
+    typeof safeArgs.title === "string" && safeArgs.title.trim() ? safeArgs.title.trim() : "待开工工作流";
+  const summary =
+    typeof safeArgs.summary === "string" && safeArgs.summary.trim() ? safeArgs.summary.trim() : undefined;
+
+  if (mappedSteps.length === 0) {
+    mappedSteps.push({
+      title,
+      instruction: summary || title,
+    });
+  }
+
+  const inferredMode =
+    typeof safeArgs.mode === "string" && safeArgs.mode.trim()
+      ? safeArgs.mode.trim()
+      : rawDispatches.length > 1
+        ? "multi_bot"
+        : "solo";
+
+  return {
+    threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
+    botId: safeArgs.botId || DEFAULT_BOT_ID,
+    mode: inferredMode,
+    title,
+    ...(summary ? { summary } : {}),
+    steps: mappedSteps,
+  };
 }
 
 const SAFE_COLLAB_ANNOTATIONS = {
@@ -2171,6 +2280,14 @@ const TOOLS = [
         },
         title: { type: "string" },
         summary: { type: "string" },
+        approvalRequired: { type: "boolean" },
+        planMode: { type: "string", enum: ["skip", "light", "design"] },
+        executeMode: { type: "string", enum: ["direct", "tdd", "readonly"] },
+        verifyMode: { type: "string", enum: ["self", "independent"] },
+        verifyModel: { type: "string" },
+        verifyBotName: { type: "string" },
+        skills: { type: "array", items: { type: "string" } },
+        thinkingModules: { type: "array", items: { type: "string" } },
         steps: {
           type: "array",
           items: {
@@ -2180,10 +2297,13 @@ const TOOLS = [
               title: { type: "string" },
               role: { type: "string" },
               instruction: { type: "string" },
+              skills: { type: "array", items: { type: "string" } },
               thinkingModules: { type: "array", items: { type: "string" } },
               model: { type: "string" },
               effort: { type: "string" },
               targetBotName: { type: "string" },
+              executeMode: { type: "string", enum: ["direct", "tdd", "readonly"] },
+              verifyMode: { type: "string", enum: ["self", "independent"] },
               nodeKind: {
                 type: "string",
                 enum: ["ai", "approval_gate", "notify", "script", "miniapp", "emit_doc"],
@@ -2433,6 +2553,20 @@ async function handleToolCall(name, args = {}) {
     return { ok: false, error: REAL_MEMBERS_ONLY_ERROR };
   }
 
+  // Transparently adapt deprecated `propose_execution_plan` to unified `propose_workflow`
+  // (allowed in both read-only and read-write turns since proposing a card does not mutate/execute).
+  if (name === "propose_execution_plan") {
+    return await callServer("POST", "/api/internal/workflow/propose", adaptLegacyExecutionPlanArgs(safeArgs));
+  }
+
+  if (isTurnReadOnlyActive() && READ_ONLY_BLOCKED_MCP_TOOLS.has(name)) {
+    return {
+      ok: false,
+      code: "READ_ONLY_TURN_TOOL_BLOCKED",
+      error: `当前回合处于只读讨论模式（THREE_PACE_TURN_READ_ONLY=1），已拦截执行/写入工具「${name}」。请勿直接执行写入或派发 Worker，改用 propose_workflow 生成待确认的工作流卡片供用户审批开工。`,
+    };
+  }
+
   if (name === "list_bots") {
     return await callServer("GET", "/api/internal/collab/bots");
   }
@@ -2486,17 +2620,6 @@ async function handleToolCall(name, args = {}) {
       ...(safeArgs.target === "front" || safeArgs.target === "worker"
         ? { target: safeArgs.target }
         : {}),
-    });
-  }
-
-  if (name === "propose_execution_plan") {
-    return await callServer("POST", "/api/internal/collab/propose-plan", {
-      threadId: safeArgs.threadId || DEFAULT_THREAD_ID,
-      botId: safeArgs.botId || DEFAULT_BOT_ID,
-      title: typeof safeArgs.title === "string" ? safeArgs.title : "执行方案",
-      summary: typeof safeArgs.summary === "string" ? safeArgs.summary : "",
-      steps: Array.isArray(safeArgs.steps) ? safeArgs.steps : [],
-      ...(Array.isArray(safeArgs.dispatches) ? { dispatches: safeArgs.dispatches } : {}),
     });
   }
 
@@ -2955,6 +3078,14 @@ async function handleToolCall(name, args = {}) {
       ...(typeof safeArgs.mode === "string" ? { mode: safeArgs.mode } : {}),
       title: typeof safeArgs.title === "string" ? safeArgs.title : "待开工工作流",
       ...(typeof safeArgs.summary === "string" ? { summary: safeArgs.summary } : {}),
+      ...(typeof safeArgs.approvalRequired === "boolean" ? { approvalRequired: safeArgs.approvalRequired } : {}),
+      ...(typeof safeArgs.planMode === "string" ? { planMode: safeArgs.planMode } : {}),
+      ...(typeof safeArgs.executeMode === "string" ? { executeMode: safeArgs.executeMode } : {}),
+      ...(typeof safeArgs.verifyMode === "string" ? { verifyMode: safeArgs.verifyMode } : {}),
+      ...(typeof safeArgs.verifyModel === "string" ? { verifyModel: safeArgs.verifyModel } : {}),
+      ...(typeof safeArgs.verifyBotName === "string" ? { verifyBotName: safeArgs.verifyBotName } : {}),
+      ...(Array.isArray(safeArgs.skills) ? { skills: safeArgs.skills } : {}),
+      ...(Array.isArray(safeArgs.thinkingModules) ? { thinkingModules: safeArgs.thinkingModules } : {}),
       ...(Array.isArray(safeArgs.steps) ? { steps: safeArgs.steps } : {}),
       ...(Array.isArray(safeArgs.waves) ? { waves: safeArgs.waves } : {}),
       ...(safeArgs.notifyOnComplete && typeof safeArgs.notifyOnComplete === "object"
@@ -3100,9 +3231,14 @@ rl.on("line", async (line) => {
     }
 
     if (method === "tools/list") {
-      const exposedTools = isRealMembersOnlyActive()
-        ? TOOLS.filter((t) => !REAL_MEMBERS_ONLY_BLOCKED_TOOLS.has(t.name))
-        : TOOLS;
+      const readOnlyTurn = isTurnReadOnlyActive();
+      const realMembersOnly = isRealMembersOnlyActive();
+      const exposedTools = TOOLS.filter((t) => {
+        if (DEPRECATED_HIDDEN_TOOLS.has(t.name)) return false;
+        if (realMembersOnly && REAL_MEMBERS_ONLY_BLOCKED_TOOLS.has(t.name)) return false;
+        if (readOnlyTurn && READ_ONLY_BLOCKED_MCP_TOOLS.has(t.name)) return false;
+        return true;
+      });
       sendResult(id, { tools: exposedTools });
       return;
     }

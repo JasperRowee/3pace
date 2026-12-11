@@ -6,6 +6,7 @@ import { type AiEngineId, type Bot, mapWorkflowEffortToNative } from "@3pace/sha
 export interface StreamRunHandle {
   controller: AbortController;
   child?: ChildProcess;
+  pid?: number | null;
 }
 
 /**
@@ -95,6 +96,7 @@ export interface RunCliEngineOptions {
   onSessionId?: (sessionId: string) => void;
   onUsage?: (usage: LlmTokenUsage) => void;
   onActivity?: () => void;
+  onSpawnPid?: (pid: number | null) => void;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -1493,6 +1495,18 @@ export async function runCliEngine(
       detached: process.platform !== "win32",
     });
     run.child = child;
+    const spawnedPid = typeof child.pid === "number" ? child.pid : null;
+    run.pid = spawnedPid;
+    options?.onSpawnPid?.(spawnedPid);
+    let pidCleared = false;
+    const clearSpawnPid = () => {
+      if (pidCleared) return;
+      pidCleared = true;
+      if (run.child === child) {
+        run.pid = null;
+      }
+      options?.onSpawnPid?.(null);
+    };
     let accumulated = "";
     let currentSegment = "";
     const preToolSegments: string[] = [];
@@ -1570,10 +1584,12 @@ export async function runCliEngine(
       stderrText += stderrDecoder.write(buf);
     });
     child.on("error", (err) => {
+      clearSpawnPid();
       run.controller.signal.removeEventListener("abort", onAbort);
       reject(err);
     });
     child.on("close", (code) => {
+      clearSpawnPid();
       run.controller.signal.removeEventListener("abort", onAbort);
       const tailOut = stdoutDecoder.end();
       const tailErr = stderrDecoder.end();
@@ -1685,6 +1701,8 @@ export function buildOpenCodeHarnessEnv(
       "THREEPACE_THREAD_ID",
       "THREEPACE_BOT_ID",
       "THREEPACE_MCP_SESSION_TOKEN",
+      "THREEPACE_DISPATCH_SCOPE",
+      "THREE_PACE_TURN_READ_ONLY",
     ] as const) {
       if (typeof extraEnv?.[key] === "string" && extraEnv[key] !== "") {
         mcpEnvironment[key] = extraEnv[key]!;
@@ -1733,6 +1751,7 @@ export async function runOpenCodeHarness(
     collabMcp?: OpenCodeMcpConfigOptions;
     onStatus?: (statusText: string) => void;
     onActivity?: () => void;
+    onSpawnPid?: (pid: number | null) => void;
   },
 ): Promise<string> {
   const validCwd = resolveExistingDir(options?.cwd);
@@ -1749,6 +1768,18 @@ export async function runOpenCodeHarness(
       detached: process.platform !== "win32",
     });
     run.child = child;
+    const spawnedPid = typeof child.pid === "number" ? child.pid : null;
+    run.pid = spawnedPid;
+    options?.onSpawnPid?.(spawnedPid);
+    let pidCleared = false;
+    const clearSpawnPid = () => {
+      if (pidCleared) return;
+      pidCleared = true;
+      if (run.child === child) {
+        run.pid = null;
+      }
+      options?.onSpawnPid?.(null);
+    };
     let accumulated = "";
     let stderrText = "";
 
@@ -1775,10 +1806,12 @@ export async function runOpenCodeHarness(
       }
     });
     child.on("error", (err) => {
+      clearSpawnPid();
       run.controller.signal.removeEventListener("abort", onAbort);
       reject(err);
     });
     child.on("close", (code) => {
+      clearSpawnPid();
       run.controller.signal.removeEventListener("abort", onAbort);
       if (run.controller.signal.aborted) return resolve(accumulated);
       if (code !== 0 && !accumulated.trim()) {

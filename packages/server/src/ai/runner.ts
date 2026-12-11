@@ -128,8 +128,27 @@ import {
   runOpenAiStream,
   runOpenCodeHarness,
 } from "./stream-exec.ts";
+import {
+  type ScopedDiscussionState,
+  type TurnPermissionMode,
+  buildTurnPolicyDirective,
+  isApprovalTierPermissionMode,
+  isNonDiscussPermissionMode,
+  resolveTurnPolicy,
+} from "../chat/turn-policy.ts";
+import {
+  type ThinkingHeartbeatHandle,
+  computeEffectiveInputTokens,
+  createTurnPidTracker,
+  finalizeLiveTaskCardOnTurnEnd,
+  isPreservedInteractiveCardPhase,
+  resolveActiveTurnPid,
+  resolveRecentThreadInputTokens,
+  shouldSkipCliResumeForTurn,
+  startThinkingHeartbeat,
+} from "./turn-runtime.ts";
 
-export { deduplicateRepeatedBotReply, runLocalOpenAiStream, runOllamaStream };
+export { deduplicateRepeatedBotReply, runLocalOpenAiStream, runOllamaStream, type TurnPermissionMode };
 
 const execFileAsync = promisify(execFile);
 
@@ -342,6 +361,7 @@ interface ActiveBotTurnMeta {
   startedAt: number;
   activeThreadId: string;
   currentActivity?: string | null;
+  pid?: number | null;
   activeToolCalls: Array<{ id: string; name: string; summary?: string; status: string }>;
 }
 
@@ -488,7 +508,7 @@ export function collectBotStatusTelemetry(
 export function getLocalBotRuntimeDebug(
   store: ThreePaceStore,
   botId: string,
-): RemoteBotRuntimeSnapshot | null {
+): (RemoteBotRuntimeSnapshot & { pid: number | null }) | null {
   const snap = store.getSnapshotReadOnly();
   const bot = snap.bots.find((b) => b.id === botId);
   if (!bot) return null;
@@ -526,10 +546,21 @@ export function getLocalBotRuntimeDebug(
           }))
         : [];
 
+  let resolvedPid: number | null = null;
   let activeProcessCount = 0;
-  for (const [, run] of matchingRuns) {
-    if (run.child && !run.child.killed && run.child.exitCode === null) {
+  for (let i = matchingRuns.length - 1; i >= 0; i -= 1) {
+    const runPid = resolveActiveTurnPid(matchingRuns[i]![1], null);
+    if (runPid !== null) {
       activeProcessCount += 1;
+      if (resolvedPid === null) {
+        resolvedPid = runPid;
+      }
+    }
+  }
+  if (resolvedPid === null) {
+    resolvedPid = resolveActiveTurnPid(latestRun ?? null, meta ?? null);
+    if (resolvedPid !== null && activeProcessCount === 0) {
+      activeProcessCount = 1;
     }
   }
 
@@ -549,6 +580,7 @@ export function getLocalBotRuntimeDebug(
     activeToolCalls,
     recentTerminalLines: lines.slice(-MAX_BOT_DEBUG_LINES),
     activeProcessCount,
+    pid: resolvedPid,
     fetchedAt: now,
   };
 }
@@ -913,19 +945,21 @@ export function prepareCollabMcpBridge(
   threadId: string | undefined,
   botId: string,
   nodeBinaryOverride?: ResolvedChildNodeBinary,
-  options?: { dispatchScope?: string },
+  options?: { dispatchScope?: string; turnReadOnly?: boolean },
 ): CollabMcpBridgeConfig {
   const serverUrl = (
     process.env.THREEPACE_SERVER_URL || `http://127.0.0.1:${process.env.PORT || SERVER_PORT}`
   ).replace(/\/+$/, "");
   const resolvedNode = nodeBinaryOverride ?? resolveNodeBinaryForChild();
   const dispatchScope = options?.dispatchScope?.trim() || "";
+  const turnReadOnlyFlag = options?.turnReadOnly ? "1" : "0";
   const env: Record<string, string> = {
     THREEPACE_SERVER_URL: serverUrl,
     THREEPACE_THREAD_ID: threadId || "",
     THREEPACE_BOT_ID: botId,
     // Server-signed identity binding verified by POST /api/tools/invoke (see runtime/mcp-session.ts).
     THREEPACE_MCP_SESSION_TOKEN: issueMcpSessionToken(botId, threadId),
+    THREE_PACE_TURN_READ_ONLY: turnReadOnlyFlag,
     ...(dispatchScope ? { THREEPACE_DISPATCH_SCOPE: dispatchScope } : {}),
     ...(resolvedNode.usesElectronFallback ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
   };
@@ -938,7 +972,8 @@ export function prepareCollabMcpBridge(
   try {
     const cfgDir = path.join(path.resolve(dataDir), "mcp-configs");
     fs.mkdirSync(cfgDir, { recursive: true });
-    const safeKey = `${botId}_${threadId || "global"}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+    const modeSuffix = options?.turnReadOnly ? "ro" : "rw";
+    const safeKey = `${botId}_${threadId || "global"}_${modeSuffix}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 68);
     claudeMcpConfigPath = path.join(cfgDir, `collab-${safeKey}.json`);
     const payload = {
       mcpServers: {
@@ -962,6 +997,7 @@ export function prepareCollabMcpBridge(
     `mcp_servers.threepace_collab.env.THREEPACE_THREAD_ID=${JSON.stringify(env.THREEPACE_THREAD_ID)}`,
     `mcp_servers.threepace_collab.env.THREEPACE_BOT_ID=${JSON.stringify(env.THREEPACE_BOT_ID)}`,
     `mcp_servers.threepace_collab.env.THREEPACE_MCP_SESSION_TOKEN=${JSON.stringify(env.THREEPACE_MCP_SESSION_TOKEN)}`,
+    `mcp_servers.threepace_collab.env.THREE_PACE_TURN_READ_ONLY=${JSON.stringify(env.THREE_PACE_TURN_READ_ONLY)}`,
     ...(dispatchScope
       ? [`mcp_servers.threepace_collab.env.THREEPACE_DISPATCH_SCOPE=${JSON.stringify(dispatchScope)}`]
       : []),
@@ -1018,6 +1054,7 @@ export function ensureGeminiCollabMcpRegistered(
         THREEPACE_BOT_ID: "$THREEPACE_BOT_ID",
         THREEPACE_MCP_SESSION_TOKEN: "$THREEPACE_MCP_SESSION_TOKEN",
         THREEPACE_DISPATCH_SCOPE: "$THREEPACE_DISPATCH_SCOPE",
+        THREE_PACE_TURN_READ_ONLY: "$THREE_PACE_TURN_READ_ONLY",
         ...(resolvedNode.usesElectronFallback ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
       },
       trust: true,
@@ -1291,16 +1328,6 @@ export function resolveBotAutoApprove(
   return true;
 }
 
-export type TurnPermissionMode = "discuss" | "review_each" | "default" | "approval" | "full_auto";
-
-function isApprovalTierPermissionMode(mode?: TurnPermissionMode): boolean {
-  return mode === "review_each" || mode === "default" || mode === "approval";
-}
-
-function isNonDiscussPermissionMode(mode?: TurnPermissionMode): boolean {
-  return mode === "review_each" || mode === "default" || mode === "approval" || mode === "full_auto";
-}
-
 export function resolveEffectiveWorkflowTopMode(
   group?: Group | null,
   overrides?: {
@@ -1318,14 +1345,27 @@ export function resolveEffectiveWorkflowTopMode(
   if (overrides?.permissionMode === "discuss") {
     return "discuss";
   }
-  if (
-    overrides?.workflowTopMode === "none" ||
-    overrides?.workflowTopMode === "discuss" ||
-    overrides?.workflowTopMode === "execute"
-  ) {
-    return overrides.workflowTopMode;
-  }
-  if (!isNonDiscussPermissionMode(overrides?.permissionMode)) {
+  const explicitNonDiscuss = isNonDiscussPermissionMode(overrides?.permissionMode);
+  if (explicitNonDiscuss) {
+    // Explicit non-discuss permissionMode ("default" | "full_auto" | "approval" | "review_each")
+    // MUST NEVER be overridden back into "discuss" by stale workflowTopMode or group.discussionState.enabled.
+    if (overrides?.workflowTopMode === "none" || overrides?.workflowTopMode === "execute") {
+      return overrides.workflowTopMode;
+    }
+    if (
+      overrides?.permissionMode === "full_auto" &&
+      (group?.workflowTopMode === "none" || group?.workflowTopMode === "execute")
+    ) {
+      return group.workflowTopMode;
+    }
+  } else {
+    if (
+      overrides?.workflowTopMode === "none" ||
+      overrides?.workflowTopMode === "discuss" ||
+      overrides?.workflowTopMode === "execute"
+    ) {
+      return overrides.workflowTopMode;
+    }
     if (overrides?.discussion?.enabled) return "discuss";
     if (
       group?.workflowTopMode === "none" ||
@@ -1335,13 +1375,6 @@ export function resolveEffectiveWorkflowTopMode(
       return group.workflowTopMode;
     }
     if (group?.discussionState?.enabled) return "discuss";
-  } else if (
-    group?.workflowTopMode === "none" ||
-    group?.workflowTopMode === "execute"
-  ) {
-    if (overrides?.permissionMode === "full_auto") {
-      return group.workflowTopMode;
-    }
   }
   const hasExecuteConfig = Boolean(
     isApprovalTierPermissionMode(overrides?.permissionMode) ||
@@ -2673,6 +2706,7 @@ const CLI_SESSIONS_FILENAME = "cli-sessions.json";
 export interface CliSessionSlot {
   sessionId: string;
   lastSeenMessageId?: string;
+  lastInputTokens?: number;
   updatedAt: number;
 }
 
@@ -2753,8 +2787,10 @@ export function listActiveLocalBotProcesses(store: ThreePaceStore): Array<{
   const pidByBotId = new Map<string, { pid: number | null; threadId: string }>();
   for (const [key, run] of activeRuns.entries()) {
     const threadId = key.includes("::") ? key.slice(0, key.indexOf("::")) : key;
+    const resolvedPid = resolveActiveTurnPid(run, activeBotTurnMeta.get(run.botId));
+    const prev = pidByBotId.get(run.botId);
     pidByBotId.set(run.botId, {
-      pid: typeof run.child?.pid === "number" ? run.child.pid : null,
+      pid: resolvedPid ?? prev?.pid ?? null,
       threadId,
     });
   }
@@ -2767,7 +2803,7 @@ export function listActiveLocalBotProcesses(store: ThreePaceStore): Array<{
         botId: b.id,
         botName: b.name,
         threadId: runInfo?.threadId ?? meta?.activeThreadId ?? b.activeThreadId ?? null,
-        pid: runInfo?.pid ?? null,
+        pid: runInfo?.pid ?? resolveActiveTurnPid(null, meta) ?? null,
         busy: Boolean(b.busy || runInfo),
         turnPhase: b.turnPhase ?? (b.busy ? "thinking" : "idle"),
         startedAt: meta?.startedAt ?? null,
@@ -2883,6 +2919,9 @@ function getCliSessionMap(dataDir: string): Map<string, CliSessionSlot> {
               ...(typeof rec.lastSeenMessageId === "string" && rec.lastSeenMessageId.trim()
                 ? { lastSeenMessageId: rec.lastSeenMessageId.trim() }
                 : {}),
+              ...(typeof rec.lastInputTokens === "number" && Number.isFinite(rec.lastInputTokens) && rec.lastInputTokens > 0
+                ? { lastInputTokens: Math.round(rec.lastInputTokens) }
+                : {}),
               updatedAt: typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : now,
             });
           }
@@ -2960,6 +2999,9 @@ export function setCliSessionSlot(
   const slot: CliSessionSlot = {
     sessionId: cleanId,
     ...(nextLastSeen ? { lastSeenMessageId: nextLastSeen } : {}),
+    ...(typeof prev?.lastInputTokens === "number" && prev.lastInputTokens > 0
+      ? { lastInputTokens: prev.lastInputTokens }
+      : {}),
     updatedAt: Date.now(),
   };
   map.delete(key);
@@ -2972,16 +3014,26 @@ function updateCliSessionLastSeen(
   threadId: string,
   botId: string,
   engine: CliEngineId,
-  lastSeenMessageId: string,
+  lastSeenMessageId?: string,
   accountId?: string | null,
+  lastInputTokens?: number,
 ): void {
-  const cleanMsgId = lastSeenMessageId.trim();
-  if (!cleanMsgId) return;
+  const cleanMsgId = typeof lastSeenMessageId === "string" ? lastSeenMessageId.trim() : "";
+  const validTokens =
+    typeof lastInputTokens === "number" && Number.isFinite(lastInputTokens) && lastInputTokens > 0
+      ? Math.round(lastInputTokens)
+      : undefined;
+  if (!cleanMsgId && validTokens === undefined) return;
   const map = getCliSessionMap(dataDir);
   const key = cliSessionKey(threadId, botId, engine, accountId);
   const prev = map.get(key);
   if (!prev) return;
-  prev.lastSeenMessageId = cleanMsgId;
+  if (cleanMsgId) {
+    prev.lastSeenMessageId = cleanMsgId;
+  }
+  if (validTokens !== undefined) {
+    prev.lastInputTokens = validTokens;
+  }
   prev.updatedAt = Date.now();
   persistCliSessions(dataDir, map);
 }
@@ -3903,6 +3955,7 @@ export function buildSplitPromptContext(
     workerSnapshot?: ActiveWorkerSnapshot | null;
     steeringQueuedForWorker?: boolean;
     readOnly?: boolean;
+    permissionMode?: TurnPermissionMode;
     emailConnected?: boolean;
     serverPort?: number | string | null;
     /** sender of the message carrying `contextCapsule` */
@@ -3965,30 +4018,47 @@ export function buildSplitPromptContext(
   }
 
   const thread = snap.threads.find((t) => t.id === threadId);
-  const isEphemeralReadOnly = Boolean(thread?.ephemeral || thread?.readOnly);
   const group = snap.groups.find(
     (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
   );
-  const effectiveWf = workflowSnapshot ?? resolveTurnWorkflowSnapshot(snap, threadId);
+  const effectiveWf =
+    workflowSnapshot ??
+    resolveTurnWorkflowSnapshot(
+      snap,
+      threadId,
+      options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
+    );
   const effectiveTopMode: WorkflowTopMode =
-    effectiveWf.workflowTopMode ?? resolveEffectiveWorkflowTopMode(group);
-  const isReadOnlyDiscussion = effectiveTopMode === "discuss";
-  const isWorkflowNone = effectiveTopMode === "none";
-
-  if (isEphemeralReadOnly) {
-    parts.push(
-      "[Ephemeral Read-Only Session: read-only tools only, do NOT save memory, do NOT modify files or send external messages]",
+    effectiveWf.workflowTopMode ??
+    resolveEffectiveWorkflowTopMode(
+      group,
+      options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
     );
-  }
+  const isRealMembersOnlyForCtx = Boolean(
+    snap.me.assistantBotId && bot.id === snap.me.assistantBotId && bot.dispatchScope === "real_members_only",
+  );
+  const ctxTurnPolicy = resolveTurnPolicy({
+    userText: extractRawUserRequest(userPrompt ?? "", userPrompt ?? ""),
+    permissionMode: options?.permissionMode,
+    workflowTopMode: effectiveTopMode,
+    groupWorkflowTopMode: group?.workflowTopMode ?? null,
+    groupDiscussion: (group?.discussionState as ScopedDiscussionState | null) ?? null,
+    groupApprovalPolicy: group?.approvalPolicy ?? null,
+    requirePlanApproval: effectiveWf.approvalMode === "on",
+    readOnlyOverride: options?.readOnly,
+    sessionRole: options?.sessionRole,
+    ephemeral: Boolean(thread?.ephemeral),
+    threadReadOnly: Boolean(thread?.readOnly),
+    realMembersOnly: isRealMembersOnlyForCtx,
+    botId: bot.id,
+  });
+  const isEphemeralReadOnly = ctxTurnPolicy.ephemeral;
+  const isReadOnlyDiscussion = ctxTurnPolicy.collaborationMode === "discuss";
+  const isWorkflowNone = effectiveTopMode === "none" && !isReadOnlyDiscussion;
 
-  if (isReadOnlyDiscussion && !isEphemeralReadOnly) {
-    parts.push(
-      [
-        "[Read-Only Turn Mode · 本轮只读模式说明]",
-        "原则：用户的明确授权（如说「开工/放行/去改吧」、点击「确认开工」或切换到执行模式）高于默认只读限制；在获得明确动手授权前，所有讨论、评审、方案打磨阶段保持只读，不修改代码文件、不写入文档/表格、不执行具有写副作用的终端或后台变更操作。",
-        "你依然保留你本机/项目的真实读写与执行能力；如果用户询问你「能不能写入/有没有权限做某事」，必须按你的真实底层能力如实回答（例如：可以，获准或切到执行模式即可立即动手），绝不可谎称自己没有权限！",
-      ].join("\n"),
-    );
+  const turnPolicyDirective = buildTurnPolicyDirective(ctxTurnPolicy);
+  if (turnPolicyDirective) {
+    parts.push(turnPolicyDirective);
   }
 
   if (!isReadOnlyDiscussion && !isEphemeralReadOnly && store) {
@@ -4255,8 +4325,8 @@ export function buildSplitPromptContext(
       [
         "[Plan Approval Gate — Mandatory Before Execution]",
         "This turn has `approvalMode: on` (`requirePlanApproval: true`).",
-        "Before editing files, running mutating commands, spawning workers via `spawn_workers`, or dispatching teammates via `coordinate_bots`, you MUST first call `propose_execution_plan({ title, summary, steps, dispatches? })` (or `spawn_workers` which will automatically pause in `awaiting_approval` until approved) and end your turn to wait for the user to click 「确认开工」.",
-        "Exception (Direct Conversation & Read-Only Fast Path): For pure conversation, brainstorming, discussing concepts/ideas, drafting text/outlines in chat, Q&A, status checks, or quick read-only lookups that do NOT edit files, run mutating commands, or require multi-worker orchestration, NEVER call `propose_execution_plan`, `propose_workflow`, or `spawn_workers` — just reply directly in natural language in one fast turn.",
+        "Before editing files, running mutating commands, spawning workers via `spawn_workers`, or dispatching teammates via `coordinate_bots`, you MUST first call `propose_workflow({ title, summary, mode?, steps })` (or `spawn_workers` which will automatically pause in `awaiting_approval` until approved) and end your turn to wait for the user to click 「确认开工」.",
+        "Exception (Direct Conversation & Read-Only Fast Path): For pure conversation, brainstorming, discussing concepts/ideas, drafting text/outlines in chat, Q&A, status checks, or quick read-only lookups that do NOT edit files, run mutating commands, or require multi-worker orchestration, NEVER call `propose_workflow` or `spawn_workers` — just reply directly in natural language in one fast turn.",
         "Once the user approves the execution plan card, you will be silently resumed and may proceed directly without asking for confirmation again.",
       ].join("\n"),
     );
@@ -5453,6 +5523,7 @@ export async function runSinglePrompt(
     addDirs?: string[];
     autoApprove?: boolean;
     readOnly?: boolean;
+    permissionMode?: TurnPermissionMode;
     sessionRole?: "worker" | "front";
     imagePaths?: string[];
     turnAttachments?: Message["attachments"];
@@ -5467,6 +5538,7 @@ export async function runSinglePrompt(
     onToolEvent?: (tool: CliToolEvent) => void;
     onUsage?: (usage: LlmTokenUsage) => void;
     onActivity?: () => void;
+    onSpawnPid?: (pid: number | null) => void;
   },
 ): Promise<string> {
   // Never execute remote friend bots locally (owned by another peer, not this Mac)
@@ -5474,6 +5546,19 @@ export async function runSinglePrompt(
     return "";
   }
   const run = opts.run ?? { controller: new AbortController() };
+  const handleSpawnPid = createTurnPidTracker({
+    run,
+    getMeta: () => (opts.sessionRole !== "front" ? activeBotTurnMeta.get(opts.bot.id) : undefined),
+    onPidChange: opts.onSpawnPid,
+  });
+  let latestTurnInputTokens = 0;
+  const wrappedOnUsage = (usage: LlmTokenUsage) => {
+    const eff = computeEffectiveInputTokens(usage);
+    if (eff > latestTurnInputTokens) {
+      latestTurnInputTokens = eff;
+    }
+    opts.onUsage?.(usage);
+  };
   const rawOnDelta = opts.onDelta ?? (() => {});
   let attemptStreamedAny = false;
   const onDelta = (d: string) => {
@@ -5503,35 +5588,32 @@ export async function runSinglePrompt(
       opts.bot.dispatchScope === "real_members_only",
   );
   const threadForRo = opts.threadId ? snapNow.threads.find((t) => t.id === opts.threadId) : undefined;
-  const isEphemeralReadOnly = Boolean(threadForRo?.ephemeral || threadForRo?.readOnly);
-  const effectiveAutoApprove =
-    isEphemeralReadOnly || isRealMembersOnlyAssistant
-      ? false
-      : typeof opts.autoApprove === "boolean"
-        ? opts.autoApprove
-        : resolveBotAutoApprove(opts.bot, snapNow, opts.threadId);
   const groupForRo = opts.threadId
     ? snapNow.groups.find(
         (g) => g.threadId === opts.threadId || (threadForRo?.kind === "group" && g.id === threadForRo.targetId),
       )
     : undefined;
-  const discState = groupForRo?.discussionState as
-    | (DiscussionChannelState & { unlockedBotIds?: string[] })
-    | null
-    | undefined;
-  const botGreenlightUnlocked =
-    Boolean(discState?.enabled) &&
-    (Array.isArray(discState?.unlockedBotIds) && discState.unlockedBotIds.length > 0
-      ? discState.unlockedBotIds.includes(opts.bot.id)
-      : discState?.oneShotWriteUnlocked === true);
-  const effectiveReadOnly =
-    isEphemeralReadOnly ||
-    isRealMembersOnlyAssistant ||
-    opts.sessionRole === "front" ||
-    (typeof opts.readOnly === "boolean"
-      ? opts.readOnly
-      : Boolean(discState?.enabled && !botGreenlightUnlocked) ||
-        resolveEffectiveWorkflowTopMode(groupForRo) === "discuss");
+  const discState = groupForRo?.discussionState as ScopedDiscussionState | null | undefined;
+  const singleTurnPolicy = resolveTurnPolicy({
+    userText: opts.userPrompt,
+    permissionMode: opts.permissionMode,
+    groupWorkflowTopMode: groupForRo?.workflowTopMode ?? null,
+    groupDiscussion: discState ?? null,
+    groupApprovalPolicy: groupForRo?.approvalPolicy ?? null,
+    readOnlyOverride: opts.readOnly,
+    autoApproveOverride: opts.autoApprove,
+    sessionRole: opts.sessionRole,
+    ephemeral: Boolean(threadForRo?.ephemeral),
+    threadReadOnly: Boolean(threadForRo?.readOnly),
+    realMembersOnly: isRealMembersOnlyAssistant,
+    botId: opts.bot.id,
+  });
+  const isEphemeralReadOnly = singleTurnPolicy.ephemeral;
+  const effectiveAutoApprove =
+    typeof singleTurnPolicy.autoApproveOverride === "boolean"
+      ? singleTurnPolicy.autoApproveOverride
+      : resolveBotAutoApprove(opts.bot, snapNow, opts.threadId);
+  const effectiveReadOnly = singleTurnPolicy.readOnly;
 
   let effectiveSystemContext = opts.systemContext;
   if (!opts.rawPromptMode) {
@@ -5816,6 +5898,7 @@ export async function runSinglePrompt(
       ? null
       : prepareCollabMcpBridge(store.dataDir, opts.threadId, effectiveBot.id, undefined, {
           ...(isRealMembersOnlyAssistant ? { dispatchScope: "real_members_only" } : {}),
+          turnReadOnly: effectiveReadOnly,
         });
 
   const errors: string[] = [];
@@ -5870,6 +5953,7 @@ export async function runSinglePrompt(
                     : {}),
                   onStatus: opts.onStatus,
                   onActivity: opts.onActivity,
+                  onSpawnPid: handleSpawnPid,
                 },
               );
               if (openCodeOut) return openCodeOut;
@@ -6068,8 +6152,16 @@ export async function runSinglePrompt(
             }
           : undefined;
       const markTurnLastSeen = () => {
-        if (canSaveSession && opts.assistantMessageId) {
-          updateCliSessionLastSeen(store.dataDir, opts.threadId!, cliSessionBotId, eng, opts.assistantMessageId, activeAccountId);
+        if (canSaveSession && (opts.assistantMessageId || latestTurnInputTokens > 0)) {
+          updateCliSessionLastSeen(
+            store.dataDir,
+            opts.threadId!,
+            cliSessionBotId,
+            eng,
+            opts.assistantMessageId,
+            activeAccountId,
+            latestTurnInputTokens > 0 ? latestTurnInputTokens : undefined,
+          );
         }
       };
 
@@ -6095,7 +6187,30 @@ export async function runSinglePrompt(
           !explicitResumeId && canResume
             ? getCliSessionSlot(store.dataDir, opts.threadId!, cliSessionBotId, eng, activeAccountId)
             : undefined;
-        const resumeTargetSessionId = explicitResumeId ?? existingSlot?.sessionId;
+        const previousInputTokens = Math.max(
+          existingSlot?.lastInputTokens ?? 0,
+          opts.threadId
+            ? resolveRecentThreadInputTokens(snapNow.messagesByThread[opts.threadId], opts.bot.id)
+            : 0,
+        );
+        const skipBloatedReadOnlyResume =
+          !explicitResumeId &&
+          Boolean(existingSlot?.sessionId) &&
+          shouldSkipCliResumeForTurn({
+            readOnly: effectiveReadOnly,
+            sessionRole: opts.sessionRole,
+            engine: eng,
+            previousInputTokens,
+          });
+        if (skipBloatedReadOnlyResume) {
+          appendBotDebugLog(
+            opts.bot.id,
+            `[session:skip-readonly-resume] skipped bloated ${eng} session (${previousInputTokens} input tokens > 220000) for fast read-only/front turn`,
+          );
+        }
+        const resumeTargetSessionId = skipBloatedReadOnlyResume
+          ? undefined
+          : (explicitResumeId ?? existingSlot?.sessionId);
         if (resumeTargetSessionId && !run.controller.signal.aborted) {
           const excludeIds = new Set<string>(
             [opts.userMessageId, opts.assistantMessageId].filter((id): id is string => Boolean(id)),
@@ -6139,8 +6254,9 @@ export async function runSinglePrompt(
               onStatus: opts.onStatus,
               onToolEvent: opts.onToolEvent,
               onSessionId,
-              onUsage: opts.onUsage,
+              onUsage: wrappedOnUsage,
               onActivity: opts.onActivity,
+              onSpawnPid: handleSpawnPid,
             });
             if (resumedText) {
               markTurnLastSeen();
@@ -6190,8 +6306,9 @@ export async function runSinglePrompt(
               onStatus: opts.onStatus,
               onToolEvent: opts.onToolEvent,
               onSessionId,
-              onUsage: opts.onUsage,
+              onUsage: wrappedOnUsage,
               onActivity: opts.onActivity,
+              onSpawnPid: handleSpawnPid,
             });
             if (text) {
               markTurnLastSeen();
@@ -6242,8 +6359,9 @@ export async function runSinglePrompt(
               onStatus: opts.onStatus,
               onToolEvent: opts.onToolEvent,
               onSessionId,
-              onUsage: opts.onUsage,
+              onUsage: wrappedOnUsage,
               onActivity: opts.onActivity,
+              onSpawnPid: handleSpawnPid,
             });
             if (fbText) {
               markTurnLastSeen();
@@ -6388,18 +6506,7 @@ function finalizeMessageLiveTaskCard(
   phase: "completed" | "cancelled",
   now: number,
 ): void {
-  if (!msg.liveTaskCard) return;
-  const stepFinalStatus = phase === "cancelled" ? ("failed" as const) : ("done" as const);
-  msg.liveTaskCard = {
-    ...msg.liveTaskCard,
-    phase,
-    updatedAt: now,
-    steps: (msg.liveTaskCard.steps ?? []).map((s) =>
-      s.status === "running"
-        ? { ...s, status: stepFinalStatus, completedAt: s.completedAt ?? now }
-        : s,
-    ),
-  };
+  finalizeLiveTaskCardOnTurnEnd(msg, phase, now);
 }
 
 /**
@@ -6793,6 +6900,7 @@ export interface StartThreadAiRunParams {
     autoApprove?: boolean;
     permissionMode?: TurnPermissionMode;
     sessionRole?: "worker" | "front";
+    onSpawnPid?: (pid: number | null) => void;
   }) => Promise<string>;
   onTurnComplete?: (info: TurnCompleteInfo) => void;
 }
@@ -7612,6 +7720,7 @@ export function startThreadAiRun(
   let setupClearWatchdogs: (() => void) | null = null;
   let setupClearP2pKeepalive: (() => void) | null = null;
   let setupClearPendingStatus: (() => void) | null = null;
+  let setupClearThinkingHeartbeat: (() => void) | null = null;
   let setupOffStoreClose: (() => void) | null = null;
   try {
   activeRuns.set(runKey, run);
@@ -7620,44 +7729,52 @@ export function startThreadAiRun(
       startedAt,
       activeThreadId: params.threadId,
       currentActivity: null,
+      pid: null,
       activeToolCalls: [],
     });
   }
+  const handleTurnSpawnPid = createTurnPidTracker({
+    run,
+    getMeta: () => (!isFrontSession ? activeBotTurnMeta.get(params.bot.id) : undefined),
+    onPidChange: (pid) => {
+      if (pid !== null) {
+        appendBotDebugLog(params.bot.id, `[proc:spawn] pid=${pid}`);
+      }
+    },
+  });
   appendBotDebugLog(
     params.bot.id,
     `[turn:start] role=${sessionRole} engine=${params.bot.engine} model=${params.bot.model} thread=${params.threadId}`,
   );
   const snapForCtx = store.getSnapshot();
   const activeThreadForTurn = snapForCtx.threads.find((t) => t.id === params.threadId);
+  const groupForTurn = snapForCtx.groups.find(
+    (g) => g.threadId === params.threadId || (activeThreadForTurn?.kind === "group" && g.id === activeThreadForTurn.targetId),
+  );
   const isEphemeralReadOnlyTurn = Boolean(activeThreadForTurn?.ephemeral || activeThreadForTurn?.readOnly);
   const isRealMembersOnlyAssistant = Boolean(
     snapForCtx.me.assistantBotId &&
       params.bot.id === snapForCtx.me.assistantBotId &&
       params.bot.dispatchScope === "real_members_only",
   );
-  const turnReadOnly = isEphemeralReadOnlyTurn
-    ? true
-    : isRealMembersOnlyAssistant
-      ? true
-      : isFrontSession
-        ? true
-        : params.permissionMode === "discuss"
-          ? true
-          : isNonDiscussPermissionMode(params.permissionMode)
-            ? false
-            : typeof params.readOnly === "boolean"
-              ? params.readOnly
-              : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
-  const turnAutoApprove: boolean | undefined =
-    isEphemeralReadOnlyTurn || isRealMembersOnlyAssistant
-      ? false
-      : typeof params.autoApprove === "boolean"
-        ? params.autoApprove
-        : params.permissionMode === "full_auto"
-          ? true
-          : params.permissionMode === "discuss" || isApprovalTierPermissionMode(params.permissionMode)
-            ? false
-            : undefined;
+  const turnPolicy = resolveTurnPolicy({
+    userText: rawUserRequest || effectivePrompt,
+    permissionMode: params.permissionMode,
+    workflowTopMode: effectiveWorkflowSnapshot.workflowTopMode,
+    groupWorkflowTopMode: groupForTurn?.workflowTopMode ?? null,
+    groupDiscussion: (groupForTurn?.discussionState as ScopedDiscussionState | null) ?? null,
+    groupApprovalPolicy: groupForTurn?.approvalPolicy ?? null,
+    requirePlanApproval: effectiveWorkflowSnapshot.approvalMode === "on",
+    readOnlyOverride: params.readOnly,
+    autoApproveOverride: params.autoApprove,
+    sessionRole,
+    ephemeral: Boolean(activeThreadForTurn?.ephemeral),
+    threadReadOnly: Boolean(activeThreadForTurn?.readOnly),
+    realMembersOnly: isRealMembersOnlyAssistant,
+    botId: params.bot.id,
+  });
+  const turnReadOnly = turnPolicy.readOnly;
+  const turnAutoApprove: boolean | undefined = turnPolicy.autoApproveOverride;
   const emailConnectedSync = hasConnectedComposioEmailSync(store);
   const splitCtx = buildSplitPromptContext(
     snapForCtx,
@@ -7672,6 +7789,7 @@ export function startThreadAiRun(
       sessionRole,
       steeringQueuedForWorker: params.steeringQueuedForWorker,
       readOnly: turnReadOnly,
+      ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
       emailConnected: emailConnectedSync,
       requesterUserId: resolveCapsuleRequester(snapForCtx, params.userMsg),
     },
@@ -7679,9 +7797,6 @@ export function startThreadAiRun(
   let systemContext = splitCtx.systemPrompt;
   if (splitCtx.autoMatchedSkillIds && splitCtx.autoMatchedSkillIds.length > 0) {
     recordSkillUsage(store, splitCtx.autoMatchedSkillIds);
-  }
-  if (params.permissionMode === "review_each") {
-    systemContext = `${systemContext}\n\n[SECURITY POLICY · STRICT STEP-BY-STEP APPROVAL (review_each)]\nYou are running in strict step-by-step approval mode (review_each). Before EVERY non-readonly execution, file write, shell command, or worker/tool dispatch, you MUST present the exact planned action and obtain explicit user approval first. Never auto-execute mutating steps without approval.`;
   }
 
   const seenDmUserMsgIds = new Set<string>();
@@ -7922,10 +8037,20 @@ export function startThreadAiRun(
   setupClearP2pKeepalive = clearP2pKeepalive;
   setupClearPendingStatus = clearPendingStatus;
 
+  let thinkingHeartbeat: ThinkingHeartbeatHandle | null = null;
+  const clearThinkingHeartbeat = () => {
+    if (thinkingHeartbeat) {
+      thinkingHeartbeat.stop();
+      thinkingHeartbeat = null;
+    }
+  };
+  setupClearThinkingHeartbeat = clearThinkingHeartbeat;
+
   // Closing the store cancels this run first: every stream / status / watchdog callback then sees an aborted
   // run and returns before touching the (soon closed) database; the finally block skips finalization.
   const offStoreClose = store.onClose(() => {
     terminateRunGracefully(run);
+    clearThinkingHeartbeat();
     clearP2pKeepalive();
     clearWatchdogs();
     clearPendingStatus();
@@ -8075,6 +8200,7 @@ export function startThreadAiRun(
 
   const countedReadSkillToolUseIds = new Set<string>();
   const onToolEvent = (tool: CliToolEvent) => {
+    clearThinkingHeartbeat();
     markStartupActivity();
     const toolUseKey = typeof tool.toolUseId === "string" && tool.toolUseId.trim() ? tool.toolUseId.trim() : "";
     if (tool.state === "done" || tool.state === "error") {
@@ -8191,6 +8317,7 @@ export function startThreadAiRun(
     if (!clean) return;
     const toolChanged = recordToolStatusOnRun(run, clean);
     if (toolChanged) {
+      clearThinkingHeartbeat();
       syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
       stashPreToolNarrationIfAny();
     }
@@ -8198,6 +8325,9 @@ export function startThreadAiRun(
       appendBotDebugLog(params.bot.id, `[status] ${clean}`);
     }
     const parsedTool = parseToolStatus(clean);
+    if (parsedTool) {
+      clearThinkingHeartbeat();
+    }
     if (parsedTool && normalizeSyncedToolName(parsedTool.name) === "invoke_subagent") {
       const subCardOut = store.mutate("ai_tool_step_sync", (snap, helpers) => {
         const hadCardBefore = Boolean(
@@ -8258,6 +8388,7 @@ export function startThreadAiRun(
   let markedThinking = false;
   const onDelta = (delta: string) => {
     if (delta) {
+      clearThinkingHeartbeat();
       markStartupActivity();
     }
     anonymousInFlightToolCount = 0;
@@ -8394,6 +8525,40 @@ export function startThreadAiRun(
           effectiveRunPromptForModel = `${effectiveRunPromptForModel}\n\n${buildLiveEmailCapabilityDirective()}`;
         }
       }
+      if (!isFrontSession && !store.isClosed && !run.aborted && !run.controller.signal.aborted) {
+        try {
+          const curBotBeforeSpawn = store.getSnapshotReadOnly().bots.find((b) => b.id === params.bot.id);
+          if (
+            curBotBeforeSpawn?.busy &&
+            (curBotBeforeSpawn.turnPhase === "accepted" || curBotBeforeSpawn.turnPhase === "starting")
+          ) {
+            store.patchBotEntityFast(
+              params.bot.id,
+              (b) => {
+                if (b.busy && (b.turnPhase === "accepted" || b.turnPhase === "starting")) {
+                  b.turnPhase = "thinking";
+                }
+              },
+              { reason: "ai_stage" },
+            );
+          }
+        } catch {
+          // ignore if bot missing or store closing
+        }
+        thinkingHeartbeat = startThinkingHeartbeat({
+          store,
+          botId: params.bot.id,
+          startedAt,
+          hasActiveToolCall: () => getActiveToolCount() > 0,
+          isAborted: () => Boolean(run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run),
+          onTick: (activity) => {
+            const meta = activeBotTurnMeta.get(params.bot.id);
+            if (meta) {
+              meta.currentActivity = activity;
+            }
+          },
+        });
+      }
       const workPromise = params.customRunner
         ? params.customRunner({
             signal: run.controller.signal,
@@ -8405,6 +8570,7 @@ export function startThreadAiRun(
             ...(turnAutoApprove !== undefined ? { autoApprove: turnAutoApprove } : {}),
             ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
             sessionRole,
+            onSpawnPid: handleTurnSpawnPid,
           })
         : isCadencePreviewEnabled(store.dataDir)
           ? runCadencePreview({
@@ -8460,6 +8626,7 @@ export function startThreadAiRun(
               userPrompt: effectiveRunPromptForModel,
               threadId: params.threadId,
               readOnly: turnReadOnly,
+              ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
               ...(turnAutoApprove !== undefined ? { autoApprove: turnAutoApprove } : {}),
               sessionRole,
               userMessageId: params.userMsg.id,
@@ -8484,6 +8651,7 @@ export function startThreadAiRun(
               onToolEvent,
               onUsage,
               onActivity: () => resetIdleWatchdog(true),
+              onSpawnPid: handleTurnSpawnPid,
             });
       workPromise.catch(() => { /* handled via Promise.race */ });
       const finalText = await Promise.race([workPromise, timeoutBarrier]);
@@ -8492,20 +8660,18 @@ export function startThreadAiRun(
       // Deterministic Auto-Continue Watchdog for Codex worker turns (reuses same Codex session & KV-Cache)
       const snapForWatchdog = store.getSnapshot();
       const groupForWatchdog = snapForWatchdog.groups.find((g) => g.threadId === params.threadId);
-      const discStateForWatchdog = groupForWatchdog?.discussionState as
-        | (DiscussionChannelState & { unlockedBotIds?: string[] })
-        | null
-        | undefined;
-      const watchdogGreenlightUnlocked =
-        Boolean(discStateForWatchdog?.enabled) &&
-        (Array.isArray(discStateForWatchdog?.unlockedBotIds) && discStateForWatchdog.unlockedBotIds.length > 0
-          ? discStateForWatchdog.unlockedBotIds.includes(params.bot.id)
-          : discStateForWatchdog?.oneShotWriteUnlocked === true);
-      const watchdogEffectiveReadOnly =
-        sessionRole === "front" ||
-        turnReadOnly ||
-        Boolean(discStateForWatchdog?.enabled && !watchdogGreenlightUnlocked) ||
-        resolveEffectiveWorkflowTopMode(groupForWatchdog) === "discuss";
+      const discStateForWatchdog = groupForWatchdog?.discussionState as ScopedDiscussionState | null | undefined;
+      const watchdogEffectiveReadOnly = resolveTurnPolicy({
+        permissionMode: params.permissionMode,
+        workflowTopMode: effectiveWorkflowSnapshot.workflowTopMode,
+        groupWorkflowTopMode: groupForWatchdog?.workflowTopMode ?? null,
+        groupDiscussion: discStateForWatchdog ?? null,
+        readOnlyOverride: turnReadOnly,
+        sessionRole,
+        ephemeral: isEphemeralReadOnlyTurn,
+        realMembersOnly: isRealMembersOnlyAssistant,
+        botId: params.bot.id,
+      }).readOnly;
 
       if (
         params.bot.engine === "codex" &&
@@ -8609,6 +8775,7 @@ export function startThreadAiRun(
             onToolEvent,
             onUsage,
             onActivity: () => resetIdleWatchdog(true),
+            onSpawnPid: handleTurnSpawnPid,
           });
           continuePromise.catch(() => { /* handled via Promise.race */ });
           const continuedText = await Promise.race([continuePromise, timeoutBarrier]);
@@ -8625,6 +8792,7 @@ export function startThreadAiRun(
         `[error] ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
+      clearThinkingHeartbeat();
       clearP2pKeepalive();
       clearWatchdogs();
       clearPendingStatus();
@@ -8935,14 +9103,58 @@ export function startThreadAiRun(
         let completedTaskCardForP2p: Message | null = null;
 
         store.mutate(isFailure ? "ai_run_failed" : "ai_run_completed", (snap, helpers) => {
-          const bot = snap.bots.find((b) => b.id === params.bot.id);
-          const ownTl = run.taskLineId
+          const existingMsgPre = (snap.messagesByThread[params.threadId] ?? []).find(
+            (m) => m.id === placeholder.id,
+          );
+          const linkedInteractiveTl = (snap.taskLines ?? []).find(
+            (tl) =>
+              tl.threadId === params.threadId &&
+              (tl.cardMessageId === placeholder.id ||
+                (existingMsgPre?.liveTaskCard?.taskLineId &&
+                  tl.id === existingMsgPre.liveTaskCard.taskLineId)) &&
+              isPreservedInteractiveCardPhase(tl.liveTaskCard?.phase),
+          );
+          const hasAttachedInteractiveCard = Boolean(
+            isPreservedInteractiveCardPhase(existingMsgPre?.liveTaskCard?.phase) ||
+              linkedInteractiveTl,
+          );
+
+          let ownTl = run.taskLineId
             ? (snap.taskLines ?? []).find((t) => t.id === run.taskLineId)
             : undefined;
+          let ownHasActiveWorkers = params.isWorkflowDeliveryTurn ? false : hasActiveLiveWorkers(ownTl);
+
+          // If `proposeWorkflow` (or an approval gate) attached a separate `proposed` / `awaiting_approval`
+          // workflow card during this turn, clean up the unused auto-created solo `ownTl` so it never
+          // clobbers the proposed card or leaves an empty duplicate taskLine behind.
+          if (
+            hasAttachedInteractiveCard &&
+            ownTl &&
+            (!linkedInteractiveTl || ownTl.id !== linkedInteractiveTl.id) &&
+            ownTl.id !== existingMsgPre?.liveTaskCard?.taskLineId &&
+            !isPreservedInteractiveCardPhase(ownTl.liveTaskCard?.phase) &&
+            !ownHasActiveWorkers &&
+            (!Array.isArray(ownTl.subagents) || ownTl.subagents.length === 0)
+          ) {
+            const abandonedTlId = ownTl.id;
+            removeTaskNeedsYouInDraft(snap, abandonedTlId);
+            snap.taskLines = (snap.taskLines ?? []).filter((t) => t.id !== abandonedTlId);
+            const tMsgs = snap.messagesByThread[params.threadId];
+            if (tMsgs) {
+              snap.messagesByThread[params.threadId] = tMsgs.filter(
+                (m) => !(m.kind === "task_card" && m.liveTaskCard?.taskLineId === abandonedTlId),
+              );
+            }
+            run.taskLineId = linkedInteractiveTl?.id ?? existingMsgPre?.liveTaskCard?.taskLineId ?? null;
+            ownTl = linkedInteractiveTl;
+            ownHasActiveWorkers = false;
+          }
+
           const ownAwaitingApproval = Boolean(
-            ownTl && (ownTl.status === "waiting_user" || ownTl.liveTaskCard?.phase === "awaiting_approval"),
+            ownTl &&
+              (ownTl.status === "waiting_user" ||
+                isPreservedInteractiveCardPhase(ownTl.liveTaskCard?.phase)),
           );
-          const ownHasActiveWorkers = params.isWorkflowDeliveryTurn ? false : hasActiveLiveWorkers(ownTl);
           const hasOtherActiveDispatchedCard = (snap.taskLines ?? []).some(
             (tl) =>
               tl.id !== run.taskLineId &&
@@ -8954,7 +9166,9 @@ export function startThreadAiRun(
           // workers keep running in the background; they never keep the lead busy (same rule as the dispatch branches)
           releaseLeadAfterTurnInDraft(snap, params.bot.id, params.threadId, {
             hasOtherActiveRuns: hasOtherActiveRunsForBot,
-            awaitingApproval: ownAwaitingApproval,
+            awaitingApproval: Boolean(
+              ownTl && (ownTl.status === "waiting_user" && ownTl.liveTaskCard?.phase !== "proposed" || ownTl.liveTaskCard?.phase === "awaiting_approval"),
+            ),
             workersActive: ownHasActiveWorkers || hasOtherActiveDispatchedCard,
           });
 
@@ -9074,11 +9288,11 @@ export function startThreadAiRun(
               ? preToolNarrationSegments.map((s) => s.trim()).filter(Boolean)
               : [];
           const finalizedLiveCardForMsg =
-            ownTl?.liveTaskCard && !ownAwaitingApproval && !ownHasActiveWorkers
+            !hasAttachedInteractiveCard && ownTl?.liveTaskCard && !ownAwaitingApproval && !ownHasActiveWorkers
               ? structuredClone(ownTl.liveTaskCard)
               : null;
           const existingMsg = (snap.messagesByThread[params.threadId] ?? []).find((m) => m.id === placeholder.id);
-          if (silentSuppressed) {
+          if (silentSuppressed && !hasAttachedInteractiveCard) {
             const list = snap.messagesByThread[params.threadId];
             if (list) {
               const idx = list.findIndex((m) => m.id === placeholder.id);
@@ -9106,7 +9320,13 @@ export function startThreadAiRun(
             if (preserveNarrationSegments.length > 0) {
               (existingMsg as MessageWithToolCalls).narrationSegments = preserveNarrationSegments;
             }
-            if (cleanOutput || !existingMsg.text.trim() || finalOutput) {
+            const keepProposedFallbackText =
+              hasAttachedInteractiveCard &&
+              !finalOutput &&
+              preToolNarrationSegments.length === 0 &&
+              !isFailure &&
+              Boolean(existingMsg.text.trim());
+            if (!keepProposedFallbackText && (cleanOutput || !existingMsg.text.trim() || finalOutput)) {
               existingMsg.text = cleanOutput;
             }
             const toolDoneFallback =
@@ -9122,7 +9342,12 @@ export function startThreadAiRun(
             );
             existingMsg.text = resolvedText;
             (existingMsg as Message & { streaming?: boolean }).streaming = false;
-            if (finalizedLiveCardForMsg) {
+            if (
+              !isPreservedInteractiveCardPhase(existingMsg.liveTaskCard?.phase) &&
+              linkedInteractiveTl?.liveTaskCard
+            ) {
+              existingMsg.liveTaskCard = structuredClone(linkedInteractiveTl.liveTaskCard);
+            } else if (finalizedLiveCardForMsg && !hasAttachedInteractiveCard) {
               existingMsg.liveTaskCard = structuredClone(finalizedLiveCardForMsg);
               if (ownTl) ownTl.cardMessageId = existingMsg.id;
             }
@@ -9201,7 +9426,7 @@ export function startThreadAiRun(
             thread.unreadCount = (thread.unreadCount || 0) + 1;
           }
 
-          if (!ownAwaitingApproval && !ownHasActiveWorkers) {
+          if (!ownAwaitingApproval && !ownHasActiveWorkers && !hasAttachedInteractiveCard) {
             updateTaskLineOnCompletion(
               snap,
               run.taskLineId,
@@ -9339,6 +9564,7 @@ export function startThreadAiRun(
 
   return suppressVisiblePlaceholder && createdCardMessage ? createdCardMessage : placeholder;
   } catch (setupErr) {
+    setupClearThinkingHeartbeat?.();
     setupClearP2pKeepalive?.();
     setupClearWatchdogs?.();
     setupClearPendingStatus?.();

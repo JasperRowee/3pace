@@ -5722,7 +5722,7 @@ export class P2pSyncCoordinator {
 
     const existing = snapRO.bots.find((b) => b.id === botId);
     if (existing) {
-      if (existing.isRemoteFriendBot !== true) {
+      if (existing.isRemoteFriendBot !== true || existing.ownerId === snapRO.me.id) {
         return { ok: true, updated: false, botId };
       }
       const existingOwnerRaw = normalizeRawNodeId(existing.ownerNodeId ?? "");
@@ -10384,43 +10384,47 @@ export class P2pSyncCoordinator {
 
     const existing = snap.bots.find((b) => b.id === botId);
     if (existing) {
+      // Strictly protect locally-owned bots from having their profile or avatar
+      // (avatarShape, avatarColor, avatarUrl, avatarCrop, mascotExpression) overwritten
+      // by a peer's stale cached botProfile during P2P sync/reconcile.
+      if (existing.isRemoteFriendBot !== true || existing.ownerId === snap.me.id) {
+        return false;
+      }
       let changed = false;
-      if (existing.isRemoteFriendBot === true) {
-        if (typeof profile.name === "string" && profile.name.trim() && existing.name !== profile.name.trim()) {
-          existing.name = profile.name.trim();
+      if (typeof profile.name === "string" && profile.name.trim() && existing.name !== profile.name.trim()) {
+        existing.name = profile.name.trim();
+        changed = true;
+      }
+      if (typeof profile.title === "string" && existing.title !== profile.title) {
+        existing.title = profile.title;
+        changed = true;
+      }
+      if (existing.localModelOverride !== true) {
+        if (profile.engine && existing.engine !== profile.engine) {
+          existing.engine = profile.engine;
           changed = true;
         }
-        if (typeof profile.title === "string" && existing.title !== profile.title) {
-          existing.title = profile.title;
+        if (typeof profile.model === "string" && profile.model.trim() && existing.model !== profile.model.trim()) {
+          existing.model = profile.model.trim();
           changed = true;
         }
-        if (existing.localModelOverride !== true) {
-          if (profile.engine && existing.engine !== profile.engine) {
-            existing.engine = profile.engine;
-            changed = true;
-          }
-          if (typeof profile.model === "string" && profile.model.trim() && existing.model !== profile.model.trim()) {
-            existing.model = profile.model.trim();
-            changed = true;
-          }
-        }
-        if (resolvedOwnerNodeId && existing.ownerNodeId !== resolvedOwnerNodeId) {
-          existing.ownerNodeId = resolvedOwnerNodeId;
-          existing.ownerId = resolvedOwnerNodeId;
-          changed = true;
-        }
-        if (resolvedOwnerName && existing.ownerName !== resolvedOwnerName) {
-          existing.ownerName = resolvedOwnerName;
-          changed = true;
-        }
-        if (Array.isArray(profile.ownerAvailableModels) && profile.ownerAvailableModels.length > 0) {
-          existing.ownerAvailableModels = profile.ownerAvailableModels;
-          changed = true;
-        }
-        if (typeof profile.ownerDeviceName === "string" && existing.ownerDeviceName !== profile.ownerDeviceName) {
-          existing.ownerDeviceName = profile.ownerDeviceName;
-          changed = true;
-        }
+      }
+      if (resolvedOwnerNodeId && existing.ownerNodeId !== resolvedOwnerNodeId) {
+        existing.ownerNodeId = resolvedOwnerNodeId;
+        existing.ownerId = resolvedOwnerNodeId;
+        changed = true;
+      }
+      if (resolvedOwnerName && existing.ownerName !== resolvedOwnerName) {
+        existing.ownerName = resolvedOwnerName;
+        changed = true;
+      }
+      if (Array.isArray(profile.ownerAvailableModels) && profile.ownerAvailableModels.length > 0) {
+        existing.ownerAvailableModels = profile.ownerAvailableModels;
+        changed = true;
+      }
+      if (typeof profile.ownerDeviceName === "string" && existing.ownerDeviceName !== profile.ownerDeviceName) {
+        existing.ownerDeviceName = profile.ownerDeviceName;
+        changed = true;
       }
       const incomingShape =
         typeof profile.avatarShape === "string" && profile.avatarShape.trim() ? profile.avatarShape.trim() : null;
@@ -10432,10 +10436,6 @@ export class P2pSyncCoordinator {
       }
       if (incomingColor && existing.avatarColor !== incomingColor) {
         existing.avatarColor = incomingColor;
-        changed = true;
-      }
-      if (resolvedOwnerNodeId && existing.isRemoteFriendBot === true && existing.ownerNodeId !== resolvedOwnerNodeId) {
-        existing.ownerNodeId = resolvedOwnerNodeId;
         changed = true;
       }
       if (profile.avatarUrl !== undefined && existing.avatarUrl !== profile.avatarUrl) {
@@ -10963,7 +10963,7 @@ export class P2pSyncCoordinator {
         if (!bp || typeof bp.id !== "string" || !bp.id.trim()) return false;
         const existing = roSnapForBots.bots.find((b) => b.id === bp.id.trim());
         if (!existing) return true;
-        if (existing.isRemoteFriendBot !== true) return false;
+        if (existing.isRemoteFriendBot !== true || existing.ownerId === roSnapForBots.me.id) return false;
         return (
           (bp.name && bp.name !== existing.name) ||
           (bp.title && bp.title !== existing.title) ||
@@ -11123,13 +11123,18 @@ export class P2pSyncCoordinator {
     opts?: { peerUrl?: string | null; timeoutMs?: number },
   ): Promise<AvatarSyncResult> {
     const cursor = this.ensureCursor(peerNodeId, opts?.peerUrl);
+    const roSnap = this.store.getSnapshotReadOnly();
+    const myId = roSnap.me.id;
     let targetIds: string[];
     if (botIds && botIds.length > 0) {
-      targetIds = botIds;
+      targetIds = botIds.filter((id) => {
+        const b = roSnap.bots.find((x) => x.id === id);
+        return !b || (b.isRemoteFriendBot === true && b.ownerId !== myId);
+      });
     } else {
-      const roSnap = this.store.getSnapshotReadOnly();
-      const myId = roSnap.me.id;
-      targetIds = roSnap.bots.filter((b) => b.ownerId !== myId).map((b) => b.id);
+      targetIds = roSnap.bots
+        .filter((b) => b.isRemoteFriendBot === true && b.ownerId !== myId)
+        .map((b) => b.id);
     }
 
     const syncedIds: string[] = [];
@@ -11150,7 +11155,7 @@ export class P2pSyncCoordinator {
       this.avatarCache.set(botId, payload);
       this.store.mutate("p2p_sync_avatar", (snap) => {
         const bot = snap.bots.find((b) => b.id === botId);
-        if (bot) {
+        if (bot && bot.isRemoteFriendBot === true && bot.ownerId !== snap.me.id) {
           if (typeof payload.avatarShape === "string" && payload.avatarShape.trim()) {
             bot.avatarShape = payload.avatarShape.trim();
           }

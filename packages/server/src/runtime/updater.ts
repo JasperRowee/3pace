@@ -540,7 +540,7 @@ async function parseReleasePayload(raw: unknown): Promise<ReleaseManifest | null
   return null;
 }
 
-function resetDownloadState(): void {
+export function resetDownloadState(): void {
   downloadState = {
     phase: "idle",
     downloadedBytes: 0,
@@ -1226,105 +1226,465 @@ export function openDownloadedInstaller(revealInFinder = false): OpenInstallerRe
   }
 }
 
-async function runInstallerDownloadTask(
+const DOWNLOAD_CONNECT_TIMEOUT_MS = 30_000;
+const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
+const DOWNLOAD_MAX_ATTEMPTS = 12;
+const DOWNLOAD_RETRY_BACKOFF_MS = [1_000, 2_000, 3_000, 5_000, 8_000] as const;
+const GITHUB_MIRROR_PREFIXES = [
+  "https://gh-proxy.com/",
+  "https://mirror.ghproxy.com/",
+] as const;
+
+export interface InstallerDownloadOptions {
+  connectTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  maxAttempts?: number;
+  retryBackoffMs?: readonly number[];
+  mirrorPrefixes?: readonly string[];
+}
+
+function parseContentRangeHeader(
+  header: string | null,
+): { start?: number; end?: number; total?: number } | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  const unsatisfied = /^bytes\s+\*\/(\d+)$/i.exec(trimmed);
+  if (unsatisfied?.[1]) {
+    const total = Number.parseInt(unsatisfied[1], 10);
+    return Number.isFinite(total) ? { total } : null;
+  }
+  const rangeMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(trimmed);
+  if (!rangeMatch) return null;
+  const start = Number.parseInt(rangeMatch[1]!, 10);
+  const end = Number.parseInt(rangeMatch[2]!, 10);
+  const total = rangeMatch[3] === "*" ? undefined : Number.parseInt(rangeMatch[3]!, 10);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return {
+    start,
+    end,
+    total: total !== undefined && Number.isFinite(total) ? total : undefined,
+  };
+}
+
+function getExistingPartSize(partPath: string): number {
+  try {
+    if (!fs.existsSync(partPath)) return 0;
+    const stat = fs.statSync(partPath);
+    return stat.isFile() && stat.size > 0 ? stat.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function buildDownloadUrlCandidates(
+  primaryUrl: string,
+  mirrorPrefixes: readonly string[] = GITHUB_MIRROR_PREFIXES,
+): string[] {
+  const candidates = [primaryUrl];
+  if (/^https:\/\/github\.com\//i.test(primaryUrl)) {
+    for (const prefix of mirrorPrefixes) {
+      const normalizedPrefix = prefix.endsWith("/") ? prefix : `${prefix}/`;
+      const mirrored = `${normalizedPrefix}${primaryUrl}`;
+      if (!candidates.includes(mirrored)) {
+        candidates.push(mirrored);
+      }
+    }
+  }
+  return candidates;
+}
+
+async function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => {
+      hash.update(chunk);
+    });
+    stream.on("error", reject);
+    stream.on("end", () => {
+      resolve(hash.digest("hex").toLowerCase());
+    });
+  });
+}
+
+async function flushAndCloseWriteStream(stream: fs.WriteStream | null): Promise<void> {
+  if (!stream || stream.destroyed || stream.closed) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    stream.once("close", done);
+    stream.once("error", done);
+    try {
+      stream.end();
+    } catch {
+      done();
+    }
+  });
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+export async function runInstallerDownloadTask(
   release: ReleaseManifest,
   filePath: string,
   autoOpen: boolean,
+  options?: InstallerDownloadOptions,
 ): Promise<void> {
   const partPath = `${filePath}.part`;
-  let writeStream: fs.WriteStream | null = null;
+  const connectTimeoutMs = options?.connectTimeoutMs ?? DOWNLOAD_CONNECT_TIMEOUT_MS;
+  const idleTimeoutMs = options?.idleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS;
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? DOWNLOAD_MAX_ATTEMPTS);
+  const retryBackoffMs = options?.retryBackoffMs ?? DOWNLOAD_RETRY_BACKOFF_MS;
+  const candidates = buildDownloadUrlCandidates(release.downloadUrl, options?.mirrorPrefixes);
 
   try {
-    const res = await fetch(release.downloadUrl, {
-      headers: { "User-Agent": "3pace-updater" },
-      redirect: "follow",
-      signal: AbortSignal.timeout(120_000),
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+
+    let totalBytes = release.assetSize ?? downloadState.totalBytes ?? 0;
+    let downloadedBytes = getExistingPartSize(partPath);
+    const initialPercent =
+      totalBytes > 0 && downloadedBytes > 0
+        ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
+        : 0;
+
+    downloadState = {
+      ...downloadState,
+      phase: "downloading",
+      version: release.version,
+      assetName: downloadState.assetName ?? release.assetName,
+      filePath,
+      downloadedBytes,
+      totalBytes,
+      percent: initialPercent,
+      error: undefined,
+    };
+    broadcastUpdaterStatus({
+      updateAvailable: true,
+      readyToRestart: false,
+      version: release.version,
+      phase: "downloading",
+      percent: initialPercent,
     });
 
-    if (!res.ok || !res.body) {
+    let lastBroadcastStep = Math.floor(initialPercent / 10);
+    let candidateIndex = 0;
+    let consecutiveFailuresOnCandidate = 0;
+    let downloadCompleted = false;
+    let lastErrorMessage = "下载安装包时发生网络错误";
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const existingBytes = getExistingPartSize(partPath);
+      downloadedBytes = existingBytes;
+      const attemptUrl = candidates[candidateIndex]!;
+      const isMirror = candidateIndex > 0;
+
+      const attemptController = new AbortController();
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearTimer = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+      const resetTimer = (ms: number, reason: string) => {
+        clearTimer();
+        idleTimer = setTimeout(() => {
+          attemptController.abort(new Error(reason));
+        }, ms);
+      };
+
+      let writeStream: fs.WriteStream | null = null;
+      let bytesReceivedThisAttempt = 0;
+      let nonRetryableFatalError: string | null = null;
+      let rotateCandidateImmediately = false;
+
+      try {
+        const headers: Record<string, string> = {
+          "User-Agent": "3pace-updater",
+        };
+        if (existingBytes > 0) {
+          headers.Range = `bytes=${existingBytes}-`;
+        }
+
+        resetTimer(connectTimeoutMs, `连接超时 (${connectTimeoutMs}ms)`);
+        const res = await fetch(attemptUrl, {
+          headers,
+          redirect: "follow",
+          signal: attemptController.signal,
+        });
+
+        if (res.status === 416) {
+          try {
+            await res.body?.cancel();
+          } catch {
+            // ignore
+          }
+          clearTimer();
+          const contentRange = parseContentRangeHeader(res.headers.get("content-range"));
+          const knownTotal = contentRange?.total ?? release.assetSize ?? 0;
+          if (knownTotal > 0 && existingBytes === knownTotal) {
+            totalBytes = knownTotal;
+            downloadedBytes = existingBytes;
+            downloadCompleted = true;
+            break;
+          }
+          try {
+            if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+          } catch {
+            // ignore
+          }
+          downloadedBytes = 0;
+          lastBroadcastStep = 0;
+          throw new Error("分片偏移与服务端不一致 (HTTP 416)，已重置分片并重试");
+        }
+
+        if (!res.ok || !res.body) {
+          const status = res.status;
+          try {
+            await res.body?.cancel();
+          } catch {
+            // ignore
+          }
+          clearTimer();
+          const isRetryableHttp = status === 408 || status === 429 || status >= 500;
+          if (!isRetryableHttp && !isMirror) {
+            nonRetryableFatalError = `下载安装包失败 (HTTP ${status})`;
+          } else {
+            if (!isRetryableHttp && isMirror) {
+              rotateCandidateImmediately = true;
+            }
+            throw new Error(`下载安装包失败 (HTTP ${status})`);
+          }
+        } else {
+          const contentLengthHeader = res.headers.get("content-length");
+          const parsedLength = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : 0;
+          const validContentLength = Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : 0;
+          const contentRange = parseContentRangeHeader(res.headers.get("content-range"));
+
+          let writeFlags: "a" | "w" = "w";
+          let attemptStartBytes = 0;
+
+          if (res.status === 206 && existingBytes > 0) {
+            if (contentRange?.start !== undefined && contentRange.start !== existingBytes) {
+              if (contentRange.start === 0) {
+                writeFlags = "w";
+                attemptStartBytes = 0;
+                downloadedBytes = 0;
+                lastBroadcastStep = 0;
+              } else {
+                try {
+                  await res.body.cancel();
+                } catch {
+                  // ignore
+                }
+                throw new Error(
+                  `服务端 Content-Range 起始偏移不匹配 (${contentRange.start} !== ${existingBytes})`,
+                );
+              }
+            } else {
+              writeFlags = "a";
+              attemptStartBytes = existingBytes;
+              downloadedBytes = existingBytes;
+            }
+
+            if (contentRange?.total && contentRange.total > 0) {
+              totalBytes = contentRange.total;
+            } else if (validContentLength > 0) {
+              totalBytes = attemptStartBytes + validContentLength;
+            } else if (release.assetSize && release.assetSize > 0) {
+              totalBytes = release.assetSize;
+            }
+          } else {
+            // 200 OK (or starting from byte 0): truncate partPath and start fresh
+            writeFlags = "w";
+            attemptStartBytes = 0;
+            downloadedBytes = 0;
+            lastBroadcastStep = 0;
+            totalBytes =
+              validContentLength > 0 ? validContentLength : (release.assetSize ?? totalBytes);
+          }
+
+          const startPercent =
+            totalBytes > 0 && downloadedBytes > 0
+              ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
+              : 0;
+          downloadState = {
+            ...downloadState,
+            phase: "downloading",
+            downloadedBytes,
+            totalBytes,
+            percent: startPercent,
+            error: undefined,
+          };
+
+          writeStream = fs.createWriteStream(partPath, { flags: writeFlags });
+          const reader = res.body.getReader();
+          const expectedAttemptEndBytes =
+            validContentLength > 0 ? attemptStartBytes + validContentLength : totalBytes;
+
+          resetTimer(idleTimeoutMs, `下载停滞超时 (${idleTimeoutMs}ms 无数据)`);
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              resetTimer(idleTimeoutMs, `下载停滞超时 (${idleTimeoutMs}ms 无数据)`);
+              const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+              if (!writeStream.write(chunk)) {
+                await new Promise<void>((resolve, reject) => {
+                  const onDrain = () => {
+                    writeStream?.off("error", onError);
+                    resolve();
+                  };
+                  const onError = (err: Error) => {
+                    writeStream?.off("drain", onDrain);
+                    reject(err);
+                  };
+                  writeStream!.once("drain", onDrain);
+                  writeStream!.once("error", onError);
+                });
+              }
+              bytesReceivedThisAttempt += chunk.byteLength;
+              downloadedBytes += chunk.byteLength;
+              const effectiveTotal = totalBytes > 0 ? totalBytes : downloadedBytes;
+              const percent =
+                totalBytes > 0
+                  ? Math.min(99, Math.round((downloadedBytes / effectiveTotal) * 100))
+                  : 0;
+              downloadState = {
+                ...downloadState,
+                phase: "downloading",
+                downloadedBytes,
+                totalBytes,
+                percent,
+              };
+              const step = Math.floor(percent / 10);
+              if (step > lastBroadcastStep && step < 10) {
+                lastBroadcastStep = step;
+                broadcastUpdaterStatus({
+                  updateAvailable: true,
+                  readyToRestart: false,
+                  version: release.version,
+                  phase: "downloading",
+                  percent,
+                });
+              }
+            }
+          }
+
+          clearTimer();
+          await flushAndCloseWriteStream(writeStream);
+          writeStream = null;
+
+          const actualDiskSize = getExistingPartSize(partPath);
+          downloadedBytes = actualDiskSize;
+
+          if (expectedAttemptEndBytes > 0 && actualDiskSize < expectedAttemptEndBytes) {
+            throw new Error(
+              `下载流提前中断 (已接收 ${actualDiskSize}/${expectedAttemptEndBytes} 字节)`,
+            );
+          }
+          if (totalBytes > 0 && actualDiskSize < totalBytes) {
+            throw new Error(`下载未完整 (已接收 ${actualDiskSize}/${totalBytes} 字节)`);
+          }
+
+          downloadCompleted = true;
+          break;
+        }
+      } catch (err) {
+        clearTimer();
+        await flushAndCloseWriteStream(writeStream);
+        writeStream = null;
+
+        const abortReason = attemptController.signal.aborted ? attemptController.signal.reason : null;
+        if (abortReason instanceof Error && abortReason.message) {
+          lastErrorMessage = abortReason.message;
+        } else {
+          lastErrorMessage = err instanceof Error ? err.message : "下载安装包时发生网络错误";
+        }
+
+        // Preserve .part progress smoothly across retries
+        const preservedBytes = getExistingPartSize(partPath);
+        downloadedBytes = preservedBytes;
+        const preservedPercent =
+          totalBytes > 0 && preservedBytes > 0
+            ? Math.min(99, Math.round((preservedBytes / totalBytes) * 100))
+            : downloadState.percent;
+        downloadState = {
+          ...downloadState,
+          phase: "downloading",
+          downloadedBytes: preservedBytes,
+          totalBytes,
+          percent: preservedPercent,
+        };
+
+        if (bytesReceivedThisAttempt > 0) {
+          consecutiveFailuresOnCandidate = 0;
+        } else {
+          consecutiveFailuresOnCandidate += 1;
+          if (
+            candidates.length > 1 &&
+            (rotateCandidateImmediately || consecutiveFailuresOnCandidate >= 2)
+          ) {
+            candidateIndex = (candidateIndex + 1) % candidates.length;
+            consecutiveFailuresOnCandidate = 0;
+          }
+        }
+
+        if (attempt < maxAttempts) {
+          const delayMs =
+            retryBackoffMs[Math.min(attempt - 1, retryBackoffMs.length - 1)] ?? 8_000;
+          await sleepMs(delayMs);
+        }
+      } finally {
+        clearTimer();
+        if (writeStream) {
+          await flushAndCloseWriteStream(writeStream);
+          writeStream = null;
+        }
+      }
+
+      if (nonRetryableFatalError) {
+        lastErrorMessage = nonRetryableFatalError;
+        break;
+      }
+    }
+
+    if (!downloadCompleted) {
+      // Preserve partPath on disk so a subsequent retry can resume from existing bytes
+      const preservedBytes = getExistingPartSize(partPath);
+      const preservedPercent =
+        totalBytes > 0 && preservedBytes > 0
+          ? Math.min(99, Math.round((preservedBytes / totalBytes) * 100))
+          : downloadState.percent;
       downloadState = {
         ...downloadState,
         phase: "error",
-        error: `下载安装包失败 (HTTP ${res.status})`,
+        downloadedBytes: preservedBytes,
+        totalBytes,
+        percent: preservedPercent,
+        error: lastErrorMessage,
       };
       return;
     }
 
-    const contentLengthHeader = res.headers.get("content-length");
-    const parsedLength = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : 0;
-    const totalBytes = Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : (release.assetSize ?? 0);
-
-    downloadState = {
-      ...downloadState,
-      phase: "downloading",
-      totalBytes,
-      downloadedBytes: 0,
-      percent: 0,
-    };
-    broadcastUpdaterStatus({
-      updateAvailable: true,
-      readyToRestart: false,
-      version: release.version,
-      phase: "downloading",
-      percent: 0,
-    });
-
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    writeStream = fs.createWriteStream(partPath);
-    const hash = createHash("sha256");
-    const reader = res.body.getReader();
-
-    let downloadedBytes = 0;
-    let lastBroadcastStep = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-        hash.update(chunk);
-        if (!writeStream.write(chunk)) {
-          await new Promise<void>((resolve, reject) => {
-            writeStream!.once("drain", resolve);
-            writeStream!.once("error", reject);
-          });
-        }
-        downloadedBytes += chunk.byteLength;
-        const effectiveTotal = totalBytes > 0 ? totalBytes : downloadedBytes;
-        const percent = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / effectiveTotal) * 100)) : 0;
-        downloadState = {
-          ...downloadState,
-          phase: "downloading",
-          downloadedBytes,
-          totalBytes,
-          percent,
-        };
-        const step = Math.floor(percent / 10);
-        if (step > lastBroadcastStep && step < 10) {
-          lastBroadcastStep = step;
-          broadcastUpdaterStatus({
-            updateAvailable: true,
-            readyToRestart: false,
-            version: release.version,
-            phase: "downloading",
-            percent,
-          });
-        }
-      }
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      writeStream!.end((err?: Error | null) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-    writeStream = null;
+    const finalBytes = getExistingPartSize(partPath);
+    const finalTotal = totalBytes > 0 ? totalBytes : finalBytes;
 
     downloadState = {
       ...downloadState,
       phase: "verifying",
-      downloadedBytes,
-      totalBytes: totalBytes || downloadedBytes,
+      downloadedBytes: finalBytes,
+      totalBytes: finalTotal,
       percent: 100,
     };
     broadcastUpdaterStatus({
@@ -1335,7 +1695,7 @@ async function runInstallerDownloadTask(
       percent: 100,
     });
 
-    const actualSha256 = hash.digest("hex").toLowerCase();
+    const actualSha256 = await computeFileSha256(partPath);
     let sha256Verified: boolean | undefined;
 
     if (release.sha256) {
@@ -1374,8 +1734,8 @@ async function runInstallerDownloadTask(
       ...downloadState,
       phase: "ready",
       filePath,
-      downloadedBytes,
-      totalBytes: totalBytes || downloadedBytes,
+      downloadedBytes: finalBytes,
+      totalBytes: finalTotal,
       percent: 100,
       sha256: actualSha256,
       sha256Verified,
@@ -1393,38 +1753,13 @@ async function runInstallerDownloadTask(
       openDownloadedInstaller(false);
     }
   } catch (err) {
-    if (writeStream) {
-      try {
-        writeStream.destroy();
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
-    } catch {
-      // ignore
-    }
     downloadState = {
       ...downloadState,
       phase: "error",
       error: err instanceof Error ? err.message : "下载安装包时发生网络错误",
     };
   } finally {
-    if (writeStream) {
-      try {
-        writeStream.destroy();
-      } catch {
-        // ignore
-      }
-      writeStream = null;
-    }
     if (downloadState.phase === "downloading" || downloadState.phase === "verifying") {
-      try {
-        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
-      } catch {
-        // ignore
-      }
       downloadState = {
         ...downloadState,
         phase: "error",
@@ -1437,6 +1772,7 @@ async function runInstallerDownloadTask(
 export async function startInstallerDownload(options?: {
   autoOpen?: boolean;
   baseDir?: string;
+  downloadOptions?: InstallerDownloadOptions;
 }): Promise<UpdaterDownloadState> {
   if (downloadState.phase === "downloading" || downloadState.phase === "verifying") {
     return getDownloadState();
@@ -1473,22 +1809,29 @@ export async function startInstallerDownload(options?: {
   const assetName = sanitizeFilename(release.assetName || fallbackName);
   const downloadsDir = path.join(baseDir, "updates", "downloads");
   const filePath = path.join(downloadsDir, assetName);
+  const partPath = `${filePath}.part`;
+  const existingBytes = getExistingPartSize(partPath);
+  const totalBytes = release.assetSize ?? 0;
+  const initialPercent =
+    totalBytes > 0 && existingBytes > 0
+      ? Math.min(99, Math.round((existingBytes / totalBytes) * 100))
+      : 0;
 
   downloadState = {
     phase: "downloading",
     version: release.version,
     assetName,
     filePath,
-    downloadedBytes: 0,
-    totalBytes: release.assetSize ?? 0,
-    percent: 0,
+    downloadedBytes: existingBytes,
+    totalBytes,
+    percent: initialPercent,
     sha256Verified: undefined,
     sha256: undefined,
     error: undefined,
   };
 
   const autoOpen = options?.autoOpen === true;
-  void runInstallerDownloadTask(release, filePath, autoOpen);
+  void runInstallerDownloadTask(release, filePath, autoOpen, options?.downloadOptions);
 
   return getDownloadState();
 }

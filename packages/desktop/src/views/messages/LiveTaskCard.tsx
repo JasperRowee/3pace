@@ -4,13 +4,15 @@ import {
   mapWorkflowEffortToNative,
   type AiEngineId,
   type Bot,
+  type ChatAttachment,
   type LiveTaskBlindResult,
   type LiveTaskCardPayload,
   type LiveTaskClaimItem,
   type LiveTaskWorkerSlot,
+  type ReviewDiffItem,
   type WorkflowExecutionMode,
 } from "@3pace/shared";
-import { cn } from "@3pace/ui";
+import { BotAvatar, cn } from "@3pace/ui";
 import {
   AlertCircle,
   Bookmark,
@@ -24,6 +26,7 @@ import {
   GripVertical,
   Loader2,
   Plus,
+  RotateCcw,
   Sparkles,
   Square,
   Trash2,
@@ -31,17 +34,14 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { Fragment, memo, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { ModelFamilyIcon } from "./ComposerControls.tsx";
 import { formatEffortLabel, formatModelLabel, type QuickModelOption } from "./modelHelpers.ts";
-import {
-  ProposedWorkflowCard,
-  type LiveTaskCardWithProposed,
-} from "./ProposedWorkflowCard.tsx";
+import { UnifiedWorkflowBubbleCard } from "./UnifiedWorkflowBubbleCard.tsx";
 
 const MODE_LABELS: Record<WorkflowExecutionMode, string> = {
   solo: "单人推进",
@@ -1164,21 +1164,67 @@ export interface LiveTaskCardProps {
   canApprove?: boolean;
   approverOwnerName?: string;
   createdAt?: number;
+  reviewDiffs?: ReviewDiffItem[];
+  attachments?: ChatAttachment[];
+  onPreviewDiff?: (rev: ReviewDiffItem) => void;
+  onResolveReview?: (id: string, decision: "accepted" | "reverted") => void;
+  onOpenAttachment?: (att: ChatAttachment) => void;
+}
+
+export function isUnifiedWorkflowCard(card: LiveTaskCardPayload): boolean {
+  return (
+    card.phase === "proposed" ||
+    card.mode === "parallel" ||
+    card.mode === "blind" ||
+    card.mode === "self_claim" ||
+    (card.steps?.length ?? 0) > 1 ||
+    Boolean(card.reviewGate && card.reviewGate.mode !== "none") ||
+    Boolean(card.approvalGate?.required || card.approvalGate?.status === "waiting") ||
+    Boolean(card.specEnabled) ||
+    Boolean(card.proposedWorkflow)
+  );
 }
 
 type SoloStepDraft = NonNullable<LiveTaskCardPayload["steps"]>[number];
 type ClaimWorkerDraft = NonNullable<LiveTaskCardPayload["claimPool"]>["workers"][number];
 
 export const LiveTaskCard = memo(function LiveTaskCard(props: LiveTaskCardProps) {
-  const maybeProposed = props.card as LiveTaskCardWithProposed;
-  if (maybeProposed.phase === "proposed" && maybeProposed.proposedWorkflow) {
+  const { snapshot } = useAppState();
+  const card = props.card;
+  const leadBot = useMemo(
+    () => (snapshot?.bots ?? []).find((b) => b.id === card.leadBotId),
+    [snapshot?.bots, card.leadBotId],
+  );
+  const handleStop = useCallback(() => {
+    void desktopApi.stopTaskLine(card.taskLineId).then(() => props.onRefresh());
+  }, [card.taskLineId, props.onRefresh]);
+
+  const shouldUseUnifiedBubbleCard = isUnifiedWorkflowCard(card);
+
+  if (shouldUseUnifiedBubbleCard) {
     return (
-      <ProposedWorkflowCard
-        card={maybeProposed}
-        onRefresh={props.onRefresh}
-        canApprove={props.canApprove}
-        approverOwnerName={props.approverOwnerName}
-      />
+      <div className="my-1 flex flex-col gap-2">
+        <UnifiedWorkflowBubbleCard
+          card={card}
+          bot={leadBot}
+          onRefresh={props.onRefresh}
+          onStop={handleStop}
+          canApprove={props.canApprove}
+          approverOwnerName={props.approverOwnerName}
+          reviewDiffs={props.reviewDiffs}
+          attachments={props.attachments}
+          onPreviewDiff={props.onPreviewDiff}
+          onResolveReview={props.onResolveReview}
+          onOpenAttachment={props.onOpenAttachment}
+        />
+        {card.phase === "completed" && card.blindResult ? (
+          <BlindResultFooter
+            blindResult={card.blindResult}
+            taskLineId={card.taskLineId}
+            onRefresh={props.onRefresh}
+          />
+        ) : null}
+      </div>
     );
   }
   return <LiveTaskCardBody {...props} />;
@@ -1194,18 +1240,34 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
 }: LiveTaskCardProps) {
   const isFailedPhase = (rawCard.phase as string) === "failed";
   const lastActivityTs = rawCard.updatedAt || rawCard.startedAt || createdAt || 0;
+  const hasUnstartedLegacyPlanOnly =
+    !rawCard.approvalGate &&
+    !rawCard.reviewGate &&
+    !rawCard.proposedWorkflow &&
+    !rawCard.scopeSummary &&
+    (((rawCard.steps?.length ?? 0) > 0 && rawCard.steps!.every((s) => s.status === "pending")) ||
+      ((rawCard.workers?.length ?? 0) > 0 &&
+        rawCard.workers!.every((w) => w.status === "pending")) ||
+      ((rawCard.claimPool?.tasks?.length ?? 0) > 0 &&
+        rawCard.claimPool!.tasks.every((t) => t.status === "pending")));
+  const isWorkflowGateWaiting =
+    rawCard.approvalGate?.status === "waiting" ||
+    (rawCard.phase === "awaiting_approval" && !hasUnstartedLegacyPlanOnly);
+  const isLegacyPreExecApproval =
+    rawCard.phase === "awaiting_approval" && hasUnstartedLegacyPlanOnly;
   const isStaleZombie =
     rawCard.phase !== "completed" &&
     rawCard.phase !== "cancelled" &&
     !isFailedPhase &&
     rawCard.phase !== "awaiting_approval" &&
+    !isWorkflowGateWaiting &&
     lastActivityTs > 0 &&
     Date.now() - lastActivityTs > 30 * 60 * 1000;
   const card: LiveTaskCardPayload = rawCard;
-  const isApproval = card.phase === "awaiting_approval";
   const isTerminalPhase =
-    card.phase === "completed" || card.phase === "cancelled" || isFailedPhase || isStaleZombie;
-  const isActiveExecution = !isTerminalPhase && !isApproval;
+    !isWorkflowGateWaiting &&
+    (card.phase === "completed" || card.phase === "cancelled" || isFailedPhase || isStaleZombie);
+  const isActiveExecution = !isTerminalPhase && !isLegacyPreExecApproval && !isWorkflowGateWaiting;
   const { snapshot } = useAppState();
   const [addTaskOpen, setAddTaskOpen] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState("");
@@ -1216,7 +1278,12 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
 
   // ALL hooks declared unconditionally at top — auto-collapse on completed/cancelled/stale
   const [expanded, setExpanded] = useState<boolean>(
-    isApproval || (!isTerminalPhase && (card.phase === "running" || card.phase === "summarizing")),
+    isLegacyPreExecApproval ||
+      isWorkflowGateWaiting ||
+      (!isTerminalPhase &&
+        (card.phase === "dispatching" ||
+          card.phase === "running" ||
+          card.phase === "summarizing")),
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
@@ -1243,6 +1310,24 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   const [submitting, setSubmitting] = useState<"approve" | "cancel" | null>(null);
   const [stoppingTask, setStoppingTask] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
+  const [gateResolving, setGateResolving] = useState<"approve" | "rework" | null>(null);
+  const [gateFeedback, setGateFeedback] = useState<string>("");
+  const [gateError, setGateError] = useState<string | null>(null);
+
+  const resolveCardBot = useMemo(() => {
+    const list = snapshot?.bots ?? [];
+    return (botId?: string | null, botName?: string | null): Bot | undefined => {
+      if (botId) {
+        const byId = list.find((b) => b.id === botId);
+        if (byId) return byId;
+      }
+      const clean = (botName ?? "").replace(/^@/, "").trim().toLowerCase();
+      if (clean) {
+        return list.find((b) => b.name.trim().toLowerCase() === clean);
+      }
+      return undefined;
+    };
+  }, [snapshot?.bots]);
 
   // Live 1s elapsed timer during active execution
   useEffect(() => {
@@ -1254,14 +1339,14 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
     return () => window.clearInterval(timer);
   }, [isActiveExecution]);
 
-  // Expand on awaiting_approval; auto-collapse cleanly when completed, cancelled, failed, or stale
+  // Expand on awaiting_approval / gate waiting; auto-collapse cleanly when completed, cancelled, failed, or stale
   useEffect(() => {
-    if (card.phase === "awaiting_approval") {
+    if (card.phase === "awaiting_approval" || isWorkflowGateWaiting) {
       setExpanded(true);
     } else if (isTerminalPhase) {
       setExpanded(false);
     }
-  }, [card.phase, isTerminalPhase]);
+  }, [card.phase, isWorkflowGateWaiting, isTerminalPhase]);
 
   // Sync draft state when card identity/version updates in approval mode
   useEffect(() => {
@@ -1484,12 +1569,35 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
     });
   };
 
+  const handleResolveWorkflowGate = async (decision: "approve" | "rework") => {
+    if (gateResolving || !canApprove) return;
+    setGateResolving(decision);
+    setGateError(null);
+    try {
+      const trimmedFeedback = gateFeedback.trim();
+      const res = await desktopApi.resolveWorkflowGate(card.taskLineId, {
+        decision,
+        ...(trimmedFeedback ? { feedback: trimmedFeedback } : {}),
+      });
+      if (!res.ok) {
+        setGateError(res.error ?? "审批提交失败，请重试");
+        return;
+      }
+      setGateFeedback("");
+      await onRefresh?.();
+    } catch {
+      setGateError("网络异常，请重试");
+    } finally {
+      setGateResolving(null);
+    }
+  };
+
   const modeLabel = MODE_LABELS[card.mode] ?? "执行方案";
   const isInterrupted =
     card.phase === "cancelled" ||
     (card.phase === "completed" && progress.total > 0 && progress.done < progress.total);
   const stageLabel =
-    card.phase === "awaiting_approval"
+    card.phase === "awaiting_approval" || isWorkflowGateWaiting
       ? "待你审批"
       : isStaleZombie
         ? "已超时收口"
@@ -1503,12 +1611,14 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                 : "已完成"
               : card.phase === "summarizing"
                 ? "汇总中"
-                : "执行中";
+                : card.phase === "dispatching"
+                  ? "派单中"
+                  : "执行中";
 
   /* ======================================================================== */
-  /* APPROVAL EDITOR MODE (phase === "awaiting_approval")                     */
+  /* LEGACY PRE-EXECUTION PLAN APPROVAL MODE                                  */
   /* ======================================================================== */
-  if (isApproval && !canApprove) {
+  if (isLegacyPreExecApproval && !canApprove) {
     return (
       <div
         className="flex w-full max-w-[560px] flex-col gap-2 overflow-hidden rounded-[13px] px-4 py-3"
@@ -1539,7 +1649,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
     );
   }
 
-  if (isApproval) {
+  if (isLegacyPreExecApproval) {
     const defChoice = resolveDefaultModelChoice(selectableModels);
 
     return (
@@ -2366,6 +2476,8 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   const terminalSummaryLabel = [
     isStaleZombie ? "已超时收口" : isFailedPhase ? "已超时" : isInterrupted ? "已中断" : "已完成",
     terminalStepCount > 0 ? `${terminalStepCount} 步` : null,
+    card.reviewGate?.status === "passed" ? "验收通过" : null,
+    card.approvalGate?.status === "approved" ? "已批准交付" : null,
     `耗时 ${formatElapsed(elapsedMs)}`,
   ]
     .filter(Boolean)
@@ -2385,6 +2497,17 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
     const tools = st.toolCalls ?? [];
     const toolsOpen = Boolean(expandedToolStepIds[st.id]);
     const p = st.prompt || "";
+    const rawAssignee = (st.assigneeName ?? "").trim();
+    const matchedStepBot =
+      st.assigneeKind === "temp_worker" || st.assigneeKind === "human"
+        ? undefined
+        : resolveCardBot(st.assigneeBotId, rawAssignee);
+    const displayAssignee =
+      rawAssignee.replace(/^@/, "") ||
+      matchedStepBot?.name ||
+      (st.assigneeKind === "temp_worker" ? "临时工" : "");
+    const stepModelLabel = st.model?.trim() ? formatModelLabel(st.model.trim()) : null;
+    const stepDescription = (st.description ?? "").trim();
     const statusBadge = /已接单/.test(p) ? (
       <span
         className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px] font-medium text-[var(--ink-primary)]"
@@ -2445,9 +2568,36 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
             >
               {parsed.cleanTitle}
             </span>
+            {matchedStepBot ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full py-[0.5px] pr-1.5 pl-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <BotAvatar bot={matchedStepBot} size={13} staticOnly />
+                <span className="max-w-[96px] truncate">{displayAssignee}</span>
+              </span>
+            ) : displayAssignee ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-[0.5px] text-[10.5px] text-[var(--ink-secondary)]"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <span className="max-w-[96px] truncate">{displayAssignee}</span>
+              </span>
+            ) : null}
             {statusBadge}
           </div>
           <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+            {stepModelLabel ? (
+              <span className="max-w-[100px] truncate text-[10.5px] text-[var(--ink-tertiary)]">
+                {stepModelLabel}
+              </span>
+            ) : null}
             {tools.length > 0 ? (
               <button
                 type="button"
@@ -2469,6 +2619,15 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
             ) : null}
           </div>
         </div>
+
+        {stepDescription && stepDescription !== parsed.cleanTitle ? (
+          <div
+            title={stepDescription}
+            className="truncate pl-5 text-[11px] leading-[1.4] text-[var(--ink-tertiary)]"
+          >
+            {stepDescription}
+          </div>
+        ) : null}
 
         {toolsOpen && tools.length > 0 ? (
           <div
@@ -2544,15 +2703,17 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
           >
             <StatusDot
               tone={
-                isStaleZombie || isInterrupted
-                  ? "muted"
-                  : isFailedPhase
-                    ? "danger"
-                    : card.phase === "completed"
-                      ? "done"
-                      : "active"
+                isWorkflowGateWaiting
+                  ? "warning"
+                  : isStaleZombie || isInterrupted
+                    ? "muted"
+                    : isFailedPhase
+                      ? "danger"
+                      : card.phase === "completed"
+                        ? "done"
+                        : "active"
               }
-              pulse={isActiveExecution}
+              pulse={isActiveExecution || isWorkflowGateWaiting}
             />
             {isTerminalPhase && !expanded ? (
               <span className="min-w-0 truncate text-[12px] text-[var(--ink-secondary)]">
@@ -2571,6 +2732,18 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
           </button>
 
           <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+            {isWorkflowGateWaiting ? (
+              <span
+                className="inline-flex shrink-0 items-center rounded-full px-2 py-[1px] text-[10.5px] font-medium"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                  color: "var(--status-warning)",
+                }}
+              >
+                待你审批
+              </span>
+            ) : null}
             {isStaleZombie && expanded ? (
               <span
                 className="inline-flex items-center rounded-full px-2 py-[1px] text-[10.5px] text-[var(--ink-tertiary)]"
@@ -2582,22 +2755,24 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                 已超时收口
               </span>
             ) : null}
-            {isActiveExecution && silentSec >= 20 ? (
+            {isActiveExecution && !card.activityHeartbeat?.trim() && silentSec >= 2 ? (
               <span
                 title={
                   hasRunningTool
                     ? "当前工具仍在执行中，如需中断可点击右侧「停止」"
-                    : "距离上次状态更新已静默一段时间，如需中断可点击右侧「停止」"
+                    : "模型正在深入思考与推理中，如需中断可点击右侧「停止」"
                 }
-                className="tp-tabular inline-flex shrink-0 items-center rounded-full px-2 py-[1px] text-[10.5px] text-[var(--ink-muted)]"
+                className="tp-tabular inline-flex shrink-0 items-center rounded-full px-2 py-[1px] text-[10.5px] text-[var(--ink-secondary)]"
                 style={{
-                  background: "transparent",
+                  background: "var(--bg-subtle)",
                   border: "0.5px solid var(--edge-hairline)",
                 }}
               >
                 {hasRunningTool
                   ? `执行中 · ${formatSilentDuration(silentSec)}`
-                  : `已静默 ${formatSilentDuration(silentSec)} 无新动作`}
+                  : silentSec >= 25
+                    ? `深度思考中 · ${formatSilentDuration(silentSec)}`
+                    : `思考中 · ${formatSilentDuration(silentSec)}`}
               </span>
             ) : null}
             {!(isTerminalPhase && !expanded) ? (
@@ -2650,6 +2825,25 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                 background: "var(--ink-primary)",
               }}
             />
+          </div>
+        ) : null}
+
+        {/* Live Activity Heartbeat Strip */}
+        {isActiveExecution && card.activityHeartbeat?.trim() ? (
+          <div
+            className="flex items-center justify-between gap-2 px-3.5 py-1.5 text-[11.5px] text-[var(--ink-secondary)]"
+            style={{
+              background: "var(--bg-subtle)",
+              borderBottom: expanded ? "0.5px solid var(--edge-hairline)" : undefined,
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Loader2 size={11} className="shrink-0 animate-spin text-[var(--ink-tertiary)]" />
+              <span className="truncate">{card.activityHeartbeat.trim()}</span>
+            </div>
+            <span className="tp-tabular shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+              {silentSec >= 2 ? formatSilentDuration(silentSec) : formatElapsed(elapsedMs)}
+            </span>
           </div>
         ) : null}
 
@@ -3001,6 +3195,12 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                                 >
                                   <div className="flex min-w-0 flex-1 items-center gap-2">
                                     <StatusGlyph status={effectiveStatus} />
+                                    {(() => {
+                                      const matchedWorkerBot = resolveCardBot(null, w.role);
+                                      return matchedWorkerBot ? (
+                                        <BotAvatar bot={matchedWorkerBot} size={13.5} staticOnly />
+                                      ) : null;
+                                    })()}
                                     <span className="min-w-0 truncate text-[12px] font-medium text-[var(--ink-primary)]">
                                       {branchTitle}
                                     </span>
@@ -3363,6 +3563,254 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
             ) : null}
           </div>
         ) : null}
+
+        {/* Review Gate & Approval Gate Status Strip + Inline Resolve Actions */}
+        {(() => {
+          const revGate = card.reviewGate;
+          const appGate = card.approvalGate;
+          const showReviewRow = Boolean(revGate && revGate.mode !== "none" && (expanded || isWorkflowGateWaiting));
+          const showApprovalRow = Boolean(
+            isWorkflowGateWaiting ||
+              (expanded && appGate && (appGate.required || appGate.status !== "not_required")),
+          );
+          if (!showReviewRow && !showApprovalRow) return null;
+
+          const reviewerBot = revGate
+            ? (resolveCardBot(revGate.reviewerBotId, revGate.reviewerName) ??
+              (revGate.mode === "self" ? resolveCardBot(card.leadBotId, null) : undefined))
+            : undefined;
+          const reviewerDisplay = revGate
+            ? (revGate.reviewerName || "").replace(/^@/, "").trim() ||
+              reviewerBot?.name ||
+              (revGate.mode === "independent" ? "独立验收" : "本人自验")
+            : "";
+          const reviewStatusGlyph: "pending" | "running" | "done" | "failed" | "idle" =
+            revGate?.status === "running"
+              ? "running"
+              : revGate?.status === "passed"
+                ? "done"
+                : revGate?.status === "failed"
+                  ? "failed"
+                  : "pending";
+          const reviewStatusText =
+            revGate?.status === "running"
+              ? "验收中…"
+              : revGate?.status === "passed"
+                ? "验收通过"
+                : revGate?.status === "failed"
+                  ? "未通过 · 返工中"
+                  : revGate?.status === "skipped"
+                    ? "已跳过"
+                    : "待验收";
+
+          return (
+            <div
+              className="flex flex-col divide-y text-[11.5px]"
+              style={{
+                background: "var(--bg-subtle)",
+                borderTop: "0.5px solid var(--edge-hairline)",
+                borderColor: "var(--edge-hairline)",
+              }}
+            >
+              {showReviewRow && revGate ? (
+                <div
+                  className="flex flex-col gap-1 px-3.5 py-2"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <StatusGlyph status={reviewStatusGlyph} />
+                      <span className="shrink-0 text-[var(--ink-tertiary)]">
+                        {revGate.mode === "independent" ? "独立验收" : "本人自验"}
+                      </span>
+                      <span className="inline-flex min-w-0 items-center gap-1 font-medium text-[var(--ink-primary)]">
+                        {reviewerBot ? (
+                          <BotAvatar bot={reviewerBot} size={13.5} staticOnly />
+                        ) : null}
+                        <span className="truncate">{reviewerDisplay}</span>
+                      </span>
+                      {revGate.reviewerModel ? (
+                        <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
+                          · {formatModelLabel(revGate.reviewerModel)}
+                        </span>
+                      ) : null}
+                      {(revGate.retryCount ?? 0) > 0 ? (
+                        <span
+                          className="tp-tabular shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px] text-[var(--ink-secondary)]"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        >
+                          {`返工 ${revGate.retryCount}${
+                            typeof revGate.maxRetries === "number" && revGate.maxRetries > 0
+                              ? `/${revGate.maxRetries}`
+                              : ""
+                          }`}
+                        </span>
+                      ) : null}
+                    </div>
+                    <span
+                      className={cn(
+                        "shrink-0 text-[11px] font-medium",
+                        revGate.status === "passed"
+                          ? "text-[var(--status-online)]"
+                          : revGate.status === "failed"
+                            ? "text-[var(--status-danger)]"
+                            : "text-[var(--ink-tertiary)]",
+                      )}
+                    >
+                      {reviewStatusText}
+                    </span>
+                  </div>
+                  {revGate.summary?.trim() ? (
+                    <div className="pl-5 text-[11px] leading-[1.45] text-[var(--ink-secondary)]">
+                      {stripMarkdownFileLinks(revGate.summary)}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {showApprovalRow ? (
+                <div
+                  className="flex flex-col gap-2 px-3.5 py-2.5"
+                  style={{ borderColor: "var(--edge-hairline)" }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {isWorkflowGateWaiting ? (
+                        <StatusDot tone="warning" pulse />
+                      ) : appGate?.status === "approved" ? (
+                        <StatusGlyph status="done" />
+                      ) : appGate?.status === "rework_requested" ? (
+                        <StatusGlyph status="blocked" />
+                      ) : (
+                        <StatusGlyph status="pending" />
+                      )}
+                      <span
+                        className={cn(
+                          "truncate",
+                          isWorkflowGateWaiting
+                            ? "font-medium text-[var(--ink-primary)]"
+                            : "text-[var(--ink-secondary)]",
+                        )}
+                      >
+                        {appGate?.label?.trim() ||
+                          (isWorkflowGateWaiting
+                            ? "执行与验收已完成，等待你审批交付"
+                            : appGate?.status === "approved"
+                              ? "人工审批已通过并交付"
+                              : appGate?.status === "rework_requested"
+                                ? "已打回返工"
+                                : "验收完成后需人工审批")}
+                      </span>
+                    </div>
+                    {!isWorkflowGateWaiting && appGate ? (
+                      <span
+                        className={cn(
+                          "shrink-0 text-[11px] font-medium",
+                          appGate.status === "approved"
+                            ? "text-[var(--status-online)]"
+                            : appGate.status === "rework_requested"
+                              ? "text-[var(--status-warning)]"
+                              : "text-[var(--ink-tertiary)]",
+                        )}
+                      >
+                        {appGate.status === "approved"
+                          ? "已批准"
+                          : appGate.status === "rework_requested"
+                            ? "返工中"
+                            : "待审批"}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {!isWorkflowGateWaiting && appGate?.feedback?.trim() ? (
+                    <div className="pl-5 text-[11px] text-[var(--ink-tertiary)]">
+                      备注：{appGate.feedback.trim()}
+                    </div>
+                  ) : null}
+
+                  {isWorkflowGateWaiting ? (
+                    !canApprove ? (
+                      <div className="pl-3.5 text-[11.5px] text-[var(--ink-tertiary)]">
+                        等待 {approverOwnerName || "任务发起人"} 审批交付…
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-2">
+                        <input
+                          type="text"
+                          value={gateFeedback}
+                          disabled={gateResolving !== null}
+                          onChange={(e) => {
+                            setGateFeedback(e.target.value);
+                            if (gateError) setGateError(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.nativeEvent.isComposing && gateFeedback.trim()) {
+                              e.preventDefault();
+                              void handleResolveWorkflowGate("rework");
+                            }
+                          }}
+                          placeholder="补充返工意见或审批备注（可选）…"
+                          className="h-7.5 w-full rounded-[8px] px-2.5 text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            border: "0.5px solid var(--edge-hairline)",
+                          }}
+                        />
+
+                        {gateError ? (
+                          <div className="text-[11px]" style={{ color: "var(--status-danger)" }}>
+                            {gateError}
+                          </div>
+                        ) : null}
+
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={gateResolving !== null}
+                            onClick={() => void handleResolveWorkflowGate("rework")}
+                            className="tp-press inline-flex h-[28px] items-center gap-1 rounded-full px-3 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                            style={{
+                              background: "var(--bg-elevated)",
+                              border: "0.5px solid var(--edge-strong)",
+                            }}
+                          >
+                            {gateResolving === "rework" ? (
+                              <Loader2 size={11.5} className="animate-spin" />
+                            ) : (
+                              <RotateCcw size={11} />
+                            )}
+                            <span>打回返工</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={gateResolving !== null}
+                            onClick={() => void handleResolveWorkflowGate("approve")}
+                            className="tp-press inline-flex h-[28px] items-center gap-1.5 rounded-full border-0 px-3.5 text-[11.5px] font-medium cursor-pointer disabled:opacity-50"
+                            style={{
+                              background: "var(--ink-primary)",
+                              color: "var(--bg-canvas)",
+                            }}
+                          >
+                            {gateResolving === "approve" ? (
+                              <Loader2 size={11.5} className="animate-spin" />
+                            ) : (
+                              <Check size={12} strokeWidth={2.2} />
+                            )}
+                            <span>批准并交付</span>
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          );
+        })()}
       </div>
 
       {card.phase === "completed" && card.blindResult ? (

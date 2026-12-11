@@ -65,6 +65,7 @@ import {
   compileAndDispatchWorkflow,
   patchProposedWorkflow,
   proposeWorkflow,
+  resolveWorkflowApprovalGate,
   startProposedWorkflow,
   steerWorkflow,
   stopWorkflow,
@@ -2759,10 +2760,37 @@ export async function handleExtendedMutationRoute(
   }
 
   const startProposedParams =
-    method === "POST" ? matchPath(pathname, "/api/workflows/proposed/:taskLineId/start") : null;
+    method === "POST"
+      ? (matchPath(pathname, "/api/workflows/proposed/:taskLineId/start") ??
+          matchPath(pathname, "/api/workflows/:taskLineId/start-proposed"))
+      : null;
   if (startProposedParams?.taskLineId) {
     const res = startProposedWorkflow(store, startProposedParams.taskLineId, {
       triggerAsync: typeof body.triggerAsync === "boolean" ? body.triggerAsync : undefined,
+    });
+    return { handled: true, status: res.status, payload: res };
+  }
+
+  const resolveWorkflowGateParams =
+    method === "POST"
+      ? (matchPath(pathname, "/api/workflows/:taskLineId/resolve-gate") ??
+          matchPath(pathname, "/api/workflows/proposed/:taskLineId/resolve-gate"))
+      : null;
+  if (resolveWorkflowGateParams?.taskLineId) {
+    const rawDecision = typeof body.decision === "string" ? body.decision.trim() : "";
+    const decision = (rawDecision === "approve" || rawDecision === "rework"
+      ? rawDecision
+      : rawDecision) as "approve" | "rework";
+    const feedback = typeof body.feedback === "string" ? body.feedback : undefined;
+    const actorUserId =
+      typeof body.actorUserId === "string" && body.actorUserId.trim()
+        ? body.actorUserId.trim()
+        : undefined;
+    const res = resolveWorkflowApprovalGate(store, resolveWorkflowGateParams.taskLineId, {
+      decision,
+      ...(feedback !== undefined ? { feedback } : {}),
+      ...(actorUserId ? { actorUserId } : {}),
+      ...(typeof body.triggerAsync === "boolean" ? { triggerAsync: body.triggerAsync } : {}),
     });
     return { handled: true, status: res.status, payload: res };
   }

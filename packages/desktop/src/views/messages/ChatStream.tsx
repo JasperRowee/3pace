@@ -2588,6 +2588,32 @@ export function ChatStream({
     [refreshSnapshot],
   );
 
+  const showVoiceHint = (msg: string) => {
+    setVoiceHint(msg);
+    window.setTimeout(() => {
+      setVoiceHint((prev) => (prev === msg ? null : prev));
+    }, 3600);
+  };
+
+  const voiceDraft = useVoiceDraft({
+    getCurrentDraft: () => draftRef.current,
+    onDraftChange: (next) => {
+      setDraft(next);
+      setCaretIndex(next.length);
+    },
+    onFinalText: () => {
+      inputRef.current?.focus();
+    },
+    onError: (msg) => {
+      showVoiceHint(msg);
+    },
+  });
+
+  const handleToggleVoice = async () => {
+    setVoiceHint(null);
+    await voiceDraft.toggleRecording();
+  };
+
   if (!thread) {
     return (
       <div className="flex flex-1 items-center justify-center" style={{ color: "var(--ink-tertiary)", fontSize: 13.5 }}>
@@ -2919,32 +2945,6 @@ export function ChatStream({
     window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
-  };
-
-  const showVoiceHint = (msg: string) => {
-    setVoiceHint(msg);
-    window.setTimeout(() => {
-      setVoiceHint((prev) => (prev === msg ? null : prev));
-    }, 3600);
-  };
-
-  const voiceDraft = useVoiceDraft({
-    getCurrentDraft: () => draftRef.current,
-    onDraftChange: (next) => {
-      setDraft(next);
-      setCaretIndex(next.length);
-    },
-    onFinalText: () => {
-      inputRef.current?.focus();
-    },
-    onError: (msg) => {
-      showVoiceHint(msg);
-    },
-  });
-
-  const handleToggleVoice = async () => {
-    setVoiceHint(null);
-    await voiceDraft.toggleRecording();
   };
 
   const handleStop = async (botId?: string) => {

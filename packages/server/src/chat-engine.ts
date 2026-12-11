@@ -1191,6 +1191,13 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
   let resetBots = 0;
   const toRewake: Array<{ threadId: string; botId: string; messageId: string }> = [];
   const seenKeys = new Set<string>();
+  const managedWorkflows = store.peekInterruptedWorkflowsToResume();
+  const managedMessageIds = new Set(
+    managedWorkflows.map((it) => it.messageId).filter((id): id is string => Boolean(id)),
+  );
+  const managedThreadBotKeys = new Set(
+    managedWorkflows.map((it) => `${it.threadId}::${it.botId}`),
+  );
 
   store.mutate("startup_reconcile_runs", (snap) => {
     for (const bot of snap.bots) {
@@ -1206,6 +1213,13 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
 
     for (const tl of snap.taskLines) {
       if (tl.status !== "running") continue;
+      // Interrupted workflows queued for bootResumeTimer MUST NOT be marked failed or have their card message spliced!
+      if (
+        (tl.cardMessageId && managedMessageIds.has(tl.cardMessageId)) ||
+        managedThreadBotKeys.has(`${tl.threadId}::${tl.leadBotId}`)
+      ) {
+        continue;
+      }
       // Workflow-net task lines are resumed cleanly by workflow-net runtime; never flash them to failed/blocked on restart
       if (tl.id.startsWith("tl_wf_")) {
         continue;
@@ -1220,7 +1234,13 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
       }
       const msgs = snap.messagesByThread[tl.threadId] ?? [];
       const trailingEmptyIdx = (() => {
-        for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 4); i -= 1) {
+        if (tl.cardMessageId) {
+          const exactIdx = msgs.findIndex((m) => m && m.id === tl.cardMessageId);
+          if (exactIdx >= 0 && !msgs[exactIdx]!.text.trim()) {
+            return exactIdx;
+          }
+        }
+        for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 6); i -= 1) {
           const m = msgs[i];
           if (m && m.role === "bot" && m.senderBotId === tl.leadBotId && !m.text.trim()) {
             return i;
@@ -1231,8 +1251,9 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
 
       const isRecent = now - (tl.updatedAt || tl.createdAt || 0) <= RECENT_WINDOW_MS;
       let triggeringUserMsg: Message | undefined;
-      if (isRecent && trailingEmptyIdx >= 0) {
-        for (let i = trailingEmptyIdx - 1; i >= Math.max(0, trailingEmptyIdx - 5); i -= 1) {
+      if (isRecent) {
+        const searchFrom = trailingEmptyIdx >= 0 ? trailingEmptyIdx - 1 : msgs.length - 1;
+        for (let i = searchFrom; i >= Math.max(0, searchFrom - 6); i -= 1) {
           const cand = msgs[i];
           if (cand && cand.role === "user" && cand.text.trim()) {
             triggeringUserMsg = cand;

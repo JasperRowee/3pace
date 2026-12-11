@@ -1181,6 +1181,10 @@ export class ThreePaceStore {
     return this.schemaVersion;
   }
 
+  public peekInterruptedWorkflowsToResume(): readonly InterruptedWorkflowResumeItem[] {
+    return this.interruptedWorkflowsToResume;
+  }
+
   public consumeInterruptedWorkflowsToResume(): InterruptedWorkflowResumeItem[] {
     const items = this.interruptedWorkflowsToResume;
     this.interruptedWorkflowsToResume = [];
@@ -1291,40 +1295,73 @@ export class ThreePaceStore {
     }
   }
 
-  private cloneSnapshot(snap: AppBootstrapSnapshot, deepCloneStateData = false): AppBootstrapSnapshot {
-    if (deepCloneStateData || !Array.isArray(snap.miniApps) || snap.miniApps.length === 0) {
-      return structuredClone(snap);
-    }
-    const detached: Array<{ idx: number; stateData: Record<string, unknown> }> = [];
-    for (let i = 0; i < snap.miniApps.length; i += 1) {
-      const app = snap.miniApps[i];
-      if (app && typeof app === "object" && app.stateData !== undefined) {
-        detached.push({ idx: i, stateData: app.stateData });
-        app.stateData = undefined;
+  private cloneSnapshot(
+    snap: AppBootstrapSnapshot,
+    opts: {
+      deepCloneStateData?: boolean;
+      deepCloneInbox?: boolean;
+      deepCloneSkills?: boolean;
+      deepCloneDocs?: boolean;
+    } = {},
+  ): AppBootstrapSnapshot {
+    const {
+      deepCloneStateData = false,
+      deepCloneInbox = false,
+      deepCloneSkills = false,
+      deepCloneDocs = false,
+    } = opts;
+
+    const detachedStateData: Array<{ idx: number; stateData: Record<string, unknown> }> = [];
+    if (!deepCloneStateData && Array.isArray(snap.miniApps) && snap.miniApps.length > 0) {
+      for (let i = 0; i < snap.miniApps.length; i += 1) {
+        const app = snap.miniApps[i];
+        if (app && typeof app === "object" && app.stateData !== undefined) {
+          detachedStateData.push({ idx: i, stateData: app.stateData });
+          app.stateData = undefined;
+        }
       }
     }
-    if (detached.length === 0) {
-      return structuredClone(snap);
-    }
+
+    const savedInbox = !deepCloneInbox && Array.isArray(snap.inbox) && snap.inbox.length > 0 ? snap.inbox : null;
+    const savedSkills = !deepCloneSkills && Array.isArray(snap.skills) && snap.skills.length > 0 ? snap.skills : null;
+    const savedDocs = !deepCloneDocs && Array.isArray(snap.docs) && snap.docs.length > 0 ? snap.docs : null;
+
+    if (savedInbox) snap.inbox = [];
+    if (savedSkills) snap.skills = [];
+    if (savedDocs) snap.docs = [];
+
     let cloned: AppBootstrapSnapshot;
     try {
       cloned = structuredClone(snap);
     } finally {
-      for (const entry of detached) {
+      for (const entry of detachedStateData) {
         snap.miniApps[entry.idx]!.stateData = entry.stateData;
       }
+      if (savedInbox) snap.inbox = savedInbox;
+      if (savedSkills) snap.skills = savedSkills;
+      if (savedDocs) snap.docs = savedDocs;
     }
-    for (const entry of detached) {
+
+    for (const entry of detachedStateData) {
       const clonedApp = cloned.miniApps[entry.idx];
       if (clonedApp) {
         clonedApp.stateData = entry.stateData;
       }
     }
+    if (savedInbox) cloned.inbox = savedInbox;
+    if (savedSkills) cloned.skills = savedSkills;
+    if (savedDocs) cloned.docs = savedDocs;
+
     return cloned;
   }
 
   public getSnapshot(): AppBootstrapSnapshot {
-    return this.cloneSnapshot(this.snapshot, false);
+    return this.cloneSnapshot(this.snapshot, {
+      deepCloneStateData: false,
+      deepCloneInbox: false,
+      deepCloneSkills: false,
+      deepCloneDocs: false,
+    });
   }
 
   /**
@@ -1371,12 +1408,52 @@ export class ThreePaceStore {
   public mutate<T>(reason: string, fn: (snap: AppBootstrapSnapshot, helpers: StoreHelpers) => T): T {
     if (this.closed) throw new StoreClosedError(reason);
     const lowerReason = reason.toLowerCase();
+    const isFullMutation =
+      lowerReason.includes("seed") ||
+      lowerReason.includes("reset") ||
+      lowerReason.includes("import") ||
+      lowerReason.includes("restore") ||
+      lowerReason.includes("backup") ||
+      lowerReason.includes("migrate") ||
+      lowerReason.includes("startup") ||
+      lowerReason.includes("cleanup") ||
+      lowerReason.includes("p2p") ||
+      lowerReason.includes("sync");
     const shouldDeepCloneStateData =
+      isFullMutation ||
       lowerReason.includes("miniapp") ||
       lowerReason.includes("mini_app") ||
-      lowerReason.includes("state") ||
-      lowerReason.includes("seed");
-    const draft = this.cloneSnapshot(this.snapshot, shouldDeepCloneStateData);
+      lowerReason.includes("state");
+    const shouldDeepCloneInbox =
+      isFullMutation ||
+      lowerReason.includes("inbox") ||
+      lowerReason.includes("mail") ||
+      lowerReason.includes("email") ||
+      lowerReason.includes("alert");
+    const shouldDeepCloneSkills =
+      isFullMutation ||
+      lowerReason.includes("skill");
+    const shouldDeepCloneDocs =
+      isFullMutation ||
+      lowerReason.includes("doc") ||
+      lowerReason.includes("sheet") ||
+      lowerReason.includes("slide") ||
+      lowerReason.includes("board") ||
+      lowerReason.includes("design") ||
+      lowerReason.includes("media") ||
+      lowerReason.includes("pdf") ||
+      lowerReason.includes("file") ||
+      lowerReason.includes("project") ||
+      lowerReason.includes("norm") ||
+      lowerReason.includes("review") ||
+      lowerReason.includes("trash") ||
+      lowerReason.includes("vault");
+    const draft = this.cloneSnapshot(this.snapshot, {
+      deepCloneStateData: shouldDeepCloneStateData,
+      deepCloneInbox: shouldDeepCloneInbox,
+      deepCloneSkills: shouldDeepCloneSkills,
+      deepCloneDocs: shouldDeepCloneDocs,
+    });
     const createdMessages: Message[] = [];
     const stagedReviewSheets = new Map<string, SheetTab[]>();
     const stagedCardOps = new Map<string, PendingCardOp>();

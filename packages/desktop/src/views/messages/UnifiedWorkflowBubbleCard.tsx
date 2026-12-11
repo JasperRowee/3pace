@@ -14,6 +14,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   Download,
   Eye,
   FileCode2,
@@ -35,7 +36,7 @@ import {
 } from "lucide-react";
 import type { CSSProperties } from "react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { desktopApi } from "../../lib/api.ts";
+import { copyItemsToSystemClipboard, desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { resolveAttachmentUrl } from "./ComposerAttachmentBar.tsx";
 import { ModelBrandIcon } from "./ComposerControls.tsx";
@@ -1793,8 +1794,35 @@ export function isImageArtifactAttachment(att: ChatAttachment): boolean {
   return IMAGE_EXT_RE.test(att.name ?? "");
 }
 
+function stripFileExt(name: string): string {
+  return (name ?? "").trim().replace(/\.[^.]+$/, "").toLowerCase();
+}
+
 export function isDeliveredInWorkflowCard(att: ChatAttachment): boolean {
   return isOfficeOrPdfAttachment(att) || isImageArtifactAttachment(att);
+}
+
+/**
+ * Filter bot attachments for the unified bottom delivery bar:
+ * - Drops companion preview images (PNG/JPG/WebP) when a same-stem document/PDF exists in the same message.
+ * - Keeps Office/PDF/ZIP/files and standalone image deliveries.
+ */
+export function filterDeliverableBotAttachments(attachments: ChatAttachment[]): ChatAttachment[] {
+  if (!attachments || attachments.length === 0) return [];
+  const docStems = new Set<string>();
+  for (const att of attachments) {
+    if (!isImageArtifactAttachment(att)) {
+      const stem = stripFileExt(att.name ?? "");
+      if (stem) docStems.add(stem);
+    }
+  }
+  return attachments.filter((att) => {
+    if (isImageArtifactAttachment(att)) {
+      const stem = stripFileExt(att.name ?? "");
+      if (stem && docStems.has(stem)) return false;
+    }
+    return true;
+  });
 }
 
 function formatAttachmentBytes(bytes: number): string {
@@ -1863,7 +1891,7 @@ function ChangedFilesStrip({
 
   return (
     <div
-      className="overflow-hidden rounded-[9px] bg-[var(--bg-card)]"
+      className="overflow-hidden rounded-[9px] bg-[var(--bg-elevated)]"
       style={{
         border: isolated
           ? "0.5px solid rgba(217,119,6,0.32)"
@@ -2015,14 +2043,47 @@ function ChangedFilesStrip({
   );
 }
 
-function OfficeArtifactDeliveryCard({
+export function OfficeArtifactDeliveryCard({
   attachments,
   onOpenAttachment,
 }: {
   attachments: ChatAttachment[];
   onOpenAttachment?: (att: ChatAttachment) => void;
 }) {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   if (attachments.length === 0) return null;
+
+  const handleCopyFile = async (att: ChatAttachment, resolvedUrl: string) => {
+    try {
+      let ok = false;
+      const clipRes = await copyItemsToSystemClipboard({
+        attachmentIds: [att.id],
+        fileUrls: att.url ? [att.url] : undefined,
+      });
+      if (clipRes.ok) {
+        ok = true;
+      } else if (window.threePace?.copyAttachmentToClipboard) {
+        ok = await window.threePace.copyAttachmentToClipboard({
+          localPath: att.localPath,
+          url: resolvedUrl,
+          name: att.name,
+        });
+      } else if (att.localPath && window.threePace?.copyFileToClipboard) {
+        ok = await window.threePace.copyFileToClipboard(att.localPath);
+      } else if (resolvedUrl || att.name) {
+        await navigator.clipboard.writeText(att.localPath || resolvedUrl || att.name);
+        ok = true;
+      }
+      if (ok) {
+        setCopiedId(att.id);
+        window.setTimeout(() => {
+          setCopiedId((cur) => (cur === att.id ? null : cur));
+        }, 1600);
+      }
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -2030,11 +2091,12 @@ function OfficeArtifactDeliveryCard({
         const meta = getArtifactKindMeta(att);
         const sizeLabel = formatAttachmentBytes(att.sizeBytes);
         const resolvedUrl = att.url ? resolveAttachmentUrl(att.url) : "";
+        const isCopied = copiedId === att.id;
 
         return (
           <div
             key={att.id}
-            className="overflow-hidden rounded-[10px] bg-[var(--bg-card)]"
+            className="overflow-hidden rounded-[10px] bg-[var(--bg-elevated)]"
             style={{ border: "0.5px solid var(--edge-hairline)" }}
           >
             <div className="flex items-center justify-between gap-2.5 px-3 py-2">
@@ -2076,12 +2138,22 @@ function OfficeArtifactDeliveryCard({
                   <Eye size={11} />
                   <span>预览</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFile(att, resolvedUrl)}
+                  title="复制文件到剪贴板"
+                  className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  {isCopied ? <Check size={11} className="text-emerald-600" /> : <Copy size={11} />}
+                  <span>{isCopied ? "已复制" : "复制"}</span>
+                </button>
                 {resolvedUrl ? (
                   <a
                     href={resolvedUrl}
                     download={att.name}
                     title="下载到本地"
-                    className="tp-press inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[7px] bg-[var(--bg-card)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                    className="tp-press inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[7px] bg-[var(--bg-elevated)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                     style={{ border: "0.5px solid var(--edge-hairline)" }}
                   >
                     <Download size={11.5} />
@@ -2374,6 +2446,7 @@ export const UnifiedWorkflowBubbleCard = memo(function UnifiedWorkflowBubbleCard
   // Optimistic local stage overrides while editing proposed nodes
   const [localStages, setLocalStages] = useState<BubbleFlowStage[]>(derivedSpec.stages);
   const [coldExpanded, setColdExpanded] = useState(false);
+  const [runningExpanded, setRunningExpanded] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busyAction, setBusyAction] = useState<"start" | "cancel" | "stop" | null>(null);
   const [gateBusy, setGateBusy] = useState<"approve" | "rework" | null>(null);
@@ -2544,33 +2617,19 @@ export const UnifiedWorkflowBubbleCard = memo(function UnifiedWorkflowBubbleCard
   };
 
   const displayLeadText = leadText?.trim() || undefined;
-  const officeAttachments = useMemo(
-    () => (attachments ?? []).filter(isOfficeOrPdfAttachment),
-    [attachments],
-  );
-  const imageAttachments = useMemo(
-    () => (attachments ?? []).filter((att) => !isOfficeOrPdfAttachment(att) && isImageArtifactAttachment(att)),
-    [attachments],
-  );
   const hasReviewDiffs = Boolean(reviewDiffs && reviewDiffs.length > 0);
+  const flatSteps = useMemo(() => {
+    const out: BubbleFlowNode[] = [];
+    for (const st of localStages) {
+      if (st.type === "single") out.push(st.node);
+      else out.push(...st.lanes);
+    }
+    return out;
+  }, [localStages]);
 
   if (isCold) {
     return (
       <div className="my-1 flex flex-col gap-2" style={accentStyle}>
-        {derivedSpec.phase === "completed" && officeAttachments.length > 0 ? (
-          <OfficeArtifactDeliveryCard
-            attachments={officeAttachments}
-            onOpenAttachment={onOpenAttachment}
-          />
-        ) : null}
-
-        {derivedSpec.phase === "completed" && imageAttachments.length > 0 ? (
-          <ImageArtifactDeliveryStrip
-            attachments={imageAttachments}
-            onOpenAttachment={onOpenAttachment}
-          />
-        ) : null}
-
         {derivedSpec.phase === "completed" && hasReviewDiffs && reviewDiffs ? (
           <ChangedFilesStrip
             diffs={reviewDiffs}
@@ -2581,15 +2640,15 @@ export const UnifiedWorkflowBubbleCard = memo(function UnifiedWorkflowBubbleCard
         ) : null}
 
         <div
-          className="overflow-hidden rounded-[9px] bg-[var(--bg-card)]"
+          className="overflow-hidden rounded-[9px] bg-[var(--bg-elevated)]"
           style={{ border: "0.5px solid var(--edge-hairline)" }}
         >
-          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-            <button
-              type="button"
-              onClick={() => setColdExpanded((v) => !v)}
-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
-            >
+          <button
+            type="button"
+            onClick={() => setColdExpanded((v) => !v)}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 bg-[var(--bg-elevated)] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
               {derivedSpec.phase === "completed" ? (
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
                   <Check size={10} strokeWidth={2.5} />
@@ -2609,34 +2668,101 @@ export const UnifiedWorkflowBubbleCard = memo(function UnifiedWorkflowBubbleCard
                     : "· 全部通过"
                   : "· 已取消"}
               </span>
-            </button>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => setColdExpanded((v) => !v)}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 border-0 bg-transparent p-0 text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-            >
+            <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
               <span>{coldExpanded ? "收起工作流" : "展开工作流"}</span>
               {coldExpanded ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
-            </button>
-          </div>
+            </span>
+          </button>
 
           {coldExpanded ? (
             <div
-              className="bg-[var(--bg-card)] p-2.5 pt-2"
+              className="flex flex-col gap-1 bg-[var(--bg-elevated)] px-3 py-2 text-[11.5px] text-[var(--ink-secondary)]"
               style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
             >
-              <PureWhiteBubbleWorkflow
-                stages={localStages}
-                phase={derivedSpec.phase}
-                members={realAiMembers}
-                modelCatalog={modelCatalog}
-                skillCatalog={skillCatalog}
-                accentColor={botAccentColor}
-                nowMs={nowMs}
-              />
+              {flatSteps.map((node) => (
+                <div key={node.id} className="flex items-center justify-between gap-3">
+                  <span className="min-w-0 truncate">
+                    {node.status === "done" ? "✓ " : node.status === "timeout" ? "✕ " : "· "}
+                    {node.title}
+                    {node.who ? ` · ${node.who}` : ""}
+                  </span>
+                  {node.elapsed ? (
+                    <span className="shrink-0 text-[10.5px] tabular-nums text-[var(--ink-muted)]">
+                      {node.elapsed}
+                    </span>
+                  ) : null}
+                </div>
+              ))}
             </div>
           ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  if (derivedSpec.phase === "running" && !runningExpanded) {
+    const activeNode = flatSteps.find((n) => n.status === "running") ?? flatSteps[0];
+    const doneCount = flatSteps.filter((n) => n.status === "done").length;
+    const progressLabel = flatSteps.length > 1 ? `(${doneCount}/${flatSteps.length})` : "";
+    const statusText = activeNode?.title && activeNode.title !== derivedSpec.title
+      ? `${derivedSpec.title} · ${activeNode.title}`
+      : activeNode?.title || derivedSpec.title;
+
+    return (
+      <div
+        className="my-1 flex items-center justify-between gap-2 rounded-[9px] bg-[var(--bg-elevated)] px-2.5 py-1.5"
+        style={{ ...accentStyle, border: "0.5px solid var(--edge-hairline)" }}
+      >
+        <button
+          type="button"
+          onClick={() => setRunningExpanded(true)}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
+        >
+          <span
+            className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+            style={{ background: botAccentColor }}
+          />
+          <span className="truncate text-[11.5px] font-medium text-[var(--ink-primary)]">
+            {statusText}
+          </span>
+          {progressLabel ? (
+            <span className="shrink-0 text-[10.5px] tabular-nums text-[var(--ink-tertiary)]">
+              {progressLabel}
+            </span>
+          ) : null}
+          {headerElapsed ? (
+            <span className="shrink-0 text-[10.5px] tabular-nums text-[var(--ink-muted)]">
+              · {headerElapsed}
+            </span>
+          ) : null}
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setRunningExpanded(true)}
+            className="inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[6px] border-0 bg-transparent px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          >
+            <span>展开</span>
+            <ChevronRight size={11} />
+          </button>
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() => void handleStopWorkflow()}
+            title="停止任务"
+            className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-1.5 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-rose-600 disabled:opacity-50"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          >
+            {busyAction === "stop" ? (
+              <Loader2 size={9.5} className="animate-spin" />
+            ) : (
+              <Square size={8.5} fill="currentColor" />
+            )}
+            <span>停止</span>
+          </button>
         </div>
       </div>
     );
@@ -2680,20 +2806,30 @@ export const UnifiedWorkflowBubbleCard = memo(function UnifiedWorkflowBubbleCard
             </span>
           ) : null}
           {derivedSpec.phase === "running" ? (
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => void handleStopWorkflow()}
-              className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full bg-transparent px-2 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-rose-600 disabled:opacity-50"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            >
-              {busyAction === "stop" ? (
-                <Loader2 size={9.5} className="animate-spin" />
-              ) : (
-                <Square size={8.5} fill="currentColor" />
-              )}
-              <span>停止</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setRunningExpanded(false)}
+                className="inline-flex h-[22px] cursor-pointer items-center gap-0.5 rounded-[6px] border-0 bg-transparent px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <span>收起</span>
+                <ChevronDown size={11} />
+              </button>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleStopWorkflow()}
+                className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full bg-transparent px-2 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-rose-600 disabled:opacity-50"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                {busyAction === "stop" ? (
+                  <Loader2 size={9.5} className="animate-spin" />
+                ) : (
+                  <Square size={8.5} fill="currentColor" />
+                )}
+                <span>停止</span>
+              </button>
+            </>
           ) : null}
         </div>
       </div>

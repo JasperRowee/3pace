@@ -93,7 +93,10 @@ import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { EmailSendConfirmCard, LoginChallengeCard } from "./InteractiveActionCards.tsx";
 import { BlindResultFooter, isUnifiedWorkflowCard, LiveTaskCard } from "./LiveTaskCard.tsx";
-import { isDeliveredInWorkflowCard } from "./UnifiedWorkflowBubbleCard.tsx";
+import {
+  filterDeliverableBotAttachments,
+  OfficeArtifactDeliveryCard,
+} from "./UnifiedWorkflowBubbleCard.tsx";
 import type { QuickModelOption } from "./modelHelpers.ts";
 import {
   StreamingMarkdown,
@@ -4521,16 +4524,16 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   // Keep LiveTaskCard rendered directly below prose in the same bubble across all phases
   // (proposed -> running -> awaiting_approval -> completed); LiveTaskCard natively collapses on completion.
   const shouldFoldLiveTaskCard = false;
-  const artifactsRenderedInWorkflowCard = Boolean(
+  const botDeliverableAttachments = !isRemoteHuman
+    ? filterDeliverableBotAttachments(attachments)
+    : [];
+  const topAttachments = !isRemoteHuman ? [] : attachments;
+  const hasUnifiedWorkflowBar = Boolean(
     !isRemoteHuman &&
       renderableLiveTaskCard &&
       !shouldFoldLiveTaskCard &&
-      isUnifiedWorkflowCard(renderableLiveTaskCard) &&
-      renderableLiveTaskCard.phase === "completed",
+      isUnifiedWorkflowCard(renderableLiveTaskCard),
   );
-  const topAttachments = artifactsRenderedInWorkflowCard
-    ? attachments.filter((att) => !isDeliveredInWorkflowCard(att))
-    : attachments;
   const shouldFoldWorkflowSteps = Boolean(
     isTerminalFinishedWithBody && msg.workflowSteps && msg.workflowSteps.length > 0,
   );
@@ -4619,6 +4622,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     (isLiveDraft ||
       isAwaitingApproval ||
       hasTextBody ||
+      botDeliverableAttachments.length > 0 ||
       matchedDiffs.length > 0 ||
       hasSettledScaffolding ||
       hasWorkflowSteps ||
@@ -4718,6 +4722,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     !hasVisibleTaskLineSteps &&
     !hasResolvedActionCard &&
     hasTextBody &&
+    botDeliverableAttachments.length === 0 &&
     matchedDiffs.length === 0 &&
     !hasSettledScaffolding &&
     !cacheHitBadge &&
@@ -4757,7 +4762,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     </div>
   ) : (
     <div className="flex flex-col gap-2">
-      {isLiveDraft ? (
+      {isLiveDraft && !hasTextBody && !renderableLiveTaskCard ? (
         <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
           <span
             aria-hidden="true"
@@ -4844,25 +4849,22 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       ) : null}
 
       {hasTextBody ? (
-        !isStopped && isMessageLiveGenerating && !renderableLiveTaskCard ? (
-          <div className="flex items-center gap-1.5 py-0.5 text-[12px] text-[var(--ink-tertiary)]">
-            <span
-              aria-hidden="true"
-              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ink-tertiary)] animate-pulse"
-            />
-            <span>撰写回复中…</span>
-          </div>
-        ) : (
-          <StreamingMarkdown
-            text={bodyText}
-            isStreaming={Boolean(renderableLiveTaskCard && isMessageLiveGenerating)}
-            inlineMembers={effectiveInlineMembers}
-            onMentionBot={onMentionBot}
-            onPreviewLocalFile={handlePreviewLocalFile}
-            onForwardLocalFile={handleForwardLocalFile}
-            onSendToTerminal={onSendToTerminal}
-          />
-        )
+        <StreamingMarkdown
+          text={bodyText}
+          isStreaming={Boolean(isMessageLiveGenerating && !isStopped)}
+          inlineMembers={effectiveInlineMembers}
+          onMentionBot={onMentionBot}
+          onPreviewLocalFile={handlePreviewLocalFile}
+          onForwardLocalFile={handleForwardLocalFile}
+          onSendToTerminal={onSendToTerminal}
+        />
+      ) : null}
+
+      {botDeliverableAttachments.length > 0 ? (
+        <OfficeArtifactDeliveryCard
+          attachments={botDeliverableAttachments}
+          onOpenAttachment={setPreviewAttachment}
+        />
       ) : null}
 
       {renderableLiveTaskCard && !shouldFoldLiveTaskCard ? (
@@ -4984,7 +4986,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         />
       ) : null}
 
-      {!isLiveDraft && !isMessageLiveGenerating && !hasActiveLiveTask && !useQuietForegroundToolHeader ? (
+      {!isLiveDraft && !isMessageLiveGenerating && !hasActiveLiveTask && !useQuietForegroundToolHeader && !hasUnifiedWorkflowBar ? (
         <SettledScaffoldingFooter
           toolCalls={toolCalls}
           narrationSegments={narrationSegments}

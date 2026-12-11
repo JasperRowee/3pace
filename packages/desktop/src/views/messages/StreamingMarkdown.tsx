@@ -6,7 +6,20 @@ import {
   botInk,
   type InteractiveUiActionEvent,
 } from "@3pace/ui";
-import { Check, Copy, ExternalLink, Eye, FileText, FolderOpen, Forward, Play } from "lucide-react";
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Eye,
+  FileArchive,
+  FileCode,
+  FileImage,
+  FileSpreadsheet,
+  FileText,
+  FolderOpen,
+  Forward,
+  Play,
+} from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Markdown } from "../../lib/markdown.tsx";
 
@@ -309,6 +322,27 @@ function normalizeCommandForTerminal(raw: string): string {
   return lines.map((l) => l.replace(/^\s*\$\s+/, "")).join("\n");
 }
 
+function getInlineFileVisual(filePath: string, label: string): {
+  color: string;
+  Icon: typeof FileText;
+} {
+  const sample = `${label} ${filePath}`.toLowerCase();
+  if (/\.pdf(\b|$)/.test(sample)) return { color: "#C84B31", Icon: FileText };
+  if (/\.(png|jpe?g|webp|gif|svg|avif|bmp|ico)(\b|$)/.test(sample)) {
+    return { color: "#7C3AED", Icon: FileImage };
+  }
+  if (/\.(xlsx?|csv|numbers)(\b|$)/.test(sample)) {
+    return { color: "#15803D", Icon: FileSpreadsheet };
+  }
+  if (/\.(zip|tar|gz|tgz|rar|7z)(\b|$)/.test(sample)) {
+    return { color: "#B45309", Icon: FileArchive };
+  }
+  if (/\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|json|yaml|yml|css|html|sh|sql)(\b|$)/.test(sample)) {
+    return { color: "#0369A1", Icon: FileCode };
+  }
+  return { color: "#2563EB", Icon: FileText };
+}
+
 function InlineLocalFileChip({
   filePath,
   label,
@@ -319,65 +353,88 @@ function InlineLocalFileChip({
   label: string;
 } & LocalFileHandlers) {
   const displayLabel = label.trim() || basenameFromPath(filePath);
+  const { color, Icon } = getInlineFileVisual(filePath, displayLabel);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
+
+  const hasMenuActions = Boolean(onPreviewLocalFile && onForwardLocalFile);
+
   return (
-    <span
-      className="group/mdfile my-0.5 inline-flex max-w-full items-center gap-1 rounded-[8px] px-2 py-[2px] align-baseline transition-colors hover:bg-[var(--bg-hover)]"
-      style={{
-        background: "var(--bg-subtle)",
-        border: "0.5px solid var(--edge-hairline)",
-        verticalAlign: "baseline",
-      }}
-    >
+    <span ref={wrapRef} className="relative mx-[2px] inline-flex max-w-full align-baseline">
       <button
         type="button"
-        title={`${filePath} · 点击预览`}
+        title={filePath}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (onPreviewLocalFile) {
+          if (hasMenuActions) {
+            setMenuOpen((v) => !v);
+          } else if (onPreviewLocalFile) {
             onPreviewLocalFile(filePath, displayLabel);
           } else {
             revealPathSafely(filePath);
           }
         }}
-        className="inline-flex min-w-0 items-center gap-1.5 border-0 bg-transparent p-0 text-left text-[13px] font-medium text-[var(--ink-primary)] cursor-pointer"
+        className="group/fchip inline-flex max-w-full cursor-pointer items-center gap-1 border-0 bg-transparent p-0 align-baseline font-medium leading-none"
+        style={{ color, verticalAlign: "baseline" }}
       >
-        <FileText size={12.5} strokeWidth={1.8} className="shrink-0 text-[var(--ink-secondary)]" />
-        <span className="max-w-[260px] truncate">{displayLabel}</span>
+        <Icon
+          size={13.5}
+          strokeWidth={1.9}
+          className="shrink-0"
+          style={{ transform: "translateY(1px)" }}
+        />
+        <span className="max-w-[280px] truncate leading-[1.3] underline-offset-[3px] group-hover/fchip:underline">
+          {displayLabel}
+        </span>
       </button>
 
-      {onPreviewLocalFile || onForwardLocalFile ? (
-        <span className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 opacity-75 transition-opacity group-hover/mdfile:opacity-100">
-          {onPreviewLocalFile ? (
-            <button
-              type="button"
-              title="预览文件"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onPreviewLocalFile(filePath, displayLabel);
-              }}
-              className="inline-flex h-[19px] items-center gap-0.5 rounded px-1.5 text-[11px] font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--ink-primary)] border-0 bg-transparent cursor-pointer"
-            >
-              <Eye size={10.5} />
-              <span>预览</span>
-            </button>
-          ) : null}
-          {onForwardLocalFile ? (
-            <button
-              type="button"
-              title="转发文件"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onForwardLocalFile(filePath, displayLabel);
-              }}
-              className="inline-flex h-[19px] items-center gap-0.5 rounded px-1.5 text-[11px] font-normal text-[var(--ink-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--ink-primary)] border-0 bg-transparent cursor-pointer"
-            >
-              <Forward size={10.5} />
-              <span>转发</span>
-            </button>
-          ) : null}
+      {menuOpen && hasMenuActions ? (
+        <span
+          className="absolute left-0 top-full z-50 mt-1 inline-flex items-center gap-0.5 rounded-[9px] bg-[var(--bg-elevated)] p-1 shadow-lg"
+          style={{ border: "0.5px solid var(--edge-hairline)" }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setMenuOpen(false);
+              onPreviewLocalFile?.(filePath, displayLabel);
+            }}
+            className="inline-flex h-[24px] cursor-pointer items-center gap-1 whitespace-nowrap rounded-[6px] border-0 bg-transparent px-2 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <Eye size={11.5} />
+            <span>预览</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMenuOpen(false);
+              onForwardLocalFile?.(filePath, displayLabel);
+            }}
+            className="inline-flex h-[24px] cursor-pointer items-center gap-1 whitespace-nowrap rounded-[6px] border-0 bg-transparent px-2 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <Forward size={11.5} />
+            <span>转发</span>
+          </button>
         </span>
       ) : null}
     </span>

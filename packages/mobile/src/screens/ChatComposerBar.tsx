@@ -76,6 +76,9 @@ export interface ChatComposerBarProps {
   onPickerOpenChange?: (open: boolean) => void;
   externalMentionInsert?: ExternalMentionInsert | null;
   onConsumeExternalMention?: () => void;
+  insertMentionSignal?: { name: string; nonce: number } | null;
+  threadId?: string;
+  apiBase?: string;
   stagedShare?: StagedComposerShare | null;
   onConsumeStagedShare?: (seq: number) => void;
   replyingTo?: Message | null;
@@ -128,6 +131,9 @@ export function ChatComposerBar({
   onPickerOpenChange,
   externalMentionInsert,
   onConsumeExternalMention,
+  insertMentionSignal = null,
+  threadId,
+  apiBase,
   stagedShare = null,
   onConsumeStagedShare,
   replyingTo = null,
@@ -160,6 +166,8 @@ export function ChatComposerBar({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastConsumedMentionIdRef = useRef<number | null>(null);
+  const lastMentionNonceRef = useRef<number | null>(null);
+  const lastTypingPostAtRef = useRef(0);
   const lastConsumedShareSeqRef = useRef<number | null>(null);
   const lastSubmitAtRef = useRef(0);
   const voiceActiveRef = useRef(false);
@@ -345,6 +353,44 @@ export function ChatComposerBar({
     }
     onConsumeExternalMention?.();
   }, [externalMentionInsert, disabled, onConsumeExternalMention]);
+
+  useEffect(() => {
+    lastTypingPostAtRef.current = 0;
+  }, [threadId]);
+
+  useEffect(() => {
+    if (!insertMentionSignal || disabled) return;
+    if (lastMentionNonceRef.current === insertMentionSignal.nonce) return;
+    lastMentionNonceRef.current = insertMentionSignal.nonce;
+    const cleanName = insertMentionSignal.name.replace(/^@+/, "").trim();
+    if (!cleanName) return;
+    setDraft((prev) => {
+      if (/(^|\s)@+$/.test(prev)) {
+        return prev.replace(/(^|\s)@+$/, `$1@${cleanName} `);
+      }
+      const trimmedEnd = prev.trimEnd();
+      if (!trimmedEnd) return `@${cleanName} `;
+      const sep = /\s$/.test(prev) ? "" : " ";
+      return `${prev}${sep}@${cleanName} `;
+    });
+    window.setTimeout(() => textareaRef.current?.focus(), 20);
+  }, [insertMentionSignal, disabled]);
+
+  const notifyTyping = () => {
+    if (disabled || !threadId || (threadKind !== "friend_dm" && threadKind !== "group")) return;
+    const now = Date.now();
+    if (now - lastTypingPostAtRef.current < 2500) return;
+    lastTypingPostAtRef.current = now;
+    const base = (apiBase ?? getNativeConfig()?.apiBase ?? "").replace(/\/+$/, "");
+    void fetch(`${base}/api/threads/${encodeURIComponent(threadId)}/typing`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...getAuthHeaders(),
+      },
+      body: "{}",
+    }).catch(() => {});
+  };
 
   useEffect(() => {
     if (!stagedShare) return;
@@ -972,7 +1018,13 @@ export function ChatComposerBar({
           rows={1}
           disabled={disabled}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            setDraft(nextVal);
+            if (nextVal.trim().length > 0) {
+              notifyTyping();
+            }
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
               e.preventDefault();

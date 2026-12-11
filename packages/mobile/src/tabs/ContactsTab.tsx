@@ -15,6 +15,7 @@ import {
   Switch,
 } from "@3pace/ui";
 import {
+  ArrowLeft,
   Bot as BotIcon,
   Check,
   ChevronDown,
@@ -41,6 +42,7 @@ import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
 import { MobileFriendProfileSheet } from "../components/MobileBotProfileSheet.tsx";
+import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { AddFriendSheet, type LookedUpPeerProfile } from "./AddFriendSheet.tsx";
 import { ContactsBotsSection } from "./ContactsBotsSection.tsx";
 
@@ -885,6 +887,10 @@ export function ContactsTab({
             botPolicyOverrides={botPolicyOverrides}
             onUpdateBotPolicyLocal={onUpdateBotPolicyLocal}
             onOpenThread={onOpenThread}
+            onOpenProject={(projId) => {
+              setProjectPermsExpanded(false);
+              setSelectedProjectId(projId);
+            }}
           />
         )}
 
@@ -1659,39 +1665,95 @@ export function ContactsTab({
         )}
       </div>
 
-      {/* Minimal Friend Profile Sheet */}
+      {/* Full-Screen Friend Profile Page */}
       {selectedFriend && (
         <MobileFriendProfileSheet
           friend={selectedFriend}
           api={api}
           groups={snapshot.groups}
+          projects={snapshot.projects}
+          bots={snapshot.bots}
+          remoteDebugPolicy={
+            snapshot.me.remoteDebugPolicies?.[selectedFriend.id] ??
+            (snapshot.me.remoteDebugAllowedFriendIds?.includes(selectedFriend.id)
+              ? "readonly"
+              : "off")
+          }
           onOpenThread={(tid) => {
             setSelectedFriendId(null);
             onOpenThread(tid);
+          }}
+          onOpenProject={(projId) => {
+            setSelectedFriendId(null);
+            setProjectPermsExpanded(false);
+            setSelectedProjectId(projId);
           }}
           onClose={() => setSelectedFriendId(null)}
         />
       )}
 
-      {/* Project Detail Sheet */}
+      {/* Full-Screen Project Detail Page */}
       {selectedProject && (
-        <div className="tp-sheet-backdrop" onClick={() => setSelectedProjectId(null)}>
-          <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
+        <SwipeBackScreen
+          onBack={() => setSelectedProjectId(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 115,
+            background: "#FFFFFF",
+            display: "flex",
+            flexDirection: "column",
+          }}
+        >
+          <div
+            className="tp-safe-top"
+            style={{
+              background: "#FFFFFF",
+              borderBottom: "0.5px solid #E4E4E7",
+              flexShrink: 0,
+            }}
+          >
             <div
-              className="tp-hairline-b"
               style={{
+                height: 52,
+                minHeight: 52,
                 display: "flex",
                 alignItems: "center",
-                justifyContent: "space-between",
-                padding: "14px 16px 12px",
+                gap: 8,
+                padding: "0 14px 0 8px",
               }}
             >
+              <button
+                type="button"
+                className="tp-tap"
+                onClick={() => setSelectedProjectId(null)}
+                aria-label="返回"
+                style={{
+                  width: 36,
+                  minWidth: 36,
+                  height: 36,
+                  minHeight: 36,
+                  borderRadius: 11,
+                  border: "none",
+                  background: "transparent",
+                  color: "#18181B",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  cursor: "pointer",
+                  flexShrink: 0,
+                  WebkitTapHighlightColor: "transparent",
+                }}
+              >
+                <ArrowLeft size={20} strokeWidth={2} />
+              </button>
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div
                   style={{
                     fontSize: 16,
-                    fontWeight: 700,
+                    fontWeight: 650,
                     letterSpacing: "-0.015em",
+                    color: "#18181B",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
@@ -1702,9 +1764,9 @@ export function ContactsTab({
                 {selectedProject.description && (
                   <div
                     style={{
-                      fontSize: 12,
-                      color: "var(--m-ink-3)",
-                      marginTop: 2,
+                      fontSize: 11.5,
+                      color: "#71717A",
+                      marginTop: 1,
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
@@ -1714,42 +1776,32 @@ export function ContactsTab({
                   </div>
                 )}
               </div>
-              <button
-                type="button"
-                className="tp-tap"
-                onClick={() => setSelectedProjectId(null)}
-                aria-label="关闭"
+            </div>
+          </div>
+
+          {(() => {
+            const policy =
+              projectPolicyOverrides[selectedProject.id] ?? selectedProject.contentPolicy;
+            const md = projectMdOverrides[selectedProject.id] ?? selectedProject.sharedMarkdown;
+            const members = getEffectiveProjectMembers(selectedProject);
+            const isSyncing = syncingProjectMembersId === selectedProject.id;
+            const isSynced = syncedProjectMembersId === selectedProject.id;
+
+            return (
+              <div
+                className="tp-scroll-y"
                 style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--m-ink-3)",
-                  minWidth: 32,
-                  minHeight: 32,
+                  flex: 1,
+                  minHeight: 0,
+                  overflowY: "auto",
+                  WebkitOverflowScrolling: "touch",
+                  padding: "14px 16px calc(28px + env(safe-area-inset-bottom, 0px))",
+                  background: "#FAFAFA",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
                 }}
               >
-                <X size={18} />
-              </button>
-            </div>
-
-            {(() => {
-              const policy =
-                projectPolicyOverrides[selectedProject.id] ?? selectedProject.contentPolicy;
-              const md = projectMdOverrides[selectedProject.id] ?? selectedProject.sharedMarkdown;
-              const members = getEffectiveProjectMembers(selectedProject);
-              const isSyncing = syncingProjectMembersId === selectedProject.id;
-              const isSynced = syncedProjectMembersId === selectedProject.id;
-
-              return (
-                <div
-                  className="tp-scroll-y"
-                  style={{
-                    padding: "14px 16px 24px",
-                    background: "var(--m-cool-canvas)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 12,
-                  }}
-                >
                   {/* 1. 项目成员与 AI */}
                   <div
                     style={{
@@ -3007,8 +3059,7 @@ export function ContactsTab({
                 </div>
               );
             })()}
-          </div>
-        </div>
+        </SwipeBackScreen>
       )}
 
       {/* Lightweight Pure-White Group Management Sheet */}

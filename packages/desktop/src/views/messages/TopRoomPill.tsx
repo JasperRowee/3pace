@@ -1,5 +1,4 @@
 import {
-  BOT_TURN_PHASE_LABELS,
   detectModelFamily,
   getNativeEffortOptions,
   isActiveBotTurnPhase,
@@ -16,19 +15,13 @@ import {
   type Project,
   type ThreadSummary,
 } from "@3pace/shared";
-import { BotAvatar, PersonAvatar, avatarStateForTurnPhase, cn } from "@3pace/ui";
+import { BotAvatar, PersonAvatar, cn } from "@3pace/ui";
 import {
-  AtSign,
-  Bot as BotIcon,
   Check,
   ChevronDown,
-  FileText,
-  Globe,
   Monitor,
-  Sparkles,
   Square,
   Terminal,
-  Users,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
@@ -74,17 +67,6 @@ export function deriveBotTurnPhase(
   if (activeHere && isActiveBotTurnPhase(bot.turnPhase)) return bot.turnPhase!;
   if (activeHere && bot.busy) return "thinking";
   if (hasQueuedMessage) return "queued";
-  return "idle";
-}
-
-function phaseStatusLabel(phase: BotTurnLifecyclePhase): string {
-  if (phase === "idle") return "待命";
-  return BOT_TURN_PHASE_LABELS[phase] ?? "思考中";
-}
-
-function mascotStateForPhase(phase: BotTurnLifecyclePhase): MausState {
-  const mapped = avatarStateForTurnPhase(phase);
-  if (mapped) return mapped;
   return "idle";
 }
 
@@ -522,6 +504,17 @@ export function TopRoomPill({
 
     const awaitingApprovalBotIds = new Set<string>();
     const runningTaskBotIds = new Set<string>();
+    const runningTaskCountByBot = new Map<string, number>();
+    const countedTaskKeys = new Set<string>();
+
+    const recordRunningTask = (botId: string | undefined | null, taskKey: string) => {
+      if (!botId) return;
+      runningTaskBotIds.add(botId);
+      const dedupeKey = `${botId}:${taskKey}`;
+      if (countedTaskKeys.has(dedupeKey)) return;
+      countedTaskKeys.add(dedupeKey);
+      runningTaskCountByBot.set(botId, (runningTaskCountByBot.get(botId) ?? 0) + 1);
+    };
 
     let approvalCount = 0;
     let blindPickCount = 0;
@@ -545,14 +538,18 @@ export function TopRoomPill({
         if (approvalCount === 0) approvalCount = 1;
       } else if (card.phase === "dispatching" || card.phase === "running" || card.phase === "summarizing") {
         const isStaleZombie = nowMs - (card.updatedAt || card.startedAt || 0) > 30 * 60_000;
-        if (!isStaleZombie && card.leadBotId) runningTaskBotIds.add(card.leadBotId);
+        if (!isStaleZombie) {
+          recordRunningTask(card.leadBotId, card.taskLineId || m.id);
+        }
       }
     }
 
     for (const tl of threadTasks) {
       if (tl.status === "running") {
         const isStaleZombie = nowMs - (tl.updatedAt ?? tl.createdAt ?? 0) > 30 * 60_000;
-        if (!isStaleZombie && tl.leadBotId) runningTaskBotIds.add(tl.leadBotId);
+        if (!isStaleZombie) {
+          recordRunningTask(tl.leadBotId, tl.id);
+        }
       } else if (tl.status === "waiting_user") {
         if (tl.leadBotId) awaitingApprovalBotIds.add(tl.leadBotId);
       }
@@ -565,7 +562,7 @@ export function TopRoomPill({
       badge = { tone: "amber", label: "待选盲选方案" };
     }
 
-    return { awaitingApprovalBotIds, runningTaskBotIds, badge };
+    return { awaitingApprovalBotIds, runningTaskBotIds, runningTaskCountByBot, badge };
   }, [snapshot.messagesByThread, snapshot.needsYou, snapshot.taskLines, thread.id]);
 
   const hasConnectedEngine = useMemo(() => {
@@ -593,38 +590,20 @@ export function TopRoomPill({
 
   const renderBotAvatarUnit = (bot: Bot) => {
     const busyElsewhere = isBotBusyElsewhere(bot, thread.id, snapshot.me.assistantBotId);
-    const busyElsewhereTitle = busyElsewhere
-      ? `正在「${resolveOtherThreadTitle(bot.activeThreadId)}」忙碌中`
-      : null;
     const isBotActiveHere = !bot.activeThreadId || bot.activeThreadId === thread.id;
-    const phase = deriveBotTurnPhase(bot, queuedBotIds.has(bot.id), thread.id);
-    const isAwaitingUser = threadLiveStatus.awaitingApprovalBotIds.has(bot.id);
     const isRunningTask =
       !busyElsewhere &&
       (threadLiveStatus.runningTaskBotIds.has(bot.id) ||
-        (isBotActiveHere && (phase === "thinking" || phase === "starting" || bot.busy)));
-    const highlightAsActiveRecipient =
-      !busyElsewhere &&
-      Boolean(group) &&
-      (currentGroupRouting === "by_member" || currentGroupRouting.startsWith("model:")) &&
-      recipientBotIds.has(bot.id) &&
-      !isAwaitingUser &&
-      !isRunningTask;
-    const mascotState: MausState =
-      isRunningTask && phase !== "starting"
-        ? "thinking"
-        : mascotStateForPhase(phase);
-    const activeSurfaceIcon =
-      isRunningTask && bot.activeSurface === "web"
-        ? Globe
-        : isRunningTask && bot.activeSurface === "terminal"
-          ? Terminal
-          : isRunningTask && bot.activeSurface === "file"
-            ? FileText
-            : isRunningTask && bot.currentActivity?.trim()
-              ? Monitor
-              : null;
-    const ActiveSurfaceIcon = activeSurfaceIcon;
+        (isBotActiveHere && (bot.busy || bot.turnPhase === "thinking")));
+    const runningTaskCount = threadLiveStatus.runningTaskCountByBot.get(bot.id) ?? 0;
+    const statusText = isRunningTask
+      ? runningTaskCount > 0
+        ? `运行中 · ${runningTaskCount} 个任务`
+        : "运行中"
+      : busyElsewhere
+        ? `正在「${resolveOtherThreadTitle(bot.activeThreadId)}」忙碌中`
+        : "待命";
+    const mascotState: MausState = isRunningTask ? "thinking" : "idle";
 
     return (
       <div
@@ -639,71 +618,27 @@ export function TopRoomPill({
           onMouseDown={(e) => {
             if (composerActive) e.preventDefault();
           }}
-          onClick={(e) => {
-            if (busyElsewhere) {
-              e.preventDefault();
-              e.stopPropagation();
-              return;
-            }
-            handleBotAvatarClick(e, bot);
-          }}
-          title={busyElsewhereTitle ?? undefined}
-          aria-disabled={busyElsewhere || undefined}
+          onClick={(e) => handleBotAvatarClick(e, bot)}
           aria-label={
-            busyElsewhereTitle
-              ? `${bot.name} (${busyElsewhereTitle})`
-              : group
-                ? `${bot.name} (${phaseStatusLabel(phase)}) — 点击提及 @${bot.name}`
-                : `${bot.name} (${phaseStatusLabel(phase)}) — 点击查看详情`
+            group
+              ? `${bot.name} (${statusText}) — 点击提及 @${bot.name}`
+              : `${bot.name} (${statusText}) — 点击查看详情`
           }
-          style={busyElsewhere ? { opacity: 0.42 } : undefined}
-          className={cn(
-            "tp-press relative flex h-[30px] w-[30px] items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform",
-            busyElsewhere ? "cursor-not-allowed" : "cursor-pointer hover:scale-105",
-            isAwaitingUser &&
-              "ring-2 ring-amber-500/75 ring-offset-1 ring-offset-[var(--bg-elevated)] animate-pulse",
-            !isAwaitingUser &&
-              isRunningTask &&
-              "ring-2 ring-[var(--ink-primary)]/55 ring-offset-1 ring-offset-[var(--bg-elevated)] animate-pulse",
-            highlightAsActiveRecipient &&
-              "ring-[1.5px] ring-[var(--ink-primary)]/40 ring-offset-1 ring-offset-[var(--bg-elevated)]",
-          )}
+          style={
+            isRunningTask
+              ? {
+                  boxShadow:
+                    "0 0 0 1.5px var(--bg-elevated), 0 0 0 3px color-mix(in srgb, var(--status-online) 60%, transparent), 0 0 8px 1px color-mix(in srgb, var(--status-online) 24%, transparent)",
+                }
+              : undefined
+          }
+          className="tp-press relative flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform hover:scale-105"
         >
-          {/* Dashed ring overlay for queued phase */}
-          {!isAwaitingUser && !isRunningTask && phase === "queued" ? (
-            <svg
-              viewBox="0 0 34 34"
-              className="pointer-events-none absolute -inset-[2px] h-[34px] w-[34px]"
-              aria-hidden="true"
-            >
-              <circle
-                cx="17"
-                cy="17"
-                r="15.5"
-                fill="none"
-                stroke="var(--ink-muted)"
-                strokeWidth="1.15"
-                strokeDasharray="2.5 2.5"
-              />
-            </svg>
-          ) : null}
-
           <BotAvatar bot={bot} size={28} state={mascotState} title={null} />
-
-          {/* Corner badge ONLY when actively using a live tool/browser/screen right now */}
-          {ActiveSurfaceIcon ? (
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute -right-0.5 -bottom-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--bg-elevated)] text-[var(--ink-primary)] shadow-xs"
-              style={{ border: "0.5px solid var(--edge-strong)" }}
-            >
-              <ActiveSurfaceIcon size={8.5} strokeWidth={2.2} />
-            </span>
-          ) : null}
         </button>
 
-        {/* Thinking Stop Micro-Button at -top-1 -right-1 */}
-        {phase === "thinking" ? (
+        {/* Stop Micro-Button on hover while actively running */}
+        {isRunningTask ? (
           <button
             type="button"
             aria-label={`停止 ${bot.name}`}
@@ -731,9 +666,21 @@ export function TopRoomPill({
   const hoveredBot = hoverCard
     ? snapshot.bots.find((b) => b.id === hoverCard.botId)
     : undefined;
-  const hoveredPhase = hoveredBot
-    ? deriveBotTurnPhase(hoveredBot, queuedBotIds.has(hoveredBot.id), thread.id)
-    : "idle";
+  const hoveredBusyElsewhere = hoveredBot
+    ? isBotBusyElsewhere(hoveredBot, thread.id, snapshot.me.assistantBotId)
+    : false;
+  const hoveredActiveHere = hoveredBot
+    ? !hoveredBot.activeThreadId || hoveredBot.activeThreadId === thread.id
+    : false;
+  const hoveredIsRunningTask = Boolean(
+    hoveredBot &&
+      !hoveredBusyElsewhere &&
+      (threadLiveStatus.runningTaskBotIds.has(hoveredBot.id) ||
+        (hoveredActiveHere && (hoveredBot.busy || hoveredBot.turnPhase === "thinking"))),
+  );
+  const hoveredRunningTaskCount = hoveredBot
+    ? (threadLiveStatus.runningTaskCountByBot.get(hoveredBot.id) ?? 0)
+    : 0;
   const hoveredBotPlatform: QuickPlatformId | null = hoveredBot
     ? resolveQuickPlatformId(hoveredBot.model, hoveredBot.engine)
     : null;
@@ -930,9 +877,11 @@ export function TopRoomPill({
       top: r.bottom + 8,
     });
   };
-  // Keep `project` and `onOpenBotScreen` referenced cleanly for prop compatibility
+  // Keep `project`, `onOpenBotScreen`, `recipientBotIds`, and `queuedBotIds` referenced cleanly for prop compatibility
   void project;
   void onOpenBotScreen;
+  void recipientBotIds;
+  void queuedBotIds;
 
   useEffect(() => {
     if (!hoveredBot || !optimisticHoverEffort) return;
@@ -1184,33 +1133,9 @@ export function TopRoomPill({
                 boxShadow: "var(--shadow-popover)",
               }}
             >
-              {/* Header: Ultra-clean Name + Status (Model + Effort only in hover card) */}
+              {/* Header: Ultra-clean Name + Status + Profile link (Model + Effort in hover card) */}
               <div className="flex items-center justify-between gap-1.5 px-0.5">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
-                    {hoveredBot.name}
-                  </span>
-                  <span className="inline-flex min-w-0 items-center gap-1 text-[10.5px] text-[var(--ink-tertiary)]">
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{
-                        background: isBotBusyElsewhere(hoveredBot, thread.id, snapshot.me.assistantBotId)
-                          ? "var(--status-warning)"
-                          : hoveredPhase === "thinking" || hoveredPhase === "starting"
-                            ? "var(--status-online)"
-                            : hoveredPhase === "queued"
-                              ? "var(--status-warning)"
-                              : "var(--ink-muted)",
-                      }}
-                    />
-                    <span className="truncate">
-                      {isBotBusyElsewhere(hoveredBot, thread.id, snapshot.me.assistantBotId)
-                        ? `正在「${resolveOtherThreadTitle(hoveredBot.activeThreadId)}」忙碌中`
-                        : phaseStatusLabel(hoveredPhase)}
-                    </span>
-                  </span>
-                </div>
-                {hoveredBot.isRemoteFriendBot ? (
                   <button
                     type="button"
                     onMouseDown={(e) => {
@@ -1218,21 +1143,83 @@ export function TopRoomPill({
                     }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      const target = hoveredBot;
+                      const targetId = hoveredBot.id;
                       closeHoverCardImmediately();
-                      setRemoteDebugBot(target);
+                      openBotProfile(targetId);
                     }}
-                    title={`查看 ${hoveredBot.name} 的远程终端日志或远程停止任务`}
-                    className="tp-press inline-flex h-[23px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                    style={{
-                      background: "var(--bg-subtle)",
-                      border: "0.5px solid var(--edge-hairline)",
-                    }}
+                    title={`查看 ${hoveredBot.name} 资料`}
+                    className="cursor-pointer truncate border-0 bg-transparent p-0 text-left text-[13px] font-medium text-[var(--ink-primary)] outline-none hover:underline"
                   >
-                    <Terminal size={11} strokeWidth={1.9} />
-                    <span>远程终端</span>
+                    {hoveredBot.name}
                   </button>
-                ) : null}
+                  <span className="inline-flex min-w-0 items-center gap-1 text-[10.5px] text-[var(--ink-tertiary)]">
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{
+                        background: hoveredIsRunningTask
+                          ? "var(--status-online)"
+                          : hoveredBusyElsewhere
+                            ? "var(--status-warning)"
+                            : "var(--ink-muted)",
+                      }}
+                    />
+                    <span className="truncate">
+                      {hoveredIsRunningTask
+                        ? hoveredRunningTaskCount > 0
+                          ? `运行中 · ${hoveredRunningTaskCount} 个任务`
+                          : "运行中"
+                        : hoveredBusyElsewhere
+                          ? `正在「${resolveOtherThreadTitle(hoveredBot.activeThreadId)}」忙碌中`
+                          : "待命"}
+                    </span>
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {hoveredBot.isRemoteFriendBot ? (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        if (composerActive) e.preventDefault();
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const target = hoveredBot;
+                        closeHoverCardImmediately();
+                        setRemoteDebugBot(target);
+                      }}
+                      title={`查看 ${hoveredBot.name} 的远程终端日志或远程停止任务`}
+                      className="tp-press inline-flex h-[23px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <Terminal size={11} strokeWidth={1.9} />
+                      <span>远程终端</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        if (composerActive) e.preventDefault();
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const targetId = hoveredBot.id;
+                        closeHoverCardImmediately();
+                        openBotProfile(targetId);
+                      }}
+                      title={`查看 ${hoveredBot.name} 资料`}
+                      className="tp-press inline-flex h-[22px] shrink-0 cursor-pointer items-center rounded-full px-2 text-[11px] font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      资料
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div

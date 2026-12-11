@@ -602,42 +602,8 @@ export function ConnectAppsPanel() {
       grouped[bucket].push(acc);
     }
 
-    const seenGmail = new Set(grouped.gmail.map((acc) => acc.email.trim().toLowerCase()).filter(Boolean));
-    const directGmailAccounts = Array.isArray(mailNativeApp?.gmailAccounts) ? mailNativeApp.gmailAccounts : [];
-    for (const acc of directGmailAccounts) {
-      const key = acc.email.trim().toLowerCase();
-      if (key && seenGmail.has(key)) continue;
-      if (key) seenGmail.add(key);
-      grouped.gmail.push(acc);
-    }
-
-    // Fallback to live Composio Gmail status if direct-apps did not attach gmailAccounts
-    const composioGmail = status.apps.find((a) => a.slug.toLowerCase() === "gmail");
-    if (composioGmail?.connected) {
-      const slots = normalizeAppAccountSlots(composioGmail).filter((s) => s.status === "connected");
-      if (slots.length > 0 && directGmailAccounts.length === 0) {
-        for (const slot of slots) {
-          const emailOrLabel = slot.label || "Gmail OAuth";
-          const key = emailOrLabel.trim().toLowerCase();
-          if (seenGmail.has(key)) continue;
-          seenGmail.add(key);
-          grouped.gmail.push({
-            email: emailOrLabel,
-            provider: "composio_gmail",
-            label: slot.label,
-          });
-        }
-      } else if (grouped.gmail.length === 0) {
-        grouped.gmail.push({
-          email: "Gmail OAuth",
-          provider: "composio_gmail",
-          label: "Gmail OAuth",
-        });
-      }
-    }
-
     return grouped;
-  }, [mailNativeApp, status.apps]);
+  }, [mailNativeApp]);
 
   const directConnectedCount = useMemo(() => {
     const connectedMailProviders = MAIL_PROVIDER_PRESETS.filter(
@@ -1014,7 +980,7 @@ export function ConnectAppsPanel() {
   const totalCatalogCount = visibleApps.length || 86;
 
   return (
-    <div className="flex w-full max-w-[960px] flex-col gap-6 pt-2">
+    <div className="mx-auto flex w-full max-w-[960px] flex-col gap-6 pt-2">
       {/* Native Direct Apps Section */}
       <section className="flex flex-col gap-3">
         <div

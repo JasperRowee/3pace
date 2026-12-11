@@ -1538,20 +1538,6 @@ export function ChatStream({
     return ids;
   }, [threadQueuedMessages]);
 
-  const isBotOccupied = useCallback(
-    (bot: Bot): boolean => Boolean(isBotBusyForInput(bot) || queuedBotIds.has(bot.id)),
-    [isBotBusyForInput, queuedBotIds],
-  );
-
-  const currentRecipientBots = recipientBots;
-
-  const occupiedRecipients = useMemo(
-    () => currentRecipientBots.filter(isBotOccupied),
-    [currentRecipientBots, isBotOccupied],
-  );
-
-  const isRecipientBusy = occupiedRecipients.length > 0;
-
   const isQueuedItemBlocked = useCallback(
     (item: QueuedChatItem): boolean => {
       if (item.targetBotIds.length > 0) {
@@ -3157,31 +3143,6 @@ export function ChatStream({
   })();
 
   // Whisper-quiet recipient hint when typing in a group
-  const groupRecipientHint = (() => {
-    if (!group) return null;
-    const isComposing = draft.trim().length > 0 || pendingAttachments.length > 0;
-    if (!isComposing) return null;
-
-    if (recipientBots.length === 0) {
-      if (
-        effectiveGroupRouting === "mention_only" ||
-        (effectiveGroupRouting === "by_member" && group.defaultResponder.kind === "mention_only")
-      ) {
-        return "仅 @ 触发 · 不 @ 不会发给 AI";
-      }
-      return null;
-    }
-
-    const names = currentRecipientBots.map((b) => b.name).join("、");
-    if (occupiedRecipients.length > 0) {
-      return `${occupiedRecipients.map((b) => b.name).join("、")} 正在回复，可直接补充消息`;
-    }
-    if (workflowMode === "orchestrated" && activeWorkflow && explicitMentionBots.length === 0) {
-      return `即将发给 ${names} · 按「${activeWorkflow.name}」依序接力`;
-    }
-    return `即将发给 ${names}`;
-  })();
-
   const latestPinned = pinnedMessages[pinnedMessages.length - 1];
 
   const orderedSelectedMessages = visibleMessages.filter((m) => selectedMessageIds.has(m.id));
@@ -4099,21 +4060,6 @@ export function ChatStream({
             </div>
           ) : null}
 
-          {/* Whisper-quiet Group Recipient Hint */}
-          {groupRecipientHint ? (
-            <div className="mb-1.5 flex items-center gap-1.5 px-2.5 text-[11.5px] text-[var(--ink-tertiary)]">
-              <span
-                className="h-1.5 w-1.5 shrink-0 rounded-full"
-                style={{
-                  background: isRecipientBusy
-                    ? "var(--status-warning)"
-                    : "var(--ink-muted)",
-                }}
-              />
-              <span className="truncate">{groupRecipientHint}</span>
-            </div>
-          ) : null}
-
           <div
             className="relative flex flex-col gap-2 px-3 pt-3 pb-2"
             style={{
@@ -4623,7 +4569,7 @@ export function ChatStream({
             </div>
 
             {/* Bottom Toolbar: + | Borderless H3 Controls | Mic | Stop | Send */}
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 aria-label="发送图片文件、附带文档或调用技能"
@@ -4644,6 +4590,7 @@ export function ChatStream({
                 group={group}
                 dmBot={dmBot}
                 memberBots={memberBots}
+                recipientBots={recipientBots}
                 modelOptions={modelOptions}
                 liveEngines={liveEngines}
                 skills={snapshot.skills}

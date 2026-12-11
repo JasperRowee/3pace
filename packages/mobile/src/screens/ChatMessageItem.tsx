@@ -2420,6 +2420,7 @@ export interface ChatMessageItemProps {
   onSavePdfToDocs?: (att: ChatAttachment) => Promise<boolean>;
   onOpenLocalFileLink?: (filePath: string, label: string) => void;
   onOpenBotProfile?: (botId: string) => void;
+  onOpenFriendProfile?: (friendId: string) => void;
   projectId?: string | null;
   onCreateGuardrail?: (payload: {
     scope: "bot" | "project";
@@ -3219,6 +3220,7 @@ export function ChatMessageItem({
   onSavePdfToDocs,
   onOpenLocalFileLink,
   onOpenBotProfile,
+  onOpenFriendProfile,
   projectId,
   onCreateGuardrail,
   precedingUserMsgIsMe = false,
@@ -4246,16 +4248,39 @@ export function ChatMessageItem({
 
   // ── 2. HUMAN TEAMMATE (Left-Aligned True Elevated IM Chat Bubble) ─────────
   if (isRemoteHuman) {
+    const resolvedFriendId =
+      matchedFriend?.id ??
+      msg.senderFriendId ??
+      (threadKind === "friend_dm" ? threadTargetId : undefined);
     return renderSelectableRow(
       <div className="tp-msg-row-human">
-        <div style={{ paddingTop: 2, flexShrink: 0 }}>
+        <button
+          type="button"
+          aria-label={resolvedFriendId ? `查看 ${senderDisplayName} 资料` : senderDisplayName}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (resolvedFriendId && onOpenFriendProfile) {
+              onOpenFriendProfile(resolvedFriendId);
+            }
+          }}
+          style={{
+            padding: 0,
+            paddingTop: 2,
+            border: "none",
+            background: "transparent",
+            flexShrink: 0,
+            cursor: resolvedFriendId && onOpenFriendProfile ? "pointer" : "default",
+            display: "inline-flex",
+            alignSelf: "flex-start",
+          }}
+        >
           <PersonAvatar
             name={senderDisplayName}
             avatarUrl={remoteAvatarUrl}
             size={36}
             online={matchedFriend?.status === "online"}
           />
-        </div>
+        </button>
 
         <div style={{ flex: 1, minWidth: 0, maxWidth: "82%", display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, paddingLeft: 2 }}>

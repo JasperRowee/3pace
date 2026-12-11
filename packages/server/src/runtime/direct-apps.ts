@@ -83,7 +83,7 @@ export const DIRECT_APP_CATALOG: readonly DirectAppDefinition[] = [
     slug: "github",
     name: "GitHub",
     subtitle: "原生直连 · REST / GraphQL",
-    description: "支持 Personal Access Token，或自动识别本机 gh CLI 登录态",
+    description: "直连 GitHub 仓库、Issue 与 PR，使用 Personal Access Token",
     authKind: "token",
     iconSlug: "github",
     tokenPlaceholder: "ghp_... 或 github_pat_...",
@@ -538,20 +538,8 @@ function buildStatusItem(
 ): DirectAppStatusItem {
   if (def.slug === "mail_native") {
     const accounts = extras.mailAccounts ?? [];
-    const gmailAccounts = extras.gmailAccounts ?? [];
-    const gmailConnected = gmailAccounts.length > 0;
-    const totalCount = accounts.length + gmailAccounts.length;
-    const connected = totalCount > 0;
-    let accountLabel: string | null = null;
-    if (accounts.length > 0 && gmailConnected) {
-      accountLabel = `已直连 ${accounts.length} 个邮箱 · Gmail 已活跃`;
-    } else if (accounts.length > 0) {
-      accountLabel = `已直连 ${accounts.length} 个邮箱`;
-    } else if (gmailConnected) {
-      accountLabel = `Gmail 已活跃（${gmailAccounts.length} 个账号）· 可追加 IMAP / SMTP`;
-    } else {
-      accountLabel = "点击配置 IMAP / SMTP";
-    }
+    const connected = accounts.length > 0;
+    const accountLabel = connected ? `已直连 ${accounts.length} 个邮箱` : "点击配置 IMAP / SMTP";
     return {
       ...def,
       connected,
@@ -562,8 +550,8 @@ function buildStatusItem(
       verifiedAt: null,
       canDisconnect: false,
       accounts,
-      gmailConnected,
-      gmailAccounts,
+      gmailConnected: false,
+      gmailAccounts: [],
     };
   }
 
@@ -583,10 +571,10 @@ function buildStatusItem(
   if (def.slug === "github" && extras.ghCliUser) {
     return {
       ...def,
-      connected: true,
-      source: "cli",
-      accountLabel: `@${extras.ghCliUser} (gh CLI)`,
-      tokenHint: "本机 gh auth",
+      connected: false,
+      source: null,
+      accountLabel: `检测到本机 gh CLI (@${extras.ghCliUser})`,
+      tokenHint: null,
       avatarUrl: null,
       verifiedAt: null,
       canDisconnect: false,

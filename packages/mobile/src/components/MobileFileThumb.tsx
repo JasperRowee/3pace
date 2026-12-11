@@ -18,8 +18,209 @@ type CachedPreview =
   | { kind: "canvas"; shapes: Array<{ x: number; y: number; w: number; h: number; fill: string }> }
   | { kind: "empty" };
 
+const THUMB_CACHE_NAME = "3pace-file-thumbs-v1";
 const previewCache = new Map<string, CachedPreview>();
 const inflightMap = new Map<string, Promise<CachedPreview>>();
+
+// WeChat-style persistent local thumbnail cache:
+// Layer 1: Synchronous in-memory Map (0ms render on tab switches / re-renders)
+// Layer 2: Browser Cache API ("3pace-file-thumbs-v1", persists across app restarts)
+const thumbObjectUrlCache = new Map<string, string>();
+const thumbInflightMap = new Map<string, Promise<string | null>>();
+const thumbFailedSet = new Set<string>();
+let thumbCachePromise: Promise<Cache | null> | null = null;
+
+function openThumbCache(): Promise<Cache | null> {
+  if (thumbCachePromise) return thumbCachePromise;
+  if (typeof caches === "undefined" || typeof caches.open !== "function") {
+    thumbCachePromise = Promise.resolve(null);
+    return thumbCachePromise;
+  }
+  thumbCachePromise = caches.open(THUMB_CACHE_NAME).catch(() => null);
+  return thumbCachePromise;
+}
+
+function normalizeThumbKeyUrl(rawUrl: string): string {
+  try {
+    const base = typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "https://thumbs.3pace.local";
+    const parsed = new URL(rawUrl, base);
+    // Strip ephemeral auth token so cached thumbs survive token rotation
+    parsed.searchParams.delete("token");
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return rawUrl.replace(/([?&])token=[^&]*(&?)/g, (_, p1, p2) => (p2 ? p1 : "")).replace(/[?&]$/, "");
+  }
+}
+
+function makeThumbMemKey(rawUrl: string, updatedAt: number): string {
+  return `${normalizeThumbKeyUrl(rawUrl)}::${updatedAt}`;
+}
+
+function makeThumbCacheRequestUrl(rawUrl: string, updatedAt: number): string {
+  const norm = normalizeThumbKeyUrl(rawUrl);
+  return `https://thumbs.3pace.local/thumb?u=${encodeURIComponent(norm)}&v=${updatedAt}`;
+}
+
+function getThumbMediaUrl(doc: ExtendedThumbDoc, apiBase: string): string | null {
+  if (isImageDoc(doc)) {
+    return doc.fileUrl ? resolveAuthedMediaUrl(doc.fileUrl, apiBase) || doc.fileUrl : null;
+  }
+  return extractAttachmentThumbUrl(doc.pdfUrl || doc.fileUrl, apiBase);
+}
+
+async function loadCachedThumbObjectUrl(
+  mediaUrl: string,
+  updatedAt: number,
+  options?: { cacheOnly?: boolean },
+): Promise<string | null> {
+  const memKey = makeThumbMemKey(mediaUrl, updatedAt);
+  const memHit = thumbObjectUrlCache.get(memKey);
+  if (memHit) return memHit;
+  if (thumbFailedSet.has(memKey)) return null;
+
+  const existingInflight = thumbInflightMap.get(memKey);
+  if (existingInflight) return existingInflight;
+
+  const task = (async (): Promise<string | null> => {
+    const cacheKeyUrl = makeThumbCacheRequestUrl(mediaUrl, updatedAt);
+    const cache = await openThumbCache();
+
+    // 1. Check persistent Cache API first
+    if (cache) {
+      try {
+        const cachedResp = await cache.match(cacheKeyUrl);
+        if (cachedResp) {
+          const blob = await cachedResp.blob();
+          if (blob.size > 0) {
+            const objUrl = URL.createObjectURL(blob);
+            thumbObjectUrlCache.set(memKey, objUrl);
+            return objUrl;
+          }
+        }
+      } catch {
+        // graceful fallback
+      }
+    }
+
+    if (options?.cacheOnly) return null;
+
+    // 2. Network fetch on cache miss -> persist blob into Cache API
+    try {
+      const resp = await fetch(mediaUrl, { headers: getAuthHeaders() });
+      if (!resp.ok) {
+        thumbFailedSet.add(memKey);
+        return null;
+      }
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) {
+        thumbFailedSet.add(memKey);
+        return null;
+      }
+      if (cache) {
+        try {
+          await cache.put(
+            cacheKeyUrl,
+            new Response(blob, {
+              status: 200,
+              headers: { "Content-Type": blob.type || "image/jpeg" },
+            }),
+          );
+        } catch {
+          // quota / private-mode fallback: in-memory Map still works
+        }
+      }
+      const objUrl = URL.createObjectURL(blob);
+      thumbObjectUrlCache.set(memKey, objUrl);
+      return objUrl;
+    } catch {
+      return null;
+    }
+  })();
+
+  thumbInflightMap.set(memKey, task);
+  try {
+    return await task;
+  } finally {
+    thumbInflightMap.delete(memKey);
+  }
+}
+
+/**
+ * Quietly pre-downloads QuickLook & image thumbnails for visible/root PDF & image files
+ * with concurrency = 4 (skipping already-cached entries) so Workspace renders at 0ms.
+ */
+export async function prefetchWorkspaceThumbs(
+  docs: ExtendedThumbDoc[],
+  apiBase: string,
+): Promise<void> {
+  if (!Array.isArray(docs) || docs.length === 0 || !apiBase) return;
+
+  const candidates = docs
+    .filter((d) => !d.deletedAt && d.kind !== "folder")
+    .map((d) => {
+      const mediaUrl = getThumbMediaUrl(d, apiBase);
+      if (!mediaUrl) return null;
+      const isRoot = !d.parentId;
+      const isPdfOrImg = isImageDoc(d) || d.kind === "pdf" || /\.pdf$/i.test(d.fileName || d.title || "");
+      if (!isPdfOrImg) return null;
+      return {
+        mediaUrl,
+        updatedAt: d.updatedAt ?? 0,
+        priority: isRoot ? 0 : 1,
+      };
+    })
+    .filter((x): x is { mediaUrl: string; updatedAt: number; priority: number } => Boolean(x))
+    .sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return b.updatedAt - a.updatedAt;
+    })
+    .slice(0, 64);
+
+  if (candidates.length === 0) return;
+
+  const cache = await openThumbCache();
+  const queue: Array<{ mediaUrl: string; updatedAt: number }> = [];
+
+  for (const item of candidates) {
+    const memKey = makeThumbMemKey(item.mediaUrl, item.updatedAt);
+    if (thumbObjectUrlCache.has(memKey) || thumbFailedSet.has(memKey)) continue;
+    if (cache) {
+      try {
+        const hit = await cache.match(makeThumbCacheRequestUrl(item.mediaUrl, item.updatedAt));
+        if (hit) {
+          // Warm into memory object URL for instant 0ms mount
+          const blob = await hit.blob();
+          if (blob.size > 0) {
+            thumbObjectUrlCache.set(memKey, URL.createObjectURL(blob));
+            continue;
+          }
+        }
+      } catch {
+        // ignore cache probe error
+      }
+    }
+    queue.push({ mediaUrl: item.mediaUrl, updatedAt: item.updatedAt });
+  }
+
+  if (queue.length === 0) return;
+
+  const CONCURRENCY = 4;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const idx = cursor++;
+      const next = queue[idx];
+      if (!next) break;
+      await loadCachedThumbObjectUrl(next.mediaUrl, next.updatedAt);
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, queue.length) }, () => worker()),
+  );
+}
 
 function extractAttachmentThumbUrl(rawUrl: string | undefined, apiBase: string): string | null {
   if (!rawUrl) return null;
@@ -170,7 +371,8 @@ export function MobileFileThumb({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(false);
   const [thumbFailed, setThumbFailed] = useState(false);
-  const cacheKey = `${item.id}:${item.updatedAt ?? 0}`;
+  const updatedAt = item.updatedAt ?? 0;
+  const cacheKey = `${item.id}:${updatedAt}`;
   const [preview, setPreview] = useState<CachedPreview | null>(() => previewCache.get(cacheKey) ?? null);
 
   const isImg = isImageDoc(item);
@@ -181,9 +383,46 @@ export function MobileFileThumb({
   const directImgUrl = isImg && item.fileUrl
     ? resolveAuthedMediaUrl(item.fileUrl, apiBase) || item.fileUrl
     : null;
+  const mediaUrl = directImgUrl || serverThumbUrl;
+  const memKey = mediaUrl ? makeThumbMemKey(mediaUrl, updatedAt) : null;
+
+  // Layer 1 synchronous memory cache hit -> 0ms render!
+  const [cachedSrc, setCachedSrc] = useState<string | null>(() =>
+    memKey ? thumbObjectUrlCache.get(memKey) ?? null : null,
+  );
 
   useEffect(() => {
-    if (visible || preview || directImgUrl || serverThumbUrl) return;
+    if (!mediaUrl || !memKey) {
+      setCachedSrc(null);
+      return;
+    }
+    const syncHit = thumbObjectUrlCache.get(memKey);
+    if (syncHit) {
+      setCachedSrc(syncHit);
+      setThumbFailed(false);
+      return;
+    }
+    if (thumbFailedSet.has(memKey)) {
+      setThumbFailed(true);
+      return;
+    }
+    let cancelled = false;
+    setThumbFailed(false);
+    void loadCachedThumbObjectUrl(mediaUrl, updatedAt).then((objUrl) => {
+      if (cancelled) return;
+      if (objUrl) {
+        setCachedSrc(objUrl);
+      } else {
+        setThumbFailed(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaUrl, memKey, updatedAt]);
+
+  useEffect(() => {
+    if (visible || preview || (mediaUrl && !thumbFailed)) return;
     const el = hostRef.current;
     if (!el || typeof IntersectionObserver === "undefined") {
       setVisible(true);
@@ -200,10 +439,10 @@ export function MobileFileThumb({
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [visible, preview, directImgUrl, serverThumbUrl]);
+  }, [visible, preview, mediaUrl, thumbFailed]);
 
   useEffect(() => {
-    if (!visible || preview || directImgUrl || serverThumbUrl) return;
+    if (!visible || preview || (mediaUrl && !thumbFailed)) return;
     let cancelled = false;
     void resolveDocContentPreview(item, apiBase).then((res) => {
       if (!cancelled) setPreview(res);
@@ -211,24 +450,28 @@ export function MobileFileThumb({
     return () => {
       cancelled = true;
     };
-  }, [visible, preview, item, apiBase, directImgUrl, serverThumbUrl]);
+  }, [visible, preview, item, apiBase, mediaUrl, thumbFailed]);
 
-  // 1. Direct Image Thumbnail (authed)
+  // 1. Direct Image Thumbnail (persistent Cache API + 0ms memory hit)
   if (directImgUrl && !thumbFailed) {
     return (
       <div ref={hostRef} style={{ height, borderRadius: 10, overflow: "hidden", background: "#F4F4F5" }}>
-        <img
-          src={directImgUrl}
-          alt={item.title}
-          loading="lazy"
-          onError={() => setThumbFailed(true)}
-          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-        />
+        {cachedSrc ? (
+          <img
+            src={cachedSrc}
+            alt={item.title}
+            decoding="async"
+            onError={() => setThumbFailed(true)}
+            style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+          />
+        ) : (
+          <div style={{ width: "100%", height: "100%", background: "#F4F4F5" }} />
+        )}
       </div>
     );
   }
 
-  // 2. Mac Host Native Fast QuickLook Thumbnail (/api/attachments/:attId/thumb — ~15KB, instant!)
+  // 2. Mac Host Native Fast QuickLook Thumbnail (persistent Cache API + 0ms memory hit)
   if (serverThumbUrl && !thumbFailed) {
     return (
       <div
@@ -242,13 +485,17 @@ export function MobileFileThumb({
           position: "relative",
         }}
       >
-        <img
-          src={serverThumbUrl}
-          alt={item.title}
-          loading="lazy"
-          onError={() => setThumbFailed(true)}
-          style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "top", display: "block" }}
-        />
+        {cachedSrc ? (
+          <img
+            src={cachedSrc}
+            alt={item.title}
+            decoding="async"
+            onError={() => setThumbFailed(true)}
+            style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "top", display: "block" }}
+          />
+        ) : (
+          <div style={{ width: "100%", height: "100%", background: "#FAFAFA" }} />
+        )}
         {isPdf && (
           <span
             style={{

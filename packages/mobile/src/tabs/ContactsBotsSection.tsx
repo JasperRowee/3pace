@@ -20,6 +20,7 @@ export interface ContactsBotsSectionProps {
   botPolicyOverrides: Record<string, BotCallPolicy>;
   onUpdateBotPolicyLocal: (botId: string, policy: BotCallPolicy) => void;
   onOpenThread: (threadId: string) => void;
+  onOpenProject?: (projectId: string) => void;
 }
 
 export function ContactsBotsSection({
@@ -30,6 +31,7 @@ export function ContactsBotsSection({
   searchQuery = "",
   api,
   onOpenThread,
+  onOpenProject,
 }: ContactsBotsSectionProps) {
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [deletedBotIds, setDeletedBotIds] = useState<Record<string, boolean>>({});
@@ -135,6 +137,8 @@ export function ContactsBotsSection({
                 justifyContent: "center",
                 textAlign: "center",
                 cursor: "pointer",
+                WebkitTapHighlightColor: "transparent",
+                userSelect: "none",
               }}
             >
               {isAssistant ? (
@@ -186,7 +190,7 @@ export function ContactsBotsSection({
                 </button>
               ) : null}
 
-              <div style={{ margin: "2px 0" }}>
+              <div style={{ margin: "2px 0", pointerEvents: "none" }}>
                 <BotAvatar bot={bot} size={80} showBusyDot />
               </div>
 
@@ -259,6 +263,7 @@ export function ContactsBotsSection({
           projects={projects}
           groups={groups}
           onOpenThread={onOpenThread}
+          onOpenProject={onOpenProject}
           onDeleteBot={
             selectedBot.isRemoteFriendBot || (assistantBotId && selectedBot.id === assistantBotId)
               ? undefined

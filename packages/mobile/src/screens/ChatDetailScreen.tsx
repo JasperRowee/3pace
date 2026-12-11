@@ -277,6 +277,8 @@ export function ChatDetailScreen({
   const [profileBotId, setProfileBotId] = useState<string | null>(null);
   const [profileFriendId, setProfileFriendId] = useState<string | null>(null);
   const [externalMentionInsert, setExternalMentionInsert] = useState<ExternalMentionInsert | null>(null);
+  const [insertMentionSignal, setInsertMentionSignal] = useState<{ name: string; nonce: number } | null>(null);
+  const [peerTyping, setPeerTyping] = useState<{ userId: string; userName: string; expiresAt: number } | null>(null);
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [workMode, setWorkMode] = useState<MobileComposerWorkMode>("chat");
   const [clearedAfterTs, setClearedAfterTs] = useState<number>(0);
@@ -332,6 +334,73 @@ export function ChatDetailScreen({
   const expandingWindowRef = useRef(false);
 
   // Close top-bar drawer or composer drawer on outside tap (zero full-screen mask!)
+  useEffect(() => {
+    if (!peerTyping) return;
+    const remaining = peerTyping.expiresAt - Date.now();
+    if (remaining <= 0) {
+      setPeerTyping(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPeerTyping((prev) => (prev && prev.expiresAt <= Date.now() ? null : prev));
+    }, remaining + 50);
+    return () => window.clearTimeout(timer);
+  }, [peerTyping]);
+
+  // Keyboard Open/Close Scroll Reset via visualViewport
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    let prevHeight = vv.height;
+    let wasNearBottomBeforeKeyboard = true;
+    let settleTimer: number | null = null;
+
+    const isNearBottom = () => {
+      const el = scrollRef.current;
+      if (!el) return true;
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      return distFromBottom < 120;
+    };
+
+    const pinToBottom = () => {
+      const el = scrollRef.current;
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+      userScrolledUpRef.current = false;
+    };
+
+    const handleViewportChange = () => {
+      const nextHeight = vv.height;
+      const delta = nextHeight - prevHeight;
+      if (delta < -60) {
+        wasNearBottomBeforeKeyboard = isNearBottom();
+      }
+      if (delta > 60) {
+        window.scrollTo(0, 0);
+        if (wasNearBottomBeforeKeyboard) {
+          requestAnimationFrame(() => {
+            pinToBottom();
+          });
+          if (settleTimer !== null) window.clearTimeout(settleTimer);
+          settleTimer = window.setTimeout(() => {
+            settleTimer = null;
+            window.scrollTo(0, 0);
+            pinToBottom();
+          }, 80);
+        }
+      }
+      prevHeight = nextHeight;
+    };
+
+    vv.addEventListener("resize", handleViewportChange);
+    vv.addEventListener("scroll", handleViewportChange);
+    return () => {
+      vv.removeEventListener("resize", handleViewportChange);
+      vv.removeEventListener("scroll", handleViewportChange);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+    };
+  }, []);
+
   useEffect(() => {
     if (!selectedHeaderBotId && !modeSheet) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -713,6 +782,7 @@ export function ChatDetailScreen({
 
   useEffect(() => {
     setStreamsByMsgId({});
+    setPeerTyping(null);
     if (typeof EventSource === "undefined") return;
     const eventsUrl = appendAuthTokenToUrl(`${api.baseUrl.replace(/\/+$/, "")}/api/events`);
     const BACKOFF_MS = [1000, 2000, 4000, 8000, 10000];
@@ -747,6 +817,24 @@ export function ChatDetailScreen({
             delete next[ev.messageId];
             return next;
           });
+        } else if ((ev as { type?: string }).type === "peer_typing") {
+          const typingEv = ev as unknown as {
+            threadId?: string;
+            userId?: string;
+            userName?: string;
+            expiresAt?: number;
+          };
+          if (
+            typingEv.threadId === thread.id &&
+            typingEv.userName &&
+            (!typingEv.userId || !localActorIds.has(typingEv.userId))
+          ) {
+            setPeerTyping({
+              userId: typingEv.userId ?? "",
+              userName: typingEv.userName,
+              expiresAt: typeof typingEv.expiresAt === "number" ? typingEv.expiresAt : Date.now() + 3500,
+            });
+          }
         }
       } catch {
         // Ignore heartbeat frames
@@ -796,7 +884,7 @@ export function ChatDetailScreen({
         lastSseActivityAt = Date.now();
         retryAttempt = 0;
       });
-      for (const evtName of ["stream_delta", "stream_done"]) {
+      for (const evtName of ["stream_delta", "stream_done", "peer_typing"]) {
         nextEs.addEventListener(evtName, (e) => {
           lastSseActivityAt = Date.now();
           handleRaw((e as MessageEvent<string>).data);
@@ -2190,30 +2278,54 @@ export function ChatDetailScreen({
                   minWidth: 0,
                   border: "none",
                   background: "transparent",
-                  padding: "0 2px",
+                  padding: "0 4px",
                   display: "flex",
                   flexDirection: "column",
-                  alignItems: "flex-start",
+                  alignItems: "center",
                   justifyContent: "center",
-                  gap: 1.5,
+                  gap: 2,
                   cursor: "pointer",
-                  textAlign: "left",
+                  textAlign: "center",
                 }}
               >
                 <span
                   style={{
-                    fontSize: 15,
-                    fontWeight: 600,
-                    letterSpacing: "-0.015em",
-                    color: "var(--m-ink)",
-                    lineHeight: 1.2,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 7,
                     maxWidth: "100%",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
+                    minWidth: 0,
                   }}
                 >
-                  {thread.title}
+                  <span style={{ display: "inline-flex", flexShrink: 0 }}>
+                    {targetFriend ? (
+                      <PersonAvatar
+                        name={targetFriend.name}
+                        avatarUrl={resolveAuthedAvatarUrl(targetFriend.avatarUrl, normalizedApiBase)}
+                        size={26}
+                        online={targetFriend.status === "online"}
+                      />
+                    ) : targetBot ? (
+                      <BotAvatar bot={targetBot} size={26} showBusyDot={!isBusyElsewhere(targetBot)} />
+                    ) : targetGroup ? (
+                      <GroupAvatar members={groupBots} size={26} label={thread.title} />
+                    ) : null}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 15,
+                      fontWeight: 600,
+                      letterSpacing: "-0.015em",
+                      color: "var(--m-ink)",
+                      lineHeight: 1.2,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {thread.title}
+                  </span>
                 </span>
                 {liveMemberStatus ? (
                   <span
@@ -2312,9 +2424,17 @@ export function ChatDetailScreen({
                         <button
                           key={bot.id}
                           type="button"
-                          aria-label={`查看 ${bot.name} 资料${busyElsewhere ? "（在别处忙碌）" : botBusyHere ? `（${botPhaseLabel}）` : ""}`}
+                          aria-label={
+                            targetGroup
+                              ? `@${bot.name}`
+                              : `查看 ${bot.name} 资料${busyElsewhere ? "（在别处忙碌）" : botBusyHere ? `（${botPhaseLabel}）` : ""}`
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (targetGroup) {
+                              setInsertMentionSignal({ name: bot.name, nonce: Date.now() + Math.random() });
+                              return;
+                            }
                             setSelectedHeaderBotId(null);
                             setProfileFriendId(null);
                             setProfileBotId(bot.id);
@@ -3067,6 +3187,10 @@ export function ChatDetailScreen({
                 onOpenBotProfile={(botId) => {
                   setProfileFriendId(null);
                   setProfileBotId(botId);
+                }}
+                onOpenFriendProfile={(fid) => {
+                  setProfileBotId(null);
+                  setProfileFriendId(fid);
                 }}
                 projectId={targetGroup?.projectId ?? null}
                 onCreateGuardrail={
@@ -4345,8 +4469,37 @@ export function ChatDetailScreen({
           </div>
         ) : (
           <>
+        {/* Human Peer Typing Indicator */}
+        {peerTyping && peerTyping.expiresAt > Date.now() && (
+          <div
+            style={{
+              padding: "0 16px 6px",
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12,
+              fontWeight: 500,
+              color: "#71717A",
+              lineHeight: 1.3,
+            }}
+          >
+            <span
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 999,
+                background: "#18181B",
+                opacity: 0.65,
+                flexShrink: 0,
+              }}
+            />
+            <span>{peerTyping.userName} 正在输入中…</span>
+          </div>
+        )}
         {/* Keyboard-Tight Floating Composer (clean input bar — routing/workflow settings live in ChatInspectorSheet) */}
         <ChatComposerBar
+          threadId={thread.id}
+          apiBase={api.baseUrl}
           threadTitle={thread.title}
           threadKind={thread.kind}
           contextHint={contextHint}
@@ -4366,6 +4519,7 @@ export function ChatDetailScreen({
           onPickerOpenChange={setComposerPickerOpen}
           externalMentionInsert={externalMentionInsert}
           onConsumeExternalMention={() => setExternalMentionInsert(null)}
+          insertMentionSignal={insertMentionSignal}
           stagedShare={
             pendingComposerShare && pendingComposerShare.threadId === thread.id
               ? pendingComposerShare

@@ -2,6 +2,7 @@ import { BrandLogo } from "../studio/BrandLogo.tsx";
 import { BrandWordmark } from "../../components/BrandWordmark.tsx";
 import { BotAvatar, PersonAvatar } from "@3pace/ui";
 import {
+  ArrowDown,
   ArrowUp,
   Bell,
   Check,
@@ -33,8 +34,21 @@ import {
   type InboxEmailThreadMessage,
   type InboxItemClient,
 } from "../../lib/api.ts";
+import { composioApi } from "../../lib/composio-api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import {
+  PERSONAL_MAIL_DOMAINS,
+  extractEmailAddressesFromText,
+  extractRootDomain,
+  isPlatformNotificationAddress,
+  normalizePlatformSenderName,
+  normalizeSubjectForGrouping,
+  parseRecipientList,
+  parseSender,
+  resolveBrandSlugFromEmail,
+  splitQuotedReplyPlainText,
+} from "./mailHelpers.ts";
 
 const MAIL_API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
@@ -247,107 +261,6 @@ function hashSeed(str: string): number {
   return Math.abs(h);
 }
 
-function parseSender(raw: string): { name: string; email: string } {
-  const trimmed = (raw || "").trim();
-  const angle = trimmed.match(/^"?([^"<]*?)"?\s*<([^>]+)>$/);
-  if (angle) {
-    const name = angle[1]!.replace(/^["']|["']$/g, "").trim();
-    const email = angle[2]!.trim().toLowerCase();
-    return { name: name || email.split("@")[0] || email, email };
-  }
-  const bare = trimmed.replace(/^<|>$/g, "").trim();
-  if (bare.includes("@")) {
-    return { name: bare.split("@")[0] || bare, email: bare.toLowerCase() };
-  }
-  return { name: bare || "未知发件人", email: bare.toLowerCase() };
-}
-
-const PERSONAL_MAIL_DOMAINS = new Set([
-  "gmail.com",
-  "googlemail.com",
-  "qq.com",
-  "foxmail.com",
-  "163.com",
-  "126.com",
-  "yeah.net",
-  "sina.com",
-  "sohu.com",
-  "icloud.com",
-  "me.com",
-  "mac.com",
-  "outlook.com",
-  "hotmail.com",
-  "live.com",
-  "msn.com",
-  "yahoo.com",
-  "proton.me",
-  "protonmail.com",
-  "fastmail.com",
-]);
-
-function extractRootDomain(email: string): string | null {
-  const host = (email.split("@")[1] || "").trim().toLowerCase();
-  if (!host || !host.includes(".")) return null;
-  const parts = host.split(".").filter(Boolean);
-  if (parts.length <= 2) return host;
-  const last2 = parts.slice(-2).join(".");
-  if (/^(co|com|org|net|edu|gov)\.(uk|jp|cn|au|hk|sg|tw|kr|in)$/.test(last2) && parts.length >= 3) {
-    return parts.slice(-3).join(".");
-  }
-  return last2;
-}
-
-function resolveBrandSlugFromEmail(email: string): string | null {
-  const host = (email.split("@")[1] || "").toLowerCase();
-  if (!host) return null;
-  if (host.includes("github")) return "github";
-  if (host.includes("stripe")) return "stripe";
-  if (host.includes("apple")) return "apple";
-  if (host.includes("linear")) return "linear";
-  if (host.includes("openai")) return "chatgpt";
-  if (host.includes("anthropic")) return "claude";
-  if (host.includes("notion")) return "notion";
-  if (host.includes("figma")) return "figma";
-  if (host.includes("vercel")) return "vercel";
-  if (host.includes("cloudflare")) return "cloudflare";
-  if (host.includes("slack")) return "slack";
-  if (host.includes("discord")) return "discord";
-  if (host.includes("supabase")) return "supabase";
-  if (host.includes("dribbble")) return "dribbble";
-  if (host.includes("godaddy")) return "godaddy";
-  if (host.includes("zoom.us") || host.includes("zoom.com")) return "zoom";
-  if (host.includes("pinterest")) return "pinterest";
-  if (host.includes("binance")) return "binance";
-  if (host.includes("paypal")) return "paypal";
-  if (host.includes("wise.com")) return "wise";
-  if (host.includes("shopify")) return "shopify";
-  if (host.includes("amazon") || host.includes("aws")) return "amazon";
-  if (host.includes("linkedin")) return "linkedin";
-  if (host.includes("reddit")) return "reddit";
-  if (host.includes("medium.com")) return "medium";
-  if (host.includes("substack")) return "substack";
-  if (host.includes("dropbox")) return "dropbox";
-  if (host.includes("gitlab")) return "gitlab";
-  if (host.includes("netlify")) return "netlify";
-  if (host.includes("postman")) return "postman";
-  if (host.includes("mongodb")) return "mongodb";
-  if (host.includes("docker")) return "docker";
-  if (host.includes("sentry")) return "sentry";
-  if (host.includes("cursor")) return "cursor";
-  if (host.includes("resend")) return "resend";
-  if (host.includes("twilio") || host.includes("sendgrid")) return "twilio";
-  if (host.includes("youtube")) return "youtube";
-  if (host.includes("spotify")) return "spotify";
-  if (host.includes("netflix")) return "netflix";
-  if (host.includes("airbnb")) return "airbnb";
-  if (host.includes("uber")) return "uber";
-  if (host.includes("telegram")) return "telegram";
-  if (host.includes("whatsapp")) return "whatsapp";
-  if (host.includes("x.com") || host.includes("twitter")) return "x";
-  if (host.includes("google") && !host.includes("gmail")) return "google";
-  return null;
-}
-
 function getInitials(text: string): string {
   const clean = text.replace(/["'<>]/g, "").trim();
   if (!clean) return "M";
@@ -377,6 +290,19 @@ function extractEmailInfo(item: ExtendedInboxItem) {
     parsed.email ||
     rawFrom
   ).trim();
+  const senderName = normalizePlatformSenderName(email, parsed.name);
+  const toRaw =
+    item.emailTo ||
+    (typeof meta.to === "string" ? meta.to : "") ||
+    (typeof meta.emailTo === "string" ? meta.emailTo : "") ||
+    "";
+  const labelIds = Array.isArray(meta.labelIds)
+    ? meta.labelIds.map((l) => String(l).toUpperCase())
+    : [];
+  const metaIsSent =
+    Boolean(meta.isSent) ||
+    labelIds.includes("SENT") ||
+    String(meta.folder ?? "").toUpperCase() === "SENT";
   const subject =
     item.emailSubject ||
     (typeof meta.subject === "string" ? meta.subject : "") ||
@@ -384,8 +310,10 @@ function extractEmailInfo(item: ExtendedInboxItem) {
     "(无主题)";
   const rawBody = item.body || item.summary || item.syncedSummary || "";
   return {
-    senderName: parsed.name,
+    senderName,
     senderEmail: email,
+    toRaw,
+    metaIsSent,
     subject,
     rawBody,
   };
@@ -575,13 +503,7 @@ function parseEmailBody(
     })
     .trim();
 
-  let mainText = cleanedPlain;
-  let quotedText = "";
-  const quoteMatch = cleanedPlain.match(/(?:\n|\s)([^\n]{2,90}(?:写道[:：]|wrote[:：])[\s\S]*)$/i);
-  if (quoteMatch && quoteMatch.index !== undefined && quoteMatch.index > 8) {
-    mainText = cleanedPlain.slice(0, quoteMatch.index).trim();
-    quotedText = quoteMatch[1]!.trim();
-  }
+  const { mainText, quotedText } = splitQuotedReplyPlainText(cleanedPlain);
 
   if (!htmlDoc && fromEmail) {
     const synthesized = synthesizeSenderHtmlIfStructured(fromEmail, subject, plain);
@@ -824,22 +746,24 @@ const HtmlEmailBubbleFrame = memo(function HtmlEmailBubbleFrame({
       const d = e.data as { __mailFrameId?: string; height?: number } | null;
       if (d?.__mailFrameId === id && typeof d.height === "number" && d.height > 40) {
         const nextH = Math.min(6000, Math.max(110, Math.ceil(d.height) + 16));
-        setHeight((prev) => {
-          if (prev === nextH) return prev;
-          requestAnimationFrame(() => {
-            onHeightChangeRef.current?.();
-          });
-          return nextH;
-        });
+        setHeight((prev) => (prev === nextH ? prev : nextH));
       }
     };
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
   }, [id, mounted]);
 
+  useEffect(() => {
+    if (!mounted) return;
+    const raf = requestAnimationFrame(() => {
+      onHeightChangeRef.current?.();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [height, expanded, mounted]);
+
   const wrappedDoc = useMemo(() => {
     if (!mounted) return "";
-    const resizer = `<style>html,body{margin:0!important;padding:12px 14px!important;background:#ffffff!important;box-sizing:border-box!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}</style><script>(function(){var lastSentH=0;var lastVw=0;var isMeasuring=false;var timerId=0;function measureAndSend(force){var docEl=document.documentElement;var body=document.body;if(!body||!docEl)return;var vw=docEl.clientWidth||window.innerWidth||0;if(vw<=0)return;isMeasuring=true;body.style.zoom="1";var sw=Math.max(body.scrollWidth||0,docEl.scrollWidth||0);var zoom=sw>vw+2?Math.max(0.68,Math.min(1,vw/sw)):1;zoom=Math.round(zoom*1000)/1000;body.style.zoom=zoom<1?String(zoom):"";var fits=sw*zoom<=vw+2;docEl.style.overflowX=fits?"hidden":"auto";body.style.overflowX=fits?"hidden":"auto";var rawH=Math.max(body.scrollHeight||0,docEl.scrollHeight||0);var rectH=body.getBoundingClientRect?Math.ceil(body.getBoundingClientRect().height):0;var h=zoom<1?Math.max(rectH,Math.ceil(rawH*zoom)):Math.max(rawH,rectH);if(force||Math.abs(h-lastSentH)>2||Math.abs(vw-lastVw)>2){lastSentH=h;lastVw=vw;parent.postMessage({__mailFrameId:${JSON.stringify(id)},height:h},"*");}requestAnimationFrame(function(){isMeasuring=false;});}function schedule(force){if(isMeasuring)return;if(timerId)clearTimeout(timerId);timerId=setTimeout(function(){timerId=0;measureAndSend(Boolean(force));},40);}window.addEventListener("load",function(){measureAndSend(true);});window.addEventListener("resize",function(){schedule(false);});setTimeout(function(){measureAndSend(true);},80);setTimeout(function(){measureAndSend(false);},360);setTimeout(function(){measureAndSend(false);},1000);if(typeof ResizeObserver!=="undefined"){new ResizeObserver(function(){schedule(false);}).observe(document.documentElement);}})();</script>`;
+    const resizer = `<style>html,body{margin:0!important;padding:12px 14px!important;background:#ffffff!important;box-sizing:border-box!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}.tp-quote-toggle{display:inline-flex;align-items:center;gap:4px;margin:8px 0 4px;padding:2px 10px;border:none;border-radius:999px;background:#f4f4f5;color:#71717a;font-size:11px;font-weight:500;cursor:pointer;font-family:inherit;}.tp-quote-toggle:hover{background:#e4e4e7;color:#18181b;}</style><script>(function(){var lastSentH=0;var lastVw=0;var isMeasuring=false;var timerId=0;function collapseQuotes(){if(!document.body)return;var selectors=".gmail_quote,#divRplyFwdMsg,.OutlookMessageHeader,blockquote[type='cite']";var nodes=document.body.querySelectorAll(selectors);for(var i=0;i<nodes.length;i++){var q=nodes[i];if(q.getAttribute("data-tp-q"))continue;if(q.parentElement&&q.parentElement.closest&&q.parentElement.closest(selectors))continue;var txt=(q.textContent||"").trim();if(txt.length<20)continue;q.setAttribute("data-tp-q","1");q.style.display="none";var btn=document.createElement("button");btn.type="button";btn.className="tp-quote-toggle";btn.textContent="\u00b7\u00b7\u00b7 \u663e\u793a\u5f15\u7528\u5386\u53f2";(function(target,button){var open=false;button.addEventListener("click",function(){open=!open;target.style.display=open?"":"none";button.textContent=open?"\u6536\u8d77\u5f15\u7528\u5386\u53f2":"\u00b7\u00b7\u00b7 \u663e\u793a\u5f15\u7528\u5386\u53f2";measureAndSend(true);});})(q,btn);if(q.parentNode)q.parentNode.insertBefore(btn,q);}}function measureAndSend(force){var docEl=document.documentElement;var body=document.body;if(!body||!docEl)return;var vw=docEl.clientWidth||window.innerWidth||0;if(vw<=0)return;isMeasuring=true;body.style.zoom="1";var sw=Math.max(body.scrollWidth||0,docEl.scrollWidth||0);var zoom=sw>vw+2?Math.max(0.68,Math.min(1,vw/sw)):1;zoom=Math.round(zoom*1000)/1000;body.style.zoom=zoom<1?String(zoom):"";var fits=sw*zoom<=vw+2;docEl.style.overflowX=fits?"hidden":"auto";body.style.overflowX=fits?"hidden":"auto";var rawH=Math.max(body.scrollHeight||0,docEl.scrollHeight||0);var rectH=body.getBoundingClientRect?Math.ceil(body.getBoundingClientRect().height):0;var h=zoom<1?Math.max(rectH,Math.ceil(rawH*zoom)):Math.max(rawH,rectH);if(force||Math.abs(h-lastSentH)>2||Math.abs(vw-lastVw)>2){lastSentH=h;lastVw=vw;parent.postMessage({__mailFrameId:${JSON.stringify(id)},height:h},"*");}requestAnimationFrame(function(){isMeasuring=false;});}function schedule(force){if(isMeasuring)return;if(timerId)clearTimeout(timerId);timerId=setTimeout(function(){timerId=0;measureAndSend(Boolean(force));},40);}window.addEventListener("load",function(){collapseQuotes();measureAndSend(true);});window.addEventListener("resize",function(){schedule(false);});setTimeout(function(){collapseQuotes();measureAndSend(true);},80);setTimeout(function(){measureAndSend(false);},360);setTimeout(function(){measureAndSend(false);},1000);if(typeof ResizeObserver!=="undefined"){new ResizeObserver(function(){schedule(false);}).observe(document.documentElement);}})();</script>`;
     if (/<\/head>/i.test(html)) {
       return html.replace(/<\/head>/i, `${resizer}</head>`);
     }
@@ -1007,6 +931,12 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
   ) => void;
   onHtmlHeightChange: () => void;
 }) {
+  const [showQuoted, setShowQuoted] = useState(false);
+
+  useEffect(() => {
+    setShowQuoted(false);
+  }, [node.id]);
+
   const parsed = useMemo(
     () => parseEmailBody(node.rawBody, node.rawHtml, node.fromEmail, node.subject),
     [node.rawBody, node.rawHtml, node.fromEmail, node.subject],
@@ -1034,7 +964,23 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
               {node.subject}
             </div>
           )}
-          <div className="whitespace-pre-wrap break-words">{fullPlainText || node.rawBody}</div>
+          <div className="whitespace-pre-wrap break-words">{parsed.mainText || node.rawBody}</div>
+          {parsed.quotedText && (
+            <div className="mt-2">
+              <button
+                type="button"
+                onClick={() => setShowQuoted((v) => !v)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 bg-emerald-900/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-900/75 transition-colors hover:bg-emerald-900/15"
+              >
+                {showQuoted ? "收起引用历史" : "··· 显示引用历史"}
+              </button>
+              {showQuoted && (
+                <div className="mt-2 border-l-2 border-emerald-900/20 pl-3 text-[12px] leading-[1.6] text-emerald-950/70 whitespace-pre-wrap break-words">
+                  {parsed.quotedText}
+                </div>
+              )}
+            </div>
+          )}
           <div className="mt-1.5 flex items-center justify-end gap-1.5 text-[10.5px] text-emerald-900/60">
             <Check size={10.5} />
             <span>已发送邮件</span>
@@ -1113,10 +1059,26 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
             />
           ) : (
             <div className="px-4 py-3 text-[13.5px] leading-[1.7] text-[var(--ink-primary)]">
-              {fullPlainText ? (
-                <Markdown text={fullPlainText} />
-              ) : (
+              {parsed.mainText ? (
+                <Markdown text={parsed.mainText} />
+              ) : parsed.quotedText ? null : (
                 <span className="text-[var(--ink-muted)]">（无正文内容）</span>
+              )}
+              {parsed.quotedText && (
+                <div className={parsed.mainText ? "mt-2.5" : ""}>
+                  <button
+                    type="button"
+                    onClick={() => setShowQuoted((v) => !v)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 py-0.5 text-[11px] font-medium text-[#71717A] transition-colors hover:bg-[#E4E4E7] hover:text-[#18181B]"
+                  >
+                    {showQuoted ? "收起引用历史" : "··· 显示引用历史"}
+                  </button>
+                  {showQuoted && (
+                    <div className="mt-2 border-l-2 border-[#E4E4E7] pl-3 text-[12px] leading-[1.6] text-[var(--ink-muted)] whitespace-pre-wrap break-words">
+                      {parsed.quotedText}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -1720,9 +1682,67 @@ export function ChatMailShell() {
 
   // Multi-account IMAP/SMTP state + Collab state from mail-hub backend
   const [boundAccounts, setBoundAccounts] = useState<BoundImapAccount[]>([]);
+  const [composioEmails, setComposioEmails] = useState<string[]>([]);
   const [imapMessages, setImapMessages] = useState<ImapEmailMessage[]>([]);
   const [collabEntries, setCollabEntries] = useState<CollabEntry[]>([]);
   const [signatures, setSignatures] = useState<MailSignatureRecord[]>([]);
+
+  // Floating Top Pill hover-expansion & account dropdown state
+  const [pillHovered, setPillHovered] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const pillCloseTimerRef = useRef<number | null>(null);
+  const pillRef = useRef<HTMLDivElement | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const pillExpanded = pillHovered || accountMenuOpen;
+
+  const handlePillMouseEnter = useCallback(() => {
+    if (pillCloseTimerRef.current !== null) {
+      window.clearTimeout(pillCloseTimerRef.current);
+      pillCloseTimerRef.current = null;
+    }
+    setPillHovered(true);
+  }, []);
+
+  const handlePillMouseLeave = useCallback(() => {
+    if (pillCloseTimerRef.current !== null) {
+      window.clearTimeout(pillCloseTimerRef.current);
+    }
+    pillCloseTimerRef.current = window.setTimeout(() => {
+      pillCloseTimerRef.current = null;
+      setPillHovered(false);
+    }, 180);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pillCloseTimerRef.current !== null) {
+        window.clearTimeout(pillCloseTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (accountMenuRef.current?.contains(target) || pillRef.current?.contains(target)) {
+        return;
+      }
+      setAccountMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAccountMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [accountMenuOpen]);
 
   // Email Signature Editor Modal state
   const [sigModalOpen, setSigModalOpen] = useState(false);
@@ -1785,18 +1805,45 @@ export function ChatMailShell() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const streamScrollRef = useRef<HTMLDivElement | null>(null);
   const streamContentRef = useRef<HTMLDivElement | null>(null);
-  const isPinnedToBottomRef = useRef<boolean>(true);
+  const pinnedToBottomRef = useRef<boolean>(true);
   const isProgrammaticScrollRef = useRef<boolean>(false);
+  const smoothScrollTimerRef = useRef<number | null>(null);
   const pendingPrependScrollRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
 
   const scrollToBottomImmediate = useCallback(() => {
     const el = streamScrollRef.current;
     if (!el) return;
     isProgrammaticScrollRef.current = true;
     el.scrollTop = el.scrollHeight;
+    setShowJumpToBottom(false);
     requestAnimationFrame(() => {
       isProgrammaticScrollRef.current = false;
     });
+  }, []);
+
+  const handleJumpToBottom = useCallback(() => {
+    const el = streamScrollRef.current;
+    if (!el) return;
+    pinnedToBottomRef.current = true;
+    setShowJumpToBottom(false);
+    isProgrammaticScrollRef.current = true;
+    if (smoothScrollTimerRef.current !== null) {
+      window.clearTimeout(smoothScrollTimerRef.current);
+    }
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    smoothScrollTimerRef.current = window.setTimeout(() => {
+      isProgrammaticScrollRef.current = false;
+      smoothScrollTimerRef.current = null;
+    }, 450);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (smoothScrollTimerRef.current !== null) {
+        window.clearTimeout(smoothScrollTimerRef.current);
+      }
+    };
   }, []);
 
   const handleStreamScroll = useCallback(() => {
@@ -1804,11 +1851,12 @@ export function ChatMailShell() {
     const el = streamScrollRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    isPinnedToBottomRef.current = distFromBottom < 80;
+    pinnedToBottomRef.current = distFromBottom < 80;
+    setShowJumpToBottom(distFromBottom > 220);
   }, []);
 
   const handleHtmlHeightChange = useCallback(() => {
-    if (isPinnedToBottomRef.current) {
+    if (pinnedToBottomRef.current) {
       scrollToBottomImmediate();
     }
   }, [scrollToBottomImmediate]);
@@ -1870,16 +1918,31 @@ export function ChatMailShell() {
   // Load mail-hub backend state (accounts, imap messages, collab entries, signatures)
   const loadHubState = useCallback(async () => {
     try {
-      const [accRes, msgRes, colRes, sigRes] = await Promise.all([
+      const [accRes, msgRes, colRes, sigRes, compRes] = await Promise.all([
         fetch(mailApiUrl("/api/mail-hub/accounts")).then((r) => r.json()),
         fetch(mailApiUrl("/api/mail-hub/messages")).then((r) => r.json()),
         fetch(mailApiUrl("/api/mail-hub/collab")).then((r) => r.json()),
         fetch(mailApiUrl("/api/mail-hub/signatures")).then((r) => r.json()).catch(() => null),
+        composioApi.fetchStatus().catch(() => null),
       ]);
       if (accRes?.ok) setBoundAccounts(accRes.accounts ?? []);
       if (msgRes?.ok) setImapMessages(msgRes.messages ?? []);
       if (colRes?.ok) setCollabEntries(colRes.entries ?? []);
       if (sigRes?.ok && Array.isArray(sigRes.signatures)) setSignatures(sigRes.signatures);
+      if (compRes?.ok && Array.isArray(compRes.apps)) {
+        const found = new Set<string>();
+        for (const app of compRes.apps) {
+          for (const acc of app.accounts ?? []) {
+            const rec = acc as unknown as Record<string, unknown>;
+            for (const candidate of [acc.alias, acc.id, rec.email, rec.label, rec.accountEmail]) {
+              for (const em of extractEmailAddressesFromText(candidate)) {
+                found.add(em);
+              }
+            }
+          }
+        }
+        setComposioEmails(Array.from(found));
+      }
     } catch {
       // ignore transient network errors
     }
@@ -1917,22 +1980,130 @@ export function ChatMailShell() {
     [systemNotifications, optimisticRead],
   );
 
-  // All hosted email conversations (merging 3pace Gmail + bound IMAP accounts) grouped by sender email
-  const conversations = useMemo<SenderConversation[]>(() => {
-    const map = new Map<string, SenderConversation>();
+  // Collect all of the user's own email addresses (native mail accounts, Composio/Gmail, me profile, sent headers)
+  const selfEmailSet = useMemo<Set<string>>(() => {
+    const set = new Set<string>();
+    const addEmail = (raw: unknown) => {
+      for (const em of extractEmailAddressesFromText(raw)) {
+        set.add(em);
+      }
+    };
 
-    // 1. 3pace Gmail inbox items
+    // 1. Bound IMAP/SMTP accounts
+    for (const acc of boundAccounts) {
+      addEmail(acc.email);
+      addEmail(acc.label);
+    }
+
+    // 2. Connected Composio/Gmail accounts
+    for (const em of composioEmails) {
+      addEmail(em);
+    }
+
+    // 3. Any email on snapshot.me
+    const meRec = snapshot.me as unknown as Record<string, unknown>;
+    addEmail(meRec?.email);
+    addEmail(meRec?.name);
+    if (Array.isArray(meRec?.emails)) {
+      for (const e of meRec.emails) addEmail(e);
+    }
+
+    // 4. IMAP messages accountEmail & explicitly sent messages
+    for (const msg of imapMessages) {
+      addEmail(msg.accountEmail);
+      if (msg.isSent) addEmail(msg.fromEmail);
+    }
+
+    // 5. Fetched Gmail thread messages marked as sent
+    for (const entry of Object.values(threadsByItem)) {
+      for (const msg of entry.messages) {
+        if (msg.isSent) addEmail(parseSender(msg.from).email);
+      }
+    }
+
+    // 6. Sent collab drafts
+    for (const entry of collabEntries) {
+      if (entry.draft?.fromAccount) addEmail(entry.draft.fromAccount);
+    }
+
+    // 7. Inbox metadata account/owner emails + sent items + multi-sender recipient heuristic
     const rawInbox = ((snapshot.inbox ?? []) as ExtendedInboxItem[]).filter(
       (item) => isEmailItem(item) && !optimisticDeleted[item.id],
     );
+    const sendersByRecipient = new Map<string, Set<string>>();
+    for (const item of rawInbox) {
+      const meta = (item.metadata ?? {}) as Record<string, unknown>;
+      addEmail(meta.accountEmail);
+      addEmail(meta.ownerEmail);
+      addEmail(meta.userEmail);
+      addEmail(meta.meEmail);
+      const info = extractEmailInfo(item);
+      if (info.metaIsSent) {
+        addEmail(info.senderEmail);
+      } else if (info.toRaw && info.senderEmail.includes("@")) {
+        const fromLower = info.senderEmail.toLowerCase();
+        for (const rec of parseRecipientList(info.toRaw)) {
+          const toLower = rec.email.toLowerCase();
+          if (toLower !== fromLower && !isPlatformNotificationAddress(toLower)) {
+            let senders = sendersByRecipient.get(toLower);
+            if (!senders) {
+              senders = new Set<string>();
+              sendersByRecipient.set(toLower, senders);
+            }
+            senders.add(fromLower);
+          }
+        }
+      }
+    }
+    for (const [recipient, senders] of sendersByRecipient.entries()) {
+      if (senders.size >= 2) {
+        set.add(recipient);
+      }
+    }
+
+    return set;
+  }, [boundAccounts, composioEmails, snapshot.me, snapshot.inbox, imapMessages, threadsByItem, collabEntries, optimisticDeleted]);
+
+  // All hosted email conversations (merging 3pace Gmail + bound IMAP accounts) grouped by counterpart
+  const conversations = useMemo<SenderConversation[]>(() => {
+    const map = new Map<string, SenderConversation>();
+    const subjectToConvKey = new Map<string, { key: string; ts: number }>();
+
+    const recordSubjectKey = (subject: string, key: string, ts: number) => {
+      const norm = normalizeSubjectForGrouping(subject);
+      if (!norm) return;
+      const prev = subjectToConvKey.get(norm);
+      if (!prev || ts >= prev.ts) {
+        subjectToConvKey.set(norm, { key, ts });
+      }
+    };
+
+    const rawInbox = ((snapshot.inbox ?? []) as ExtendedInboxItem[]).filter(
+      (item) => isEmailItem(item) && !optimisticDeleted[item.id],
+    );
+
+    const selfSentInbox: Array<{ item: ExtendedInboxItem; info: ReturnType<typeof extractEmailInfo> }> = [];
+    const selfSentImap: ImapEmailMessage[] = [];
+
+    // Pass 1A: Received (non-self) 3pace Gmail inbox items
     for (const item of rawInbox) {
       const info = extractEmailInfo(item);
-      const key = info.senderEmail.toLowerCase();
+      const fromLower = info.senderEmail.toLowerCase();
+      const isSelfSent = info.metaIsSent || selfEmailSet.has(fromLower);
+      if (isSelfSent) {
+        selfSentInbox.push({ item, info });
+        continue;
+      }
+      const key = fromLower;
       const isUnread = !item.read;
+      const ts = item.createdAt ?? 0;
       const existing = map.get(key);
       if (existing) {
         existing.items.push(item);
         if (isUnread) existing.unreadCount += 1;
+        if (!existing.avatarUrl && item.fromAvatarUrl) {
+          existing.avatarUrl = item.fromAvatarUrl;
+        }
       } else {
         map.set(key, {
           senderEmail: info.senderEmail,
@@ -1942,29 +2113,35 @@ export function ChatMailShell() {
           accountLabel: "Gmail",
           items: [item],
           imapMessages: [],
-          latestTimestampMs: item.createdAt ?? 0,
+          latestTimestampMs: ts,
           latestSubject: info.subject,
           latestBody: info.rawBody,
           unreadCount: isUnread ? 1 : 0,
           previewText: "",
         });
       }
+      recordSubjectKey(info.subject, key, ts);
     }
 
-    // 2. Direct IMAP synced messages
+    // Pass 1B: Received (non-self) Direct IMAP synced messages
     for (const msg of imapMessages) {
-      const peerEmail = msg.isSent ? parseSender(msg.to).email : msg.fromEmail;
-      const peerName = msg.isSent ? parseSender(msg.to).name : msg.fromName;
-      const key = (peerEmail || msg.fromEmail || "unknown").toLowerCase();
-      const isImapUnread = !msg.isSent && !msg.read;
+      const fromLower = (msg.fromEmail || "").trim().toLowerCase();
+      const isSelfSent = msg.isSent || selfEmailSet.has(fromLower);
+      if (isSelfSent) {
+        selfSentImap.push(msg);
+        continue;
+      }
+      const key = fromLower || "unknown";
+      const displayName = normalizePlatformSenderName(msg.fromEmail, msg.fromName);
+      const isImapUnread = !msg.read;
       const existing = map.get(key);
       if (existing) {
         existing.imapMessages.push(msg);
         if (isImapUnread) existing.unreadCount += 1;
       } else {
         map.set(key, {
-          senderEmail: peerEmail || msg.fromEmail,
-          senderName: peerName || msg.fromName,
+          senderEmail: msg.fromEmail,
+          senderName: displayName,
           accountKey: msg.accountId,
           accountLabel: msg.accountEmail,
           items: [],
@@ -1975,6 +2152,82 @@ export function ChatMailShell() {
           unreadCount: isImapUnread ? 1 : 0,
           previewText: "",
         });
+      }
+      recordSubjectKey(msg.subject, key, msg.timestampMs);
+    }
+
+    const resolveCounterpartForSent = (
+      subject: string,
+      toRaw: string,
+    ): { key: string; email: string; name: string } | null => {
+      const norm = normalizeSubjectForGrouping(subject);
+      if (norm) {
+        const matched = subjectToConvKey.get(norm);
+        if (matched && map.has(matched.key)) {
+          const conv = map.get(matched.key)!;
+          return { key: matched.key, email: conv.senderEmail, name: conv.senderName };
+        }
+      }
+      const recipients = parseRecipientList(toRaw);
+      const externalRecipient = recipients.find((r) => !selfEmailSet.has(r.email.toLowerCase()));
+      if (externalRecipient) {
+        const key = externalRecipient.email.toLowerCase();
+        return {
+          key,
+          email: externalRecipient.email,
+          name: normalizePlatformSenderName(externalRecipient.email, externalRecipient.name),
+        };
+      }
+      return null;
+    };
+
+    // Pass 2A: Self-sent 3pace Gmail items (NEVER create a self-conversation)
+    for (const { item, info } of selfSentInbox) {
+      const target = resolveCounterpartForSent(info.subject, info.toRaw);
+      if (!target || selfEmailSet.has(target.key)) continue;
+      const existing = map.get(target.key);
+      if (existing) {
+        existing.items.push(item);
+      } else {
+        map.set(target.key, {
+          senderEmail: target.email,
+          senderName: target.name,
+          accountKey: "gmail",
+          accountLabel: "Gmail",
+          items: [item],
+          imapMessages: [],
+          latestTimestampMs: item.createdAt ?? 0,
+          latestSubject: info.subject,
+          latestBody: info.rawBody,
+          unreadCount: 0,
+          previewText: "",
+        });
+        recordSubjectKey(info.subject, target.key, item.createdAt ?? 0);
+      }
+    }
+
+    // Pass 2B: Self-sent IMAP messages (NEVER create a self-conversation)
+    for (const msg of selfSentImap) {
+      const target = resolveCounterpartForSent(msg.subject, msg.to);
+      if (!target || selfEmailSet.has(target.key)) continue;
+      const existing = map.get(target.key);
+      if (existing) {
+        existing.imapMessages.push(msg);
+      } else {
+        map.set(target.key, {
+          senderEmail: target.email,
+          senderName: target.name,
+          accountKey: msg.accountId,
+          accountLabel: msg.accountEmail,
+          items: [],
+          imapMessages: [msg],
+          latestTimestampMs: msg.timestampMs,
+          latestSubject: msg.subject,
+          latestBody: msg.plainBody || msg.htmlBody,
+          unreadCount: 0,
+          previewText: "",
+        });
+        recordSubjectKey(msg.subject, target.key, msg.timestampMs);
       }
     }
 
@@ -2010,7 +2263,7 @@ export function ChatMailShell() {
 
     list.sort((a, b) => b.latestTimestampMs - a.latestTimestampMs);
     return list;
-  }, [snapshot.inbox, imapMessages, optimisticDeleted]);
+  }, [snapshot.inbox, imapMessages, optimisticDeleted, selfEmailSet]);
 
   const filteredConversations = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -2193,6 +2446,13 @@ export function ChatMailShell() {
           if (seen.has(dedupeKey)) continue;
           seen.add(dedupeKey);
           const parsedFrom = parseSender(msg.from || info.senderEmail);
+          const resolvedEmail = (parsedFrom.email || info.senderEmail).trim();
+          const resolvedName = normalizePlatformSenderName(
+            resolvedEmail,
+            parsedFrom.name || info.senderName,
+          );
+          const effectiveIsSent =
+            Boolean(msg.isSent) || selfEmailSet.has(resolvedEmail.toLowerCase());
           const msgBody = msg.body || "";
           const bestBody =
             /<html|<!doctype/i.test(msgBody)
@@ -2204,9 +2464,9 @@ export function ChatMailShell() {
             kind: "email",
             id: dedupeKey,
             inboxItemId: item.id,
-            isSent: Boolean(msg.isSent),
-            fromEmail: parsedFrom.email || info.senderEmail,
-            fromName: parsedFrom.name || info.senderName,
+            isSent: effectiveIsSent,
+            fromEmail: resolvedEmail,
+            fromName: resolvedName,
             accountLabel: "Gmail",
             subject: msg.subject || info.subject,
             timestampMs: msg.timestampMs ?? (msg.date ? Date.parse(msg.date) : item.createdAt ?? Date.now()),
@@ -2217,11 +2477,13 @@ export function ChatMailShell() {
         const key = `item_${item.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
+        const effectiveIsSent =
+          info.metaIsSent || selfEmailSet.has(info.senderEmail.toLowerCase());
         list.push({
           kind: "email",
           id: key,
           inboxItemId: item.id,
-          isSent: false,
+          isSent: effectiveIsSent,
           fromEmail: info.senderEmail,
           fromName: info.senderName,
           accountLabel: "Gmail",
@@ -2236,12 +2498,14 @@ export function ChatMailShell() {
     for (const msg of activeConversation.imapMessages) {
       if (seen.has(msg.id)) continue;
       seen.add(msg.id);
+      const effectiveIsSent =
+        Boolean(msg.isSent) || selfEmailSet.has((msg.fromEmail || "").trim().toLowerCase());
       list.push({
         kind: "email",
         id: msg.id,
-        isSent: msg.isSent,
+        isSent: effectiveIsSent,
         fromEmail: msg.fromEmail,
-        fromName: msg.fromName,
+        fromName: normalizePlatformSenderName(msg.fromEmail, msg.fromName),
         accountLabel: msg.accountEmail,
         subject: msg.subject,
         timestampMs: msg.timestampMs,
@@ -2280,7 +2544,7 @@ export function ChatMailShell() {
 
     list.sort((a, b) => a.timestampMs - b.timestampMs);
     return list;
-  }, [activeConversation, fullBodiesById, threadsByItem, collabEntries, streamFilter]);
+  }, [activeConversation, fullBodiesById, threadsByItem, collabEntries, streamFilter, selfEmailSet]);
 
   const visibleStream = useMemo(
     () =>
@@ -2293,7 +2557,7 @@ export function ChatMailShell() {
 
   const handleLoadEarlierMessages = useCallback(() => {
     const el = streamScrollRef.current;
-    isPinnedToBottomRef.current = false;
+    pinnedToBottomRef.current = false;
     if (el) {
       pendingPrependScrollRef.current = {
         prevScrollHeight: el.scrollHeight,
@@ -2327,13 +2591,20 @@ export function ChatMailShell() {
 
   // Pin to bottom immediately on conversation switch
   useLayoutEffect(() => {
-    isPinnedToBottomRef.current = true;
+    pinnedToBottomRef.current = true;
+    setShowJumpToBottom(false);
     scrollToBottomImmediate();
+    const raf = requestAnimationFrame(() => {
+      if (pinnedToBottomRef.current) {
+        scrollToBottomImmediate();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
   }, [selectedKey, scrollToBottomImmediate]);
 
   // Keep pinned to bottom when new messages arrive if user hasn't scrolled up
   useEffect(() => {
-    if (isPinnedToBottomRef.current) {
+    if (pinnedToBottomRef.current) {
       scrollToBottomImmediate();
     }
   }, [visibleStream.length, systemCollabEntries.length, scrollToBottomImmediate]);
@@ -2347,7 +2618,7 @@ export function ChatMailShell() {
       const nextHeight = contentEl.offsetHeight;
       if (nextHeight !== lastHeight) {
         lastHeight = nextHeight;
-        if (isPinnedToBottomRef.current) {
+        if (pinnedToBottomRef.current) {
           scrollToBottomImmediate();
         }
       }
@@ -2599,7 +2870,7 @@ export function ChatMailShell() {
       if (sending || (!text && !forceDraft)) return false;
       setSending(true);
       setSendFeedback(null);
-      isPinnedToBottomRef.current = true;
+      pinnedToBottomRef.current = true;
 
       try {
         // A. Internal @Bot Collaboration (safe, never emails external sender!)
@@ -2691,7 +2962,7 @@ export function ChatMailShell() {
       };
       setSendingDraftId(entry.id);
       setSendFeedback(null);
-      isPinnedToBottomRef.current = true;
+      pinnedToBottomRef.current = true;
       try {
         const accountKey =
           boundAccounts.find((a) => a.email === edited.fromAccount)?.id ?? conv.accountKey;
@@ -2937,13 +3208,23 @@ export function ChatMailShell() {
                 {filteredConversations.map((conv) => {
                   const key = conv.senderEmail.toLowerCase();
                   const unreadCount =
-                    conv.items.reduce(
-                      (acc, item) => acc + (!item.read && !optimisticRead[item.id] ? 1 : 0),
-                      0,
-                    ) +
+                    conv.items.reduce((acc, item) => {
+                      if (item.read || optimisticRead[item.id]) return acc;
+                      const info = extractEmailInfo(item);
+                      if (info.metaIsSent || selfEmailSet.has(info.senderEmail.toLowerCase())) {
+                        return acc;
+                      }
+                      return acc + 1;
+                    }, 0) +
                     conv.imapMessages.reduce(
                       (acc, msg) =>
-                        acc + (!msg.isSent && !msg.read && !optimisticRead[msg.id] ? 1 : 0),
+                        acc +
+                        (!msg.isSent &&
+                        !selfEmailSet.has((msg.fromEmail || "").trim().toLowerCase()) &&
+                        !msg.read &&
+                        !optimisticRead[msg.id]
+                          ? 1
+                          : 0),
                       0,
                     );
                   return (
@@ -2962,204 +3243,243 @@ export function ChatMailShell() {
         </aside>
       )}
 
-      {/* Main Content Area — Solid Chat-style Top Header Bar + Clean Stream */}
+      {/* Main Content Area — Floating Pill Top Header + Clean Stream */}
       <main className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-white">
-        {/* Unified Solid Top Header Bar (h-[52px], hairline bottom border) */}
+        {/* Floating Pill Top Header (styled like TopRoomPill, expands smoothly rightward on hover) */}
         <header
-          className="flex h-[52px] shrink-0 items-center justify-between gap-3 bg-white px-4"
-          style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+          className="app-drag-region pointer-events-none absolute inset-x-0 top-0 z-40 flex h-[64px] items-start justify-center px-4 pt-3"
+          style={{
+            background: "linear-gradient(var(--bg-canvas, #FFFFFF) 48%, transparent)",
+          }}
         >
-          {/* Left: Sidebar expand + Active conversation identity */}
-          <div className="flex min-w-0 items-center gap-2.5">
-            {!sidebarOpen && (
-              <button
-                type="button"
-                onClick={() => setSidebarOpen(true)}
-                title="展开侧栏"
-                className="tp-press inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-              >
-                <PanelLeftOpen size={15} strokeWidth={1.8} />
-              </button>
-            )}
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              title="展开侧栏"
+              className="app-no-drag tp-press pointer-events-auto absolute top-3 left-3 inline-flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] text-[var(--ink-secondary)] shadow-[var(--shadow-float)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+            >
+              <PanelLeftOpen size={15} strokeWidth={1.8} />
+            </button>
+          )}
 
+          <div
+            ref={pillRef}
+            onMouseEnter={handlePillMouseEnter}
+            onMouseLeave={handlePillMouseLeave}
+            className="app-no-drag pointer-events-auto relative flex min-h-[42px] max-w-[calc(100%-32px)] items-center rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1 shadow-[var(--shadow-float)] transition-all duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+          >
+            {/* Default Compact Identity: Avatar + Name ONLY */}
             {selectedKey === "3pace-system" ? (
-              <div className="flex min-w-0 items-center gap-2.5">
-                <ThreePaceSystemMark size={28} />
-                <div className="min-w-0">
-                  <div className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
-                    3pace 系统通知
-                  </div>
-                  <div className="truncate text-[11px] text-[var(--ink-muted)]">
-                    仅内部协作 · 不对外发邮件
-                  </div>
-                </div>
+              <div className="flex shrink-0 items-center gap-2 pr-1">
+                <ThreePaceSystemMark size={26} />
+                <span className="max-w-[200px] truncate text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+                  3pace 系统通知
+                </span>
               </div>
             ) : activeConversation ? (
-              <div className="flex min-w-0 items-center gap-2.5">
+              <div
+                className="flex shrink-0 items-center gap-2 pr-1"
+                title={activeConversation.senderEmail}
+              >
                 <MailSenderAvatar
                   email={activeConversation.senderEmail}
                   name={activeConversation.senderName}
                   avatarUrl={activeConversation.avatarUrl}
-                  size={28}
+                  size={26}
                 />
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
-                      {activeConversation.senderName || activeConversation.senderEmail}
-                    </span>
-                    <span className="shrink-0 rounded-full bg-[#F4F4F5] px-1.5 py-0.5 text-[10px] font-medium text-[#52525B]">
-                      {activeConversation.accountLabel}
-                    </span>
-                  </div>
-                  <div className="truncate text-[11px] text-[var(--ink-muted)]">
-                    {activeConversation.senderEmail}
-                  </div>
-                </div>
+                <span className="max-w-[200px] truncate text-[13px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+                  {activeConversation.senderName || activeConversation.senderEmail}
+                </span>
               </div>
             ) : (
-              <span className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+              <span className="shrink-0 px-2 text-[13px] font-semibold text-[var(--ink-primary)]">
                 收件箱
               </span>
             )}
-          </div>
 
-          {/* Right: Unified Top Toolbar (Account Filter, Content Filter, Import, Sync, + 邮箱, Delete) */}
-          <div className="flex shrink-0 items-center gap-1.5">
-            {/* Account Filter Dropdown */}
-            <select
-              value={accountFilter}
-              onChange={(e) => setAccountFilter(e.target.value)}
-              title="按邮箱账号筛选"
-              className="h-7 max-w-[140px] cursor-pointer rounded-lg border bg-[#FAFAFA] px-2 text-[11.5px] font-medium text-[#3F3F46] outline-none hover:bg-[#F4F4F5]"
-              style={{ borderColor: "var(--edge-hairline)" }}
+            {/* Hover-Expanded Action Controls (smoothly reveals rightward) */}
+            <div
+              className={`flex items-center gap-1 transition-[max-width,opacity,margin] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                pillExpanded
+                  ? accountMenuOpen
+                    ? "ml-2 max-w-[720px] overflow-visible opacity-100"
+                    : "ml-2 max-w-[720px] overflow-hidden opacity-100"
+                  : "pointer-events-none ml-0 max-w-0 overflow-hidden opacity-0"
+              }`}
             >
-              <option value="all">全部账号</option>
-              <option value="gmail">Gmail</option>
-              {boundAccounts.map((acc) => (
-                <option key={acc.id} value={acc.id}>
-                  {acc.email}
-                </option>
-              ))}
-            </select>
+              <span
+                className="mr-1 h-3.5 w-px shrink-0 bg-[var(--edge-hairline)]"
+                aria-hidden="true"
+              />
 
-            {/* Content Filter Segmented Control (when in email conversation) */}
-            {activeConversation && (
-              <div
-                className="inline-flex h-7 items-center rounded-lg bg-[#F4F4F5] p-0.5"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
-              >
+              {/* Custom Account Filter Dropdown (keeps pill expanded while open) */}
+              <div ref={accountMenuRef} className="relative shrink-0">
                 <button
                   type="button"
-                  onClick={() => setStreamFilter("all")}
-                  className="h-6 cursor-pointer rounded-md border-0 px-2 text-[11px] font-medium transition-colors"
-                  style={{
-                    background: streamFilter === "all" ? "#FFFFFF" : "transparent",
-                    color: streamFilter === "all" ? "#18181B" : "#71717A",
-                    boxShadow:
-                      streamFilter === "all" ? "0 1px 2px rgba(15, 23, 42, 0.06)" : "none",
-                  }}
+                  onClick={() => setAccountMenuOpen((v) => !v)}
+                  title="按邮箱账号筛选"
+                  className="tp-press inline-flex h-[26px] max-w-[132px] cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                 >
-                  全部
+                  <span className="truncate">
+                    {accountFilter === "all"
+                      ? "全部账号"
+                      : accountFilter === "gmail"
+                        ? "Gmail"
+                        : boundAccounts.find((a) => a.id === accountFilter)?.email ?? "全部账号"}
+                  </span>
+                  <ChevronDown size={11.5} className="shrink-0 text-[var(--ink-tertiary)]" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setStreamFilter("mail_only")}
-                  className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border-0 px-2 text-[11px] font-medium transition-colors"
-                  style={{
-                    background: streamFilter === "mail_only" ? "#FFFFFF" : "transparent",
-                    color: streamFilter === "mail_only" ? "#18181B" : "#71717A",
-                    boxShadow:
-                      streamFilter === "mail_only" ? "0 1px 2px rgba(15, 23, 42, 0.06)" : "none",
-                  }}
-                >
-                  <Filter size={10} />
-                  仅邮件
-                </button>
+
+                {accountMenuOpen && (
+                  <div
+                    onMouseEnter={handlePillMouseEnter}
+                    onMouseLeave={handlePillMouseLeave}
+                    className="absolute top-full left-0 z-50 mt-2 min-w-[172px] rounded-xl border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-popover)]"
+                  >
+                    {[
+                      { key: "all", label: "全部账号" },
+                      { key: "gmail", label: "Gmail" },
+                      ...boundAccounts.map((acc) => ({ key: acc.id, label: acc.email })),
+                    ].map((opt) => {
+                      const active = accountFilter === opt.key;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => {
+                            setAccountFilter(opt.key);
+                            setAccountMenuOpen(false);
+                          }}
+                          className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border-0 px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                            active
+                              ? "bg-[var(--bg-hover)] font-medium text-[var(--ink-primary)]"
+                              : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                          }`}
+                        >
+                          <span className="truncate">{opt.label}</span>
+                          {active && <Check size={12} className="shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )}
 
-            <div className="mx-0.5 h-4 w-[1px] bg-[#E4E4E7]" />
-
-            {/* Import All History Emails via Composio */}
-            <button
-              type="button"
-              onClick={() => void handleImportHistory()}
-              disabled={importingHistory}
-              title="通过 Composio 导入全部历史邮件"
-              className="tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border-0 bg-transparent px-2 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
-            >
-              {importingHistory ? (
-                <Loader2 size={13} strokeWidth={1.8} className="animate-spin" />
-              ) : (
-                <Download size={13} strokeWidth={1.8} />
+              {/* Content Filter Segmented Control (when in email conversation) */}
+              {activeConversation && (
+                <div
+                  className="inline-flex h-[26px] shrink-0 items-center rounded-full bg-[#F4F4F5] p-0.5"
+                  style={{ border: "0.5px solid var(--edge-hairline)" }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setStreamFilter("all")}
+                    className="h-[22px] cursor-pointer rounded-full border-0 px-2 text-[11px] font-medium whitespace-nowrap transition-colors"
+                    style={{
+                      background: streamFilter === "all" ? "#FFFFFF" : "transparent",
+                      color: streamFilter === "all" ? "#18181B" : "#71717A",
+                      boxShadow:
+                        streamFilter === "all" ? "0 1px 2px rgba(15, 23, 42, 0.06)" : "none",
+                    }}
+                  >
+                    全部
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStreamFilter("mail_only")}
+                    className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full border-0 px-2 text-[11px] font-medium whitespace-nowrap transition-colors"
+                    style={{
+                      background: streamFilter === "mail_only" ? "#FFFFFF" : "transparent",
+                      color: streamFilter === "mail_only" ? "#18181B" : "#71717A",
+                      boxShadow:
+                        streamFilter === "mail_only" ? "0 1px 2px rgba(15, 23, 42, 0.06)" : "none",
+                    }}
+                  >
+                    <Filter size={10} />
+                    仅邮件
+                  </button>
+                </div>
               )}
-              <span className="hidden xl:inline">导入历史</span>
-            </button>
 
-            {/* Manual Sync */}
-            <button
-              type="button"
-              onClick={() => void handleManualSync()}
-              disabled={scanning}
-              title="立即同步全部邮箱"
-              className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-            >
-              <RefreshCw size={13.5} strokeWidth={1.8} className={scanning ? "animate-spin" : ""} />
-            </button>
-
-            {/* Bind New Mailbox (+ 邮箱) */}
-            <button
-              type="button"
-              onClick={() => {
-                setBindError(null);
-                setBindModalOpen(true);
-              }}
-              title="绑定新邮箱 (IMAP / SMTP)"
-              className="tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <Plus size={12} strokeWidth={2.2} />
-              <span>邮箱</span>
-            </button>
-
-            {/* Email Signature Settings (签名) */}
-            <button
-              type="button"
-              onClick={openSignatureModal}
-              title="邮件签名设置（支持富文本与图片 Logo）"
-              className="tp-press relative inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
-            >
-              <PenLine size={12} strokeWidth={2} />
-              <span>签名</span>
-              {hasActiveSignature && (
-                <span
-                  className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-                  title="已启用邮件签名"
-                />
-              )}
-            </button>
-
-            {/* Delete Conversation */}
-            {activeConversation && (
+              {/* Import All History Emails via Composio */}
               <button
                 type="button"
-                onClick={() => void handleDeleteConversation()}
-                title="删除此发件人会话"
-                className="tp-press inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent text-[var(--ink-muted)] hover:bg-red-50 hover:text-red-600"
+                onClick={() => void handleImportHistory()}
+                disabled={importingHistory}
+                title="通过 Composio 导入全部历史邮件"
+                className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
               >
-                <Trash2 size={13.5} strokeWidth={1.8} />
+                {importingHistory ? (
+                  <Loader2 size={12.5} strokeWidth={1.8} className="animate-spin" />
+                ) : (
+                  <Download size={12.5} strokeWidth={1.8} />
+                )}
+                <span>导入历史</span>
               </button>
-            )}
+
+              {/* Manual Sync */}
+              <button
+                type="button"
+                onClick={() => void handleManualSync()}
+                disabled={scanning}
+                title="立即同步全部邮箱"
+                className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <RefreshCw size={13} strokeWidth={1.8} className={scanning ? "animate-spin" : ""} />
+              </button>
+
+              {/* Bind New Mailbox (+ 邮箱) */}
+              <button
+                type="button"
+                onClick={() => {
+                  setBindError(null);
+                  setBindModalOpen(true);
+                }}
+                title="绑定新邮箱 (IMAP / SMTP)"
+                className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[#18181B] transition-colors hover:bg-[#E4E4E7]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <Plus size={11.5} strokeWidth={2.2} />
+                <span>邮箱</span>
+              </button>
+
+              {/* Email Signature Settings (签名) */}
+              <button
+                type="button"
+                onClick={openSignatureModal}
+                title="邮件签名设置（支持富文本与图片 Logo）"
+                className="tp-press relative inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[#18181B] transition-colors hover:bg-[#E4E4E7]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <PenLine size={11.5} strokeWidth={2} />
+                <span>签名</span>
+                {hasActiveSignature && (
+                  <span
+                    className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+                    title="已启用邮件签名"
+                  />
+                )}
+              </button>
+
+              {/* Delete Conversation */}
+              {activeConversation && (
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteConversation()}
+                  title="删除此发件人会话"
+                  className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] transition-colors hover:bg-red-50 hover:text-red-600"
+                >
+                  <Trash2 size={13} strokeWidth={1.8} />
+                </button>
+              )}
+            </div>
           </div>
         </header>
 
-        {/* Dismissible Import Notice Banner */}
+        {/* Dismissible Floating Import Notice Toast */}
         {importNotice && (
-          <div
-            className="flex shrink-0 items-center justify-between gap-2 bg-[#FAFAFA] px-4 py-1.5 text-[11.5px] text-[#3F3F46]"
-            style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-          >
+          <div className="pointer-events-auto absolute top-[62px] left-1/2 z-30 flex max-w-[80%] -translate-x-1/2 items-center gap-2 rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-3.5 py-1 text-[11.5px] text-[var(--ink-secondary)] shadow-[var(--shadow-float)]">
             <span className="min-w-0 truncate">{importNotice}</span>
             <button
               type="button"
@@ -3176,83 +3496,96 @@ export function ChatMailShell() {
         {/* ================================================================ */}
         {selectedKey === "3pace-system" ? (
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-            <div
-              ref={streamScrollRef}
-              onScroll={handleStreamScroll}
-              className="flex-1 overflow-y-auto px-6 pt-5 pb-6"
-            >
-              <div ref={streamContentRef} className="mx-auto flex max-w-[760px] flex-col gap-4">
-                {systemNotifications.length === 0 ? (
-                  <div className="py-12 text-center text-[13px] text-[var(--ink-muted)]">
-                    暂无系统通知
-                  </div>
-                ) : (
-                  systemNotifications.map((item) => {
-                    const isAlert = /异常|失败|error|timeout/i.test(
-                      `${item.title ?? ""} ${item.summary ?? ""}`,
-                    );
-                    return (
-                      <div key={item.id} className="flex items-start gap-2.5">
-                        <div className="mt-0.5 shrink-0">
-                          <ThreePaceSystemMark size={28} />
-                        </div>
-                        <div className="min-w-0 max-w-[640px] flex-1">
-                          <div className="mb-1 flex items-center gap-2 px-1">
-                            <span className="text-[11.5px] font-semibold text-[var(--ink-primary)]">
-                              3pace 系统
-                            </span>
-                            <span
-                              className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <div
+                ref={streamScrollRef}
+                onScroll={handleStreamScroll}
+                className="flex-1 overflow-y-auto px-6 pt-[72px] pb-6"
+              >
+                <div ref={streamContentRef} className="mx-auto flex max-w-[760px] flex-col gap-4">
+                  {systemNotifications.length === 0 ? (
+                    <div className="py-12 text-center text-[13px] text-[var(--ink-muted)]">
+                      暂无系统通知
+                    </div>
+                  ) : (
+                    systemNotifications.map((item) => {
+                      const isAlert = /异常|失败|error|timeout/i.test(
+                        `${item.title ?? ""} ${item.summary ?? ""}`,
+                      );
+                      return (
+                        <div key={item.id} className="flex items-start gap-2.5">
+                          <div className="mt-0.5 shrink-0">
+                            <ThreePaceSystemMark size={28} />
+                          </div>
+                          <div className="min-w-0 max-w-[640px] flex-1">
+                            <div className="mb-1 flex items-center gap-2 px-1">
+                              <span className="text-[11.5px] font-semibold text-[var(--ink-primary)]">
+                                3pace 系统
+                              </span>
+                              <span
+                                className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                                style={{
+                                  background: isAlert ? "#FEF2F2" : "#F4F4F5",
+                                  color: isAlert ? "#DC2626" : "#52525B",
+                                }}
+                              >
+                                <Bell size={9.5} />
+                                {item.kind === "script_routine_alert" ? "脚本巡检" : "系统通知"}
+                              </span>
+                              <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
+                                {formatTimeShort(item.createdAt)}
+                              </span>
+                            </div>
+                            <div
+                              className="rounded-[16px] rounded-tl-[5px] bg-white px-4 py-3 text-[13px] leading-[1.65]"
                               style={{
-                                background: isAlert ? "#FEF2F2" : "#F4F4F5",
-                                color: isAlert ? "#DC2626" : "#52525B",
+                                border: "0.5px solid var(--edge-hairline)",
+                                boxShadow: "0 2px 10px rgba(15, 23, 42, 0.03)",
                               }}
                             >
-                              <Bell size={9.5} />
-                              {item.kind === "script_routine_alert" ? "脚本巡检" : "系统通知"}
-                            </span>
-                            <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
-                              {formatTimeShort(item.createdAt)}
-                            </span>
-                          </div>
-                          <div
-                            className="rounded-[16px] rounded-tl-[5px] bg-white px-4 py-3 text-[13px] leading-[1.65]"
-                            style={{
-                              border: "0.5px solid var(--edge-hairline)",
-                              boxShadow: "0 2px 10px rgba(15, 23, 42, 0.03)",
-                            }}
-                          >
-                            <div className="mb-1.5 font-semibold text-[var(--ink-primary)]">
-                              {item.title || "系统通知"}
-                            </div>
-                            <div className="text-[12.5px] text-[var(--ink-secondary)]">
-                              <Markdown text={item.body || item.summary || ""} />
+                              <div className="mb-1.5 font-semibold text-[var(--ink-primary)]">
+                                {item.title || "系统通知"}
+                              </div>
+                              <div className="text-[12.5px] text-[var(--ink-secondary)]">
+                                <Markdown text={item.body || item.summary || ""} />
+                              </div>
                             </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })
-                )}
+                      );
+                    })
+                  )}
 
-                {systemCollabEntries.map((entry) => {
-                  const botObj =
-                    availableBots.find((b) => b.id === entry.botId || b.name === entry.botName) ??
-                    defaultBot;
-                  return (
-                    <CollabBubbleItem
-                      key={entry.id}
-                      entry={entry}
-                      botObj={botObj}
-                      draftEdit={draftEdits[entry.id]}
-                      isSendingDraft={sendingDraftId === entry.id}
-                      allAccountOptions={allAccountOptions}
-                      onUpdateDraftEdit={handleUpdateDraftEdit}
-                      onSendDraft={handleSendDraftBubble}
-                    />
-                  );
-                })}
+                  {systemCollabEntries.map((entry) => {
+                    const botObj =
+                      availableBots.find((b) => b.id === entry.botId || b.name === entry.botName) ??
+                      defaultBot;
+                    return (
+                      <CollabBubbleItem
+                        key={entry.id}
+                        entry={entry}
+                        botObj={botObj}
+                        draftEdit={draftEdits[entry.id]}
+                        isSendingDraft={sendingDraftId === entry.id}
+                        allAccountOptions={allAccountOptions}
+                        onUpdateDraftEdit={handleUpdateDraftEdit}
+                        onSendDraft={handleSendDraftBubble}
+                      />
+                    );
+                  })}
+                </div>
               </div>
+
+              {showJumpToBottom && (
+                <button
+                  type="button"
+                  onClick={handleJumpToBottom}
+                  className="tp-press absolute right-5 bottom-4 z-30 inline-flex cursor-pointer items-center gap-1 rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-float)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <span>回到最新</span>
+                  <ArrowDown size={13} strokeWidth={2} />
+                </button>
+              )}
             </div>
 
             <MailComposer
@@ -3273,63 +3606,76 @@ export function ChatMailShell() {
           /* VIEW 2: Hosted Mail Conversation (HTML Bubbles + @Bot Drafts!)   */
           /* ================================================================ */
           <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-            <div
-              ref={streamScrollRef}
-              onScroll={handleStreamScroll}
-              className="flex-1 overflow-y-auto px-6 pt-5 pb-6"
-            >
-              <div ref={streamContentRef} className="mx-auto flex max-w-[820px] flex-col gap-5">
-                {hiddenEarlierCount > 0 && (
-                  <div className="flex justify-center pb-1">
-                    <button
-                      type="button"
-                      onClick={handleLoadEarlierMessages}
-                      className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#F4F4F5] px-4 py-1.5 text-[12px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7] hover:text-[#18181B]"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      加载更早的 {hiddenEarlierCount} 条消息
-                    </button>
-                  </div>
-                )}
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <div
+                ref={streamScrollRef}
+                onScroll={handleStreamScroll}
+                className="flex-1 overflow-y-auto px-6 pt-[72px] pb-6"
+              >
+                <div ref={streamContentRef} className="mx-auto flex max-w-[820px] flex-col gap-5">
+                  {hiddenEarlierCount > 0 && (
+                    <div className="flex justify-center pb-1">
+                      <button
+                        type="button"
+                        onClick={handleLoadEarlierMessages}
+                        className="tp-press inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#F4F4F5] px-4 py-1.5 text-[12px] font-medium text-[#3F3F46] hover:bg-[#E4E4E7] hover:text-[#18181B]"
+                        style={{ border: "0.5px solid var(--edge-hairline)" }}
+                      >
+                        加载更早的 {hiddenEarlierCount} 条消息
+                      </button>
+                    </div>
+                  )}
 
-                {visibleStream.map((node, idx) => {
-                  if (node.kind === "email") {
-                    const prevNode = idx > 0 ? visibleStream[idx - 1] : null;
-                    const prevSubject = prevNode?.kind === "email" ? prevNode.subject : null;
-                    const eagerHtml = idx >= visibleStream.length - 3;
+                  {visibleStream.map((node, idx) => {
+                    if (node.kind === "email") {
+                      const prevNode = idx > 0 ? visibleStream[idx - 1] : null;
+                      const prevSubject = prevNode?.kind === "email" ? prevNode.subject : null;
+                      const eagerHtml = idx >= visibleStream.length - 3;
+                      return (
+                        <EmailBubbleItem
+                          key={node.id}
+                          node={node}
+                          prevSubject={prevSubject}
+                          senderAvatarUrl={activeConversation.avatarUrl}
+                          forcePlain={Boolean(forcePlainByBubble[node.id])}
+                          eagerHtml={eagerHtml}
+                          onToggleForcePlain={handleToggleForcePlain}
+                          onOpenReader={handleOpenReader}
+                          onHtmlHeightChange={handleHtmlHeightChange}
+                        />
+                      );
+                    }
+
+                    const entry = node.entry;
+                    const botObj =
+                      availableBots.find((b) => b.id === entry.botId || b.name === entry.botName) ??
+                      defaultBot;
                     return (
-                      <EmailBubbleItem
-                        key={node.id}
-                        node={node}
-                        prevSubject={prevSubject}
-                        senderAvatarUrl={activeConversation.avatarUrl}
-                        forcePlain={Boolean(forcePlainByBubble[node.id])}
-                        eagerHtml={eagerHtml}
-                        onToggleForcePlain={handleToggleForcePlain}
-                        onOpenReader={handleOpenReader}
-                        onHtmlHeightChange={handleHtmlHeightChange}
+                      <CollabBubbleItem
+                        key={entry.id}
+                        entry={entry}
+                        botObj={botObj}
+                        draftEdit={draftEdits[entry.id]}
+                        isSendingDraft={sendingDraftId === entry.id}
+                        allAccountOptions={allAccountOptions}
+                        onUpdateDraftEdit={handleUpdateDraftEdit}
+                        onSendDraft={handleSendDraftBubble}
                       />
                     );
-                  }
-
-                  const entry = node.entry;
-                  const botObj =
-                    availableBots.find((b) => b.id === entry.botId || b.name === entry.botName) ??
-                    defaultBot;
-                  return (
-                    <CollabBubbleItem
-                      key={entry.id}
-                      entry={entry}
-                      botObj={botObj}
-                      draftEdit={draftEdits[entry.id]}
-                      isSendingDraft={sendingDraftId === entry.id}
-                      allAccountOptions={allAccountOptions}
-                      onUpdateDraftEdit={handleUpdateDraftEdit}
-                      onSendDraft={handleSendDraftBubble}
-                    />
-                  );
-                })}
+                  })}
+                </div>
               </div>
+
+              {showJumpToBottom && (
+                <button
+                  type="button"
+                  onClick={handleJumpToBottom}
+                  className="tp-press absolute right-5 bottom-4 z-30 inline-flex cursor-pointer items-center gap-1 rounded-full border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-float)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <span>回到最新</span>
+                  <ArrowDown size={13} strokeWidth={2} />
+                </button>
+              )}
             </div>
 
             <MailComposer

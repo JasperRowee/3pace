@@ -488,7 +488,7 @@ function ImPluginsPanel({
   };
 
   return (
-    <div className="flex w-full max-w-[960px] flex-col gap-5 pt-2">
+    <div className="mx-auto flex w-full max-w-[960px] flex-col gap-5 pt-2">
       {/* Top Status & Principle Strip */}
       <section
         className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] px-4 py-3"
@@ -1560,7 +1560,7 @@ function MinimalThinkingAndSkillsPanel({
   };
 
   return (
-    <div className="flex w-full max-w-[960px] flex-col gap-7 pt-2">
+    <div className="mx-auto flex w-full max-w-[960px] flex-col gap-7 pt-2">
       {/* Clear 1-line distinction banner */}
       <div
         className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
@@ -2589,7 +2589,7 @@ export function StudioView() {
       </header>
 
       <div className="w-full flex-1 overflow-y-auto px-11 pb-12">
-        <div className="w-full max-w-[960px]">
+        <div className="mx-auto w-full max-w-[960px]">
           {tab === "apps" ? <ConnectAppsPanel /> : null}
 
           {tab === "im_plugins" ? (

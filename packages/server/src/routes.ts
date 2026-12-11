@@ -3125,6 +3125,11 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         sendJson(res, out.ok ? 200 : 400, out);
         return;
       }
+      if (method === "POST" && pathname === "/api/p2p/sync/typing") {
+        const out = p2pMiniApp.sync.handleIncomingTypingSignal(body);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
       if (method === "POST" && pathname === "/api/p2p/sync/wakeup") {
         const out = p2pMiniApp.sync.handleIncomingWakeup(body);
         sendJson(res, out.ok ? 200 : 400, out);
@@ -3916,6 +3921,41 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           void p2pMiniApp.sync.pushReadReceipt(out.thread, out.receipt).catch(() => {});
         }
         sendJson(res, 200, out);
+        return;
+      }
+      if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/typing"))) {
+        const snap = store.getSnapshotReadOnly();
+        const typingActor = resolveRequestActor(snap, req, url, remoteAccessCfg);
+        if (typingActor.untrusted) {
+          sendJson(res, 401, { ok: false, code: "PAIRING_REQUIRED", error: "需要配对令牌" });
+          return;
+        }
+        const threadId = params.threadId!;
+        const thread = snap.threads.find((t) => t.id === threadId);
+        if (!thread) {
+          sendJson(res, 404, { ok: false, error: "Thread not found" });
+          return;
+        }
+        const sender = messageSenderForRequest(snap, typingActor);
+        const userId = sender.senderUserId || snap.me.id;
+        const userName =
+          (typeof body.userName === "string" && body.userName.trim()) ||
+          sender.senderName ||
+          snap.me.name ||
+          "我";
+        const expiresAt = Date.now() + 3500;
+        store.broadcast({
+          type: "peer_typing",
+          threadId,
+          userId,
+          userName,
+          expiresAt,
+          at: Date.now(),
+        } as unknown as Parameters<typeof store.broadcast>[0]);
+        if (thread.kind === "friend_dm" || thread.kind === "group") {
+          void p2pMiniApp.sync.sendTypingSignal?.(threadId, userName).catch(() => {});
+        }
+        sendJson(res, 200, { ok: true, threadId, expiresAt });
         return;
       }
       if (method === "POST" && (params = matchPath(pathname, "/api/threads/:threadId/clear"))) {

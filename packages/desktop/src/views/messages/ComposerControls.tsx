@@ -17,7 +17,7 @@ import {
   type WorkflowExecutionMode,
   type WorkflowTopMode,
 } from "@3pace/shared";
-import { cn } from "@3pace/ui";
+import { BotAvatar, cn } from "@3pace/ui";
 import {
   Check,
   ChevronDown,
@@ -822,6 +822,7 @@ export interface SimpleModelMenuProps {
   open: boolean;
   anchor: { x: number; y: number } | null;
   preferAbove?: boolean;
+  showBotHeader?: boolean;
   bot: Bot | undefined;
   modelOptions: QuickModelOption[];
   liveEngines: EngineAccountStatus[];
@@ -849,6 +850,7 @@ export function SimpleModelMenu({
   open,
   anchor,
   preferAbove = true,
+  showBotHeader = false,
   bot,
   modelOptions,
   liveEngines,
@@ -935,7 +937,9 @@ export function SimpleModelMenu({
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (panelRef.current?.contains(e.target as Node | null)) return;
+      const target = e.target as HTMLElement | null;
+      if (panelRef.current?.contains(target)) return;
+      if (target?.closest("[data-model-menu-trigger]")) return;
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -977,6 +981,18 @@ export function SimpleModelMenu({
         boxShadow: "var(--shadow-popover)",
       }}
     >
+      {showBotHeader ? (
+        <div className="flex items-center gap-1.5 border-b border-[#EBECEF] px-1.5 pb-1.5 [.dark_&]:border-[var(--edge-hairline)]">
+          <BotAvatar bot={bot} size={16} title={null} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--ink-primary)]">
+            {bot.name}
+          </span>
+          <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
+            {formatModelLabel(bot.model)}
+          </span>
+        </div>
+      ) : null}
+
       {noEnginesConnected ? (
         <button
           type="button"
@@ -1092,7 +1108,7 @@ export function SimpleModelMenu({
                   )}
                 >
                   <span className="flex min-w-0 items-center gap-2">
-                    <ModelFamilyIcon family={opt.family} size={13} />
+                    <ModelBrandIcon family={opt.family} model={opt.model} engine={opt.engine} size={13} />
                     <span className="truncate">{opt.label}</span>
                   </span>
 
@@ -1364,7 +1380,9 @@ function PermissionModePopover({
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (panelRef.current?.contains(e.target as Node | null)) return;
+      const target = e.target as HTMLElement | null;
+      if (panelRef.current?.contains(target)) return;
+      if (target?.closest("[data-model-menu-trigger]")) return;
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1464,6 +1482,7 @@ export interface ComposerControlsProps {
   group: Group | undefined;
   dmBot: Bot | undefined;
   memberBots: Bot[];
+  recipientBots?: Bot[];
   modelOptions: QuickModelOption[];
   liveEngines: EngineAccountStatus[];
   skills?: SkillItem[];
@@ -1496,6 +1515,8 @@ export function ComposerControls({
   threadKind,
   group,
   dmBot,
+  memberBots,
+  recipientBots,
   modelOptions,
   liveEngines,
   discussion,
@@ -1505,8 +1526,16 @@ export function ComposerControls({
   onChangePermissionMode,
   onUpdateBot,
 }: ComposerControlsProps) {
-  const [dmModelAnchor, setDmModelAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [modelMenuTarget, setModelMenuTarget] = useState<{
+    botId: string;
+    anchor: { x: number; y: number };
+  } | null>(null);
   const [permAnchor, setPermAnchor] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    setModelMenuTarget(null);
+    setPermAnchor(null);
+  }, [threadId]);
 
   const effectivePermissionMode: DisplayPermissionMode = normalizeThreadPermissionMode(
     permissionMode ?? readThreadPermissionMode(threadId, Boolean(discussion.enabled)),
@@ -1517,13 +1546,48 @@ export function ComposerControls({
     PERMISSION_MODE_OPTIONS.find((o) => o.value === effectivePermissionMode) ??
     PERMISSION_MODE_OPTIONS[2]!;
 
-  const dmModelLabel = useMemo(() => {
-    if (!dmBot) return "";
-    const matched = modelOptions.find((o) => o.model.toLowerCase() === dmBot.model.toLowerCase());
-    return matched ? matched.label : formatModelLabel(dmBot.model);
-  }, [dmBot, modelOptions]);
+  const targetBots = useMemo<Bot[]>(() => {
+    if (recipientBots) return recipientBots;
+    return dmBot ? [dmBot] : [];
+  }, [recipientBots, dmBot]);
+
+  const activeMenuBot = useMemo(() => {
+    if (!modelMenuTarget) return undefined;
+    return (
+      targetBots.find((b) => b.id === modelMenuTarget.botId) ??
+      memberBots.find((b) => b.id === modelMenuTarget.botId) ??
+      (dmBot?.id === modelMenuTarget.botId ? dmBot : undefined)
+    );
+  }, [modelMenuTarget, targetBots, memberBots, dmBot]);
+
+  const hasConnected = useMemo(
+    () => hasAnyConnectedEngine(liveEngines, modelOptions),
+    [liveEngines, modelOptions],
+  );
 
   if (threadKind === "friend_dm" || (!group && !dmBot)) return null;
+
+  const resolveBotModelInfo = (bot: Bot) => {
+    const matched = modelOptions.find((o) => o.model.toLowerCase() === bot.model.toLowerCase());
+    const modelLabel = matched ? matched.label : formatModelLabel(bot.model);
+    const family = detectModelFamily(bot.model, bot.engine);
+    const nativeOptions = getNativeEffortOptions(bot.engine, bot.model);
+    const mappedEffort = mapWorkflowEffortToNative(bot.effortLevel, bot.engine, bot.model);
+    const effortText =
+      nativeOptions.length > 0
+        ? formatEffortLabel(
+            mappedEffort ?? nativeOptions[Math.floor((nativeOptions.length - 1) / 2)]?.value,
+          )
+        : null;
+    return { modelLabel, family, effortText };
+  };
+
+  const handleToggleBotModelMenu = (bot: Bot, el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    setModelMenuTarget((curr) =>
+      curr && curr.botId === bot.id ? null : { botId: bot.id, anchor: { x: r.left, y: r.top } },
+    );
+  };
 
   const handleSelectPermissionMode = (nextMode: ThreadPermissionMode) => {
     writeThreadPermissionMode(threadId, nextMode);
@@ -1553,7 +1617,7 @@ export function ComposerControls({
   };
 
   const renderPermissionSelector = () => (
-    <div className="inline-flex items-center gap-1.5">
+    <div className="inline-flex shrink-0 items-center gap-1.5">
       <button
         type="button"
         aria-haspopup="true"
@@ -1596,34 +1660,27 @@ export function ComposerControls({
     </div>
   );
 
-  /* ======================================================================== */
-  /* BOT DM COMPOSER CONTROLS                                                 */
-  /* ======================================================================== */
-  if (!group && dmBot) {
-    const hasConnected = hasAnyConnectedEngine(liveEngines, modelOptions);
-    const family = detectModelFamily(dmBot.model, dmBot.engine);
-    const dmNativeOptions = getNativeEffortOptions(dmBot.engine, dmBot.model);
-    const dmMappedEffort = mapWorkflowEffortToNative(dmBot.effortLevel, dmBot.engine, dmBot.model);
-    const effortText =
-      dmNativeOptions.length > 0
-        ? formatEffortLabel(
-            dmMappedEffort ??
-              dmNativeOptions[Math.floor((dmNativeOptions.length - 1) / 2)]?.value,
-          )
-        : null;
-    return (
-      <>
-        {!hasConnected ? (
-          <div className="inline-flex items-center gap-1">
+  const renderTargetBotControls = () => {
+    if (targetBots.length === 1) {
+      const targetBot = targetBots[0]!;
+      const { modelLabel, family, effortText } = resolveBotModelInfo(targetBot);
+      const isMenuOpen = modelMenuTarget?.botId === targetBot.id;
+
+      if (!hasConnected && !targetBot.isRemoteFriendBot) {
+        return (
+          <div className="inline-flex min-w-0 items-center gap-1">
             <button
               type="button"
+              data-model-menu-trigger="true"
               title="尚未连接任何模型账号，点击前往设置绑定"
-              className={BORDERLESS_CONTROL_CLS}
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                setDmModelAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-              }}
+              className={cn(
+                BORDERLESS_CONTROL_CLS,
+                "h-[26px] rounded-full pr-2 pl-1",
+              )}
+              style={{ border: "0.5px solid var(--edge-hairline)" }}
+              onClick={(e) => handleToggleBotModelMenu(targetBot, e.currentTarget)}
             >
+              <BotAvatar bot={targetBot} size={18} title={null} className="shrink-0" />
               <span className="text-[var(--ink-muted)]">未绑定模型</span>
               <ChevronDown size={11} className="opacity-65" />
             </button>
@@ -1641,50 +1698,110 @@ export function ComposerControls({
               前往连接
             </button>
           </div>
-        ) : (
-          <button
-            type="button"
-            title={
-              effortText
-                ? `切换 ${dmBot.name} 模型与思考强度`
-                : `切换 ${dmBot.name} 模型`
-            }
-            className={BORDERLESS_CONTROL_CLS}
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              setDmModelAnchor((curr) => (curr ? null : { x: r.left, y: r.top }));
-            }}
-          >
-            <ModelFamilyIcon family={family} size={12.5} />
-            <span className="max-w-[180px] truncate">
-              {effortText ? `${dmModelLabel} · ${effortText}` : dmModelLabel}
+        );
+      }
+
+      return (
+        <button
+          type="button"
+          data-model-menu-trigger="true"
+          aria-haspopup="true"
+          aria-expanded={isMenuOpen}
+          title={
+            effortText
+              ? `${targetBot.name} · ${modelLabel} (${effortText}) — 点击切换模型与思考强度`
+              : `${targetBot.name} · ${modelLabel} — 点击切换模型`
+          }
+          className={cn(
+            "tp-press inline-flex h-[26px] max-w-[240px] min-w-0 cursor-pointer items-center gap-1.5 rounded-full pr-2 pl-1 text-[12px] text-[var(--ink-secondary)] outline-none select-none whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+            isMenuOpen && "bg-[var(--bg-hover)] text-[var(--ink-primary)]",
+          )}
+          style={{
+            background: isMenuOpen ? "var(--bg-hover)" : "transparent",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+          onClick={(e) => handleToggleBotModelMenu(targetBot, e.currentTarget)}
+        >
+          <BotAvatar bot={targetBot} size={18} title={null} className="shrink-0" />
+          <ModelBrandIcon
+            family={family}
+            model={targetBot.model}
+            engine={targetBot.engine}
+            size={12}
+            className="shrink-0"
+          />
+          <span className="min-w-0 truncate font-medium text-[var(--ink-primary)]">
+            {modelLabel}
+          </span>
+          {effortText ? (
+            <span
+              className="shrink-0 rounded-full px-1.5 py-[1px] text-[10.5px] leading-[1.3] font-normal text-[var(--ink-tertiary)]"
+              style={{ background: "var(--bg-subtle)" }}
+            >
+              {effortText}
             </span>
-            <ChevronDown size={11} className="opacity-65" />
-          </button>
-        )}
+          ) : null}
+          <ChevronDown size={11} className="shrink-0 opacity-60" />
+        </button>
+      );
+    }
 
-        {renderPermissionSelector()}
+    if (targetBots.length >= 2) {
+      return (
+        <div
+          role="group"
+          aria-label="本次发送的目标成员"
+          className="inline-flex max-w-full shrink-0 items-center gap-1 overflow-x-auto px-0.5 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {targetBots.map((bot) => {
+            const { modelLabel, effortText } = resolveBotModelInfo(bot);
+            const isMenuOpen = modelMenuTarget?.botId === bot.id;
+            return (
+              <button
+                key={bot.id}
+                type="button"
+                data-model-menu-trigger="true"
+                aria-haspopup="true"
+                aria-expanded={isMenuOpen}
+                aria-label={`${bot.name} (${modelLabel}) — 点击切换模型`}
+                title={
+                  effortText
+                    ? `${bot.name} · ${modelLabel} (${effortText}) — 点击切换模型`
+                    : `${bot.name} · ${modelLabel} — 点击切换模型`
+                }
+                onClick={(e) => handleToggleBotModelMenu(bot, e.currentTarget)}
+                className={cn(
+                  "tp-press relative flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 outline-none transition-transform hover:scale-110",
+                  isMenuOpen && "ring-[1.5px] ring-[var(--ink-primary)]/50",
+                )}
+              >
+                <BotAvatar bot={bot} size={20} title={null} />
+              </button>
+            );
+          })}
+        </div>
+      );
+    }
 
-        <SimpleModelMenu
-          open={Boolean(dmModelAnchor)}
-          anchor={dmModelAnchor}
-          preferAbove
-          bot={dmBot}
-          modelOptions={modelOptions}
-          liveEngines={liveEngines}
-          onUpdateBot={onUpdateBot}
-          onClose={() => setDmModelAnchor(null)}
-        />
-      </>
-    );
-  }
+    return null;
+  };
 
-  /* ======================================================================== */
-  /* GROUP CHAT COMPOSER CONTROLS (Ultra-clean: binary lock + greenlight)     */
-  /* ======================================================================== */
-  if (group) {
-    return renderPermissionSelector();
-  }
+  return (
+    <>
+      {renderTargetBotControls()}
+      {renderPermissionSelector()}
 
-  return null;
+      <SimpleModelMenu
+        open={Boolean(modelMenuTarget && activeMenuBot)}
+        anchor={modelMenuTarget?.anchor ?? null}
+        preferAbove
+        showBotHeader={targetBots.length >= 2}
+        bot={activeMenuBot}
+        modelOptions={modelOptions}
+        liveEngines={liveEngines}
+        onUpdateBot={onUpdateBot}
+        onClose={() => setModelMenuTarget(null)}
+      />
+    </>
+  );
 }

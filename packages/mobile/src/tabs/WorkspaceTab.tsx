@@ -2,33 +2,34 @@ import React, { useEffect, useMemo, useState } from "react";
 import type { ActionCardPayload, AppBootstrapSnapshot, DocItem } from "@3pace/shared";
 import { BotAvatar } from "@3pace/ui";
 import {
+  ArrowDown,
   ArrowLeft,
-  ArrowRight,
+  ArrowUp,
   Check,
+  ChevronDown,
   ChevronRight,
   Cpu,
   ExternalLink,
   FileCheck2,
+  FileCode2,
   FileText,
-  FolderCode,
   FolderPlus,
-  GitBranch,
   Globe,
-  Layers,
   Link2,
   Mail,
   Pencil,
+  Play,
   Plus,
   Search,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Trash2,
   Upload,
+  Users,
   X,
 } from "lucide-react";
 import { getAuthHeaders, resolveAuthedMediaUrl, type MobileApiClient } from "../api.ts";
-import { MobileFileThumb } from "../components/MobileFileThumb.tsx";
+import { MobileFileThumb, prefetchWorkspaceThumbs } from "../components/MobileFileThumb.tsx";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
 import { MobileRootHeader, type ConnectionState } from "../MobileHeader.tsx";
@@ -177,20 +178,76 @@ interface LocalThinkingPreset {
   updatedAt?: number;
 }
 
+interface WorkflowNetNodeItem {
+  id: string;
+  type?: string;
+  label?: string;
+  x?: number;
+  y?: number;
+  config?: {
+    botId?: string;
+    botName?: string;
+    instruction?: string;
+    triggerKind?: string;
+    [k: string]: unknown;
+  };
+}
+
+interface WorkflowNetItem {
+  id: string;
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  builtIn?: boolean;
+  nodes?: WorkflowNetNodeItem[];
+  edges?: Array<{ id: string; source: string; target: string }>;
+}
+
+interface WorkflowDraftStep {
+  id: string;
+  title: string;
+  botId: string;
+  instruction: string;
+}
+
+interface SkillListItem {
+  id: string;
+  name: string;
+  slug?: string;
+  description?: string;
+  category?: string | null;
+  installed?: boolean;
+  contentMd?: string;
+}
+
+interface McpServerListItem {
+  id: string;
+  name: string;
+  transport?: "http" | "stdio" | string;
+  commandOrUrl?: string;
+  url?: string;
+  command?: string;
+  enabled?: boolean;
+  status?: string;
+  toolCount?: number;
+  toolsCount?: number;
+}
+
+interface MiniAppListItem {
+  id: string;
+  name: string;
+  description?: string;
+  kind?: string;
+  url?: string;
+  cachedIconDataUrl?: string;
+  sessionSignedIn?: boolean;
+  automations?: unknown[];
+}
+
 type SnapshotExt = AppBootstrapSnapshot & {
-  workflowNets?: Array<{
-    id: string;
-    name: string;
-    description?: string;
-    enabled?: boolean;
-    nodes?: Array<{ id: string; type?: string; label?: string }>;
-  }>;
-  skills?: Array<{
-    id: string;
-    name: string;
-    description?: string;
-    category?: string;
-  }>;
+  workflowNets?: WorkflowNetItem[];
+  skills?: SkillListItem[];
+  mcpServers?: McpServerListItem[];
 };
 
 const TAB_SCROLL_PAD =
@@ -325,13 +382,52 @@ export function WorkspaceTab({
 
   // Skills & Thinking Presets editing state
   const [skillQuery, setSkillQuery] = useState("");
-  const [quickSkillName, setQuickSkillName] = useState("");
-  const [localAddedSkills, setLocalAddedSkills] = useState<Array<{ id: string; name: string; description: string }>>([]);
-  const [skillEdits, setSkillEdits] = useState<Record<string, { name: string; description: string }>>({});
+  const [skillFilter, setSkillFilter] = useState<"all" | "enabled" | "disabled">("all");
+  const [localAddedSkills, setLocalAddedSkills] = useState<SkillListItem[]>([]);
+  const [skillEdits, setSkillEdits] = useState<Record<string, Partial<SkillListItem>>>({});
   const [deletedSkillIds, setDeletedSkillIds] = useState<Record<string, boolean>>({});
   const [editingSkillId, setEditingSkillId] = useState<string | null>(null);
   const [editSkillName, setEditSkillName] = useState("");
   const [editSkillDesc, setEditSkillDesc] = useState("");
+  const [editSkillContentMd, setEditSkillContentMd] = useState("");
+  const [loadingSkillMd, setLoadingSkillMd] = useState(false);
+  const [mountBotSkillId, setMountBotSkillId] = useState<string | null>(null);
+  const [botSkillIdsOverride, setBotSkillIdsOverride] = useState<Record<string, string[]>>({});
+
+  // Workflows editing & run state
+  const [localAddedWorkflows, setLocalAddedWorkflows] = useState<WorkflowNetItem[]>([]);
+  const [workflowEdits, setWorkflowEdits] = useState<Record<string, Partial<WorkflowNetItem>>>({});
+  const [deletedWorkflowIds, setDeletedWorkflowIds] = useState<Record<string, boolean>>({});
+  const [wfEditorOpen, setWfEditorOpen] = useState(false);
+  const [wfEditingId, setWfEditingId] = useState<string | null>(null);
+  const [wfDraftName, setWfDraftName] = useState("");
+  const [wfDraftDesc, setWfDraftDesc] = useState("");
+  const [wfDraftSteps, setWfDraftSteps] = useState<WorkflowDraftStep[]>([]);
+  const [wfSaving, setWfSaving] = useState(false);
+  const [wfRunStatusMap, setWfRunStatusMap] = useState<Record<string, { status: "running" | "ok" | "err"; text: string }>>({});
+  const [wfNotice, setWfNotice] = useState<string | null>(null);
+
+  // MCP Servers CRUD & expand state
+  const [localAddedMcp, setLocalAddedMcp] = useState<McpServerListItem[]>([]);
+  const [mcpEdits, setMcpEdits] = useState<Record<string, Partial<McpServerListItem>>>({});
+  const [deletedMcpIds, setDeletedMcpIds] = useState<Record<string, boolean>>({});
+  const [expandedMcpId, setExpandedMcpId] = useState<string | null>(null);
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [mcpDraftName, setMcpDraftName] = useState("");
+  const [mcpDraftTransport, setMcpDraftTransport] = useState<"http" | "stdio">("http");
+  const [mcpDraftCommandOrUrl, setMcpDraftCommandOrUrl] = useState("");
+  const [mcpSubmitting, setMcpSubmitting] = useState(false);
+  const [mcpFeedback, setMcpFeedback] = useState<string | null>(null);
+
+  // MiniApps CRUD state
+  const [localAddedMiniApps, setLocalAddedMiniApps] = useState<MiniAppListItem[]>([]);
+  const [deletedMiniAppIds, setDeletedMiniAppIds] = useState<Record<string, boolean>>({});
+  const [miniAppModalOpen, setMiniAppModalOpen] = useState(false);
+  const [miniAppDraftName, setMiniAppDraftName] = useState("");
+  const [miniAppDraftUrl, setMiniAppDraftUrl] = useState("");
+  const [miniAppDraftDesc, setMiniAppDraftDesc] = useState("");
+  const [miniAppSubmitting, setMiniAppSubmitting] = useState(false);
+  const [miniAppFeedback, setMiniAppFeedback] = useState<string | null>(null);
 
   const [localPresetsOverride, setLocalPresetsOverride] = useState<LocalThinkingPreset[] | null>(null);
   const [localActivePresetId, setLocalActivePresetId] = useState<string | null | undefined>(undefined);
@@ -352,7 +448,12 @@ export function WorkspaceTab({
 
   const flashSkillNotice = (msg: string) => {
     setSkillNotice(msg);
-    window.setTimeout(() => setSkillNotice((cur) => (cur === msg ? null : cur)), 1500);
+    window.setTimeout(() => setSkillNotice((cur) => (cur === msg ? null : cur)), 1800);
+  };
+
+  const flashWfNotice = (msg: string) => {
+    setWfNotice(msg);
+    window.setTimeout(() => setWfNotice((cur) => (cur === msg ? null : cur)), 1800);
   };
 
   // Live collections
@@ -360,6 +461,13 @@ export function WorkspaceTab({
     () => ((snapshot.docs ?? []) as ExtendedDoc[]).filter((d) => !d.deletedAt),
     [snapshot.docs],
   );
+
+  // Pre-warm QuickLook & image thumbnails quietly in the background (0ms revisit!)
+  useEffect(() => {
+    if (!allDocs.length || !apiBase) return;
+    void prefetchWorkspaceThumbs(allDocs, apiBase);
+  }, [allDocs, apiBase]);
+
   const docById = useMemo(() => {
     const m = new Map<string, ExtendedDoc>();
     for (const d of allDocs) m.set(d.id, d);
@@ -383,12 +491,28 @@ export function WorkspaceTab({
     return m;
   }, [allDocs]);
 
-  const workflowNets = snapExt.workflowNets ?? [];
-  const allSkills = useMemo(() => {
-    const merged = [...localAddedSkills, ...(snapExt.skills ?? [])];
-    return merged
-      .filter((s) => !deletedSkillIds[s.id])
-      .map((s) => (skillEdits[s.id] ? { ...s, ...skillEdits[s.id]! } : s));
+  const botsList = snapshot.bots ?? [];
+
+  const workflowNets = useMemo<WorkflowNetItem[]>(() => {
+    const seen = new Set<string>();
+    const merged: WorkflowNetItem[] = [];
+    for (const w of [...localAddedWorkflows, ...(snapExt.workflowNets ?? [])]) {
+      if (seen.has(w.id) || deletedWorkflowIds[w.id]) continue;
+      seen.add(w.id);
+      merged.push(workflowEdits[w.id] ? { ...w, ...workflowEdits[w.id]! } : w);
+    }
+    return merged;
+  }, [localAddedWorkflows, snapExt.workflowNets, workflowEdits, deletedWorkflowIds]);
+
+  const allSkills = useMemo<SkillListItem[]>(() => {
+    const seen = new Set<string>();
+    const merged: SkillListItem[] = [];
+    for (const s of [...localAddedSkills, ...(snapExt.skills ?? [])]) {
+      if (seen.has(s.id) || deletedSkillIds[s.id]) continue;
+      seen.add(s.id);
+      merged.push(skillEdits[s.id] ? { ...s, ...skillEdits[s.id]! } : s);
+    }
+    return merged;
   }, [localAddedSkills, snapExt.skills, skillEdits, deletedSkillIds]);
   const thinkingPresets: LocalThinkingPreset[] = localPresetsOverride ?? (snapshot.thinkingPresets ?? []);
   const activePresetId =
@@ -466,14 +590,18 @@ export function WorkspaceTab({
     const name = editSkillName.trim();
     if (!name) return;
     const description = editSkillDesc.trim();
-    setSkillEdits((prev) => ({ ...prev, [skillId]: { name, description } }));
+    const contentMd = editSkillContentMd;
+    setSkillEdits((prev) => ({
+      ...prev,
+      [skillId]: { ...prev[skillId], name, description, contentMd },
+    }));
     setEditingSkillId(null);
-    flashSkillNotice("技能已更新");
+    flashSkillNotice("技能与 SKILL.md 已保存");
     try {
       await fetch(`${apiBase}/api/skills/${encodeURIComponent(skillId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-        body: JSON.stringify({ name, description }),
+        body: JSON.stringify({ name, description, contentMd }),
       });
     } catch {
       // keep optimistic
@@ -594,8 +722,27 @@ export function WorkspaceTab({
       tier: tierLabels[idx] ?? "T2",
     }));
   }, [snapshot]);
-  const mcpServers = snapExt.mcpServers ?? [];
-  const miniApps = snapshot.miniApps ?? [];
+  const mcpServers = useMemo<McpServerListItem[]>(() => {
+    const seen = new Set<string>();
+    const merged: McpServerListItem[] = [];
+    for (const m of [...localAddedMcp, ...(snapExt.mcpServers ?? [])]) {
+      if (seen.has(m.id) || deletedMcpIds[m.id]) continue;
+      seen.add(m.id);
+      merged.push(mcpEdits[m.id] ? { ...m, ...mcpEdits[m.id]! } : m);
+    }
+    return merged;
+  }, [localAddedMcp, snapExt.mcpServers, mcpEdits, deletedMcpIds]);
+
+  const miniApps = useMemo<MiniAppListItem[]>(() => {
+    const seen = new Set<string>();
+    const merged: MiniAppListItem[] = [];
+    for (const a of [...localAddedMiniApps, ...((snapshot.miniApps ?? []) as MiniAppListItem[])]) {
+      if (seen.has(a.id) || deletedMiniAppIds[a.id]) continue;
+      seen.add(a.id);
+      merged.push(a);
+    }
+    return merged;
+  }, [localAddedMiniApps, snapshot.miniApps, deletedMiniAppIds]);
 
   const recentDocs = useMemo(() => {
     return allDocs
@@ -654,22 +801,358 @@ export function WorkspaceTab({
     return trail;
   }, [currentFolderId, docById]);
 
-  const handleQuickAddSkill = async () => {
-    const name = quickSkillName.trim();
-    if (!name) return;
-    setLocalAddedSkills((prev) => [
-      { id: `skill_local_${Date.now()}`, name, description: "快速新建的思考技能" },
-      ...prev,
+  // --- Workflows CRUD & Run Handlers ---
+  const openCreateWorkflow = () => {
+    const defaultBotId = botsList[0]?.id ?? "";
+    setWfEditingId(null);
+    setWfDraftName("");
+    setWfDraftDesc("");
+    setWfDraftSteps([
+      { id: `step_${Date.now()}_1`, title: "分析需求并拆解方案", botId: defaultBotId, instruction: "" },
     ]);
-    setQuickSkillName("");
+    setWfEditorOpen(true);
+  };
+
+  const openEditWorkflow = (net: WorkflowNetItem) => {
+    const defaultBotId = botsList[0]?.id ?? "";
+    const existingSteps: WorkflowDraftStep[] = (net.nodes ?? [])
+      .filter((n) => n.type !== "trigger")
+      .map((n, idx) => ({
+        id: n.id || `step_${idx + 1}`,
+        title: n.label || `步骤 ${idx + 1}`,
+        botId: typeof n.config?.botId === "string" ? n.config.botId : defaultBotId,
+        instruction: typeof n.config?.instruction === "string" ? n.config.instruction : "",
+      }));
+    setWfEditingId(net.id);
+    setWfDraftName(net.name);
+    setWfDraftDesc(net.description ?? "");
+    setWfDraftSteps(
+      existingSteps.length > 0
+        ? existingSteps
+        : [{ id: `step_${Date.now()}_1`, title: "执行任务", botId: defaultBotId, instruction: "" }],
+    );
+    setWfEditorOpen(true);
+  };
+
+  const handleSaveWorkflow = async () => {
+    const name = wfDraftName.trim();
+    if (!name || wfSaving) return;
+    setWfSaving(true);
+    const validSteps = wfDraftSteps
+      .map((st, idx) => ({ ...st, title: st.title.trim() || `步骤 ${idx + 1}` }))
+      .filter((st) => st.title.length > 0);
+    const nodes: WorkflowNetNodeItem[] = [
+      { id: "n_trigger", type: "trigger", label: "手动启动", x: 60, y: 140, config: { triggerKind: "manual" } },
+      ...validSteps.map((st, idx) => {
+        const bot = botsList.find((b) => b.id === st.botId);
+        return {
+          id: st.id || `n_step_${idx + 1}`,
+          type: "agent",
+          label: st.title,
+          x: 60 + (idx + 1) * 240,
+          y: 140,
+          config: {
+            ...(st.botId ? { botId: st.botId } : {}),
+            ...(bot ? { botName: bot.name } : {}),
+            ...(st.instruction.trim() ? { instruction: st.instruction.trim() } : {}),
+          },
+        };
+      }),
+    ];
+    const edges = nodes.slice(0, -1).map((n, idx) => ({
+      id: `e_${idx}`,
+      source: n.id,
+      target: nodes[idx + 1]!.id,
+    }));
+
     try {
-      await fetch(`${apiBase}/api/skills`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, description: "通过手机工作台快速添加" }),
+      if (wfEditingId) {
+        setWorkflowEdits((prev) => ({
+          ...prev,
+          [wfEditingId]: { name, description: wfDraftDesc.trim() || undefined, nodes, edges },
+        }));
+        const res = await fetch(`${apiBase}/api/workflow-nets/${encodeURIComponent(wfEditingId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({ name, description: wfDraftDesc.trim(), nodes, edges }),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; net?: WorkflowNetItem } | null;
+        if (data?.net) {
+          setWorkflowEdits((prev) => ({ ...prev, [wfEditingId]: data.net! }));
+        }
+        flashWfNotice("工作流已更新");
+      } else {
+        const res = await fetch(`${apiBase}/api/workflow-nets`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({ name, description: wfDraftDesc.trim(), enabled: true, nodes, edges }),
+        });
+        const data = (await res.json().catch(() => null)) as { ok?: boolean; net?: WorkflowNetItem } | null;
+        const created: WorkflowNetItem = data?.net ?? {
+          id: `wfnet_local_${Date.now()}`,
+          name,
+          description: wfDraftDesc.trim() || undefined,
+          enabled: true,
+          nodes,
+          edges,
+        };
+        setLocalAddedWorkflows((prev) => [created, ...prev.filter((w) => w.id !== created.id)]);
+        flashWfNotice("已新建工作流");
+      }
+      setWfEditorOpen(false);
+    } catch {
+      flashWfNotice("已本地暂存（离线）");
+      setWfEditorOpen(false);
+    } finally {
+      setWfSaving(false);
+    }
+  };
+
+  const handleToggleWorkflowEnabled = async (net: WorkflowNetItem) => {
+    const nextEnabled = net.enabled === false;
+    setWorkflowEdits((prev) => ({ ...prev, [net.id]: { ...prev[net.id], enabled: nextEnabled } }));
+    flashWfNotice(nextEnabled ? `已启用「${net.name}」` : `已停用「${net.name}」`);
+    try {
+      await fetch(`${apiBase}/api/workflow-nets/${encodeURIComponent(net.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ enabled: nextEnabled }),
       });
     } catch {
-      // ignore offline
+      // keep optimistic
+    }
+  };
+
+  const handleDeleteWorkflow = async (net: WorkflowNetItem) => {
+    if (net.builtIn) {
+      flashWfNotice("内置工作流模板不可删除");
+      return;
+    }
+    setDeletedWorkflowIds((prev) => ({ ...prev, [net.id]: true }));
+    flashWfNotice("已删除工作流");
+    try {
+      await fetch(`${apiBase}/api/workflow-nets/${encodeURIComponent(net.id)}`, {
+        method: "DELETE",
+        headers: getAuthHeaders(),
+      });
+    } catch {
+      // keep optimistic
+    }
+  };
+
+  const handleRunWorkflowNow = async (net: WorkflowNetItem) => {
+    setWfRunStatusMap((prev) => ({ ...prev, [net.id]: { status: "running", text: "启动中…" } }));
+    try {
+      const res = await fetch(`${apiBase}/api/workflow-nets/${encodeURIComponent(net.id)}/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ async: true, requesterName: snapshot.me.name }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: string; run?: { id?: string } } | null;
+      if (res.ok && json?.ok !== false) {
+        setWfRunStatusMap((prev) => ({ ...prev, [net.id]: { status: "ok", text: "已启动运行" } }));
+        flashWfNotice(`已触发「${net.name}」`);
+        window.setTimeout(() => {
+          setWfRunStatusMap((prev) => {
+            const cur = prev[net.id];
+            if (!cur || cur.status !== "ok") return prev;
+            const copy = { ...prev };
+            delete copy[net.id];
+            return copy;
+          });
+        }, 3000);
+      } else {
+        setWfRunStatusMap((prev) => ({
+          ...prev,
+          [net.id]: { status: "err", text: json?.error?.slice(0, 18) || "运行失败" },
+        }));
+      }
+    } catch {
+      setWfRunStatusMap((prev) => ({ ...prev, [net.id]: { status: "err", text: "网络异常" } }));
+    }
+  };
+
+  // --- Skills Enable/Disable, Bot Mount & SKILL.md Editing ---
+  const getBotSkillIds = (botId: string): string[] => {
+    if (botSkillIdsOverride[botId]) return botSkillIdsOverride[botId]!;
+    const bot = botsList.find((b) => b.id === botId);
+    return Array.isArray(bot?.skillIds) ? bot.skillIds : [];
+  };
+
+  const handleToggleSkillInstalled = async (skill: SkillListItem) => {
+    const nextInstalled = skill.installed === false;
+    setSkillEdits((prev) => ({ ...prev, [skill.id]: { ...prev[skill.id], installed: nextInstalled } }));
+    flashSkillNotice(nextInstalled ? `已启用「${skill.name}」` : `已停用「${skill.name}」`);
+    try {
+      await fetch(`${apiBase}/api/skills/${encodeURIComponent(skill.id)}/install`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ installed: nextInstalled }),
+      });
+    } catch {
+      // keep optimistic
+    }
+  };
+
+  const handleToggleSkillBotMount = async (skillId: string, botId: string) => {
+    const currentIds = getBotSkillIds(botId);
+    const has = currentIds.includes(skillId);
+    const nextIds = has ? currentIds.filter((id) => id !== skillId) : [...currentIds, skillId];
+    setBotSkillIdsOverride((prev) => ({ ...prev, [botId]: nextIds }));
+    const botName = botsList.find((b) => b.id === botId)?.name || "Bot";
+    flashSkillNotice(has ? `已从 ${botName} 卸载` : `已挂载到 ${botName}`);
+    try {
+      await fetch(`${apiBase}/api/bots/${encodeURIComponent(botId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ skillIds: nextIds }),
+      });
+    } catch {
+      // keep optimistic
+    }
+  };
+
+  const openSkillEditor = (s: SkillListItem) => {
+    setEditingSkillId(s.id);
+    setEditSkillName(s.name);
+    setEditSkillDesc(s.description ?? "");
+    setEditSkillContentMd(s.contentMd ?? "");
+    if (!s.contentMd) {
+      setLoadingSkillMd(true);
+      void fetch(`${apiBase}/api/skills/${encodeURIComponent(s.id)}`, { headers: getAuthHeaders() })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && typeof data.contentMd === "string") {
+            setEditSkillContentMd(data.contentMd);
+          }
+        })
+        .catch(() => {})
+        .finally(() => setLoadingSkillMd(false));
+    }
+  };
+
+  // --- MCP Servers CRUD Handlers ---
+  const handleCreateMcpServer = async () => {
+    if (mcpSubmitting) return;
+    const name = mcpDraftName.trim();
+    const commandOrUrl = mcpDraftCommandOrUrl.trim();
+    if (!name || !commandOrUrl) {
+      setMcpFeedback("请填写服务名称与 URL 或启动命令");
+      return;
+    }
+    setMcpSubmitting(true);
+    setMcpFeedback(null);
+    const inferredTransport: "http" | "stdio" =
+      mcpDraftTransport === "stdio" && !/^https?:\/\//i.test(commandOrUrl) ? "stdio" : /^https?:\/\//i.test(commandOrUrl) ? "http" : mcpDraftTransport;
+    try {
+      const res = await fetch(`${apiBase}/api/mcp-servers`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ name, transport: inferredTransport, commandOrUrl, enabled: true }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; mcpServer?: McpServerListItem; error?: string } | null;
+      if (res.ok && json?.ok !== false) {
+        const created: McpServerListItem = json?.mcpServer ?? {
+          id: `mcp_local_${Date.now()}`,
+          name,
+          transport: inferredTransport,
+          commandOrUrl,
+          enabled: true,
+          toolCount: 0,
+        };
+        setLocalAddedMcp((prev) => [created, ...prev.filter((m) => m.id !== created.id)]);
+        setMcpModalOpen(false);
+        setMcpDraftName("");
+        setMcpDraftCommandOrUrl("");
+      } else {
+        setMcpFeedback(json?.error || "添加 MCP 失败");
+      }
+    } catch {
+      setMcpFeedback("网络异常，添加失败");
+    } finally {
+      setMcpSubmitting(false);
+    }
+  };
+
+  const handleToggleMcpServer = async (srv: McpServerListItem) => {
+    const nextEnabled = srv.enabled === false;
+    setMcpEdits((prev) => ({ ...prev, [srv.id]: { ...prev[srv.id], enabled: nextEnabled } }));
+    try {
+      await fetch(`${apiBase}/api/mcp-servers/${encodeURIComponent(srv.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+    } catch {
+      // keep optimistic
+    }
+  };
+
+  const handleDeleteMcpServer = async (serverId: string) => {
+    setDeletedMcpIds((prev) => ({ ...prev, [serverId]: true }));
+    if (expandedMcpId === serverId) setExpandedMcpId(null);
+    try {
+      await fetch(`${apiBase}/api/mcp-servers/${encodeURIComponent(serverId)}`, {
+        method: "DELETE",
+        headers: getAuthHeaders(),
+      });
+    } catch {
+      // keep optimistic
+    }
+  };
+
+  // --- MiniApps CRUD Handlers ---
+  const handleCreateMiniApp = async () => {
+    if (miniAppSubmitting) return;
+    const name = miniAppDraftName.trim();
+    const rawUrl = miniAppDraftUrl.trim();
+    if (!name || !rawUrl) {
+      setMiniAppFeedback("请填写小程序名称与访问地址");
+      return;
+    }
+    const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+    setMiniAppSubmitting(true);
+    setMiniAppFeedback(null);
+    try {
+      const res = await fetch(`${apiBase}/api/mini-apps`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ name, kind: "url", url, description: miniAppDraftDesc.trim() }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; miniApp?: MiniAppListItem; error?: string } | null;
+      if (res.ok && json?.ok !== false) {
+        const created: MiniAppListItem = json?.miniApp ?? {
+          id: `app_local_${Date.now()}`,
+          name,
+          kind: "url",
+          url,
+          description: miniAppDraftDesc.trim(),
+          sessionSignedIn: true,
+        };
+        setLocalAddedMiniApps((prev) => [created, ...prev.filter((a) => a.id !== created.id)]);
+        setMiniAppModalOpen(false);
+        setMiniAppDraftName("");
+        setMiniAppDraftUrl("");
+        setMiniAppDraftDesc("");
+      } else {
+        setMiniAppFeedback(json?.error || "添加小程序失败");
+      }
+    } catch {
+      setMiniAppFeedback("网络异常，添加失败");
+    } finally {
+      setMiniAppSubmitting(false);
+    }
+  };
+
+  const handleDeleteMiniApp = async (appId: string) => {
+    setDeletedMiniAppIds((prev) => ({ ...prev, [appId]: true }));
+    try {
+      await fetch(`${apiBase}/api/mini-apps/${encodeURIComponent(appId)}`, {
+        method: "DELETE",
+        headers: getAuthHeaders(),
+      });
+    } catch {
+      // keep optimistic
     }
   };
 
@@ -970,8 +1453,8 @@ export function WorkspaceTab({
             </button>
           </div>
 
-          {/* ROW 2: Three Crafted Architectural Cards (94px tall, subtle tonal depth + micro-graphics) */}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 9 }}>
+          {/* ROW 2: Three Crafted Editorial Cards (104px tall, layered monochrome micro-graphics + live status badges) */}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
             {/* Card 3: Thinking Modules */}
             <button
               type="button"
@@ -980,37 +1463,60 @@ export function WorkspaceTab({
               style={{
                 position: "relative",
                 overflow: "hidden",
-                height: 94,
+                height: 104,
                 padding: "12px 11px 11px",
-                borderRadius: 18,
+                borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #FFFFFF 0%, #F7F6F2 100%)",
-                boxShadow: "0 4px 14px -8px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F4F4F5 100%)",
+                boxShadow: "0 8px 18px -12px rgba(15,23,42,0.14), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
                 display: "flex",
                 flexDirection: "column",
-                alignItems: "flex-start",
+                alignItems: "stretch",
                 justifyContent: "space-between",
                 textAlign: "left",
                 cursor: "pointer",
               }}
             >
-              {/* Layered mini-cards silhouette */}
-              <div style={{ pointerEvents: "none", position: "absolute", top: 8, right: 8, width: 34, height: 34 }}>
-                <div style={{ position: "absolute", top: 4, right: 8, width: 22, height: 24, borderRadius: 6, background: "rgba(24,24,27,0.05)", border: "0.5px solid rgba(24,24,27,0.08)", transform: "rotate(-10deg)" }} />
-                <div style={{ position: "absolute", top: 2, right: 2, width: 22, height: 24, borderRadius: 6, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.12)", transform: "rotate(5deg)", padding: "5px 4px", display: "flex", flexDirection: "column", gap: 3 }}>
-                  <span style={{ height: 2, width: 10, borderRadius: 99, background: "#18181B" }} />
-                  <span style={{ height: 2, width: 13, borderRadius: 99, background: "#D4D4D8" }} />
-                  <span style={{ height: 2, width: 8, borderRadius: 99, background: "#E4E4E7" }} />
+              {/* Layered stacked SKILL.md deck micro-graphic */}
+              <div style={{ pointerEvents: "none", position: "absolute", top: 7, right: 6, width: 42, height: 42 }}>
+                <div style={{ position: "absolute", top: 6, right: 12, width: 24, height: 28, borderRadius: 7, background: "rgba(24,24,27,0.05)", border: "0.5px solid rgba(24,24,27,0.08)", transform: "rotate(-12deg)" }} />
+                <div style={{ position: "absolute", top: 3, right: 6, width: 24, height: 28, borderRadius: 7, background: "rgba(255,255,255,0.75)", border: "0.5px solid rgba(24,24,27,0.1)", transform: "rotate(-3deg)" }} />
+                <div style={{ position: "absolute", top: 1, right: 1, width: 25, height: 29, borderRadius: 7, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.14)", boxShadow: "0 3px 8px rgba(15,23,42,0.06)", transform: "rotate(6deg)", padding: "5px 4.5px", display: "flex", flexDirection: "column", gap: 3 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 2.5 }}>
+                    <span style={{ width: 4, height: 4, borderRadius: 99, background: "#18181B" }} />
+                    <span style={{ height: 2.2, width: 10, borderRadius: 99, background: "#18181B" }} />
+                  </div>
+                  <span style={{ height: 2, width: 14, borderRadius: 99, background: "#D4D4D8" }} />
+                  <span style={{ height: 2, width: 11, borderRadius: 99, background: "#E4E4E7" }} />
+                  <span style={{ height: 5, width: "100%", borderRadius: 3, background: "#F4F4F5", marginTop: "auto" }} />
                 </div>
               </div>
-              <span className="tp-tabular" style={{ position: "relative", zIndex: 2, fontSize: 10, fontWeight: 650, color: "#A1A1AA" }}>
-                {allSkills.length} 项
-              </span>
+              <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
+                <span
+                  className="tp-tabular"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    fontSize: 9.5,
+                    fontWeight: 650,
+                    color: "#3F3F46",
+                    background: "rgba(24,24,27,0.055)",
+                    padding: "2px 6.5px",
+                    borderRadius: 999,
+                  }}
+                >
+                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#18181B" }} />
+                  {allSkills.filter((s) => s.installed !== false).length} 启用
+                </span>
+              </div>
               <div style={{ position: "relative", zIndex: 2 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
+                <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
                   思考模块
                 </div>
-                <div style={{ fontSize: 10, color: "#71717A", marginTop: 1.5 }}>技能与安全扫描</div>
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
+                  技能与安全扫描
+                </div>
               </div>
             </button>
 
@@ -1022,37 +1528,57 @@ export function WorkspaceTab({
               style={{
                 position: "relative",
                 overflow: "hidden",
-                height: 94,
+                height: 104,
                 padding: "12px 11px 11px",
-                borderRadius: 18,
+                borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #FFFFFF 0%, #F2F4F8 100%)",
-                boxShadow: "0 4px 14px -8px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F4F4F5 100%)",
+                boxShadow: "0 8px 18px -12px rgba(15,23,42,0.14), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
                 display: "flex",
                 flexDirection: "column",
-                alignItems: "flex-start",
+                alignItems: "stretch",
                 justifyContent: "space-between",
                 textAlign: "left",
                 cursor: "pointer",
               }}
             >
-              {/* Dual-ring connector micro-graphic */}
+              {/* Layered protocol hub SVG micro-graphic */}
               <svg
-                viewBox="0 0 40 32"
-                style={{ pointerEvents: "none", position: "absolute", top: 9, right: 8, width: 34, height: 28 }}
+                viewBox="0 0 46 38"
+                style={{ pointerEvents: "none", position: "absolute", top: 7, right: 6, width: 42, height: 35 }}
               >
-                <circle cx="13" cy="16" r="8" fill="#FFFFFF" stroke="#18181B" strokeOpacity="0.16" strokeWidth="1.2" />
-                <circle cx="25" cy="16" r="8" fill="rgba(24,24,27,0.06)" stroke="#18181B" strokeOpacity="0.28" strokeWidth="1.2" />
-                <circle cx="19" cy="16" r="2.2" fill="#18181B" />
+                <line x1="12" y1="19" x2="34" y2="19" stroke="#18181B" strokeOpacity="0.14" strokeWidth="1.2" strokeDasharray="2 2" />
+                <circle cx="13" cy="19" r="9" fill="#FFFFFF" stroke="#18181B" strokeOpacity="0.16" strokeWidth="1.1" />
+                <circle cx="31" cy="19" r="9" fill="rgba(24,24,27,0.06)" stroke="#18181B" strokeOpacity="0.26" strokeWidth="1.1" />
+                <rect x="18" y="13.5" width="8" height="11" rx="3" fill="#18181B" />
+                <circle cx="22" cy="19" r="1.8" fill="#FFFFFF" />
               </svg>
-              <span className="tp-tabular" style={{ position: "relative", zIndex: 2, fontSize: 10, fontWeight: 650, color: "#A1A1AA" }}>
-                {mcpServers.length || 2} 连接
-              </span>
+              <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
+                <span
+                  className="tp-tabular"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    fontSize: 9.5,
+                    fontWeight: 650,
+                    color: "#3F3F46",
+                    background: "rgba(24,24,27,0.055)",
+                    padding: "2px 6.5px",
+                    borderRadius: 999,
+                  }}
+                >
+                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: "#18181B" }} />
+                  {mcpServers.filter((m) => m.enabled !== false).length || mcpServers.length || 2} 在线
+                </span>
+              </div>
               <div style={{ position: "relative", zIndex: 2 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
+                <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
                   MCP
                 </div>
-                <div style={{ fontSize: 10, color: "#71717A", marginTop: 1.5 }}>工具与邮箱直连</div>
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
+                  工具与邮箱直连
+                </div>
               </div>
             </button>
 
@@ -1064,46 +1590,70 @@ export function WorkspaceTab({
               style={{
                 position: "relative",
                 overflow: "hidden",
-                height: 94,
+                height: 104,
                 padding: "12px 11px 11px",
-                borderRadius: 18,
+                borderRadius: 19,
                 border: "none",
-                background: "linear-gradient(155deg, #FFFFFF 0%, #F4F4F6 100%)",
-                boxShadow: "0 4px 14px -8px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F4F4F5 100%)",
+                boxShadow: "0 8px 18px -12px rgba(15,23,42,0.14), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
                 display: "flex",
                 flexDirection: "column",
-                alignItems: "flex-start",
+                alignItems: "stretch",
                 justifyContent: "space-between",
                 textAlign: "left",
                 cursor: "pointer",
               }}
             >
-              {/* 2x2 Frosted App Tiles micro-graphic */}
+              {/* Layered 2x2 Frosted App Dock micro-graphic */}
               <div
                 style={{
                   pointerEvents: "none",
                   position: "absolute",
-                  top: 10,
-                  right: 10,
+                  top: 8,
+                  right: 7,
+                  padding: 4,
+                  borderRadius: 9,
+                  background: "rgba(24,24,27,0.04)",
+                  border: "0.5px solid rgba(24,24,27,0.08)",
                   display: "grid",
-                  gridTemplateColumns: "11px 11px",
+                  gridTemplateColumns: "12px 12px",
                   gap: 3.5,
                   transform: "rotate(6deg)",
                 }}
               >
-                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#18181B" }} />
-                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.16)" }} />
-                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "rgba(24,24,27,0.14)" }} />
-                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.16)" }} />
+                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#18181B", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <span style={{ width: 4, height: 4, borderRadius: 99, background: "#FFFFFF" }} />
+                </span>
+                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.16)" }} />
+                <span style={{ width: 12, height: 12, borderRadius: 4, background: "rgba(24,24,27,0.14)" }} />
+                <span style={{ width: 12, height: 12, borderRadius: 4, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.16)" }} />
               </div>
-              <span className="tp-tabular" style={{ position: "relative", zIndex: 2, fontSize: 10, fontWeight: 650, color: "#A1A1AA" }}>
-                {miniApps.length} 个
-              </span>
+              <div style={{ position: "relative", zIndex: 2, display: "flex", alignItems: "center" }}>
+                <span
+                  className="tp-tabular"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    fontSize: 9.5,
+                    fontWeight: 650,
+                    color: "#3F3F46",
+                    background: "rgba(24,24,27,0.055)",
+                    padding: "2px 6.5px",
+                    borderRadius: 999,
+                  }}
+                >
+                  <span style={{ width: 4.5, height: 4.5, borderRadius: 99, background: miniApps.length > 0 ? "#18181B" : "#A1A1AA" }} />
+                  {miniApps.length} 应用
+                </span>
+              </div>
               <div style={{ position: "relative", zIndex: 2 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
+                <div style={{ fontSize: 14, fontWeight: 680, color: "#18181B", letterSpacing: "-0.025em", lineHeight: 1.2 }}>
                   小程序
                 </div>
-                <div style={{ fontSize: 10, color: "#71717A", marginTop: 1.5 }}>轻应用与巡检</div>
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 3, letterSpacing: "-0.01em" }}>
+                  轻应用与巡检
+                </div>
               </div>
             </button>
           </div>
@@ -1717,70 +2267,659 @@ export function WorkspaceTab({
       )}
 
       {/* ================================================================== */}
-      {/* SUB-VIEW 3: ULTRA-MINIMAL WORKFLOW NETWORKS                        */}
+      {/* SUB-VIEW 3: WORKFLOW NETWORKS (Full CRUD + Ordered Steps + Run)    */}
       {/* ================================================================== */}
       {subView === "workflows" &&
         renderDedicatedSubView(
           `工作流 (${workflowNets.length})`,
-          workflowNets.length === 0 ? (
-            <div style={{ padding: "48px 0", textAlign: "center", fontSize: 13, color: "#A1A1AA" }}>
-              暂无工作流网络
-            </div>
-          ) : (
-            <div style={{ borderRadius: 18, background: "#FFFFFF", border: "0.5px solid #EAEAEF", overflow: "hidden" }}>
-              {workflowNets.map((net, idx) => (
-                <div
-                  key={net.id}
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {wfNotice && (
+              <div
+                style={{
+                  padding: "8px 12px",
+                  borderRadius: 12,
+                  background: "#18181B",
+                  color: "#FFFFFF",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                <Check size={13} />
+                <span>{wfNotice}</span>
+              </div>
+            )}
+
+            {workflowNets.length === 0 ? (
+              <div
+                style={{
+                  padding: "44px 20px",
+                  borderRadius: 18,
+                  background: "#FAFAFA",
+                  border: "0.5px solid #EAEAEF",
+                  textAlign: "center",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: 13.5, fontWeight: 600, color: "#18181B" }}>暂无工作流</div>
+                <div style={{ fontSize: 12, color: "#71717A" }}>点击右上角「+ 新建」编排多 Bot 自动协作链路</div>
+                <button
+                  type="button"
+                  onClick={openCreateWorkflow}
+                  className="tp-tap"
                   style={{
-                    padding: "13px 15px",
-                    borderTop: idx > 0 ? "0.5px solid #F0F0F2" : "none",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 7,
+                    marginTop: 4,
+                    height: 34,
+                    padding: "0 14px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "#18181B",
+                    color: "#FFFFFF",
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    cursor: "pointer",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      <span
+                  <Plus size={13} /> 新建工作流
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {workflowNets.map((net) => {
+                  const isEnabled = net.enabled !== false;
+                  const stepNodes = (net.nodes ?? []).filter((n) => n.type !== "trigger");
+                  const runState = wfRunStatusMap[net.id];
+                  return (
+                    <div
+                      key={net.id}
+                      style={{
+                        padding: "14px 15px",
+                        borderRadius: 18,
+                        background: "#FFFFFF",
+                        border: "0.5px solid rgba(15,23,42,0.08)",
+                        boxShadow: "0 2px 10px rgba(15,23,42,0.04)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 9,
+                        opacity: isEnabled ? 1 : 0.72,
+                      }}
+                    >
+                      {/* Title + Enable Switch */}
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                          <span
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: 99,
+                              background: isEnabled ? "#18181B" : "#D4D4D8",
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span
+                            style={{
+                              fontSize: 14.5,
+                              fontWeight: 650,
+                              color: "#18181B",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {net.name}
+                          </span>
+                          {net.builtIn && (
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 600,
+                                padding: "1.5px 6px",
+                                borderRadius: 999,
+                                background: "#F4F4F5",
+                                color: "#71717A",
+                                flexShrink: 0,
+                              }}
+                            >
+                              内置
+                            </span>
+                          )}
+                        </div>
+                        {/* Monochrome Toggle Switch */}
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleWorkflowEnabled(net)}
+                          aria-label={isEnabled ? "停用工作流" : "启用工作流"}
+                          style={{
+                            width: 38,
+                            height: 22,
+                            borderRadius: 999,
+                            border: "none",
+                            padding: 2,
+                            background: isEnabled ? "#18181B" : "#E4E4E7",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: isEnabled ? "flex-end" : "flex-start",
+                            cursor: "pointer",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <span style={{ width: 18, height: 18, borderRadius: 999, background: "#FFFFFF", boxShadow: "0 1px 2px rgba(0,0,0,0.16)" }} />
+                        </button>
+                      </div>
+
+                      {net.description && (
+                        <div style={{ fontSize: 12, color: "#71717A", lineHeight: 1.45 }}>
+                          {net.description}
+                        </div>
+                      )}
+
+                      {/* Ordered Step Chain */}
+                      {stepNodes.length > 0 && (
+                        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                          {stepNodes.slice(0, 5).map((node, nIdx) => {
+                            const assigneeName =
+                              (typeof node.config?.botName === "string" && node.config.botName) ||
+                              botsList.find((b) => b.id === node.config?.botId)?.name;
+                            return (
+                              <React.Fragment key={node.id || nIdx}>
+                                {nIdx > 0 && <span style={{ fontSize: 10, color: "#D4D4D8" }}>→</span>}
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    color: "#3F3F46",
+                                    background: "#F4F4F5",
+                                    padding: "3px 8px",
+                                    borderRadius: 7,
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                  }}
+                                >
+                                  <span style={{ fontWeight: 650, color: "#A1A1AA" }}>{nIdx + 1}</span>
+                                  <span>{node.label || node.type || "步骤"}</span>
+                                  {assigneeName && (
+                                    <span style={{ color: "#71717A", fontSize: 10 }}>· {assigneeName}</span>
+                                  )}
+                                </span>
+                              </React.Fragment>
+                            );
+                          })}
+                          {stepNodes.length > 5 && (
+                            <span style={{ fontSize: 10.5, color: "#A1A1AA" }}>+{stepNodes.length - 5}</span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Bottom Action Row: 立即运行 / 编辑 / 删除 */}
+                      <div
                         style={{
-                          width: 7,
-                          height: 7,
-                          borderRadius: 99,
-                          background: net.enabled !== false ? "#18181B" : "#D4D4D8",
-                          flexShrink: 0,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          paddingTop: 8,
+                          borderTop: "0.5px solid #F0F0F2",
                         }}
-                      />
-                      <span style={{ fontSize: 14, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {net.name}
-                      </span>
+                      >
+                        <button
+                          type="button"
+                          disabled={runState?.status === "running"}
+                          onClick={() => void handleRunWorkflowNow(net)}
+                          className="tp-tap"
+                          style={{
+                            height: 30,
+                            padding: "0 12px",
+                            borderRadius: 9,
+                            border: "none",
+                            background:
+                              runState?.status === "ok"
+                                ? "#18181B"
+                                : runState?.status === "err"
+                                  ? "#FEE2E2"
+                                  : "#18181B",
+                            color: runState?.status === "err" ? "#DC2626" : "#FFFFFF",
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                            cursor: "pointer",
+                            opacity: runState?.status === "running" ? 0.65 : 1,
+                          }}
+                        >
+                          {runState?.status === "ok" ? <Check size={12} /> : <Play size={11.5} />}
+                          <span>{runState ? runState.text : "立即运行"}</span>
+                        </button>
+
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() => openEditWorkflow(net)}
+                            className="tp-tap"
+                            style={{
+                              height: 30,
+                              padding: "0 10px",
+                              borderRadius: 9,
+                              border: "0.5px solid #E4E4E7",
+                              background: "#FFFFFF",
+                              color: "#18181B",
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <Pencil size={11.5} /> 编辑
+                          </button>
+                          {!net.builtIn && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteWorkflow(net)}
+                              title="删除工作流"
+                              className="tp-tap"
+                              style={{
+                                width: 30,
+                                height: 30,
+                                borderRadius: 9,
+                                border: "0.5px solid #E4E4E7",
+                                background: "#FFFFFF",
+                                color: "#71717A",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                cursor: "pointer",
+                              }}
+                            >
+                              <Trash2 size={12.5} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                    <span style={{ fontSize: 11, color: net.enabled !== false ? "#52525B" : "#A1A1AA", flexShrink: 0 }}>
-                      {net.enabled !== false ? "启用" : "停用"}
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Custom Monochrome Workflow Editor Bottom Sheet */}
+            {wfEditorOpen && (
+              <div
+                onClick={() => !wfSaving && setWfEditorOpen(false)}
+                style={{
+                  position: "fixed",
+                  inset: 0,
+                  zIndex: 999,
+                  background: "rgba(9, 9, 11, 0.44)",
+                  display: "flex",
+                  alignItems: "flex-end",
+                  justifyContent: "center",
+                }}
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    width: "100%",
+                    maxWidth: 480,
+                    maxHeight: "86vh",
+                    background: "#FFFFFF",
+                    borderTopLeftRadius: 22,
+                    borderTopRightRadius: 22,
+                    display: "flex",
+                    flexDirection: "column",
+                    overflow: "hidden",
+                    boxShadow: "0 -12px 36px rgba(15,23,42,0.18)",
+                    paddingBottom: "max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px), 16px)",
+                  }}
+                >
+                  <div
+                    style={{
+                      padding: "16px 18px 12px",
+                      borderBottom: "0.5px solid #F0F0F2",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <span style={{ fontSize: 15.5, fontWeight: 700, color: "#18181B" }}>
+                      {wfEditingId ? "编辑工作流" : "新建工作流"}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => setWfEditorOpen(false)}
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: 999,
+                        border: "none",
+                        background: "#F4F4F5",
+                        color: "#52525B",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <X size={15} />
+                    </button>
                   </div>
 
-                  {net.description && (
-                    <div style={{ fontSize: 12, color: "#71717A", lineHeight: 1.45, paddingLeft: 15 }}>
-                      {net.description}
+                  <div style={{ flex: 1, overflowY: "auto", padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 650, color: "#71717A" }}>名称</span>
+                      <input
+                        value={wfDraftName}
+                        onChange={(e) => setWfDraftName(e.target.value)}
+                        placeholder="如：每日研发日报汇总"
+                        style={{
+                          height: 40,
+                          padding: "0 12px",
+                          borderRadius: 11,
+                          border: "0.5px solid #E4E4E7",
+                          background: "#FAFAFA",
+                          fontSize: 13.5,
+                          fontWeight: 600,
+                          color: "#18181B",
+                          outline: "none",
+                        }}
+                      />
                     </div>
-                  )}
 
-                  {Array.isArray(net.nodes) && net.nodes.length > 0 && (
-                    <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", paddingLeft: 15 }}>
-                      {net.nodes.slice(0, 4).map((node, nIdx) => (
-                        <React.Fragment key={node.id}>
-                          {nIdx > 0 && <span style={{ fontSize: 10, color: "#D4D4D8" }}>→</span>}
-                          <span style={{ fontSize: 11, color: "#52525B", background: "#F4F4F5", padding: "2px 7px", borderRadius: 6 }}>
-                            {node.label || node.type || "节点"}
-                          </span>
-                        </React.Fragment>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 650, color: "#71717A" }}>说明</span>
+                      <input
+                        value={wfDraftDesc}
+                        onChange={(e) => setWfDraftDesc(e.target.value)}
+                        placeholder="简述该工作流的触发目标与产出…"
+                        style={{
+                          height: 36,
+                          padding: "0 12px",
+                          borderRadius: 10,
+                          border: "0.5px solid #E4E4E7",
+                          background: "#FAFAFA",
+                          fontSize: 12.5,
+                          color: "#18181B",
+                          outline: "none",
+                        }}
+                      />
+                    </div>
+
+                    {/* Editable Ordered Steps */}
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                        <span style={{ fontSize: 11.5, fontWeight: 650, color: "#71717A" }}>
+                          执行步骤 ({wfDraftSteps.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setWfDraftSteps((prev) => [
+                              ...prev,
+                              {
+                                id: `step_${Date.now()}_${prev.length + 1}`,
+                                title: "",
+                                botId: botsList[0]?.id ?? "",
+                                instruction: "",
+                              },
+                            ])
+                          }
+                          style={{
+                            height: 26,
+                            padding: "0 9px",
+                            borderRadius: 999,
+                            border: "0.5px solid #E4E4E7",
+                            background: "#FFFFFF",
+                            color: "#18181B",
+                            fontSize: 11,
+                            fontWeight: 600,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 3,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <Plus size={11} /> 添加步骤
+                        </button>
+                      </div>
+
+                      {wfDraftSteps.map((step, sIdx) => (
+                        <div
+                          key={step.id}
+                          style={{
+                            padding: "11px 12px",
+                            borderRadius: 13,
+                            background: "#FAFAFA",
+                            border: "0.5px solid #E4E4E7",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span
+                              className="tp-tabular"
+                              style={{
+                                width: 20,
+                                height: 20,
+                                borderRadius: 6,
+                                background: "#18181B",
+                                color: "#FFFFFF",
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                flexShrink: 0,
+                              }}
+                            >
+                              {sIdx + 1}
+                            </span>
+                            <input
+                              value={step.title}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setWfDraftSteps((prev) =>
+                                  prev.map((x, i) => (i === sIdx ? { ...x, title: val } : x)),
+                                );
+                              }}
+                              placeholder={`步骤 ${sIdx + 1} 标题`}
+                              style={{
+                                flex: 1,
+                                minWidth: 0,
+                                height: 32,
+                                padding: "0 9px",
+                                borderRadius: 8,
+                                border: "0.5px solid #E4E4E7",
+                                background: "#FFFFFF",
+                                fontSize: 12.5,
+                                fontWeight: 550,
+                                color: "#18181B",
+                                outline: "none",
+                              }}
+                            />
+                            <button
+                              type="button"
+                              disabled={sIdx === 0}
+                              onClick={() =>
+                                setWfDraftSteps((prev) => {
+                                  if (sIdx <= 0) return prev;
+                                  const next = [...prev];
+                                  [next[sIdx - 1], next[sIdx]] = [next[sIdx]!, next[sIdx - 1]!];
+                                  return next;
+                                })
+                              }
+                              style={{
+                                width: 26,
+                                height: 26,
+                                borderRadius: 7,
+                                border: "none",
+                                background: "#F4F4F5",
+                                color: sIdx === 0 ? "#D4D4D8" : "#52525B",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                cursor: sIdx === 0 ? "default" : "pointer",
+                              }}
+                            >
+                              <ArrowUp size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sIdx === wfDraftSteps.length - 1}
+                              onClick={() =>
+                                setWfDraftSteps((prev) => {
+                                  if (sIdx >= prev.length - 1) return prev;
+                                  const next = [...prev];
+                                  [next[sIdx + 1], next[sIdx]] = [next[sIdx]!, next[sIdx + 1]!];
+                                  return next;
+                                })
+                              }
+                              style={{
+                                width: 26,
+                                height: 26,
+                                borderRadius: 7,
+                                border: "none",
+                                background: "#F4F4F5",
+                                color: sIdx === wfDraftSteps.length - 1 ? "#D4D4D8" : "#52525B",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                cursor: sIdx === wfDraftSteps.length - 1 ? "default" : "pointer",
+                              }}
+                            >
+                              <ArrowDown size={12} />
+                            </button>
+                            {wfDraftSteps.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => setWfDraftSteps((prev) => prev.filter((_, i) => i !== sIdx))}
+                                style={{
+                                  width: 26,
+                                  height: 26,
+                                  borderRadius: 7,
+                                  border: "none",
+                                  background: "#F4F4F5",
+                                  color: "#71717A",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  cursor: "pointer",
+                                }}
+                              >
+                                <X size={12} />
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Custom Monochrome Bot Chip Picker (ZERO native <select>!) */}
+                          {botsList.length > 0 && (
+                            <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 10.5, color: "#A1A1AA", marginRight: 2 }}>负责 Bot:</span>
+                              {botsList.map((b) => {
+                                const selected = step.botId === b.id;
+                                return (
+                                  <button
+                                    key={b.id}
+                                    type="button"
+                                    onClick={() =>
+                                      setWfDraftSteps((prev) =>
+                                        prev.map((x, i) => (i === sIdx ? { ...x, botId: b.id } : x)),
+                                      )
+                                    }
+                                    style={{
+                                      height: 24,
+                                      padding: "0 9px",
+                                      borderRadius: 999,
+                                      border: selected ? "none" : "0.5px solid #E4E4E7",
+                                      background: selected ? "#18181B" : "#FFFFFF",
+                                      color: selected ? "#FFFFFF" : "#52525B",
+                                      fontSize: 11,
+                                      fontWeight: selected ? 600 : 500,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    {b.name}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       ))}
                     </div>
-                  )}
+                  </div>
+
+                  <div style={{ padding: "12px 18px 4px", borderTop: "0.5px solid #F0F0F2", display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      onClick={() => setWfEditorOpen(false)}
+                      style={{
+                        flex: 1,
+                        height: 42,
+                        borderRadius: 12,
+                        border: "none",
+                        background: "#F4F4F5",
+                        color: "#52525B",
+                        fontSize: 13.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!wfDraftName.trim() || wfSaving}
+                      onClick={() => void handleSaveWorkflow()}
+                      style={{
+                        flex: 2,
+                        height: 42,
+                        borderRadius: 12,
+                        border: "none",
+                        background: wfDraftName.trim() ? "#18181B" : "#D4D4D8",
+                        color: "#FFFFFF",
+                        fontSize: 13.5,
+                        fontWeight: 650,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {wfSaving ? "保存中…" : wfEditingId ? "保存修改" : "创建工作流"}
+                    </button>
+                  </div>
                 </div>
-              ))}
-            </div>
-          ),
+              </div>
+            )}
+          </div>,
+          <button
+            type="button"
+            onClick={openCreateWorkflow}
+            className="tp-tap"
+            style={{
+              height: 28,
+              padding: "0 10px",
+              borderRadius: 999,
+              border: "none",
+              background: "#18181B",
+              color: "#FFFFFF",
+              fontSize: 11.5,
+              fontWeight: 600,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 3,
+              cursor: "pointer",
+            }}
+          >
+            <Plus size={12} /> 新建
+          </button>,
         )}
 
       {/* ================================================================== */}
@@ -2065,45 +3204,138 @@ export function WorkspaceTab({
               </div>
             </div>
 
-            {/* Searchable & Editable Skills List (79 real skills!) */}
+            {/* Desktop-Aligned Skill Toolbox: Enable/Disable Toggle + Bot Mount Chips + SKILL.md Editor */}
             <div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-                <span style={{ fontSize: 12, fontWeight: 650, color: "#71717A" }}>全部技能 ({allSkills.length})</span>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 650, color: "#71717A" }}>
+                  技能工具箱 ({allSkills.length})
+                </span>
                 <input
                   value={skillQuery}
                   onChange={(e) => setSkillQuery(e.target.value)}
-                  placeholder="过滤技能…"
-                  style={{ width: 120, height: 26, borderRadius: 999, border: "none", background: "#F4F4F5", padding: "0 10px", fontSize: 11.5, outline: "none" }}
+                  placeholder="搜索技能…"
+                  style={{ width: 132, height: 28, borderRadius: 999, border: "none", background: "#F4F4F5", padding: "0 10px", fontSize: 11.5, outline: "none" }}
                 />
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+
+              {/* Filter Pills: 全部 / 已启用 / 已停用 */}
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10 }}>
+                {(
+                  [
+                    { id: "all" as const, label: `全部 (${allSkills.length})` },
+                    { id: "enabled" as const, label: `已启用 (${allSkills.filter((x) => x.installed !== false).length})` },
+                    { id: "disabled" as const, label: `已停用 (${allSkills.filter((x) => x.installed === false).length})` },
+                  ] as const
+                ).map((f) => {
+                  const active = skillFilter === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setSkillFilter(f.id)}
+                      style={{
+                        height: 26,
+                        padding: "0 10px",
+                        borderRadius: 999,
+                        border: active ? "none" : "0.5px solid #E4E4E7",
+                        background: active ? "#18181B" : "#FFFFFF",
+                        color: active ? "#FFFFFF" : "#52525B",
+                        fontSize: 11,
+                        fontWeight: active ? 600 : 500,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {f.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
                 {allSkills
-                  .filter((s) => !skillQuery.trim() || `${s.name} ${s.description || ""}`.toLowerCase().includes(skillQuery.toLowerCase()))
-                  .slice(0, 30)
+                  .filter((s) => {
+                    if (skillFilter === "enabled" && s.installed === false) return false;
+                    if (skillFilter === "disabled" && s.installed !== false) return false;
+                    if (skillQuery.trim()) {
+                      return `${s.name} ${s.description || ""} ${s.category || ""}`
+                        .toLowerCase()
+                        .includes(skillQuery.trim().toLowerCase());
+                    }
+                    return true;
+                  })
+                  .slice(0, 40)
                   .map((s) => {
                     const isEditingSkill = editingSkillId === s.id;
+                    const isEnabled = s.installed !== false;
+                    const mountedBots = botsList.filter((b) => getBotSkillIds(b.id).includes(s.id));
+                    const isMountOpen = mountBotSkillId === s.id;
                     return (
-                      <div key={s.id} style={{ padding: "11px 13px", borderRadius: 14, background: "#FFFFFF", boxShadow: isEditingSkill ? "0 0 0 1px #18181B" : "0 1px 4px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.05)" }}>
+                      <div
+                        key={s.id}
+                        style={{
+                          padding: "12px 13px",
+                          borderRadius: 15,
+                          background: "#FFFFFF",
+                          boxShadow: isEditingSkill
+                            ? "0 0 0 1px #18181B"
+                            : "0 1px 6px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.06)",
+                          opacity: isEnabled || isEditingSkill ? 1 : 0.7,
+                        }}
+                      >
                         {isEditingSkill ? (
                           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                              <span style={{ fontSize: 12, fontWeight: 700, color: "#18181B", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                <FileCode2 size={13} /> 编辑技能与 SKILL.md
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setEditingSkillId(null)}
+                                style={{ width: 24, height: 24, borderRadius: 999, border: "none", background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
+                              >
+                                <X size={12} />
+                              </button>
+                            </div>
                             <input
                               value={editSkillName}
                               onChange={(e) => setEditSkillName(e.target.value)}
                               placeholder="技能名称"
-                              style={{ height: 32, padding: "0 9px", borderRadius: 8, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 13, fontWeight: 600, outline: "none" }}
+                              style={{ height: 34, padding: "0 10px", borderRadius: 9, border: "0.5px solid #E4E4E7", background: "#FAFAFA", fontSize: 13, fontWeight: 600, color: "#18181B", outline: "none" }}
                             />
-                            <textarea
+                            <input
                               value={editSkillDesc}
                               onChange={(e) => setEditSkillDesc(e.target.value)}
-                              rows={2}
-                              placeholder="技能描述…"
-                              style={{ padding: "7px 9px", borderRadius: 8, border: "0.5px solid #E4E4E7", background: "#FAFAFB", fontSize: 12, outline: "none", resize: "none" }}
+                              placeholder="简短描述…"
+                              style={{ height: 32, padding: "0 10px", borderRadius: 9, border: "0.5px solid #E4E4E7", background: "#FAFAFA", fontSize: 12, color: "#18181B", outline: "none" }}
                             />
-                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                              <span style={{ fontSize: 10.5, fontWeight: 650, color: "#71717A" }}>
+                                SKILL.md 正文 {loadingSkillMd ? "（加载中…）" : ""}
+                              </span>
+                              <textarea
+                                value={editSkillContentMd}
+                                onChange={(e) => setEditSkillContentMd(e.target.value)}
+                                rows={7}
+                                placeholder="编写给 Bot 的方法论与执行规范 (Markdown)…"
+                                style={{
+                                  padding: "9px 10px",
+                                  borderRadius: 10,
+                                  border: "0.5px solid #E4E4E7",
+                                  background: "#FAFAFA",
+                                  fontSize: 11.5,
+                                  lineHeight: 1.5,
+                                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                                  color: "#18181B",
+                                  outline: "none",
+                                  resize: "vertical",
+                                }}
+                              />
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingTop: 2 }}>
                               <button
                                 type="button"
                                 onClick={() => void handleDeleteSkill(s.id)}
-                                style={{ height: 26, padding: "0 8px", borderRadius: 8, border: "none", background: "#FEE2E2", color: "#DC2626", fontSize: 11, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, cursor: "pointer" }}
+                                style={{ height: 28, padding: "0 9px", borderRadius: 8, border: "none", background: "#FEE2E2", color: "#DC2626", fontSize: 11, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, cursor: "pointer" }}
                               >
                                 <Trash2 size={11} /> 删除
                               </button>
@@ -2111,14 +3343,14 @@ export function WorkspaceTab({
                                 <button
                                   type="button"
                                   onClick={() => setEditingSkillId(null)}
-                                  style={{ height: 26, padding: "0 9px", borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                                  style={{ height: 28, padding: "0 10px", borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", fontSize: 11.5, fontWeight: 600, cursor: "pointer" }}
                                 >
                                   取消
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => void handleSaveSkillEdit(s.id)}
-                                  style={{ height: 26, padding: "0 10px", borderRadius: 8, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+                                  style={{ height: 28, padding: "0 12px", borderRadius: 8, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 11.5, fontWeight: 600, cursor: "pointer" }}
                                 >
                                   保存
                                 </button>
@@ -2126,36 +3358,158 @@ export function WorkspaceTab({
                             </div>
                           </div>
                         ) : (
-                          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              <div style={{ fontSize: 13.5, fontWeight: 600, color: "#18181B" }}>{s.name}</div>
-                              {s.description && (
-                                <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.45, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                                  {s.description}
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            {/* Top Row: Name + Enable/Disable Toggle */}
+                            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  <span style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B" }}>{s.name}</span>
+                                  {s.category && (
+                                    <span style={{ fontSize: 9.5, fontWeight: 600, padding: "1.5px 6px", borderRadius: 999, background: "#F4F4F5", color: "#52525B" }}>
+                                      {s.category}
+                                    </span>
+                                  )}
                                 </div>
-                              )}
+                                {s.description && (
+                                  <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.45, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                                    {s.description}
+                                  </div>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleSkillInstalled(s)}
+                                aria-label={isEnabled ? "停用技能" : "启用技能"}
+                                style={{
+                                  width: 36,
+                                  height: 20,
+                                  borderRadius: 999,
+                                  border: "none",
+                                  padding: 2,
+                                  background: isEnabled ? "#18181B" : "#E4E4E7",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: isEnabled ? "flex-end" : "flex-start",
+                                  cursor: "pointer",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <span style={{ width: 16, height: 16, borderRadius: 999, background: "#FFFFFF", boxShadow: "0 1px 2px rgba(0,0,0,0.16)" }} />
+                              </button>
                             </div>
-                              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+
+                            {/* Mounted Bots Chips + Inline Monochrome Bot Picker */}
+                            {botsList.length > 0 && (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                                  <span style={{ fontSize: 10.5, color: "#A1A1AA", display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                    <Users size={10.5} /> 挂载:
+                                  </span>
+                                  {mountedBots.map((b) => (
+                                    <span
+                                      key={b.id}
+                                      style={{
+                                        fontSize: 10.5,
+                                        fontWeight: 600,
+                                        padding: "2px 7px",
+                                        borderRadius: 999,
+                                        background: "#18181B",
+                                        color: "#FFFFFF",
+                                      }}
+                                    >
+                                      {b.name}
+                                    </span>
+                                  ))}
+                                  <button
+                                    type="button"
+                                    onClick={() => setMountBotSkillId(isMountOpen ? null : s.id)}
+                                    style={{
+                                      height: 21,
+                                      padding: "0 7px",
+                                      borderRadius: 999,
+                                      border: "0.5px solid #E4E4E7",
+                                      background: isMountOpen ? "#F4F4F5" : "#FFFFFF",
+                                      color: "#52525B",
+                                      fontSize: 10.5,
+                                      fontWeight: 600,
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    {isMountOpen ? "收起" : "+ 分配 Bot"}
+                                  </button>
+                                </div>
+
+                                {isMountOpen && (
+                                  <div
+                                    style={{
+                                      padding: "8px 9px",
+                                      borderRadius: 10,
+                                      background: "#FAFAFA",
+                                      border: "0.5px solid #EAEAEF",
+                                      display: "flex",
+                                      alignItems: "center",
+                                      gap: 6,
+                                      flexWrap: "wrap",
+                                    }}
+                                  >
+                                    {botsList.map((b) => {
+                                      const mounted = getBotSkillIds(b.id).includes(s.id);
+                                      return (
+                                        <button
+                                          key={b.id}
+                                          type="button"
+                                          onClick={() => void handleToggleSkillBotMount(s.id, b.id)}
+                                          style={{
+                                            height: 25,
+                                            padding: "0 9px",
+                                            borderRadius: 999,
+                                            border: mounted ? "none" : "0.5px solid #E4E4E7",
+                                            background: mounted ? "#18181B" : "#FFFFFF",
+                                            color: mounted ? "#FFFFFF" : "#52525B",
+                                            fontSize: 11,
+                                            fontWeight: mounted ? 600 : 500,
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: 4,
+                                            cursor: "pointer",
+                                          }}
+                                        >
+                                          {mounted && <Check size={10.5} />}
+                                          <span>{b.name}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Bottom Actions: NVIDIA Scan + SKILL.md View/Edit */}
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 6, borderTop: "0.5px solid #F4F4F5" }}>
+                              <span style={{ fontSize: 10.5, color: isEnabled ? "#52525B" : "#A1A1AA" }}>
+                                {isEnabled ? "已启用" : "已停用"}
+                              </span>
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                                 <button
                                   type="button"
                                   onClick={() => void handleScanSkillNvidia(s.id)}
                                   title="NVIDIA 安全扫描"
                                   style={{
                                     height: 26,
-                                    padding: "0 7px",
+                                    padding: "0 8px",
                                     borderRadius: 8,
                                     border: "none",
                                     background:
                                       scanResultMap[s.id]?.status === "safe"
                                         ? "#ECFDF5"
                                         : scanResultMap[s.id]?.status === "warn"
-                                          ? "#FEF3C7"
+                                          ? "#F4F4F5"
                                           : "#F4F4F5",
                                     color:
                                       scanResultMap[s.id]?.status === "safe"
                                         ? "#059669"
                                         : scanResultMap[s.id]?.status === "warn"
-                                          ? "#B45309"
+                                          ? "#DC2626"
                                           : "#52525B",
                                     fontSize: 10.5,
                                     fontWeight: 600,
@@ -2166,26 +3520,36 @@ export function WorkspaceTab({
                                   }}
                                 >
                                   {scanResultMap[s.id]?.status === "warn" ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
-                                  <span>{scanResultMap[s.id]?.label || "扫描"}</span>
+                                  <span>{scanResultMap[s.id]?.label || "安全扫描"}</span>
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setEditingSkillId(s.id);
-                                    setEditSkillName(s.name);
-                                    setEditSkillDesc(s.description ?? "");
+                                  onClick={() => openSkillEditor(s)}
+                                  title="查看 / 编辑 SKILL.md"
+                                  style={{
+                                    height: 26,
+                                    padding: "0 9px",
+                                    borderRadius: 8,
+                                    border: "0.5px solid #E4E4E7",
+                                    background: "#FFFFFF",
+                                    color: "#18181B",
+                                    fontSize: 10.5,
+                                    fontWeight: 600,
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    cursor: "pointer",
                                   }}
-                                  title="编辑技能"
-                                  style={{ width: 26, height: 26, borderRadius: 8, border: "none", background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
                                 >
-                                  <Pencil size={12} />
+                                  <FileCode2 size={11} /> SKILL.md
                                 </button>
                               </div>
                             </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
               </div>
             </div>
 
@@ -2436,55 +3800,352 @@ export function WorkspaceTab({
               )}
             </div>
 
-            {/* MCP Servers */}
+            {/* MCP Servers (Real CRUD + Toggle + Expandable Details + Add Sheet) */}
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <span style={{ fontSize: 12, fontWeight: 700, color: "#71717A", padding: "0 2px" }}>
-                MCP 服务
-              </span>
-              {(mcpServers.length > 0
-                ? mcpServers
-                : [
-                    { id: "builtin_collab", name: "threepace_collab", url: "内置协同协议", enabled: true, status: "已连接", toolsCount: 42 },
-                    { id: "builtin_chrome", name: "chrome_devtools", url: "本地浏览器控制", enabled: true, status: "已连接", toolsCount: 18 },
-                  ]
-              ).map((rawSrv, idx) => {
-                const srv = rawSrv as { id?: string; name: string; url?: string; command?: string; enabled?: boolean; status?: string; toolsCount?: number };
-                return (
-                <div
-                  key={srv.id || srv.name || idx}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 2px" }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: "#71717A" }}>
+                  MCP 服务 ({mcpServers.length || 2})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMcpDraftName("");
+                    setMcpDraftTransport("http");
+                    setMcpDraftCommandOrUrl("");
+                    setMcpFeedback(null);
+                    setMcpModalOpen(true);
+                  }}
+                  className="tp-tap"
                   style={{
-                    display: "flex",
+                    height: 26,
+                    padding: "0 10px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "#18181B",
+                    color: "#FFFFFF",
+                    fontSize: 11,
+                    fontWeight: 600,
+                    display: "inline-flex",
                     alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    padding: "14px 15px",
-                    borderRadius: 16,
-                    background: "#FFFFFF",
-                    boxShadow: "0 2px 10px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.05)",
+                    gap: 3,
+                    cursor: "pointer",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
-                    <span style={{ width: 34, height: 34, borderRadius: 10, background: "#F4F4F5", color: "#18181B", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                      <Cpu size={16} />
-                    </span>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {srv.name}
-                      </div>
-                      <div style={{ fontSize: 11, color: "#71717A", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {srv.url || srv.command || "本地 MCP Server"}
-                        {srv.toolsCount ? ` · ${srv.toolsCount} 工具` : ""}
-                      </div>
+                  <Plus size={11.5} /> 添加 MCP
+                </button>
+              </div>
+              {(mcpServers.length > 0
+                ? mcpServers
+                : ([
+                    { id: "builtin_collab", name: "threepace_collab", transport: "stdio", commandOrUrl: "内置协同协议", enabled: true, status: "已连接", toolCount: 42 },
+                    { id: "builtin_chrome", name: "chrome_devtools", transport: "stdio", commandOrUrl: "本地浏览器控制", enabled: true, status: "已连接", toolCount: 18 },
+                  ] as McpServerListItem[])
+              ).map((srv, idx) => {
+                const isEnabled = srv.enabled !== false;
+                const isExpanded = expandedMcpId === srv.id;
+                const endpointText = srv.commandOrUrl || srv.url || srv.command || "本地 MCP Server";
+                const toolsNum = srv.toolCount ?? srv.toolsCount ?? 0;
+                const isBuiltinFallback = srv.id.startsWith("builtin_");
+                return (
+                  <div
+                    key={srv.id || srv.name || idx}
+                    style={{
+                      borderRadius: 16,
+                      background: "#FFFFFF",
+                      boxShadow: "0 2px 10px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.06)",
+                      overflow: "hidden",
+                      opacity: isEnabled ? 1 : 0.72,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "13px 14px",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setExpandedMcpId(isExpanded ? null : srv.id)}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          border: "none",
+                          background: "transparent",
+                          padding: 0,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 11,
+                          textAlign: "left",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <span style={{ width: 34, height: 34, borderRadius: 10, background: "#F4F4F5", color: "#18181B", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                          <Cpu size={16} />
+                        </span>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {srv.name}
+                            </span>
+                            <ChevronDown
+                              size={13}
+                              color="#A1A1AA"
+                              style={{
+                                flexShrink: 0,
+                                transform: isExpanded ? "rotate(180deg)" : "rotate(0deg)",
+                                transition: "transform 160ms ease",
+                              }}
+                            />
+                          </div>
+                          <div style={{ fontSize: 11, color: "#71717A", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {endpointText}
+                            {toolsNum > 0 ? ` · ${toolsNum} 工具` : ""}
+                          </div>
+                        </div>
+                      </button>
+
+                      {/* Monochrome Enable/Disable Toggle */}
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleMcpServer(srv)}
+                        aria-label={isEnabled ? "停用 MCP" : "启用 MCP"}
+                        style={{
+                          width: 36,
+                          height: 20,
+                          borderRadius: 999,
+                          border: "none",
+                          padding: 2,
+                          background: isEnabled ? "#18181B" : "#E4E4E7",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: isEnabled ? "flex-end" : "flex-start",
+                          cursor: "pointer",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <span style={{ width: 16, height: 16, borderRadius: 999, background: "#FFFFFF", boxShadow: "0 1px 2px rgba(0,0,0,0.16)" }} />
+                      </button>
                     </div>
+
+                    {/* Expandable Tools Count / Status / Delete Panel */}
+                    {isExpanded && (
+                      <div
+                        style={{
+                          padding: "10px 14px 12px",
+                          background: "#FAFAFA",
+                          borderTop: "0.5px solid #F0F0F2",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 10.5, fontWeight: 600, padding: "2px 7px", borderRadius: 999, background: "#FFFFFF", border: "0.5px solid #E4E4E7", color: "#3F3F46" }}>
+                              {(srv.transport || "http").toUpperCase()}
+                            </span>
+                            <span className="tp-tabular" style={{ fontSize: 10.5, fontWeight: 600, padding: "2px 7px", borderRadius: 999, background: "#FFFFFF", border: "0.5px solid #E4E4E7", color: "#3F3F46" }}>
+                              {toolsNum} 个可用工具
+                            </span>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10.5, fontWeight: 600, color: isEnabled ? "#18181B" : "#A1A1AA" }}>
+                              <span style={{ width: 5, height: 5, borderRadius: 99, background: isEnabled ? "#18181B" : "#D4D4D8" }} />
+                              {srv.status || (isEnabled ? "运行中" : "已停用")}
+                            </span>
+                          </div>
+                          {!isBuiltinFallback && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteMcpServer(srv.id)}
+                              style={{
+                                height: 26,
+                                padding: "0 8px",
+                                borderRadius: 8,
+                                border: "0.5px solid #E4E4E7",
+                                background: "#FFFFFF",
+                                color: "#DC2626",
+                                fontSize: 11,
+                                fontWeight: 600,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 3,
+                                cursor: "pointer",
+                                flexShrink: 0,
+                              }}
+                            >
+                              <Trash2 size={11} /> 删除
+                            </button>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "#71717A",
+                            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            background: "#FFFFFF",
+                            padding: "6px 8px",
+                            borderRadius: 8,
+                            border: "0.5px solid #EAEAEF",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          {endpointText}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: srv.enabled !== false ? "#059669" : "#A1A1AA", flexShrink: 0 }}>
-                    <span style={{ width: 6, height: 6, borderRadius: 99, background: srv.enabled !== false ? "#10B981" : "#D4D4D8" }} />
-                    {srv.status || (srv.enabled !== false ? "在线" : "停用")}
-                  </span>
-                </div>
                 );
               })}
             </div>
+
+            {/* Custom Monochrome Add MCP Server Bottom Sheet */}
+            {mcpModalOpen && (
+              <div
+                onClick={() => !mcpSubmitting && setMcpModalOpen(false)}
+                style={{
+                  position: "fixed",
+                  inset: 0,
+                  zIndex: 999,
+                  background: "rgba(9, 9, 11, 0.44)",
+                  display: "flex",
+                  alignItems: "flex-end",
+                  justifyContent: "center",
+                }}
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    width: "100%",
+                    maxWidth: 460,
+                    background: "#FFFFFF",
+                    borderTopLeftRadius: 22,
+                    borderTopRightRadius: 22,
+                    padding: "18px 18px calc(24px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                    boxShadow: "0 -12px 36px rgba(15,23,42,0.16)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <div>
+                      <div style={{ fontSize: 15.5, fontWeight: 700, color: "#18181B" }}>添加 MCP 服务</div>
+                      <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 2 }}>
+                        支持远程 Streamable HTTP / SSE URL 或本地 Stdio 命令
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMcpModalOpen(false)}
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: 999,
+                        border: "none",
+                        background: "#F4F4F5",
+                        color: "#52525B",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+
+                  {/* Transport Chips */}
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {(
+                      [
+                        { id: "http" as const, label: "HTTP / SSE URL" },
+                        { id: "stdio" as const, label: "Stdio 本地命令" },
+                      ] as const
+                    ).map((t) => {
+                      const active = mcpDraftTransport === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setMcpDraftTransport(t.id)}
+                          style={{
+                            flex: 1,
+                            height: 32,
+                            borderRadius: 10,
+                            border: active ? "none" : "0.5px solid #E4E4E7",
+                            background: active ? "#18181B" : "#FAFAFA",
+                            color: active ? "#FFFFFF" : "#52525B",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {t.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <input
+                    value={mcpDraftName}
+                    onChange={(e) => setMcpDraftName(e.target.value)}
+                    placeholder="服务名称（如：github-mcp、notion）"
+                    style={{
+                      height: 40,
+                      padding: "0 12px",
+                      borderRadius: 11,
+                      border: "0.5px solid #E4E4E7",
+                      background: "#FAFAFA",
+                      fontSize: 13.5,
+                      color: "#18181B",
+                      outline: "none",
+                    }}
+                  />
+                  <input
+                    value={mcpDraftCommandOrUrl}
+                    onChange={(e) => setMcpDraftCommandOrUrl(e.target.value)}
+                    placeholder={mcpDraftTransport === "http" ? "https://mcp.example.com/sse" : "npx -y @modelcontextprotocol/server-filesystem"}
+                    style={{
+                      height: 40,
+                      padding: "0 12px",
+                      borderRadius: 11,
+                      border: "0.5px solid #E4E4E7",
+                      background: "#FAFAFA",
+                      fontSize: 13,
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      color: "#18181B",
+                      outline: "none",
+                    }}
+                  />
+
+                  {mcpFeedback && (
+                    <div style={{ fontSize: 12, color: "#DC2626", padding: "0 2px" }}>{mcpFeedback}</div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={mcpSubmitting}
+                    onClick={() => void handleCreateMcpServer()}
+                    className="tp-tap"
+                    style={{
+                      height: 44,
+                      borderRadius: 13,
+                      border: "none",
+                      background: "#18181B",
+                      color: "#FFFFFF",
+                      fontSize: 14,
+                      fontWeight: 650,
+                      cursor: "pointer",
+                      opacity: mcpSubmitting ? 0.6 : 1,
+                    }}
+                  >
+                    {mcpSubmitting ? "正在添加…" : "确认添加 MCP"}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Pre-filled Native Mail Connect Sheet */}
             {mailModalPreset && (
@@ -2677,95 +4338,344 @@ export function WorkspaceTab({
         )}
 
       {/* ================================================================== */}
-      {/* SUB-VIEW 6: RICH MINIAPPS LAUNCHER (Real Icons + Status + Actions) */}
+      {/* SUB-VIEW 6: MINIAPPS LAUNCHER + ADD / DELETE / 1-TAP LAUNCH        */}
       {/* ================================================================== */}
       {subView === "miniapps" &&
         renderDedicatedSubView(
           `小程序 (${miniApps.length})`,
-          miniApps.length === 0 ? (
-            <div style={{ padding: "48px 0", textAlign: "center", fontSize: 13, color: "#A1A1AA" }}>
-              暂无已安装的小程序
-            </div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {miniApps.map((app) => {
-                const appExt = app as typeof app & {
-                  cachedIconDataUrl?: string;
-                  description?: string;
-                  sessionSignedIn?: boolean;
-                  automations?: unknown[];
-                };
-                return (
-                  <button
-                    key={app.id}
-                    type="button"
-                    onClick={() => {
-                      setSubView(null);
-                      onOpenMiniApp(app.id);
-                    }}
-                    className="tp-tap"
-                    style={{
-                      width: "100%",
-                      padding: "14px 15px",
-                      borderRadius: 18,
-                      border: "none",
-                      background: "#FFFFFF",
-                      boxShadow: "0 2px 12px rgba(15,23,42,0.05), inset 0 0 0 0.5px rgba(15,23,42,0.06)",
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: 12,
-                      textAlign: "left",
-                    }}
-                  >
-                    {/* Real App Favicon or Clean Globe Badge */}
-                    <span
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {miniApps.length === 0 ? (
+              <div
+                style={{
+                  padding: "44px 20px",
+                  borderRadius: 18,
+                  background: "#FAFAFA",
+                  border: "0.5px solid #EAEAEF",
+                  textAlign: "center",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: 13.5, fontWeight: 600, color: "#18181B" }}>暂无已安装的小程序</div>
+                <div style={{ fontSize: 12, color: "#71717A" }}>添加常用 Web 工具或内部看板，一键启动与自动巡检</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMiniAppDraftName("");
+                    setMiniAppDraftUrl("");
+                    setMiniAppDraftDesc("");
+                    setMiniAppFeedback(null);
+                    setMiniAppModalOpen(true);
+                  }}
+                  className="tp-tap"
+                  style={{
+                    marginTop: 4,
+                    height: 34,
+                    padding: "0 14px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: "#18181B",
+                    color: "#FFFFFF",
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    cursor: "pointer",
+                  }}
+                >
+                  <Plus size={13} /> 添加小程序
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {miniApps.map((app) => {
+                  const autoCount = Array.isArray(app.automations) ? app.automations.length : 0;
+                  return (
+                    <div
+                      key={app.id}
                       style={{
-                        width: 44,
-                        height: 44,
-                        borderRadius: 12,
-                        background: "#F5F6F8",
+                        padding: "13px 14px",
+                        borderRadius: 18,
+                        background: "#FFFFFF",
+                        boxShadow: "0 2px 12px rgba(15,23,42,0.05), inset 0 0 0 0.5px rgba(15,23,42,0.06)",
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: 12,
+                      }}
+                    >
+                      {/* Real App Favicon or Clean Globe Badge */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubView(null);
+                          onOpenMiniApp(app.id);
+                        }}
+                        className="tp-tap"
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          border: "none",
+                          background: "transparent",
+                          padding: 0,
+                          display: "flex",
+                          alignItems: "flex-start",
+                          gap: 12,
+                          textAlign: "left",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 44,
+                            height: 44,
+                            borderRadius: 12,
+                            background: "#F4F4F5",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            overflow: "hidden",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {app.cachedIconDataUrl ? (
+                            <img src={app.cachedIconDataUrl} alt={app.name} style={{ width: 28, height: 28, objectFit: "contain" }} />
+                          ) : (
+                            <Globe size={20} color="#52525B" />
+                          )}
+                        </span>
+
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {app.name}
+                            </span>
+                            <ExternalLink size={12.5} color="#A1A1AA" style={{ flexShrink: 0 }} />
+                          </div>
+                          {(app.description || app.url) && (
+                            <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.45, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                              {app.description || app.url}
+                            </div>
+                          )}
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                fontSize: 10,
+                                fontWeight: 600,
+                                padding: "2px 7.5px",
+                                borderRadius: 999,
+                                background: app.sessionSignedIn ? "#18181B" : "#F4F4F5",
+                                color: app.sessionSignedIn ? "#FFFFFF" : "#71717A",
+                              }}
+                            >
+                              {app.sessionSignedIn ? "已登录" : "独立会话"}
+                            </span>
+                            <span
+                              className="tp-tabular"
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 600,
+                                padding: "2px 7.5px",
+                                borderRadius: 999,
+                                background: "#F4F4F5",
+                                color: autoCount > 0 ? "#18181B" : "#A1A1AA",
+                              }}
+                            >
+                              {autoCount} 项自动化
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+
+                      {/* Delete MiniApp Button */}
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteMiniApp(app.id)}
+                        title="删除小程序"
+                        className="tp-tap"
+                        style={{
+                          width: 30,
+                          height: 30,
+                          borderRadius: 9,
+                          border: "0.5px solid #EAEAEF",
+                          background: "#FAFAFA",
+                          color: "#71717A",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          cursor: "pointer",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Custom Monochrome Add MiniApp Bottom Sheet */}
+            {miniAppModalOpen && (
+              <div
+                onClick={() => !miniAppSubmitting && setMiniAppModalOpen(false)}
+                style={{
+                  position: "fixed",
+                  inset: 0,
+                  zIndex: 999,
+                  background: "rgba(9, 9, 11, 0.44)",
+                  display: "flex",
+                  alignItems: "flex-end",
+                  justifyContent: "center",
+                }}
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    width: "100%",
+                    maxWidth: 460,
+                    background: "#FFFFFF",
+                    borderTopLeftRadius: 22,
+                    borderTopRightRadius: 22,
+                    padding: "18px 18px calc(24px + max(var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                    boxShadow: "0 -12px 36px rgba(15,23,42,0.16)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <div>
+                      <div style={{ fontSize: 15.5, fontWeight: 700, color: "#18181B" }}>添加小程序</div>
+                      <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 2 }}>
+                        输入名称与 URL，即可在工作台一键打开
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMiniAppModalOpen(false)}
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: 999,
+                        border: "none",
+                        background: "#F4F4F5",
+                        color: "#52525B",
                         display: "inline-flex",
                         alignItems: "center",
                         justifyContent: "center",
-                        overflow: "hidden",
-                        flexShrink: 0,
+                        cursor: "pointer",
                       }}
                     >
-                      {appExt.cachedIconDataUrl ? (
-                        <img src={appExt.cachedIconDataUrl} alt={app.name} style={{ width: 28, height: 28, objectFit: "contain" }} />
-                      ) : (
-                        <Globe size={20} color="#52525B" />
-                      )}
-                    </span>
+                      <X size={15} />
+                    </button>
+                  </div>
 
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                        <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {app.name}
-                        </span>
-                        <ExternalLink size={13} color="#A1A1AA" style={{ flexShrink: 0 }} />
-                      </div>
-                      {appExt.description && (
-                        <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 3, lineHeight: 1.45, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                          {appExt.description}
-                        </div>
-                      )}
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8 }}>
-                        <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 7px", borderRadius: 999, background: appExt.sessionSignedIn ? "#ECFDF5" : "#F4F4F5", color: appExt.sessionSignedIn ? "#059669" : "#71717A" }}>
-                          {appExt.sessionSignedIn ? "已登录" : "独立会话"}
-                        </span>
-                        {Array.isArray(appExt.automations) && appExt.automations.length > 0 && (
-                          <span style={{ fontSize: 10, fontWeight: 600, padding: "2px 7px", borderRadius: 999, background: "#EEF2FF", color: "#4F46E5" }}>
-                            {appExt.automations.length} 项自动化
-                          </span>
-                        )}
-                      </div>
-                    </div>
+                  <input
+                    value={miniAppDraftName}
+                    onChange={(e) => setMiniAppDraftName(e.target.value)}
+                    placeholder="小程序名称（如：Linear 看板）"
+                    style={{
+                      height: 40,
+                      padding: "0 12px",
+                      borderRadius: 11,
+                      border: "0.5px solid #E4E4E7",
+                      background: "#FAFAFA",
+                      fontSize: 13.5,
+                      color: "#18181B",
+                      outline: "none",
+                    }}
+                  />
+                  <input
+                    value={miniAppDraftUrl}
+                    onChange={(e) => setMiniAppDraftUrl(e.target.value)}
+                    placeholder="https://linear.app"
+                    style={{
+                      height: 40,
+                      padding: "0 12px",
+                      borderRadius: 11,
+                      border: "0.5px solid #E4E4E7",
+                      background: "#FAFAFA",
+                      fontSize: 13,
+                      color: "#18181B",
+                      outline: "none",
+                    }}
+                  />
+                  <input
+                    value={miniAppDraftDesc}
+                    onChange={(e) => setMiniAppDraftDesc(e.target.value)}
+                    placeholder="简短描述（选填）"
+                    style={{
+                      height: 36,
+                      padding: "0 12px",
+                      borderRadius: 10,
+                      border: "0.5px solid #E4E4E7",
+                      background: "#FAFAFA",
+                      fontSize: 12.5,
+                      color: "#18181B",
+                      outline: "none",
+                    }}
+                  />
+
+                  {miniAppFeedback && (
+                    <div style={{ fontSize: 12, color: "#DC2626", padding: "0 2px" }}>{miniAppFeedback}</div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={miniAppSubmitting}
+                    onClick={() => void handleCreateMiniApp()}
+                    className="tp-tap"
+                    style={{
+                      height: 44,
+                      borderRadius: 13,
+                      border: "none",
+                      background: "#18181B",
+                      color: "#FFFFFF",
+                      fontSize: 14,
+                      fontWeight: 650,
+                      cursor: "pointer",
+                      opacity: miniAppSubmitting ? 0.6 : 1,
+                    }}
+                  >
+                    {miniAppSubmitting ? "正在添加…" : "确认添加"}
                   </button>
-                );
-              })}
-            </div>
-          ),
+                </div>
+              </div>
+            )}
+          </div>,
+          <button
+            type="button"
+            onClick={() => {
+              setMiniAppDraftName("");
+              setMiniAppDraftUrl("");
+              setMiniAppDraftDesc("");
+              setMiniAppFeedback(null);
+              setMiniAppModalOpen(true);
+            }}
+            className="tp-tap"
+            style={{
+              height: 28,
+              padding: "0 10px",
+              borderRadius: 999,
+              border: "none",
+              background: "#18181B",
+              color: "#FFFFFF",
+              fontSize: 11.5,
+              fontWeight: 600,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 3,
+              cursor: "pointer",
+            }}
+          >
+            <Plus size={12} /> 添加
+          </button>,
         )}
     </div>
   );

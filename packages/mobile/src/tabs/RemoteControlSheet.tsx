@@ -194,8 +194,11 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   const manualExitLandscapeRef = useRef(false);
   const [viewportBottomInset, setViewportBottomInset] = useState(0);
 
-  // Normalized cursor coordinate (0..1, 0..1) — real native macOS cursor is rendered in the screen stream
+  // Normalized cursor coordinate (0..1, 0..1) + always-visible iPadOS frosted glass pointer state
+  const [cursor, setCursor] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const cursorRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const [isDraggingCursor, setIsDraggingCursor] = useState(false);
+  const [clickPulse, setClickPulse] = useState(false);
   const lastMoveSentAtRef = useRef<number>(0);
   const [clickRipple, setClickRipple] = useState<{
     id: number;
@@ -207,6 +210,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   const lastSingleTapAtRef = useRef<number>(0);
   const lastTouchTapAtRef = useRef<number>(0);
   const clickRippleTimerRef = useRef<number | null>(null);
+  const clickPulseTimerRef = useRef<number | null>(null);
 
   // Keyboard & hotkeys bar
   const [keyboardOpen, setKeyboardOpen] = useState(false);
@@ -274,6 +278,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       y: Math.max(0, Math.min(1, next.y)),
     };
     cursorRef.current = clamped;
+    setCursor(clamped);
     if (emitRemoteMove) {
       const now = Date.now();
       const ws = wsRef.current;
@@ -320,6 +325,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (clickRippleTimerRef.current) window.clearTimeout(clickRippleTimerRef.current);
+      if (clickPulseTimerRef.current) window.clearTimeout(clickPulseTimerRef.current);
       if (trackpadStateRef.current?.longPressTimer) {
         window.clearTimeout(trackpadStateRef.current.longPressTimer);
       }
@@ -964,6 +970,9 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
 
   const triggerClickAt = useCallback(
     (x: number, y: number, button: "left" | "double" | "right" = "left") => {
+      setClickPulse(true);
+      if (clickPulseTimerRef.current) window.clearTimeout(clickPulseTimerRef.current);
+      clickPulseTimerRef.current = window.setTimeout(() => setClickPulse(false), 160);
       setClickRipple({ id: Date.now() + Math.random(), x, y, kind: button });
       if (clickRippleTimerRef.current) window.clearTimeout(clickRippleTimerRef.current);
       clickRippleTimerRef.current = window.setTimeout(() => setClickRipple(null), 420);
@@ -1266,6 +1275,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         state.totalMove += stepDist;
         if (state.totalMove >= 8) {
           state.moved = true;
+          setIsDraggingCursor(true);
           if (state.longPressTimer) {
             window.clearTimeout(state.longPressTimer);
             state.longPressTimer = null;
@@ -1305,6 +1315,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       }
 
       trackpadStateRef.current = null;
+      setIsDraggingCursor(false);
       const now = Date.now();
       const elapsed = now - state.startTime;
       lastTouchTapAtRef.current = now;
@@ -1446,6 +1457,41 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
           }}
         />
       )}
+      {/* Always-visible iPadOS-style frosted glass pointer dot */}
+      <div
+        style={{
+          position: "absolute",
+          left: `${cursor.x * 100}%`,
+          top: `${cursor.y * 100}%`,
+          width: 14,
+          height: 14,
+          marginLeft: -7,
+          marginTop: -7,
+          borderRadius: 999,
+          background: "rgba(255,255,255,0.72)",
+          backdropFilter: "blur(4px)",
+          WebkitBackdropFilter: "blur(4px)",
+          border: "1.5px solid rgba(24,24,27,0.65)",
+          boxShadow: "0 2px 6px rgba(0,0,0,0.28)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          pointerEvents: "none",
+          transform: clickPulse ? "scale(0.8)" : isDraggingCursor ? "scale(1.18)" : "scale(1)",
+          transition: "transform 110ms cubic-bezier(0.2, 0.8, 0.2, 1)",
+          willChange: "left, top, transform",
+        }}
+      >
+        <div
+          style={{
+            width: 3.5,
+            height: 3.5,
+            borderRadius: 999,
+            background: "#18181B",
+            pointerEvents: "none",
+          }}
+        />
+      </div>
     </>
   );
 

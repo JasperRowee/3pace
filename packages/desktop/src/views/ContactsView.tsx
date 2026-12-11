@@ -578,15 +578,15 @@ export function ContactsView() {
     >
       {/* Header with 3 top-level tabs, search, and quick-create */}
       <header
-        className="app-drag-region shrink-0 px-8 pt-6 pb-4"
+        className="app-drag-region shrink-0 px-11 pt-9 pb-4 select-none"
         style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
-        <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex w-full flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h1
-                className="tp-title m-0"
-                style={{ fontSize: 21, fontWeight: 600, letterSpacing: "-0.02em", color: "var(--ink-primary)" }}
+                className="app-no-drag m-0 text-[26px] leading-[1.15] font-semibold tracking-[-0.03em]"
+                style={{ color: "var(--ink-primary)" }}
               >
                 通讯录
               </h1>
@@ -694,7 +694,7 @@ export function ContactsView() {
       </header>
 
       {/* Main Content */}
-      <div className="flex-1 overflow-y-auto px-8 py-6">
+      <div className="flex-1 overflow-y-auto px-11 py-6">
         <div className="mx-auto w-full max-w-[1120px]">
           {activeTab === "bots" ? (
             filteredBots.length === 0 ? (

@@ -8,6 +8,7 @@ import { BotAvatar } from "@3pace/ui";
 import {
   ArrowLeft,
   ArrowUp,
+  AtSign,
   Bell,
   Check,
   Code2,
@@ -518,8 +519,10 @@ export function InboxSheet({
   const [draftEdits, setDraftEdits] = useState<Record<string, { subject: string; body: string }>>({});
   const [composerMode, setComposerMode] = useState<"collab" | "direct_mail">("collab");
   const [composerText, setComposerText] = useState("");
+  const [mentionPopoverOpen, setMentionPopoverOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const streamScrollRef = useRef<HTMLDivElement | null>(null);
   const streamInnerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -637,9 +640,37 @@ export function InboxSheet({
     [activeKey, conversations],
   );
 
+  // Auto-grow composer textarea height
+  useEffect(() => {
+    const el = composerTextareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(120, Math.max(22, el.scrollHeight))}px`;
+  }, [composerText, activeKey]);
+
+  const insertBotMention = (botName: string) => {
+    const token = `@${botName} `;
+    setComposerMode("collab");
+    setComposerText((prev) => {
+      const el = composerTextareaRef.current;
+      if (el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+        const before = prev.slice(0, el.selectionStart);
+        const after = prev.slice(el.selectionEnd);
+        const spacer = before && !/\s$/.test(before) ? " " : "";
+        return `${before}${spacer}${token}${after}`;
+      }
+      return prev ? `${prev}${/\s$/.test(prev) ? "" : " "}${token}` : token;
+    });
+    setMentionPopoverOpen(false);
+    requestAnimationFrame(() => {
+      composerTextareaRef.current?.focus();
+    });
+  };
+
   // Fetch full thread when opening a sender conversation
   useEffect(() => {
     setComposerMode("collab");
+    setMentionPopoverOpen(false);
     setFeedback(null);
     if (!activeConversation) return;
     const latest = activeConversation.latestItem;
@@ -810,15 +841,24 @@ export function InboxSheet({
         >
           {/* Header */}
           <div
+            className="tp-safe-top"
             style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              padding: "10px 14px",
+              paddingLeft: 14,
+              paddingRight: 14,
+              paddingBottom: 10,
+              background: "var(--m-bg, #ffffff)",
               borderBottom: "0.5px solid var(--edge-hairline, rgba(15,23,42,0.08))",
             }}
           >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                minHeight: 42,
+              }}
+            >
             <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
               <button
                 type="button"
@@ -914,6 +954,7 @@ export function InboxSheet({
                 </button>
               </div>
             )}
+            </div>
           </div>
 
           {/* Stream Body (Pinned to bottom through ALL iframe resizes; only unpins when user manually touches/wheels up!) */}
@@ -1229,7 +1270,8 @@ export function InboxSheet({
           {/* Bottom Safe Composer */}
           <div
             style={{
-              padding: "10px 12px 14px",
+              position: "relative",
+              padding: "8px 12px max(12px, var(--tp-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))",
               borderTop: "0.5px solid var(--edge-hairline, rgba(15,23,42,0.08))",
               background: "var(--m-bg, #ffffff)",
             }}
@@ -1320,59 +1362,222 @@ export function InboxSheet({
               </div>
             )}
 
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                padding: "6px 8px 6px 12px",
-                borderRadius: 999,
-                background: "var(--m-subtle, #f4f4f5)",
-              }}
-            >
-              <input
-                value={composerText}
-                onChange={(e) => setComposerText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void handleSendComposer(false);
-                  }
-                }}
-                placeholder={
-                  isSystem || composerMode === "collab"
-                    ? `@${primaryBot?.name || "AI 助手"} 内部讨论…（不对外发送）`
-                    : `直接回复邮件给 ${activeConversation?.senderEmail}…`
-                }
+            <div style={{ position: "relative" }}>
+              {/* Compact @Bot Quick-Mention Popover */}
+              {mentionPopoverOpen && (
+                <div
+                  style={{
+                    position: "absolute",
+                    bottom: "calc(100% + 8px)",
+                    left: 0,
+                    minWidth: 204,
+                    maxWidth: 280,
+                    maxHeight: 220,
+                    overflowY: "auto",
+                    padding: 6,
+                    borderRadius: 16,
+                    background: "#FFFFFF",
+                    border: "0.5px solid rgba(15,23,42,0.12)",
+                    boxShadow: "0 10px 28px rgba(15,23,42,0.12)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    zIndex: 25,
+                  }}
+                >
+                  <div
+                    style={{
+                      padding: "4px 8px 5px",
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "#71717A",
+                    }}
+                  >
+                    选择要 @ 的助理
+                  </div>
+                  {(snapshot.bots ?? []).length > 0 ? (
+                    snapshot.bots.map((bot) => (
+                      <button
+                        key={bot.id}
+                        type="button"
+                        onClick={() => insertBotMention(bot.name)}
+                        className="tp-tap"
+                        style={{
+                          width: "100%",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          padding: "7px 8px",
+                          borderRadius: 11,
+                          border: "none",
+                          background: "transparent",
+                          color: "#18181B",
+                          textAlign: "left",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <BotAvatar bot={bot} size={22} state="idle" />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              fontWeight: 600,
+                              color: "#18181B",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {bot.name}
+                          </div>
+                          {(bot.title || bot.model) && (
+                            <div
+                              style={{
+                                fontSize: 10.5,
+                                color: "#71717A",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {bot.title || bot.model}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    ))
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => insertBotMention(primaryBot?.name || "AI 助手")}
+                      className="tp-tap"
+                      style={{
+                        width: "100%",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        padding: "7px 8px",
+                        borderRadius: 11,
+                        border: "none",
+                        background: "transparent",
+                        color: "#18181B",
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        textAlign: "left",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <span>@{primaryBot?.name || "AI 助手"}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Rounded Capsule Composer Container */}
+              <div
                 style={{
-                  flex: 1,
-                  minWidth: 0,
-                  border: "none",
-                  background: "transparent",
-                  fontSize: 13,
-                  color: "var(--m-ink)",
-                  outline: "none",
-                }}
-              />
-              <button
-                type="button"
-                disabled={sending || !composerText.trim()}
-                onClick={() => void handleSendComposer(false)}
-                style={{
-                  width: 30,
-                  height: 30,
-                  borderRadius: 999,
-                  border: "none",
-                  background: composerText.trim() ? "#18181b" : "#d4d4d8",
-                  color: "#ffffff",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
+                  borderRadius: 22,
+                  background: "#FFFFFF",
+                  border: "0.5px solid rgba(15,23,42,0.12)",
+                  boxShadow: "0 2px 10px rgba(15,23,42,0.05)",
+                  padding: "10px 10px 8px 14px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
                 }}
               >
-                {sending ? <Loader2 size={13} className="animate-spin" /> : <ArrowUp size={14} />}
-              </button>
+                <textarea
+                  ref={composerTextareaRef}
+                  rows={1}
+                  value={composerText}
+                  onChange={(e) => setComposerText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleSendComposer(false);
+                    }
+                  }}
+                  placeholder={
+                    isSystem || composerMode === "collab"
+                      ? "@助理拟草稿，或直接输入…"
+                      : `直接回复邮件给 ${activeConversation?.senderEmail}…`
+                  }
+                  style={{
+                    width: "100%",
+                    border: "none",
+                    background: "transparent",
+                    fontSize: 14,
+                    lineHeight: 1.45,
+                    color: "#18181B",
+                    outline: "none",
+                    resize: "none",
+                    maxHeight: 120,
+                    overflowY: "auto",
+                    padding: 0,
+                    fontFamily: "inherit",
+                  }}
+                />
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <button
+                    type="button"
+                    aria-label="@ 提及助理"
+                    onClick={() => setMentionPopoverOpen((v) => !v)}
+                    className="tp-tap"
+                    style={{
+                      width: 30,
+                      height: 30,
+                      minWidth: 30,
+                      minHeight: 30,
+                      borderRadius: 999,
+                      border: "none",
+                      background: mentionPopoverOpen ? "#18181B" : "#F4F4F5",
+                      color: mentionPopoverOpen ? "#FFFFFF" : "#52525B",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <AtSign size={14} strokeWidth={2.1} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="发送"
+                    disabled={sending || !composerText.trim()}
+                    onClick={() => void handleSendComposer(false)}
+                    className="tp-tap"
+                    style={{
+                      width: 32,
+                      height: 32,
+                      minWidth: 32,
+                      minHeight: 32,
+                      borderRadius: 999,
+                      border: "none",
+                      background: composerText.trim() ? "#18181B" : "#E4E4E7",
+                      color: composerText.trim() ? "#FFFFFF" : "#A1A1AA",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: composerText.trim() && !sending ? "pointer" : "default",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {sending ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <ArrowUp size={15} strokeWidth={2.3} />
+                    )}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

@@ -2772,6 +2772,9 @@ export class P2pSyncCoordinator {
       if (reqPath === "/api/p2p/sync/read-receipt") {
         return this.handleIncomingReadReceipt(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
+      if (reqPath === "/api/p2p/sync/typing" || body.type === "typing") {
+        return this.handleIncomingTypingSignal(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
       if (reqPath === "/api/p2p/sync/bot-status") {
         return this.handleIncomingBotTurnStatus(body, remoteNodeId) as unknown as Record<string, unknown>;
       }
@@ -6651,6 +6654,75 @@ export class P2pSyncCoordinator {
     };
   }
 
+  public async sendTypingSignal(
+    threadId: string,
+    senderName?: string,
+  ): Promise<{ ok: boolean; attempted: number; delivered: number }> {
+    const snap = this.store.getSnapshotReadOnly();
+    const thread = snap.threads.find((t) => t.id === threadId);
+    if (!thread || (thread.kind !== "friend_dm" && thread.kind !== "group")) {
+      return { ok: true, attempted: 0, delivered: 0 };
+    }
+    const status = this.p2p?.getStatus();
+    const myRawId = normalizeRawNodeId(snap.me.irohNodeId || status?.nodeId || "");
+    const targetFriendIds = new Set<string>();
+    let resolvedGroupId: string | null = null;
+
+    if (thread.kind === "friend_dm") {
+      const friend = snap.friends.find((f) => f.id === thread.targetId || f.dmThreadId === thread.id);
+      if (friend) targetFriendIds.add(friend.id);
+    } else if (thread.kind === "group") {
+      const grp = snap.groups.find((g) => g.id === thread.targetId || g.threadId === thread.id);
+      if (!grp || grp.removedByPeer) {
+        return { ok: true, attempted: 0, delivered: 0 };
+      }
+      resolvedGroupId = grp.id;
+      for (const fid of grp.memberFriendIds) targetFriendIds.add(fid);
+    }
+
+    const seen = new Set<string>();
+    const targets: Array<{ peerNodeId: string; peerUrl?: string | null }> = [];
+    for (const fid of targetFriendIds) {
+      const friend = snap.friends.find((f) => f.id === fid);
+      if (!friend || friend.removedByPeer || friend.status === "pending_in" || friend.status === "pending_out") {
+        continue;
+      }
+      const nodeId = friend.irohNodeId?.trim();
+      const rawId = normalizeRawNodeId(nodeId);
+      const dedupKey = rawId || nodeId;
+      if (!nodeId || !dedupKey || (myRawId && rawId === myRawId) || nodeId === snap.me.irohNodeId || seen.has(dedupKey)) {
+        continue;
+      }
+      seen.add(dedupKey);
+      targets.push({ peerNodeId: nodeId, peerUrl: this.resolvePeerHttpUrl(nodeId, friend.note) });
+    }
+
+    if (targets.length === 0) {
+      return { ok: true, attempted: 0, delivered: 0 };
+    }
+
+    const fromNodeId = snap.me.irohNodeId || status?.nodeId || "iroh://local";
+    const resolvedSenderName = (senderName && senderName.trim()) || snap.me.name || "好友";
+    const payload: Record<string, unknown> = {
+      type: "typing",
+      fromNodeId,
+      threadId: thread.id,
+      groupId: resolvedGroupId,
+      senderName: resolvedSenderName,
+    };
+
+    const settled = await Promise.allSettled(
+      targets.map((target) =>
+        this.sendPeerRequest(target.peerNodeId, "/api/p2p/sync/typing", payload, {
+          peerUrl: target.peerUrl ?? undefined,
+          timeoutMs: 2_500,
+        }),
+      ),
+    );
+    const delivered = settled.filter((r) => r.status === "fulfilled" && r.value.ok).length;
+    return { ok: delivered > 0, attempted: targets.length, delivered };
+  }
+
   public async pushBotTurnStatus(
     payload: P2pBotTurnStatusPayload,
   ): Promise<{ ok: boolean; attempted: number; delivered: number }> {
@@ -7612,6 +7684,80 @@ export class P2pSyncCoordinator {
     }
 
     return result;
+  }
+
+  public handleIncomingTypingSignal(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): { ok: boolean; threadId?: string; userId?: string; userName?: string; expiresAt?: number; error?: string } {
+    const rawFromInput =
+      typeof body.fromNodeId === "string" && body.fromNodeId.trim()
+        ? body.fromNodeId.trim()
+        : (remoteNodeId ?? "");
+    const rawId = normalizeRawNodeId(rawFromInput);
+    if (!rawId) {
+      return { ok: false, error: "Invalid typing signal: missing fromNodeId" };
+    }
+
+    const incomingThreadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+    const incomingGroupId = typeof body.groupId === "string" && body.groupId.trim() ? body.groupId.trim() : null;
+    const snap = this.store.getSnapshotReadOnly();
+
+    const friend = snap.friends.find(
+      (f) =>
+        normalizeRawNodeId(f.irohNodeId) === rawId &&
+        !f.removedByPeer &&
+        f.status !== "pending_in" &&
+        f.status !== "pending_out",
+    );
+    if (!friend) {
+      return { ok: false, error: "Rejected typing signal from unknown or unaccepted peer" };
+    }
+
+    let targetThread: ThreadSummary | undefined;
+    const isGroupTarget =
+      Boolean(incomingGroupId) ||
+      Boolean(
+        incomingThreadId &&
+          snap.groups.some((g) => g.threadId === incomingThreadId || g.id === incomingThreadId),
+      );
+
+    if (isGroupTarget) {
+      const grp = snap.groups.find(
+        (g) =>
+          (incomingGroupId && g.id === incomingGroupId) ||
+          (incomingThreadId && (g.threadId === incomingThreadId || g.id === incomingThreadId)),
+      );
+      if (!grp || grp.removedByPeer || !grp.memberFriendIds.includes(friend.id)) {
+        return { ok: false, error: "Rejected typing signal: sender is not a member of target group" };
+      }
+      targetThread = snap.threads.find(
+        (t) => t.id === grp.threadId || (t.kind === "group" && t.targetId === grp.id),
+      );
+    } else {
+      targetThread = snap.threads.find(
+        (t) => t.id === friend.dmThreadId || (t.kind === "friend_dm" && t.targetId === friend.id),
+      );
+    }
+
+    if (!targetThread) {
+      return { ok: false, error: "Target thread not found for typing signal" };
+    }
+
+    const userName =
+      friend.name ||
+      (typeof body.senderName === "string" && body.senderName.trim() ? body.senderName.trim() : "好友");
+    const expiresAt = Date.now() + 3500;
+    this.store.broadcast({
+      type: "peer_typing",
+      threadId: targetThread.id,
+      userId: friend.id,
+      userName,
+      expiresAt,
+      at: Date.now(),
+    } as unknown as Parameters<typeof this.store.broadcast>[0]);
+
+    return { ok: true, threadId: targetThread.id, userId: friend.id, userName, expiresAt };
   }
 
   /**

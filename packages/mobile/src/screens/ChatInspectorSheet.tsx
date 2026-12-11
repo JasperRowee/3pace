@@ -15,6 +15,7 @@ import type {
 import { Badge, BotAvatar, PersonAvatar, Switch } from "@3pace/ui";
 import {
   Activity,
+  ArrowLeft,
   ArrowUpRight,
   Bell,
   BellOff,
@@ -33,10 +34,10 @@ import {
   UserMinus,
   UserPlus,
   Users,
-  X,
   Zap,
 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
+import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
 import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { InspectorTasksView } from "./InspectorTasksView.tsx";
@@ -653,108 +654,195 @@ export function ChatInspectorSheet({
   const dmCandidateBots = snapshot.bots.filter((b) => b.id !== targetDmBot?.id);
   const totalDmPicked = dmPickedFriendIds.length + dmPickedBotIds.length;
 
+  const inspectorTabs: Array<{ key: "tasks" | "settings" | "project" | "members"; label: string }> = isFriendDm
+    ? [
+        { key: "members", label: t("dock.members", "成员") },
+        { key: "settings", label: t("dock.settings", "设置") },
+      ]
+    : [
+        {
+          key: "tasks",
+          label:
+            threadTasks.length + pendingWakeups.length + threadDiffs.length > 0
+              ? `${t("dock.tasks", "任务")} ${threadTasks.length + pendingWakeups.length + threadDiffs.length}`
+              : t("dock.tasks", "任务"),
+        },
+        { key: "settings", label: t("dock.settings", "设置") },
+        { key: "project", label: "规范" },
+        { key: "members", label: t("dock.members", "成员") },
+      ];
+
   return (
-    <div className="tp-sheet-backdrop" onClick={onClose}>
-      <div className="tp-sheet-panel tp-safe-bottom" onClick={(e) => e.stopPropagation()}>
-        {/* Header */}
+    <SwipeBackScreen
+      onBack={onClose}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 110,
+        background: "#FAFAFA",
+        display: "flex",
+        flexDirection: "column",
+        overflow: "hidden",
+      }}
+    >
+      {/* Safe-Area Top Header + Desktop-Aligned Monochrome Segmented Tab Bar */}
+      <div
+        className="tp-safe-top"
+        style={{
+          background: "#FFFFFF",
+          borderBottom: "0.5px solid #E4E4E7",
+          flexShrink: 0,
+        }}
+      >
         <div
-          className="tp-hairline-b"
-          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 14px 12px 16px" }}
+          style={{
+            height: 52,
+            padding: "0 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
         >
-          <span
+          <button
+            type="button"
+            aria-label="返回会话"
+            className="tp-tap"
+            onClick={onClose}
             style={{
-              fontSize: 16,
-              fontWeight: 700,
-              letterSpacing: "-0.015em",
-              color: "var(--m-ink)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
+              width: 36,
+              minWidth: 36,
+              height: 36,
+              minHeight: 36,
+              borderRadius: 10,
+              border: "none",
+              background: "transparent",
+              color: "#18181B",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
             }}
           >
-            {group?.name ?? thread.title} · 会话详情
-          </span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            <button
-              type="button"
-              aria-label="关闭会话详情"
-              className="tp-tap"
-              onClick={onClose}
-              style={{ border: "none", background: "transparent", color: "var(--m-ink-3)", minWidth: 32, minHeight: 32 }}
-            >
-              <X size={18} />
-            </button>
-          </div>
-        </div>
+            <ArrowLeft size={19.5} strokeWidth={2.1} />
+          </button>
 
-        {/* Group Name at the VERY TOP of Group Sheet */}
-        {group && (
           <div
-            className="tp-hairline-b"
             style={{
-              padding: "10px 16px",
-              background: "var(--m-surface)",
+              flex: 1,
+              minWidth: 0,
               display: "flex",
               flexDirection: "column",
-              gap: 6,
+              alignItems: "center",
+              justifyContent: "center",
+              textAlign: "center",
             }}
           >
-            <label style={{ fontSize: 11.5, fontWeight: 600, color: "var(--m-ink-3)" }}>群聊名称</label>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <input
-                value={groupNameDraft}
-                onChange={(e) => setGroupNameDraft(e.target.value)}
-                placeholder="输入群聊名称"
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  height: 36,
-                  borderRadius: 11,
-                  padding: "0 11px",
-                  border: "1px solid var(--m-border)",
-                  background: "var(--m-canvas)",
-                  color: "var(--m-ink)",
-                  fontSize: 13.5,
-                  outline: "none",
-                }}
-              />
-              <button
-                type="button"
-                disabled={!groupNameDraft.trim() || nameSaving || groupNameDraft.trim() === group.name}
-                onClick={() => void handleSaveGroupName()}
-                className="tp-tap"
-                style={{
-                  height: 36,
-                  minHeight: 36,
-                  padding: "0 13px",
-                  borderRadius: 11,
-                  border: "none",
-                  background: "var(--m-capsule-bg)",
-                  color: "var(--m-capsule-ink)",
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  gap: 4,
-                  flexShrink: 0,
-                  opacity:
-                    !groupNameDraft.trim() || nameSaving || groupNameDraft.trim() === group.name
-                      ? 0.45
-                      : 1,
-                }}
-              >
-                {nameSaved && <Check size={12.5} />}
-                <span>{nameSaved ? "已保存" : nameSaving ? "保存中" : "保存"}</span>
-              </button>
-            </div>
+            <span
+              style={{
+                fontSize: 15.5,
+                fontWeight: 650,
+                letterSpacing: "-0.015em",
+                color: "#18181B",
+                lineHeight: 1.2,
+                maxWidth: "100%",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {group?.name ?? thread.title}
+            </span>
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 500,
+                color: "#71717A",
+                lineHeight: 1.2,
+                marginTop: 1.5,
+              }}
+            >
+              {group
+                ? `${botIds.length + friendIds.length + 1} 位成员 · 群聊详情`
+                : "会话详情"}
+            </span>
           </div>
-        )}
 
-        {/* Single Clean Bot Header Card for Bot DM (no duplicate bot card anywhere below!) */}
+          <div style={{ width: 36, height: 36, flexShrink: 0 }} />
+        </div>
+
+        {/* Desktop-aligned Monochrome Segmented Tab Bar: 任务 | 设置 | 规范 | 成员 */}
+        <div style={{ padding: "2px 16px 11px" }}>
+          <div
+            role="tablist"
+            style={{
+              display: "grid",
+              gridTemplateColumns: `repeat(${inspectorTabs.length}, minmax(0, 1fr))`,
+              gap: 3,
+              padding: 3,
+              borderRadius: 11,
+              background: "#F4F4F5",
+            }}
+          >
+            {inspectorTabs.map((item) => {
+              const active = tab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setTab(item.key)}
+                  style={{
+                    height: 31,
+                    borderRadius: 8.5,
+                    border: "none",
+                    background: active ? "#FFFFFF" : "transparent",
+                    color: active ? "#18181B" : "#71717A",
+                    fontSize: 12.5,
+                    fontWeight: active ? 600 : 500,
+                    letterSpacing: "-0.01em",
+                    cursor: "pointer",
+                    boxShadow: active
+                      ? "0 1px 2px rgba(24, 24, 27, 0.08), 0 0 0 0.5px rgba(24, 24, 27, 0.06)"
+                      : "none",
+                    transition: "background 140ms ease, color 140ms ease",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    padding: "0 6px",
+                  }}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Scrollable Body on #FAFAFA */}
+      <div
+        className="tp-scroll-y tp-safe-bottom"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: "auto",
+          background: "#FAFAFA",
+          padding: "14px 16px 32px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+        }}
+      >
+        {/* Single Clean Bot Header Card for Bot DM */}
         {!group && targetDmBot && (
           <div
-            className="tp-hairline-b"
             style={{
-              padding: "11px 16px",
-              background: "var(--m-surface)",
+              padding: "12px 14px",
+              borderRadius: 14,
+              border: "0.5px solid #E4E4E7",
+              background: "#FFFFFF",
               display: "flex",
               alignItems: "center",
               gap: 11,
@@ -763,7 +851,7 @@ export function ChatInspectorSheet({
             <BotAvatar bot={targetDmBot} size={38} showBusyDot />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                <span style={{ fontSize: 14.5, fontWeight: 650, color: "var(--m-ink)" }}>
+                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B" }}>
                   {targetDmBot.name}
                 </span>
                 {isPersonalAssistantDm && (
@@ -773,9 +861,9 @@ export function ChatInspectorSheet({
                       fontWeight: 550,
                       padding: "1.5px 7px",
                       borderRadius: 999,
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink-2)",
-                      border: "0.5px solid var(--m-border)",
+                      background: "#F4F4F5",
+                      color: "#71717A",
+                      border: "0.5px solid #E4E4E7",
                     }}
                   >
                     个人助理
@@ -788,9 +876,9 @@ export function ChatInspectorSheet({
                       fontWeight: 500,
                       padding: "1.5px 7px",
                       borderRadius: 999,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink-2)",
+                      border: "0.5px solid #E4E4E7",
+                      background: "#F4F4F5",
+                      color: "#71717A",
                     }}
                   >
                     来自 {targetDmBot.ownerName || "好友"}
@@ -800,7 +888,7 @@ export function ChatInspectorSheet({
               <div
                 style={{
                   fontSize: 11.5,
-                  color: "var(--m-ink-3)",
+                  color: "#71717A",
                   marginTop: 2,
                   overflow: "hidden",
                   textOverflow: "ellipsis",
@@ -813,49 +901,6 @@ export function ChatInspectorSheet({
             </div>
           </div>
         )}
-
-        {/* 4 Clean Tabs: 成员 · 规范 · 任务 · 设置 */}
-        <div style={{ padding: "9px 16px" }} className="tp-hairline-b">
-          <div className="tp-no-scrollbar" style={{ overflowX: "auto" }}>
-            <div className="tp-capsule-strip">
-              <button
-                type="button"
-                onClick={() => setTab("members")}
-                className={`tp-capsule-pill ${tab === "members" ? "is-active" : ""}`}
-              >
-                {t("dock.members", "成员")}
-              </button>
-              {!isFriendDm && (
-                <button
-                  type="button"
-                  onClick={() => setTab("project")}
-                  className={`tp-capsule-pill ${tab === "project" ? "is-active" : ""}`}
-                >
-                  规范
-                </button>
-              )}
-              {!isFriendDm && (
-                <button
-                  type="button"
-                  onClick={() => setTab("tasks")}
-                  className={`tp-capsule-pill ${tab === "tasks" ? "is-active" : ""}`}
-                >
-                  {t("dock.tasks", "任务")} {threadTasks.length + pendingWakeups.length + threadDiffs.length > 0 ? `· ${threadTasks.length + pendingWakeups.length + threadDiffs.length}` : ""}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setTab("settings")}
-                className={`tp-capsule-pill ${tab === "settings" ? "is-active" : ""}`}
-              >
-                {t("dock.settings", "设置")}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Scrollable Body */}
-        <div className="tp-scroll-y" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 16 }}>
           {/* TAB 1: MEMBERS (Humans Always First!) */}
           {tab === "members" && (
             <>
@@ -2013,6 +2058,68 @@ export function ChatInspectorSheet({
           {/* TAB 4: SETTINGS */}
           {tab === "settings" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              {/* Group Name Editor Card */}
+              {group && (
+                <div
+                  style={{
+                    padding: "12px 14px",
+                    borderRadius: 14,
+                    border: "0.5px solid #E4E4E7",
+                    background: "#FFFFFF",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <label style={{ fontSize: 11.5, fontWeight: 600, color: "#71717A" }}>群聊名称</label>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <input
+                      value={groupNameDraft}
+                      onChange={(e) => setGroupNameDraft(e.target.value)}
+                      placeholder="输入群聊名称"
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        height: 36,
+                        borderRadius: 10,
+                        padding: "0 11px",
+                        border: "0.5px solid #E4E4E7",
+                        background: "#FAFAFA",
+                        color: "#18181B",
+                        fontSize: 13.5,
+                        outline: "none",
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={!groupNameDraft.trim() || nameSaving || groupNameDraft.trim() === group.name}
+                      onClick={() => void handleSaveGroupName()}
+                      className="tp-tap"
+                      style={{
+                        height: 36,
+                        minHeight: 36,
+                        padding: "0 13px",
+                        borderRadius: 10,
+                        border: "none",
+                        background: "#18181B",
+                        color: "#FFFFFF",
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        gap: 4,
+                        flexShrink: 0,
+                        opacity:
+                          !groupNameDraft.trim() || nameSaving || groupNameDraft.trim() === group.name
+                            ? 0.4
+                            : 1,
+                      }}
+                    >
+                      {nameSaved && <Check size={12.5} />}
+                      <span>{nameSaved ? "已保存" : nameSaving ? "保存中" : "保存"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Clean Grouped Collaboration Settings (mirrors Desktop; Routing Rules removed) */}
               {!isFriendDm && (onToggleDiscussion || group) && (
                 <div
@@ -2886,7 +2993,6 @@ export function ChatInspectorSheet({
             </div>
           )}
         </div>
-      </div>
-    </div>
+      </SwipeBackScreen>
   );
 }

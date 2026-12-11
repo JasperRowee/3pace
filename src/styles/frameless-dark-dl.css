@@ -1377,6 +1377,7 @@
 }
 
 .sf-brand-row {
+  min-width: 0;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -1384,6 +1385,7 @@
 }
 
 .sf-tagline {
+  overflow-wrap: anywhere;
   font-size: 13px;
   line-height: 1.5;
   color: var(--ink-3, #838996);

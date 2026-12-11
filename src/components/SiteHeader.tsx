@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Menu, Star, X } from "lucide-react";
 import { SITE_CONFIG, type LiveSiteData } from "../config/site.ts";
+import { useIsMobile } from "../hooks/useIsMobile.ts";
 import type { Lang } from "../i18n/useLang.ts";
 import { GitHubLogo, ThreePaceWordmark } from "./BrandIcons.tsx";
 
@@ -19,6 +20,21 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
   const [readPct, setReadPct] = useState(0);
   const [activeSection, setActiveSection] = useState<string>("");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const isMobile = useIsMobile(768);
+  const isDrawerOpen = isMobile && drawerOpen;
+  const drawerId = useId();
+  const menuRef = useRef<HTMLButtonElement>(null);
+  const sectionHref = (id: string) => `${activePage === "home" ? "" : "./index.html"}#${id}`;
+  const downloadHref = sectionHref("download");
+
+  const closeDrawer = () => {
+    setDrawerOpen(false);
+    menuRef.current?.focus({ preventScroll: true });
+  };
+
+  useEffect(() => {
+    if (!isMobile) setDrawerOpen(false);
+  }, [isMobile]);
 
   useEffect(() => {
     const onScroll = () => {
@@ -40,30 +56,34 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
     };
     onScroll();
     window.addEventListener("scroll", onScroll, { passive: true });
-    return () => window.removeEventListener("scroll", onScroll);
-  }, [activePage]);
+    window.addEventListener("resize", onScroll);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [activePage, isMobile]);
 
   useEffect(() => {
-    if (!drawerOpen) return;
+    if (!isDrawerOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDrawerOpen(false);
+      if (e.key === "Escape") closeDrawer();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [drawerOpen]);
+  }, [isDrawerOpen]);
 
   const navItems: readonly { id: string; num: string; label: string; href: string }[] = [
-    { id: "team-flow", num: "01", label: zh ? "团队与流程" : "Teams", href: "./index.html#team-flow" },
+    { id: "team-flow", num: "01", label: zh ? "团队与流程" : "Teams", href: sectionHref("team-flow") },
     { id: "editors", num: "02", label: zh ? "编辑器" : "Editors", href: "./editors.html" },
-    { id: "engine-lab", num: "03", label: zh ? "模型与缓存" : "Models", href: "./index.html#engine-lab" },
-    { id: "ecosystem", num: "04", label: zh ? "多元生态" : "Ecosystem", href: "./index.html#ecosystem" },
-    { id: "security-remote", num: "05", label: zh ? "安全与远程" : "Security", href: "./index.html#security-remote" },
-    { id: "download", num: "06", label: zh ? "下载" : "Download", href: "./index.html#download" },
+    { id: "engine-lab", num: "03", label: zh ? "模型与缓存" : "Models", href: sectionHref("engine-lab") },
+    { id: "ecosystem", num: "04", label: zh ? "多元生态" : "Ecosystem", href: sectionHref("ecosystem") },
+    { id: "security-remote", num: "05", label: zh ? "安全与远程" : "Security", href: sectionHref("security-remote") },
+    { id: "download", num: "06", label: zh ? "下载" : "Download", href: downloadHref },
   ];
 
   return (
     <div className="site-header-wrap">
-      <header className={`site-header ${isDark ? "is-dark" : ""}`} style={{ position: "relative", overflow: "hidden" }}>
+      <header className={`site-header ${isDark ? "is-dark" : ""}`}>
         <a href="./index.html" className="header-brand" aria-label="3pace Home">
           <ThreePaceWordmark height={19} />
           <span className="status-dot" title={zh ? "本地优先 · 在线" : "Local-first · Online"} />
@@ -103,18 +123,20 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
             {zh ? "EN" : "中文"}
           </button>
 
-          <a href="./index.html#download" className="btn btn-primary btn-sm header-dl-btn">
+          <a href={downloadHref} className="btn btn-primary btn-sm header-dl-btn">
             {zh ? "下载" : "Get 3pace"}
           </a>
 
           <button
             type="button"
             className="header-menu-btn"
-            aria-label={drawerOpen ? (zh ? "关闭导航菜单" : "Close menu") : (zh ? "打开导航菜单" : "Open menu")}
-            aria-expanded={drawerOpen}
+            ref={menuRef}
+            aria-controls={drawerId}
+            aria-label={isDrawerOpen ? (zh ? "关闭导航菜单" : "Close menu") : (zh ? "打开导航菜单" : "Open menu")}
+            aria-expanded={isDrawerOpen}
             onClick={() => setDrawerOpen((v) => !v)}
           >
-            {drawerOpen ? <X size={18} /> : <Menu size={18} />}
+            {isDrawerOpen ? <X size={18} /> : <Menu size={18} />}
           </button>
         </div>
 
@@ -127,53 +149,54 @@ export function SiteHeader({ activePage, lang, onToggleLang, siteData, isDark = 
       </header>
 
       {/* Mobile Dropdown Drawer — Minimal Swiss Index (Zero Bottom Bar) */}
-      {drawerOpen && (
-        <>
-          <div className="mobile-drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-hidden="true" />
-          <nav className={`mobile-drawer ${isDark ? "is-dark" : ""}`} aria-label={zh ? "移动导航" : "Mobile Navigation"}>
-            <div className="mobile-drawer-links">
-              {navItems.map((item) => {
-                const isActive =
-                  (activePage === "editors" && item.id === "editors") ||
-                  (activePage === "home" && activeSection === item.id);
-                return (
-                  <a
-                    key={item.id}
-                    href={item.href}
-                    onClick={() => setDrawerOpen(false)}
-                    className={isActive ? "is-active" : undefined}
-                  >
-                    <span className="mobile-drawer-num tabular">{item.num}</span>
-                    <span>{item.label}</span>
-                  </a>
-                );
-              })}
-            </div>
-
-            <div className="mobile-drawer-divider" />
-
-            <div className="mobile-drawer-foot">
+      {isDrawerOpen && <div className="mobile-drawer-backdrop" onClick={closeDrawer} aria-hidden="true" />}
+      <nav
+        id={drawerId}
+        className={`mobile-drawer ${isDark ? "is-dark" : ""}${isDrawerOpen ? " is-open" : ""}`}
+        inert={!isDrawerOpen}
+        aria-label={zh ? "移动导航" : "Mobile Navigation"}
+      >
+        <div className="mobile-drawer-links">
+          {navItems.map((item) => {
+            const isActive =
+              (activePage === "editors" && item.id === "editors") ||
+              (activePage === "home" && activeSection === item.id);
+            return (
               <a
-                href={SITE_CONFIG.githubUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mobile-drawer-gh tabular"
-                onClick={() => setDrawerOpen(false)}
+                key={item.id}
+                href={item.href}
+                onClick={closeDrawer}
+                className={isActive ? "is-active" : undefined}
               >
-                <GitHubLogo size={15} />
-                <Star size={13} fill="currentColor" style={{ color: "#EAB308" }} />
-                <span>GitHub · {siteData.stars > 0 ? siteData.stars.toLocaleString() : "—"}</span>
+                <span className="mobile-drawer-num tabular">{item.num}</span>
+                <span>{item.label}</span>
               </a>
+            );
+          })}
+        </div>
 
-              <div className="mobile-drawer-subpages">
-                <a href="./support.html" onClick={() => setDrawerOpen(false)}>{zh ? "支持" : "Support"}</a>
-                <a href="./privacy.html" onClick={() => setDrawerOpen(false)}>{zh ? "隐私" : "Privacy"}</a>
-                <a href="./terms.html" onClick={() => setDrawerOpen(false)}>{zh ? "条款" : "Terms"}</a>
-              </div>
-            </div>
-          </nav>
-        </>
-      )}
+        <div className="mobile-drawer-divider" />
+
+        <div className="mobile-drawer-foot">
+          <a
+            href={SITE_CONFIG.githubUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mobile-drawer-gh tabular"
+            onClick={closeDrawer}
+          >
+            <GitHubLogo size={15} />
+            <Star size={13} fill="currentColor" style={{ color: "#EAB308" }} />
+            <span>GitHub · {siteData.stars > 0 ? siteData.stars.toLocaleString() : "—"}</span>
+          </a>
+
+          <div className="mobile-drawer-subpages">
+            <a href="./support.html" onClick={closeDrawer}>{zh ? "支持" : "Support"}</a>
+            <a href="./privacy.html" onClick={closeDrawer}>{zh ? "隐私" : "Privacy"}</a>
+            <a href="./terms.html" onClick={closeDrawer}>{zh ? "条款" : "Terms"}</a>
+          </div>
+        </div>
+      </nav>
     </div>
   );
 }

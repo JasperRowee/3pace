@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 function lerp(a: number, b: number, t: number): number {
   return Math.round(a + (b - a) * t);
@@ -15,25 +15,23 @@ function smoothstep(t: number): number {
  * breathing corridor around the dark chapter — zero hard seams, zero lag,
  * and crisp contrast on both light and dark neighbors.
  */
-export function useAtmosphere() {
+export function useAtmosphere(rebindKey?: unknown) {
   const darkZoneRef = useRef<HTMLElement | null>(null);
   const [isDarkNav, setIsDarkNav] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const zone = darkZoneRef.current;
     let raf = 0;
 
     const update = () => {
       raf = 0;
-      const el = darkZoneRef.current;
-      if (!el) return;
-
-      const rect = el.getBoundingClientRect();
+      const rect = zone?.getBoundingClientRect();
       const vh = window.innerHeight || 900;
 
       // Dim smoothly as the dark section enters the upper-middle corridor (after #collab exits)
-      const enterT = smoothstep((vh * 0.68 - rect.top) / (vh * 0.42));
+      const enterT = rect ? smoothstep((vh * 0.68 - rect.top) / (vh * 0.42)) : 0;
       // Brighten back cleanly before #mobile's heading reaches mid-screen
-      const exitT = smoothstep((rect.bottom - vh * 0.34) / (vh * 0.42));
+      const exitT = rect ? smoothstep((rect.bottom - vh * 0.34) / (vh * 0.42)) : 0;
       const darkness = Math.max(0, Math.min(1, Math.min(enterT, exitT)));
 
       const r = lerp(255, 9, darkness);
@@ -65,7 +63,7 @@ export function useAtmosphere() {
       document.documentElement.style.removeProperty("--atmo-dark");
       delete document.documentElement.dataset.atmosphere;
     };
-  }, []);
+  }, [rebindKey]);
 
   return { darkZoneRef, isDarkNav };
 }

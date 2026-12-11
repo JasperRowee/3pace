@@ -75,6 +75,8 @@ button {
 }
 
 .site-header {
+  position: relative;
+  z-index: 50;
   max-width: 1072px;
   margin: 0 auto;
   height: 58px;
@@ -115,7 +117,8 @@ button {
 }
 
 .header-nav a {
-  padding: 7px 12px;
+  padding: 7px clamp(6px, calc(3vw - 17px), 12px);
+  white-space: nowrap;
   border-radius: 10px;
   font-size: 13.5px;
   font-weight: 500;
@@ -194,6 +197,7 @@ button {
 .pill-ghost {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   height: 34px;
   padding: 0 11px;
@@ -5268,7 +5272,7 @@ main {
   }
 }
 
-@media (max-width: 880px) {
+@media (max-width: 768px) {
   .header-nav,
   .header-github-pill,
   .header-gh-pill {
@@ -5724,10 +5728,17 @@ main {
 }
 
 .mobile-drawer {
-  position: relative;
+  position: absolute;
   z-index: 51;
-  max-width: 1072px;
-  margin: 8px auto 0;
+  inset: calc(100% + 8px) max(14px, env(safe-area-inset-right)) auto max(14px, env(safe-area-inset-left));
+  max-height: calc(100dvh - 80px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-6px);
+  transition: opacity 160ms ease, transform 160ms ease, visibility 160ms;
   padding: 12px;
   border-radius: 20px;
   border: 0.5px solid rgba(11, 12, 15, 0.1);
@@ -5735,6 +5746,13 @@ main {
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   box-shadow: 0 22px 54px rgba(11, 12, 15, 0.16);
+  pointer-events: none;
+}
+
+.mobile-drawer.is-open {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
   pointer-events: auto;
 }
 
@@ -7264,5 +7282,56 @@ main {
 @media (max-width: 768px) {
   .hero.hero-light {
     padding: 26px 0 10px;
+  }
+}
+
+.site-home :is(#team-flow, #workspace, #engine-lab, #ecosystem, #security-remote, #download) {
+  scroll-margin-top: 84px;
+}
+
+@media (768px < width <= 880px) {
+  .site-header .header-dl-btn {
+    display: none;
+  }
+}
+
+.mobile-drawer.is-dark .mobile-drawer-num {
+  color: #adb3bf;
+}
+
+@media (max-width: 768px) {
+  .site-header-wrap {
+    padding: calc(10px + env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+      0 max(14px, env(safe-area-inset-left));
+  }
+
+  .site-header .header-brand,
+  .site-header .header-lang-btn,
+  .site-header .header-dl-btn,
+  .site-header .header-menu-btn,
+  .mobile-drawer-gh,
+  .mobile-drawer-subpages a {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .site-home :is(#team-flow, #workspace, #engine-lab, #ecosystem, #security-remote, #download) {
+    scroll-margin-top: calc(76px + env(safe-area-inset-top));
+  }
+}
+
+@media (max-width: 350px) {
+  .site-header .header-dl-btn {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .mobile-drawer {
+    transition: none;
   }
 }

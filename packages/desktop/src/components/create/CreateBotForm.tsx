@@ -108,7 +108,6 @@ export type CreateFormProps = CreateBotFormProps;
 export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingChange }: CreateBotFormProps) {
   const { snapshot, refreshSnapshot } = useAppState();
   const [name, setName] = useState(() => pickUniqueBotName(snapshot));
-  const [title, setTitle] = useState("");
   const [shape, setShape] = useState<string>(() => randomLivingShape());
   const [color, setColor] = useState<string>(() => pickRandom(LIVING_PALETTE_IDS));
 
@@ -317,7 +316,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
     try {
       const ok = await desktopApi.createBot({
         name: trimmed,
-        title: title.trim() || "AI 助手",
+        title: "",
         engine: currentChoice?.engine ?? "codex",
         model: currentChoice?.model ?? "",
         avatarShape: shape,
@@ -344,7 +343,7 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
 
   return (
     <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3">
-      {/* Top Compact Header Row: Left = Name + Role + 随机名; Right = Compact Model Pill + Popover */}
+      {/* Top Compact Header Row: Left = Name + 随机名; Right = Compact Model Pill + Popover */}
       <div className="flex items-start justify-between gap-2.5">
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
           <div className="flex items-center gap-1.5">
@@ -373,14 +372,6 @@ export function CreateBotForm({ formId, onClose, onValidityChange, onSubmittingC
               <Dices size={13} /> 随机名
             </Button>
           </div>
-
-          <input
-            value={title}
-            maxLength={48}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="简短描述职责（选填，例如：架构师 / 产品助理）"
-            className={cn(CRISP_INPUT_CLS, "h-[30px] text-[12.5px]")}
-          />
 
           {nameConflict ? (
             <div

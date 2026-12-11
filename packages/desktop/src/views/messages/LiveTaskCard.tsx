@@ -271,12 +271,39 @@ export function stripMarkdownFileLinks(text?: string | null): string {
     .trim();
 }
 
+const WORKFLOW_STAGE_PREFIX_RE =
+  /^\[\s*(Wave\s*\d+[^\]]*|Stage\s*\d+[^\]]*|Phase\s*\d+[^\]]*|阶段\s*\d*[^\]]*|设计[^\]]*|规划[^\]]*|方案[^\]]*|执行[^\]]*|实现[^\]]*|并行[^\]]*|审查[^\]]*|评审[^\]]*|验证[^\]]*|验收[^\]]*|测试[^\]]*|汇总[^\]]*|总结[^\]]*|Design[^\]]*|Plan[^\]]*|Implement[^\]]*|Execute[^\]]*|Parallel[^\]]*|Review[^\]]*|Verify[^\]]*|Test[^\]]*|Summary[^\]]*)\s*\]\s*(.*)$/i;
+
 function parseWaveStepTitle(title: string): { waveLabel: string | null; cleanTitle: string } {
-  const m = /^\[\s*(Wave\s*\d+[^\]]*)\s*\]\s*(.*)$/i.exec(title.trim());
+  const m = WORKFLOW_STAGE_PREFIX_RE.exec(title.trim());
   if (!m) return { waveLabel: null, cleanTitle: title };
   const waveLabel = m[1]!.replace(/\s+/g, " ").trim();
   const rest = m[2]!.trim();
   return { waveLabel, cleanTitle: rest || title };
+}
+
+function isMultiStageWorkflowCard(card: LiveTaskCardPayload): boolean {
+  if (card.mode !== "solo") return true;
+  if (card.specEnabled || Boolean(card.blindResult) || Boolean(card.loopState)) return true;
+  if ((card.workers?.length ?? 0) > 1) return true;
+  const steps = card.steps ?? [];
+  if (steps.some((st) => Boolean(parseWaveStepTitle(st.title).waveLabel))) return true;
+  return false;
+}
+
+function aggregateStageStatus(
+  statuses: Array<"pending" | "running" | "claimed" | "done" | "failed" | "blocked" | "idle">,
+  isTerminalPhase: boolean,
+): "pending" | "running" | "done" | "failed" | "blocked" {
+  if (statuses.length === 0) return isTerminalPhase ? "done" : "pending";
+  if (statuses.some((s) => s === "failed")) return "failed";
+  if (statuses.some((s) => s === "running" || s === "claimed")) {
+    return isTerminalPhase ? "blocked" : "running";
+  }
+  if (statuses.every((s) => s === "done")) return "done";
+  if (statuses.some((s) => s === "blocked")) return "blocked";
+  if (statuses.some((s) => s === "done")) return isTerminalPhase ? "blocked" : "running";
+  return "pending";
 }
 
 function formatElapsed(ms: number): string {
@@ -288,6 +315,18 @@ function formatElapsed(ms: number): string {
     return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   }
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatSilentDuration(totalSec: number): string {
+  const sec = Math.max(0, Math.floor(totalSec));
+  if (sec < 60) return `${sec}s`;
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const remSec = sec % 60;
+  if (hrs > 0) {
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  }
+  return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
 }
 
 function StatusDot({
@@ -1182,6 +1221,7 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [expandedOutputIds, setExpandedOutputIds] = useState<Record<string, boolean>>({});
   const [expandedToolStepIds, setExpandedToolStepIds] = useState<Record<string, boolean>>({});
+  const [expandedStageOverrides, setExpandedStageOverrides] = useState<Record<string, boolean>>({});
 
   // Approval editor states
   const [draftTitle, setDraftTitle] = useState<string>(card.title);
@@ -1237,6 +1277,25 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
   }, [card.taskLineId, card.updatedAt, card.phase]);
 
   const progress = useMemo(() => computeProgressRatio(card), [card]);
+  const isMultiStageWorkflow = useMemo(() => isMultiStageWorkflowCard(card), [card]);
+  const soloWorkflowStages = useMemo(() => {
+    if (!isMultiStageWorkflow || card.mode !== "solo") return [];
+    const steps = card.steps ?? [];
+    const groups: Array<{ key: string; label: string; steps: SoloStepDraft[] }> = [];
+    const byLabel = new Map<string, { key: string; label: string; steps: SoloStepDraft[] }>();
+    for (const st of steps) {
+      const parsed = parseWaveStepTitle(st.title);
+      const label = parsed.waveLabel || "执行任务";
+      let grp = byLabel.get(label);
+      if (!grp) {
+        grp = { key: `solo-stage:${label}`, label, steps: [] };
+        byLabel.set(label, grp);
+        groups.push(grp);
+      }
+      grp.steps.push(st);
+    }
+    return groups;
+  }, [isMultiStageWorkflow, card.mode, card.steps]);
 
   const totalToolCalls = useMemo(() => {
     if (typeof card.toolCallCount === "number" && card.toolCallCount > 0) {
@@ -1252,6 +1311,22 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
     const end = isTerminalPhase ? (card.updatedAt || nowMs) : nowMs;
     return Math.max(0, end - (card.startedAt || end));
   }, [isTerminalPhase, card.startedAt, card.updatedAt, nowMs]);
+
+  const silentSec = useMemo(() => {
+    if (!isActiveExecution || lastActivityTs <= 0) return 0;
+    return Math.max(0, Math.floor((nowMs - lastActivityTs) / 1000));
+  }, [isActiveExecution, lastActivityTs, nowMs]);
+
+  const hasRunningTool = useMemo(() => {
+    if (!isActiveExecution) return false;
+    for (const st of card.steps ?? []) {
+      if (st.toolCalls?.some((tc) => tc.status === "running")) return true;
+    }
+    for (const w of card.workers ?? []) {
+      if (w.toolCalls?.some((tc) => tc.status === "running")) return true;
+    }
+    return false;
+  }, [isActiveExecution, card.steps, card.workers]);
 
   const groupedClaimTasks = useMemo(() => {
     const tasks = card.claimPool?.tasks ?? [];
@@ -2296,17 +2371,173 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
     .filter(Boolean)
     .join(" · ");
 
+  const toggleStageExpanded = (stageKey: string, defaultOpen: boolean) => {
+    setExpandedStageOverrides((prev) => ({
+      ...prev,
+      [stageKey]: !(prev[stageKey] ?? defaultOpen),
+    }));
+  };
+
+  const renderNativeSubtaskRow = (st: SoloStepDraft, compact: boolean) => {
+    const parsed = parseWaveStepTitle(st.title);
+    const stepElapsed =
+      st.startedAt != null ? Math.max(0, (st.completedAt ?? nowMs) - st.startedAt) : null;
+    const tools = st.toolCalls ?? [];
+    const toolsOpen = Boolean(expandedToolStepIds[st.id]);
+    const p = st.prompt || "";
+    const statusBadge = /已接单/.test(p) ? (
+      <span
+        className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px] font-medium text-[var(--ink-primary)]"
+        style={{
+          background: "var(--bg-subtle)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        已接单（执行中）
+      </span>
+    ) : /已派单|等待对方接单/.test(p) ? (
+      <span
+        className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px] text-[var(--ink-tertiary)]"
+        style={{
+          background: "var(--bg-subtle)",
+          border: "0.5px solid var(--edge-hairline)",
+        }}
+      >
+        已派单
+      </span>
+    ) : /^已完成\s*·\s*@/.test(p) ? (
+      <span
+        className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px]"
+        style={{
+          background: "var(--bg-subtle)",
+          border: "0.5px solid var(--edge-hairline)",
+          color: "var(--status-online)",
+        }}
+      >
+        已完成
+      </span>
+    ) : null;
+
+    return (
+      <div
+        key={st.id}
+        className={cn(
+          "flex flex-col gap-1",
+          compact ? "px-3 py-1.5" : "px-3.5 py-2",
+        )}
+        style={{ borderColor: "var(--edge-hairline)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <StatusGlyph
+              status={isTerminalPhase && st.status === "running" ? "blocked" : st.status}
+            />
+            <span
+              className={cn(
+                "truncate",
+                compact ? "text-[12px]" : "text-[12.5px]",
+                !isTerminalPhase && st.status === "running"
+                  ? "font-medium text-[var(--ink-primary)]"
+                  : st.status === "done"
+                    ? "text-[var(--ink-secondary)]"
+                    : "text-[var(--ink-tertiary)]",
+              )}
+            >
+              {parsed.cleanTitle}
+            </span>
+            {statusBadge}
+          </div>
+          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+            {tools.length > 0 ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedToolStepIds((prev) => ({
+                    ...prev,
+                    [st.id]: !prev[st.id],
+                  }))
+                }
+                className="inline-flex items-center gap-0.5 border-0 bg-transparent px-1 py-0.5 text-[10.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+              >
+                <Wrench size={10} />
+                <span className="tp-tabular">{tools.length}</span>
+                {toolsOpen ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
+              </button>
+            ) : null}
+            {stepElapsed !== null ? (
+              <span className="tp-tabular">{formatElapsed(stepElapsed)}</span>
+            ) : null}
+          </div>
+        </div>
+
+        {toolsOpen && tools.length > 0 ? (
+          <div
+            className="ml-5 flex flex-col gap-1 rounded-[8px] px-2.5 py-1.5 text-[11px]"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            {tools.map((tc) => (
+              <div key={tc.id} className="flex items-center gap-1.5">
+                <StatusGlyph status={tc.status} />
+                <span className="font-mono-code font-medium text-[var(--ink-primary)]">
+                  {tc.name}
+                </span>
+                {tc.summary ? (
+                  <span className="min-w-0 flex-1 truncate text-[var(--ink-tertiary)]">
+                    {stripMarkdownFileLinks(tc.summary)}
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const parallelWorkersList = card.workers ?? [];
+  const parallelStageStatus = aggregateStageStatus(
+    parallelWorkersList.map((w) => {
+      if (
+        (card.phase === "cancelled" || isInterrupted || isStaleZombie || isFailedPhase) &&
+        (w.status === "running" || w.status === "pending")
+      ) {
+        return w.status === "running" ? "failed" : "idle";
+      }
+      if (card.phase === "completed" && w.status === "running") return "failed";
+      return w.status;
+    }),
+    isTerminalPhase,
+  );
+  const claimTasksAll = card.claimPool?.tasks ?? [];
+  const claimStageStatus = aggregateStageStatus(
+    claimTasksAll.map((t) => t.status),
+    isTerminalPhase,
+  );
+
   return (
     <div className="flex w-full max-w-[560px] flex-col gap-2">
       <div
-        className="flex w-full flex-col overflow-hidden rounded-[12px]"
+        className={cn(
+          "flex w-full flex-col overflow-hidden",
+          isMultiStageWorkflow ? "rounded-[12px]" : "rounded-[10px]",
+        )}
         style={{
-          background: "var(--bg-elevated)",
+          background: isMultiStageWorkflow
+            ? "var(--bg-elevated)"
+            : "color-mix(in srgb, var(--bg-subtle) 55%, var(--bg-elevated))",
           border: "0.5px solid var(--edge-hairline)",
         }}
       >
         {/* Slim Single-Line Top Bar: Collapsed Terminal Summary OR Active Title + Progress/Elapsed + Stop */}
-        <div className="flex w-full items-center justify-between gap-2 px-3.5 py-2 transition-colors hover:bg-[var(--bg-hover)]/40">
+        <div
+          className={cn(
+            "flex w-full items-center justify-between gap-2 transition-colors hover:bg-[var(--bg-hover)]/40",
+            isMultiStageWorkflow ? "px-3.5 py-2" : "px-3 py-1.5",
+          )}
+        >
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
@@ -2330,7 +2561,12 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                 {terminalSummaryLabel}
               </span>
             ) : (
-              <span className="min-w-0 truncate text-[13px] font-medium text-[var(--ink-primary)]">
+              <span
+                className={cn(
+                  "min-w-0 truncate font-medium text-[var(--ink-primary)]",
+                  isMultiStageWorkflow ? "text-[13px]" : "text-[12.5px]",
+                )}
+              >
                 {card.title || modeLabel}
               </span>
             )}
@@ -2346,6 +2582,24 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
                 }}
               >
                 已超时收口
+              </span>
+            ) : null}
+            {isActiveExecution && silentSec >= 20 ? (
+              <span
+                title={
+                  hasRunningTool
+                    ? "当前工具仍在执行中，如需中断可点击右侧「停止」"
+                    : "距离上次状态更新已静默一段时间，如需中断可点击右侧「停止」"
+                }
+                className="tp-tabular inline-flex shrink-0 items-center rounded-full px-2 py-[1px] text-[10.5px] text-[var(--ink-muted)]"
+                style={{
+                  background: "transparent",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                {hasRunningTool
+                  ? `执行中 · ${formatSilentDuration(silentSec)}`
+                  : `已静默 ${formatSilentDuration(silentSec)} 无新动作`}
               </span>
             ) : null}
             {!(isTerminalPhase && !expanded) ? (
@@ -2494,381 +2748,602 @@ const LiveTaskCardBody = memo(function LiveTaskCardBody({
           </div>
         ) : null}
 
-        {/* Expanded Body: Clean Rows Separated by 0.5px Hairlines */}
+        {/* Expanded Body */}
         {expanded ? (
           <div
             className="flex flex-col"
             style={{ borderTop: isActiveExecution ? undefined : "0.5px solid var(--edge-hairline)" }}
           >
-            {/* SOLO STEPS */}
-            {card.mode === "solo" ? (
+            {/* 1. COMPACT NATIVE SUBTASKS LIST (simple non-parallel solo execution without multi-stage workflow phases) */}
+            {!isMultiStageWorkflow && card.mode === "solo" ? (
               <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
                 {(card.steps ?? []).length === 0 ? (
-                  <div className="px-3.5 py-2.5 text-[12px] text-[var(--ink-muted)]">暂无步骤记录</div>
+                  <div className="px-3 py-2 text-[12px] text-[var(--ink-muted)]">正在执行中…</div>
                 ) : (
-                  (card.steps ?? []).map((st, idx, arr) => {
-                    const parsed = parseWaveStepTitle(st.title);
-                    const prevWave = idx > 0 ? parseWaveStepTitle(arr[idx - 1]!.title).waveLabel : null;
-                    const showWaveDivider = Boolean(parsed.waveLabel && parsed.waveLabel !== prevWave);
-                    const stepElapsed =
-                      st.startedAt != null
-                        ? Math.max(0, (st.completedAt ?? nowMs) - st.startedAt)
-                        : null;
-                    const tools = st.toolCalls ?? [];
-                    const toolsOpen = Boolean(expandedToolStepIds[st.id]);
+                  (card.steps ?? []).map((st) => renderNativeSubtaskRow(st, true))
+                )}
+              </div>
+            ) : null}
+
+            {/* 2. MULTI-STAGE SOLO WORKFLOW (clickable stage rows expanding underlying native subtasks) */}
+            {isMultiStageWorkflow && card.mode === "solo" ? (
+              <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                {card.specEnabled &&
+                !soloWorkflowStages.some((g) => /设计|规划|方案|design|plan/i.test(g.label)) ? (
+                  (() => {
+                    const specKey = "stage:spec";
+                    const specOpen = expandedStageOverrides[specKey] ?? false;
                     return (
-                      <Fragment key={st.id}>
-                        {showWaveDivider ? (
+                      <div className="flex flex-col" style={{ borderColor: "var(--edge-hairline)" }}>
+                        <button
+                          type="button"
+                          onClick={() => toggleStageExpanded(specKey, false)}
+                          aria-expanded={specOpen}
+                          className="flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]/35 cursor-pointer"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <StatusGlyph status="done" />
+                            <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              方案设计
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                            <span className="text-[var(--ink-tertiary)]">已完成</span>
+                            {specOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                          </div>
+                        </button>
+                        {specOpen ? (
                           <div
-                            className="flex items-center gap-2 px-3.5 py-1.5 select-none"
+                            className="mx-3.5 mb-2 ml-6 pl-2.5 text-[11.5px] leading-[1.5] text-[var(--ink-secondary)]"
+                            style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
+                          >
+                            已确认规格与执行计划：{card.title || modeLabel}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })()
+                ) : null}
+
+                {soloWorkflowStages.length === 0 ? (
+                  <div className="px-3.5 py-2.5 text-[12px] text-[var(--ink-muted)]">暂无阶段记录</div>
+                ) : (
+                  soloWorkflowStages.map((stage) => {
+                    const stageStatus = aggregateStageStatus(
+                      stage.steps.map((s) => s.status),
+                      isTerminalPhase,
+                    );
+                    const doneCount = stage.steps.filter((s) => s.status === "done").length;
+                    const defaultOpen =
+                      stageStatus === "running" ||
+                      stageStatus === "failed" ||
+                      soloWorkflowStages.length === 1;
+                    const stageOpen = expandedStageOverrides[stage.key] ?? defaultOpen;
+                    const stageStart = stage.steps.reduce<number | null>(
+                      (acc, s) =>
+                        s.startedAt != null ? (acc == null ? s.startedAt : Math.min(acc, s.startedAt)) : acc,
+                      null,
+                    );
+                    const stageEnd = stage.steps.every((s) => s.completedAt != null)
+                      ? stage.steps.reduce((acc, s) => Math.max(acc, s.completedAt ?? 0), 0)
+                      : isTerminalPhase
+                        ? card.updatedAt || nowMs
+                        : nowMs;
+                    const stageElapsed = stageStart != null ? Math.max(0, stageEnd - stageStart) : null;
+
+                    return (
+                      <div key={stage.key} className="flex flex-col" style={{ borderColor: "var(--edge-hairline)" }}>
+                        <button
+                          type="button"
+                          onClick={() => toggleStageExpanded(stage.key, defaultOpen)}
+                          aria-expanded={stageOpen}
+                          className="flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]/35 cursor-pointer"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <StatusGlyph status={stageStatus} />
+                            <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              {stage.label}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                            <span className="tp-tabular text-[var(--ink-tertiary)]">
+                              {doneCount}/{stage.steps.length} 项
+                            </span>
+                            {stageElapsed !== null ? (
+                              <span className="tp-tabular">{formatElapsed(stageElapsed)}</span>
+                            ) : null}
+                            {stageOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                          </div>
+                        </button>
+
+                        {stageOpen ? (
+                          <div
+                            className="mb-1.5 ml-6 mr-2 flex flex-col divide-y pl-1"
                             style={{
-                              background: "color-mix(in srgb, var(--bg-subtle) 65%, transparent)",
+                              borderLeft: "1.5px solid var(--edge-hairline)",
                               borderColor: "var(--edge-hairline)",
                             }}
                           >
-                            <span
-                              className="inline-flex items-center rounded-full px-2 py-[1px] text-[10.5px] font-medium tracking-[0.01em] text-[var(--ink-secondary)]"
-                              style={{
-                                background: "var(--bg-elevated)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
-                            >
-                              {parsed.waveLabel}
-                            </span>
-                            <span
-                              aria-hidden="true"
-                              className="h-[0.5px] flex-1"
-                              style={{ background: "var(--edge-hairline)" }}
-                            />
+                            {stage.steps.map((st) => renderNativeSubtaskRow(st, true))}
                           </div>
                         ) : null}
-                        <div
-                          className="flex flex-col gap-1.5 px-3.5 py-2"
-                          style={{ borderColor: "var(--edge-hairline)" }}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 flex-1 items-center gap-2">
-                              <StatusGlyph
-                                status={
-                                  isTerminalPhase && st.status === "running"
-                                    ? "blocked"
-                                    : st.status
-                                }
-                              />
-                              <span
-                                className={cn(
-                                  "truncate text-[12.5px]",
-                                  !isTerminalPhase && st.status === "running"
-                                    ? "font-medium text-[var(--ink-primary)]"
-                                    : st.status === "done"
-                                      ? "text-[var(--ink-secondary)]"
-                                      : "text-[var(--ink-tertiary)]",
-                                )}
-                              >
-                                {parsed.cleanTitle}
-                              </span>
-                              {(() => {
-                                const p = st.prompt || "";
-                                if (/已接单/.test(p)) {
-                                  return (
-                                    <span
-                                      className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px] font-medium text-[var(--ink-primary)]"
-                                      style={{
-                                        background: "var(--bg-subtle)",
-                                        border: "0.5px solid var(--edge-hairline)",
-                                      }}
-                                    >
-                                      已接单（执行中）
-                                    </span>
-                                  );
-                                }
-                                if (/已派单|等待对方接单/.test(p)) {
-                                  return (
-                                    <span
-                                      className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px] text-[var(--ink-tertiary)]"
-                                      style={{
-                                        background: "var(--bg-subtle)",
-                                        border: "0.5px solid var(--edge-hairline)",
-                                      }}
-                                    >
-                                      已派单
-                                    </span>
-                                  );
-                                }
-                                if (/^已完成\s*·\s*@/.test(p)) {
-                                  return (
-                                    <span
-                                      className="shrink-0 rounded-full px-1.5 py-[0.5px] text-[10px]"
-                                      style={{
-                                        background: "var(--bg-subtle)",
-                                        border: "0.5px solid var(--edge-hairline)",
-                                        color: "var(--status-online)",
-                                      }}
-                                    >
-                                      已完成
-                                    </span>
-                                  );
-                                }
-                                return null;
-                              })()}
-                            </div>
-                            <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
-                              {tools.length > 0 ? (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedToolStepIds((prev) => ({
-                                      ...prev,
-                                      [st.id]: !prev[st.id],
-                                    }))
-                                  }
-                                  className="inline-flex items-center gap-0.5 border-0 bg-transparent px-1 py-0.5 text-[10.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                >
-                                  <Wrench size={10} />
-                                  <span className="tp-tabular">{tools.length}</span>
-                                  {toolsOpen ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
-                                </button>
-                              ) : null}
-                              {stepElapsed !== null ? (
-                                <span className="tp-tabular">{formatElapsed(stepElapsed)}</span>
-                              ) : null}
-                            </div>
-                          </div>
-
-                          {toolsOpen && tools.length > 0 ? (
-                            <div
-                              className="ml-5 flex flex-col gap-1 rounded-[8px] px-2.5 py-1.5 text-[11px]"
-                              style={{
-                                background: "var(--bg-subtle)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
-                            >
-                              {tools.map((tc) => (
-                                <div key={tc.id} className="flex items-center gap-1.5">
-                                  <StatusGlyph status={tc.status} />
-                                  <span className="font-mono-code font-medium text-[var(--ink-primary)]">
-                                    {tc.name}
-                                  </span>
-                                  {tc.summary ? (
-                                    <span className="min-w-0 flex-1 truncate text-[var(--ink-tertiary)]">
-                                      {stripMarkdownFileLinks(tc.summary)}
-                                    </span>
-                                  ) : null}
-                                </div>
-                              ))}
-                            </div>
-                          ) : null}
-                        </div>
-                      </Fragment>
+                      </div>
                     );
                   })
                 )}
               </div>
             ) : null}
 
-            {/* PARALLEL & BLIND WORKERS (Adaptive 1-line structure rows; click to expand sub-plan & output) */}
+            {/* 3. MULTI-STAGE PARALLEL & BLIND WORKFLOW (expandable workflow stage rows -> native worker subtasks) */}
             {card.mode === "parallel" || card.mode === "blind" ? (
               <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
-                {(card.workers ?? []).map((w) => {
-                  const isOpen = Boolean(expandedOutputIds[w.id]);
-                  const effectiveStatus =
-                    (card.phase === "cancelled" || isInterrupted || isStaleZombie || isFailedPhase) &&
-                    (w.status === "running" || w.status === "pending")
-                      ? w.status === "running"
-                        ? "failed"
-                        : "idle"
-                      : card.phase === "completed" && w.status === "running"
-                        ? "failed"
-                        : w.status;
-                  const wEndMs =
-                    w.completedAt ??
-                    (effectiveStatus === "done" || effectiveStatus === "failed"
-                      ? card.updatedAt
-                      : nowMs);
-                  const wElapsed =
-                    w.startedAt != null
-                      ? Math.max(0, wEndMs - w.startedAt)
-                      : null;
-                  const cleanSummary = stripMarkdownFileLinks(w.summary);
-                  const cleanOutput = stripMarkdownFileLinks(w.output);
-                  const workerTools = w.toolCalls ?? [];
-                  const expandableText = cleanOutput || cleanSummary;
-                  const hasExpandable = Boolean(expandableText || workerTools.length > 0 || w.task?.trim());
-                  const branchTitle = w.role?.trim() || formatModelLabel(w.model);
-                  const modelLabel = formatModelLabel(w.model);
-                  const showSeparateModel = w.role?.trim() && w.role.trim().toLowerCase() !== modelLabel.toLowerCase();
+                {card.specEnabled ? (
+                  (() => {
+                    const specKey = "parallel:spec";
+                    const specOpen = expandedStageOverrides[specKey] ?? false;
+                    return (
+                      <div className="flex flex-col" style={{ borderColor: "var(--edge-hairline)" }}>
+                        <button
+                          type="button"
+                          onClick={() => toggleStageExpanded(specKey, false)}
+                          aria-expanded={specOpen}
+                          className="flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]/35 cursor-pointer"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <StatusGlyph status="done" />
+                            <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              方案设计
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                            <span className="text-[var(--ink-tertiary)]">已完成</span>
+                            {specOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                          </div>
+                        </button>
+                        {specOpen ? (
+                          <div
+                            className="mx-3.5 mb-2 ml-6 pl-2.5 text-[11.5px] leading-[1.5] text-[var(--ink-secondary)]"
+                            style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
+                          >
+                            已拆分 {parallelWorkersList.length} 个{card.mode === "blind" ? "盲选对比方案" : "并行执行子任务"}：{card.title || modeLabel}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })()
+                ) : null}
 
+                {/* Primary Parallel / Blind Execution Stage */}
+                {(() => {
+                  const execKey = "parallel:exec";
+                  const execDefaultOpen = true;
+                  const execOpen = expandedStageOverrides[execKey] ?? execDefaultOpen;
+                  const doneWorkers = parallelWorkersList.filter((w) => w.status === "done").length;
                   return (
-                    <div
-                      key={w.id}
-                      className="flex flex-col gap-1 px-3.5 py-2 transition-colors hover:bg-[var(--bg-hover)]/35"
-                      style={{ borderColor: "var(--edge-hairline)" }}
-                    >
+                    <div className="flex flex-col" style={{ borderColor: "var(--edge-hairline)" }}>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (!hasExpandable) return;
-                          setExpandedOutputIds((prev) => ({ ...prev, [w.id]: !prev[w.id] }));
-                        }}
-                        aria-expanded={isOpen}
-                        className={cn(
-                          "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
-                          hasExpandable ? "cursor-pointer" : "cursor-default",
-                        )}
+                        onClick={() => toggleStageExpanded(execKey, execDefaultOpen)}
+                        aria-expanded={execOpen}
+                        className="flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]/35 cursor-pointer"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
-                          <StatusGlyph status={effectiveStatus} />
-                          <span className="min-w-0 truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                            {branchTitle}
+                          <StatusGlyph status={parallelStageStatus} />
+                          <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                            {card.mode === "blind" ? "盲选并发执行" : "并行执行"}
                           </span>
-                          {showSeparateModel ? (
-                            <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
-                              {modelLabel}
-                            </span>
-                          ) : null}
                         </div>
-
                         <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
-                          {workerTools.length > 0 ? (
-                            <span className="tp-tabular text-[var(--ink-tertiary)]">
-                              {workerTools.filter((t) => t.status === "done").length}/{workerTools.length} 步
-                            </span>
-                          ) : null}
-                          {wElapsed !== null ? (
-                            <span className="tp-tabular">{formatElapsed(wElapsed)}</span>
-                          ) : null}
-                          {hasExpandable ? (
-                            isOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />
-                          ) : null}
+                          <span className="tp-tabular text-[var(--ink-tertiary)]">
+                            {doneWorkers}/{parallelWorkersList.length} 项
+                          </span>
+                          {execOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
                         </div>
                       </button>
 
-                      {isOpen && hasExpandable ? (
+                      {execOpen ? (
                         <div
-                          className="mt-1 ml-5 flex flex-col gap-1.5 pl-2.5 text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]"
-                          style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
+                          className="mb-1.5 ml-6 mr-2 flex flex-col divide-y pl-1"
+                          style={{
+                            borderLeft: "1.5px solid var(--edge-hairline)",
+                            borderColor: "var(--edge-hairline)",
+                          }}
                         >
-                          {workerTools.length > 0 ? (
-                            <div className="flex flex-col gap-1">
-                              {workerTools.map((tc) => (
-                                <div key={tc.id} className="flex items-center gap-1.5 text-[11px]">
-                                  <StatusGlyph status={tc.status} />
-                                  <span className="font-mono-code font-medium text-[var(--ink-primary)]">
-                                    {tc.name}
-                                  </span>
-                                  {tc.summary ? (
-                                    <span className="min-w-0 flex-1 truncate text-[var(--ink-tertiary)]">
-                                      {stripMarkdownFileLinks(tc.summary)}
+                          {parallelWorkersList.map((w) => {
+                            const isOpen = Boolean(expandedOutputIds[w.id]);
+                            const effectiveStatus =
+                              (card.phase === "cancelled" || isInterrupted || isStaleZombie || isFailedPhase) &&
+                              (w.status === "running" || w.status === "pending")
+                                ? w.status === "running"
+                                  ? "failed"
+                                  : "idle"
+                                : card.phase === "completed" && w.status === "running"
+                                  ? "failed"
+                                  : w.status;
+                            const wEndMs =
+                              w.completedAt ??
+                              (effectiveStatus === "done" || effectiveStatus === "failed"
+                                ? card.updatedAt
+                                : nowMs);
+                            const wElapsed =
+                              w.startedAt != null ? Math.max(0, wEndMs - w.startedAt) : null;
+                            const cleanSummary = stripMarkdownFileLinks(w.summary);
+                            const cleanOutput = stripMarkdownFileLinks(w.output);
+                            const workerTools = w.toolCalls ?? [];
+                            const expandableText = cleanOutput || cleanSummary;
+                            const hasExpandable = Boolean(
+                              expandableText || workerTools.length > 0 || w.task?.trim(),
+                            );
+                            const branchTitle = w.role?.trim() || formatModelLabel(w.model);
+                            const modelLabel = formatModelLabel(w.model);
+                            const showSeparateModel =
+                              w.role?.trim() &&
+                              w.role.trim().toLowerCase() !== modelLabel.toLowerCase();
+
+                            return (
+                              <div
+                                key={w.id}
+                                className="flex flex-col gap-1 px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]/35"
+                                style={{ borderColor: "var(--edge-hairline)" }}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!hasExpandable) return;
+                                    setExpandedOutputIds((prev) => ({
+                                      ...prev,
+                                      [w.id]: !prev[w.id],
+                                    }));
+                                  }}
+                                  aria-expanded={isOpen}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
+                                    hasExpandable ? "cursor-pointer" : "cursor-default",
+                                  )}
+                                >
+                                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                                    <StatusGlyph status={effectiveStatus} />
+                                    <span className="min-w-0 truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                                      {branchTitle}
                                     </span>
-                                  ) : null}
-                                </div>
-                              ))}
-                            </div>
-                          ) : null}
-                          {expandableText ? (
-                            <div className="max-h-[200px] overflow-y-auto whitespace-pre-wrap">
-                              {expandableText}
-                            </div>
-                          ) : w.task?.trim() ? (
-                            <div className="text-[var(--ink-tertiary)]">{w.task.trim()}</div>
-                          ) : null}
+                                    {showSeparateModel ? (
+                                      <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
+                                        {modelLabel}
+                                      </span>
+                                    ) : null}
+                                  </div>
+
+                                  <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                                    {workerTools.length > 0 ? (
+                                      <span className="tp-tabular text-[var(--ink-tertiary)]">
+                                        {workerTools.filter((t) => t.status === "done").length}/
+                                        {workerTools.length} 步
+                                      </span>
+                                    ) : null}
+                                    {wElapsed !== null ? (
+                                      <span className="tp-tabular">{formatElapsed(wElapsed)}</span>
+                                    ) : null}
+                                    {hasExpandable ? (
+                                      isOpen ? (
+                                        <ChevronDown size={11} />
+                                      ) : (
+                                        <ChevronRight size={11} />
+                                      )
+                                    ) : null}
+                                  </div>
+                                </button>
+
+                                {isOpen && hasExpandable ? (
+                                  <div
+                                    className="mt-1 ml-5 flex flex-col gap-1.5 pl-2.5 text-[11.5px] leading-[1.55] text-[var(--ink-secondary)]"
+                                    style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
+                                  >
+                                    {workerTools.length > 0 ? (
+                                      <div className="flex flex-col gap-1">
+                                        {workerTools.map((tc) => (
+                                          <div
+                                            key={tc.id}
+                                            className="flex items-center gap-1.5 text-[11px]"
+                                          >
+                                            <StatusGlyph status={tc.status} />
+                                            <span className="font-mono-code font-medium text-[var(--ink-primary)]">
+                                              {tc.name}
+                                            </span>
+                                            {tc.summary ? (
+                                              <span className="min-w-0 flex-1 truncate text-[var(--ink-tertiary)]">
+                                                {stripMarkdownFileLinks(tc.summary)}
+                                              </span>
+                                            ) : null}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : null}
+                                    {expandableText ? (
+                                      <div className="max-h-[200px] overflow-y-auto whitespace-pre-wrap">
+                                        {expandableText}
+                                      </div>
+                                    ) : w.task?.trim() ? (
+                                      <div className="text-[var(--ink-tertiary)]">
+                                        {w.task.trim()}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                ) : null}
+                              </div>
+                            );
+                          })}
                         </div>
                       ) : null}
                     </div>
                   );
-                })}
+                })()}
+
+                {/* Review / Summary Stage when summarizing, completed, or blindResult exists */}
+                {card.phase === "summarizing" ||
+                card.phase === "completed" ||
+                Boolean(card.blindResult) ? (
+                  (() => {
+                    const reviewKey = "parallel:review";
+                    const reviewDefaultOpen = card.phase === "summarizing";
+                    const reviewOpen = expandedStageOverrides[reviewKey] ?? reviewDefaultOpen;
+                    const reviewStatus =
+                      card.phase === "completed"
+                        ? "done"
+                        : card.phase === "summarizing"
+                          ? "running"
+                          : "pending";
+                    const reviewLabel = card.mode === "blind" ? "盲选评审" : "汇总验收";
+                    return (
+                      <div className="flex flex-col" style={{ borderColor: "var(--edge-hairline)" }}>
+                        <button
+                          type="button"
+                          onClick={() => toggleStageExpanded(reviewKey, reviewDefaultOpen)}
+                          aria-expanded={reviewOpen}
+                          className="flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]/35 cursor-pointer"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <StatusGlyph status={reviewStatus} />
+                            <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              {reviewLabel}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                            <span className="text-[var(--ink-tertiary)]">
+                              {reviewStatus === "done"
+                                ? "已完成"
+                                : reviewStatus === "running"
+                                  ? "进行中"
+                                  : "待开始"}
+                            </span>
+                            {reviewOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                          </div>
+                        </button>
+                        {reviewOpen ? (
+                          <div
+                            className="mx-3.5 mb-2 ml-6 pl-2.5 text-[11.5px] leading-[1.5] text-[var(--ink-secondary)]"
+                            style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
+                          >
+                            {card.blindResult?.summary
+                              ? stripMarkdownFileLinks(card.blindResult.summary)
+                              : reviewStatus === "running"
+                                ? "正在整合各子任务产出并生成最终结论…"
+                                : "已完成各子任务产出汇总。"}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })()
+                ) : null}
               </div>
             ) : null}
 
-            {/* SELF_CLAIM VIEW */}
+            {/* 4. MULTI-STAGE SELF_CLAIM WORKFLOW (expandable stage rows -> worker pool & claim subtasks) */}
             {card.mode === "self_claim" ? (
-              <div className="flex flex-col">
-                {(card.claimPool?.workers.length ?? 0) > 0 ? (
-                  <div
-                    className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3.5 py-2 text-[11px] text-[var(--ink-tertiary)]"
-                    style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-                  >
-                    {(card.claimPool?.workers ?? []).map((cw) => {
-                      const family = detectModelFamily(cw.model, cw.engine);
-                      return (
-                        <span key={cw.id} className="inline-flex items-center gap-1.5">
-                          <StatusGlyph status={cw.status} />
-                          <ModelFamilyIcon family={family} size={10.5} />
-                          <span className="font-medium text-[var(--ink-primary)]">
-                            {formatModelLabel(cw.model)}
-                          </span>
-                          <span className="text-[var(--ink-muted)]">{cw.role}</span>
-                        </span>
-                      );
-                    })}
-                  </div>
+              <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                {card.specEnabled ? (
+                  (() => {
+                    const specKey = "claim:spec";
+                    const specOpen = expandedStageOverrides[specKey] ?? false;
+                    return (
+                      <div className="flex flex-col" style={{ borderColor: "var(--edge-hairline)" }}>
+                        <button
+                          type="button"
+                          onClick={() => toggleStageExpanded(specKey, false)}
+                          aria-expanded={specOpen}
+                          className="flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]/35 cursor-pointer"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <StatusGlyph status="done" />
+                            <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              方案设计
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                            <span className="text-[var(--ink-tertiary)]">已完成</span>
+                            {specOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                          </div>
+                        </button>
+                        {specOpen ? (
+                          <div
+                            className="mx-3.5 mb-2 ml-6 pl-2.5 text-[11.5px] leading-[1.5] text-[var(--ink-secondary)]"
+                            style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
+                          >
+                            已生成 {claimTasksAll.length} 项任务池子任务，分配给{" "}
+                            {card.claimPool?.workers.length ?? 0} 位执行成员。
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })()
                 ) : null}
 
-                <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
-                  {[...groupedClaimTasks.claimed, ...groupedClaimTasks.pending, ...groupedClaimTasks.done].map(
-                    (t) => {
-                      const isOpen = Boolean(expandedOutputIds[t.id]);
-                      const tElapsed =
-                        t.startedAt != null
-                          ? Math.max(0, (t.completedAt ?? nowMs) - t.startedAt)
-                          : null;
-                      const cleanOut = stripMarkdownFileLinks(t.output || t.summary);
-                      return (
-                        <div
-                          key={t.id}
-                          className="flex flex-col gap-1 px-3.5 py-2 transition-colors hover:bg-[var(--bg-hover)]/40"
-                          style={{ borderColor: "var(--edge-hairline)" }}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!cleanOut) return;
-                              setExpandedOutputIds((prev) => ({
-                                ...prev,
-                                [t.id]: !prev[t.id],
-                              }));
-                            }}
-                            className={cn(
-                              "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
-                              cleanOut ? "cursor-pointer" : "cursor-default",
-                            )}
-                          >
-                            <div className="flex min-w-0 flex-1 items-center gap-2">
-                              <StatusGlyph status={t.status} />
-                              <span className="truncate text-[12px] text-[var(--ink-primary)]">
-                                {t.title}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
-                              {t.claimedByLabel ? <span>{t.claimedByLabel}</span> : null}
-                              {tElapsed !== null ? (
-                                <span className="tp-tabular">{formatElapsed(tElapsed)}</span>
-                              ) : null}
-                            </div>
-                          </button>
-
-                          {!isOpen && t.summary ? (
-                            <div className="truncate pl-5 text-[11.5px] text-[var(--ink-tertiary)]">
-                              {stripMarkdownFileLinks(t.summary)}
-                            </div>
-                          ) : null}
-
-                          {isOpen && cleanOut ? (
-                            <div
-                              className="mt-1 ml-5 max-h-[180px] overflow-y-auto rounded-[8px] px-2.5 py-1.5 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
-                              style={{
-                                background: "var(--bg-subtle)",
-                                border: "0.5px solid var(--edge-hairline)",
-                              }}
-                            >
-                              {cleanOut}
-                            </div>
-                          ) : null}
+                {(() => {
+                  const poolKey = "claim:exec";
+                  const poolDefaultOpen = true;
+                  const poolOpen = expandedStageOverrides[poolKey] ?? poolDefaultOpen;
+                  const doneClaims = claimTasksAll.filter((t) => t.status === "done").length;
+                  return (
+                    <div className="flex flex-col" style={{ borderColor: "var(--edge-hairline)" }}>
+                      <button
+                        type="button"
+                        onClick={() => toggleStageExpanded(poolKey, poolDefaultOpen)}
+                        aria-expanded={poolOpen}
+                        className="flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]/35 cursor-pointer"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <StatusGlyph status={claimStageStatus} />
+                          <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                            协同认领执行
+                          </span>
                         </div>
-                      );
-                    },
-                  )}
-                </div>
+                        <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                          <span className="tp-tabular text-[var(--ink-tertiary)]">
+                            {doneClaims}/{claimTasksAll.length} 项
+                          </span>
+                          {poolOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                        </div>
+                      </button>
+
+                      {poolOpen ? (
+                        <div
+                          className="mb-1.5 ml-6 mr-2 flex flex-col pl-1"
+                          style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
+                        >
+                          {(card.claimPool?.workers.length ?? 0) > 0 ? (
+                            <div
+                              className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1.5 text-[11px] text-[var(--ink-tertiary)]"
+                              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+                            >
+                              {(card.claimPool?.workers ?? []).map((cw) => {
+                                const family = detectModelFamily(cw.model, cw.engine);
+                                return (
+                                  <span key={cw.id} className="inline-flex items-center gap-1.5">
+                                    <StatusGlyph status={cw.status} />
+                                    <ModelFamilyIcon family={family} size={10.5} />
+                                    <span className="font-medium text-[var(--ink-primary)]">
+                                      {formatModelLabel(cw.model)}
+                                    </span>
+                                    <span className="text-[var(--ink-muted)]">{cw.role}</span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+
+                          <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+                            {[
+                              ...groupedClaimTasks.claimed,
+                              ...groupedClaimTasks.pending,
+                              ...groupedClaimTasks.done,
+                            ].map((t) => {
+                              const isOpen = Boolean(expandedOutputIds[t.id]);
+                              const tElapsed =
+                                t.startedAt != null
+                                  ? Math.max(0, (t.completedAt ?? nowMs) - t.startedAt)
+                                  : null;
+                              const cleanOut = stripMarkdownFileLinks(t.output || t.summary);
+                              return (
+                                <div
+                                  key={t.id}
+                                  className="flex flex-col gap-1 px-2.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]/40"
+                                  style={{ borderColor: "var(--edge-hairline)" }}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (!cleanOut) return;
+                                      setExpandedOutputIds((prev) => ({
+                                        ...prev,
+                                        [t.id]: !prev[t.id],
+                                      }));
+                                    }}
+                                    className={cn(
+                                      "flex w-full items-center justify-between gap-2 border-0 bg-transparent p-0 text-left",
+                                      cleanOut ? "cursor-pointer" : "cursor-default",
+                                    )}
+                                  >
+                                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                                      <StatusGlyph status={t.status} />
+                                      <span className="truncate text-[12px] text-[var(--ink-primary)]">
+                                        {t.title}
+                                      </span>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                                      {t.claimedByLabel ? <span>{t.claimedByLabel}</span> : null}
+                                      {tElapsed !== null ? (
+                                        <span className="tp-tabular">{formatElapsed(tElapsed)}</span>
+                                      ) : null}
+                                    </div>
+                                  </button>
+
+                                  {!isOpen && t.summary ? (
+                                    <div className="truncate pl-5 text-[11.5px] text-[var(--ink-tertiary)]">
+                                      {stripMarkdownFileLinks(t.summary)}
+                                    </div>
+                                  ) : null}
+
+                                  {isOpen && cleanOut ? (
+                                    <div
+                                      className="mt-1 ml-5 max-h-[180px] overflow-y-auto rounded-[8px] px-2.5 py-1.5 text-[11.5px] leading-[1.55] whitespace-pre-wrap text-[var(--ink-secondary)]"
+                                      style={{
+                                        background: "var(--bg-subtle)",
+                                        border: "0.5px solid var(--edge-hairline)",
+                                      }}
+                                    >
+                                      {cleanOut}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })()}
+
+                {card.phase === "summarizing" || card.phase === "completed" ? (
+                  (() => {
+                    const sumKey = "claim:summary";
+                    const sumDefaultOpen = card.phase === "summarizing";
+                    const sumOpen = expandedStageOverrides[sumKey] ?? sumDefaultOpen;
+                    const sumStatus = card.phase === "completed" ? "done" : "running";
+                    return (
+                      <div className="flex flex-col" style={{ borderColor: "var(--edge-hairline)" }}>
+                        <button
+                          type="button"
+                          onClick={() => toggleStageExpanded(sumKey, sumDefaultOpen)}
+                          aria-expanded={sumOpen}
+                          className="flex w-full items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]/35 cursor-pointer"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <StatusGlyph status={sumStatus} />
+                            <span className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              汇总验收
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                            <span className="text-[var(--ink-tertiary)]">
+                              {sumStatus === "done" ? "已完成" : "进行中"}
+                            </span>
+                            {sumOpen ? <ChevronDown size={11.5} /> : <ChevronRight size={11.5} />}
+                          </div>
+                        </button>
+                        {sumOpen ? (
+                          <div
+                            className="mx-3.5 mb-2 ml-6 pl-2.5 text-[11.5px] leading-[1.5] text-[var(--ink-secondary)]"
+                            style={{ borderLeft: "1.5px solid var(--edge-hairline)" }}
+                          >
+                            {sumStatus === "done"
+                              ? "已完成任务池所有子任务的汇总验收。"
+                              : "正在汇总各成员认领任务的产出…"}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })()
+                ) : null}
               </div>
             ) : null}
 

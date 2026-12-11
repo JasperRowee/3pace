@@ -215,20 +215,6 @@ function isEngineStrictSubscription(engine: AiEngineId): "claude" | "codex" | "g
   return "other";
 }
 
-function estimateMonthlyCostUsd(account: EngineAccountProfile): number {
-  const raw = typeof account.monthlyCostUsd === "number" && Number.isFinite(account.monthlyCostUsd) && account.monthlyCostUsd > 0
-    ? account.monthlyCostUsd
-    : null;
-  if (!raw) return 20;
-  const cur = (account.currency || "USD").toUpperCase();
-  if (cur === "CNY") return raw / 7.2;
-  if (cur === "HKD") return raw / 7.8;
-  if (cur === "JPY") return raw / 155;
-  if (cur === "EUR") return raw * 1.08;
-  if (cur === "GBP") return raw * 1.27;
-  return raw;
-}
-
 export function getCachedAccountsRiskCheck(dataDir: string): AccountsRiskCheckResponse | null {
   const history = loadRiskHistory(dataDir);
   const results: AccountRiskCheckResult[] = [];
@@ -603,7 +589,7 @@ export async function runAccountsRiskCheck(
       });
     }
 
-    // 5. Quota Exhaustion & Burn Multiple ("一直薅满")
+    // 5. Quota Exhaustion (Consecutive & Repeated 5h Window Exhaustion across all subscription engines)
     const hm = heatmapCache.get(eng);
     const pattern = hm?.activityPattern;
     let suggestGuard = false;
@@ -620,72 +606,79 @@ export async function runAccountsRiskCheck(
         summary = pattern && pattern.last7dEstimatedUsd > 0 ? `近 7 日预估 $${pattern.last7dEstimatedUsd.toFixed(2)}` : "按量计费无窗口薅满风险";
         detail = "API Key 按实际用量结算，不存在订阅窗口顶格封号问题。";
       } else {
-        const monthlyCost = estimateMonthlyCostUsd(account);
-        const last7dUsd = pattern?.last7dEstimatedUsd ?? 0;
-        const last30dUsd = pattern?.last30dEstimatedUsd ?? 0;
-        const monthlyPaceUsd = Math.max(last30dUsd, last7dUsd * 4.2);
-        const burnMultiple = monthlyCost > 0 ? monthlyPaceUsd / monthlyCost : 0;
+        const FIVE_HOUR_MS = 5 * 3600_000;
+        const exhaustedBucketSet = new Set<number>();
+        for (const s of entry.quotaSamples) {
+          if (s.rateLimited === true || (s.fiveHourLeft !== null && s.fiveHourLeft <= 5)) {
+            exhaustedBucketSet.add(Math.floor(s.ts / FIVE_HOUR_MS));
+          }
+        }
+        const sortedExhaustedBuckets = Array.from(exhaustedBucketSet).sort((a, b) => a - b);
+        const exhaustedBuckets7d = sortedExhaustedBuckets.length;
+        let maxConsecutiveExhausted = 0;
+        let currentStreak = 0;
+        let prevBucket: number | null = null;
+        for (const bucket of sortedExhaustedBuckets) {
+          if (prevBucket !== null && bucket === prevBucket + 1) {
+            currentStreak += 1;
+          } else {
+            currentStreak = 1;
+          }
+          if (currentStreak > maxConsecutiveExhausted) {
+            maxConsecutiveExhausted = currentStreak;
+          }
+          prevBucket = bucket;
+        }
+        const sevenDayExhausted = sevenDayLeft !== null && sevenDayLeft <= 5;
 
-        const lowHits7d = entry.quotaSamples.filter(
-          (s) =>
-            s.rateLimited ||
-            (s.fiveHourLeft !== null && s.fiveHourLeft <= 15) ||
-            (s.sevenDayLeft !== null && s.sevenDayLeft <= 15),
-        ).length;
-
-        const nearEmptyNow =
-          rateLimitedNow ||
-          (fiveHourLeft !== null && fiveHourLeft <= 10) ||
-          (sevenDayLeft !== null && sevenDayLeft <= 15);
-
-        if (nearEmptyNow || lowHits7d >= 3 || burnMultiple >= 8) {
+        if (
+          maxConsecutiveExhausted >= 3 ||
+          exhaustedBuckets7d >= 4 ||
+          (sevenDayExhausted && rateLimitedNow)
+        ) {
           level = "high";
-          score += 24;
+          score += 20;
           suggestGuard = true;
           const parts: string[] = [];
-          if (rateLimitedNow) parts.push("当前触发限流");
-          if (sevenDayLeft !== null && sevenDayLeft <= 15) parts.push(`7 天窗口仅剩 ${sevenDayLeft}%`);
-          if (fiveHourLeft !== null && fiveHourLeft <= 10) parts.push(`5h 窗口仅剩 ${fiveHourLeft}%`);
-          if (burnMultiple >= 8) parts.push(`月化消耗约为订阅价的 ${burnMultiple.toFixed(1)}×`);
-          if (lowHits7d >= 3) parts.push(`近 7 天 ${lowHits7d} 次触底`);
-          summary = parts.join(" · ") || "持续顶格消耗额度";
-          detail = `近 7 天折算 API 价值 $${last7dUsd.toFixed(1)}（月化约 $${monthlyPaceUsd.toFixed(0)} vs 订阅 $${monthlyCost.toFixed(0)}）。长期反复薅满订阅窗口易触发人工复核或限流。`;
-          recommendation = "建议开启「额度保护」（5h 上限 75%、7 天上限 85%），重度批量任务改走按量 API。";
-          suggestReason = "检测到高强度消耗或窗口触底，建议设 5h 75% / 7天 85% 保护线";
+          if (maxConsecutiveExhausted >= 3) parts.push(`连续 ${maxConsecutiveExhausted} 个 5h 窗口打空`);
+          if (exhaustedBuckets7d >= 4) parts.push(`近 7 天 ${exhaustedBuckets7d} 个 5h 窗口触底`);
+          if (sevenDayExhausted && rateLimitedNow) parts.push(`7 天余 ${sevenDayLeft}% 且当前限流`);
+          summary = parts.join(" · ") || "持续连续打空订阅窗口";
+          detail = `近 7 天共 ${exhaustedBuckets7d} 个独立 5h 窗口触底（最长连续 ${maxConsecutiveExhausted} 个窗口）。反复连续打空订阅窗口易触发平台风控复核或限流。`;
+          recommendation = "建议开启「额度保护」（5h 上限 75%、7 天上限 85%），避免连续多个窗口顶格耗尽。";
+          suggestReason = "检测到连续或频繁打空 5h 订阅窗口，建议开启额度保护";
         } else if (
-          (sevenDayLeft !== null && sevenDayLeft <= 30) ||
-          (fiveHourLeft !== null && fiveHourLeft <= 25) ||
-          burnMultiple >= 4 ||
-          lowHits7d >= 1
+          maxConsecutiveExhausted >= 2 ||
+          (sevenDayLeft !== null && sevenDayLeft <= 10) ||
+          rateLimitedNow
         ) {
           level = "medium";
-          score += 12;
+          score += 8;
           suggestGuard = true;
           const parts: string[] = [];
-          if (sevenDayLeft !== null) parts.push(`7 天余 ${sevenDayLeft}%`);
-          if (fiveHourLeft !== null) parts.push(`5h 余 ${fiveHourLeft}%`);
-          if (burnMultiple >= 4) parts.push(`月化约 ${burnMultiple.toFixed(1)}× 订阅价`);
-          summary = `额度消耗偏高（${parts.join(" · ")}）`;
-          detail = `近 7 天折算 API 价值 $${last7dUsd.toFixed(1)}，存在较高强度使用特征。`;
-          recommendation = "建议配置额度保护上限，避免连续打空窗口。";
-          suggestReason = "消耗节奏偏快，建议开启额度保护防止反复打空窗口";
+          if (maxConsecutiveExhausted >= 2) parts.push(`连续 ${maxConsecutiveExhausted} 个 5h 窗口触底`);
+          if (sevenDayLeft !== null && sevenDayLeft <= 10) parts.push(`7 天余 ${sevenDayLeft}%`);
+          if (rateLimitedNow) parts.push("当前触发限流");
+          summary = parts.join(" · ");
+          detail = `当前存在连续窗口触底或 7 天额度接近见底特征（近 7 天 ${exhaustedBuckets7d} 个 5h 窗口触底）。`;
+          recommendation = "建议适当放缓连续重负载调用或配置额度保护上限，避免连续打空窗口。";
+          suggestReason = "检测到连续窗口触底或 7 天余量偏低，建议开启额度保护";
         } else {
           level = "low";
           const parts: string[] = [];
           if (sevenDayLeft !== null) parts.push(`7 天余 ${sevenDayLeft}%`);
           if (fiveHourLeft !== null) parts.push(`5h 余 ${fiveHourLeft}%`);
-          if (burnMultiple > 0.1) parts.push(`约 ${burnMultiple.toFixed(1)}× 订阅价`);
-          summary = parts.length > 0 ? `消耗平稳（${parts.join(" · ")}）` : "未检测到顶格暴烧";
+          summary = parts.length > 0 ? `使用平稳（${parts.join(" · ")}）` : "使用平稳，无连续窗口打空记录";
           detail =
-            last7dUsd > 0
-              ? `近 7 天折算 API 价值 $${last7dUsd.toFixed(2)}，处于正常使用区间。`
-              : "近期额度余量健康，无反复触底记录。";
+            exhaustedBuckets7d > 0
+              ? `近 7 天仅偶发 ${exhaustedBuckets7d} 个独立 5h 窗口触底，无连续打空记录，属于正常使用。`
+              : "近期额度使用平稳，无连续或反复打空订阅窗口记录。";
         }
       }
 
       factors.push({
         id: "quota_exhaustion",
-        label: "额度薅满与暴烧",
+        label: "窗口连续打空风险",
         level,
         summary,
         detail,

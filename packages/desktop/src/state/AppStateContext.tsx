@@ -236,7 +236,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   snapshotRef.current = snapshot;
   const notifiedMsgIdsRef = useRef<Set<string>>(new Set());
   const lastThreadNotifyAtRef = useRef<Map<string, number>>(new Map());
-  const pendingOptimisticMsgsRef = useRef<Map<string, { threadId: string; msg: Message; sentAt: number }>>(new Map());
+  const pendingOptimisticMsgsRef = useRef<
+    Map<
+      string,
+      {
+        threadId: string;
+        msg: Message & { sendFailed?: boolean; sendError?: string };
+        sentAt: number;
+        opts?: Parameters<AppStateValue["sendMessage"]>[2];
+      }
+    >
+  >(new Map());
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshPendingRef = useRef(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -423,17 +433,18 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        // 2. Preserve in-flight local optimistic user messages (sent within last 5s and not yet in server snapshot)
-        const now = Date.now();
+        // 2. Preserve local optimistic user messages (both H2H and H2A, in-flight or failed)
+        //    until the server snapshot explicitly confirms the message ID is persisted.
         for (const [msgId, entry] of pendingOptimisticMsgsRef.current.entries()) {
           const targetList = (mergedMessagesByThread ?? data.messagesByThread)[entry.threadId] ?? [];
           const alreadyInServer = targetList.some((m) => m.id === msgId);
-          if (alreadyInServer || now - entry.sentAt > 5000) {
+          if (alreadyInServer) {
             pendingOptimisticMsgsRef.current.delete(msgId);
             continue;
           }
           if (!mergedMessagesByThread) mergedMessagesByThread = { ...data.messagesByThread };
-          mergedMessagesByThread[entry.threadId] = [...targetList, entry.msg];
+          const nextList = [...targetList, entry.msg].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+          mergedMessagesByThread[entry.threadId] = nextList;
         }
 
         return mergedMessagesByThread ? { ...data, messagesByThread: mergedMessagesByThread } : data;
@@ -969,22 +980,24 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const sendMessage: AppStateValue["sendMessage"] = async (threadId, text, opts) => {
-    const skillPayload = opts?.skillShare
-      ? {
-          skillId: opts.skillShare.id,
-          name: opts.skillShare.name,
-          slug: opts.skillShare.slug,
-          description: opts.skillShare.description,
-          version: opts.skillShare.version,
-          author: opts.skillShare.author,
-        }
-      : null;
     const clientMsgId =
       opts?.clientMsgId && /^msg_[a-zA-Z0-9_-]{6,32}$/.test(opts.clientMsgId)
         ? opts.clientMsgId
         : `msg_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const sentAt = Date.now();
-    const optimistic: Message = {
+    const prevPending = pendingOptimisticMsgsRef.current.get(clientMsgId);
+    const mergedOpts = prevPending?.opts ? { ...prevPending.opts, ...opts, clientMsgId } : opts;
+    const skillPayload = mergedOpts?.skillShare
+      ? {
+          skillId: mergedOpts.skillShare.id,
+          name: mergedOpts.skillShare.name,
+          slug: mergedOpts.skillShare.slug,
+          description: mergedOpts.skillShare.description,
+          version: mergedOpts.skillShare.version,
+          author: mergedOpts.skillShare.author,
+        }
+      : prevPending?.msg.skillShare ?? null;
+    const sentAt = prevPending?.sentAt ?? Date.now();
+    const optimistic: Message & { sendFailed?: boolean; sendError?: string } = {
       id: clientMsgId,
       threadId,
       role: "user",
@@ -992,60 +1005,97 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       senderName: snapshot.me.name,
       kind: skillPayload ? "skill_share" : "text",
       text,
-      replyToId: opts?.replyToId ?? null,
-      attachments: opts?.attachments,
-      contextCapsule: opts?.contextCapsule ?? null,
-      ...(opts?.contextCapsules?.length ? { contextCapsules: opts.contextCapsules } : {}),
+      replyToId: mergedOpts?.replyToId ?? null,
+      attachments: mergedOpts?.attachments,
+      contextCapsule: mergedOpts?.contextCapsule ?? null,
+      ...(mergedOpts?.contextCapsules?.length ? { contextCapsules: mergedOpts.contextCapsules } : {}),
       skillShare: skillPayload,
       createdAt: sentAt,
+      sendFailed: false,
+      sendError: undefined,
     };
-    pendingOptimisticMsgsRef.current.set(clientMsgId, { threadId, msg: optimistic, sentAt });
-    const optimisticPreview = buildThreadPreviewFromMessage(optimistic);
-    setSnapshot((prev) => ({
-      ...prev,
-      threads: optimisticPreview
-        ? prev.threads.map((t) =>
-            t.id === threadId
-              ? {
-                  ...t,
-                  lastMessagePreview: optimisticPreview,
-                  lastMessageAt: Math.max(t.lastMessageAt ?? 0, sentAt),
-                }
-              : t,
-          )
-        : prev.threads,
-      messagesByThread: { ...prev.messagesByThread, [threadId]: [...(prev.messagesByThread[threadId] ?? []), optimistic] },
-    }));
-    const ok = await desktopApi.sendMessage({
-      clientMsgId,
+    pendingOptimisticMsgsRef.current.set(clientMsgId, {
       threadId,
-      text,
-      replyToId: opts?.replyToId ?? null,
-      attachments: opts?.attachments,
-      contextCapsule: opts?.contextCapsule ?? null,
-      ...(opts?.contextCapsules?.length ? { contextCapsules: opts.contextCapsules } : {}),
-      kind: optimistic.kind === "skill_share" ? "skill_share" : "text",
-      skillShare: skillPayload,
-      workflowMode: opts?.workflowMode,
-      workflowTopMode: opts?.workflowTopMode,
-      targetBotId: opts?.targetBotId,
-      recipientRouting: opts?.recipientRouting,
-      discussion: opts?.discussion,
-      permissionMode: opts?.permissionMode,
-      rhythmId: opts?.rhythmId,
-      loopEnabled: opts?.loopEnabled,
-      loopMaxRounds: opts?.loopMaxRounds,
+      msg: optimistic,
+      sentAt,
+      opts: mergedOpts,
     });
-    if (!ok) {
-      pendingOptimisticMsgsRef.current.delete(clientMsgId);
-      setSnapshot((prev) => ({
+    const optimisticPreview = buildThreadPreviewFromMessage(optimistic);
+    setSnapshot((prev) => {
+      const existingList = prev.messagesByThread[threadId] ?? [];
+      const existingIdx = existingList.findIndex((m) => m.id === clientMsgId);
+      const nextList =
+        existingIdx >= 0
+          ? existingList.map((m, i) => (i === existingIdx ? optimistic : m))
+          : [...existingList, optimistic];
+      return {
         ...prev,
-        messagesByThread: {
-          ...prev.messagesByThread,
-          [threadId]: (prev.messagesByThread[threadId] ?? []).filter((m) => m.id !== optimistic.id),
-        },
-      }));
-      throw new Error("发送消息失败");
+        threads: optimisticPreview
+          ? prev.threads.map((t) =>
+              t.id === threadId
+                ? {
+                    ...t,
+                    lastMessagePreview: optimisticPreview,
+                    lastMessageAt: Math.max(t.lastMessageAt ?? 0, sentAt),
+                  }
+                : t,
+            )
+          : prev.threads,
+        messagesByThread: { ...prev.messagesByThread, [threadId]: nextList },
+      };
+    });
+    try {
+      const ok = await desktopApi.sendMessage({
+        clientMsgId,
+        threadId,
+        text,
+        replyToId: mergedOpts?.replyToId ?? null,
+        attachments: mergedOpts?.attachments,
+        contextCapsule: mergedOpts?.contextCapsule ?? null,
+        ...(mergedOpts?.contextCapsules?.length ? { contextCapsules: mergedOpts.contextCapsules } : {}),
+        kind: optimistic.kind === "skill_share" ? "skill_share" : "text",
+        skillShare: skillPayload,
+        workflowMode: mergedOpts?.workflowMode,
+        workflowTopMode: mergedOpts?.workflowTopMode,
+        targetBotId: mergedOpts?.targetBotId,
+        recipientRouting: mergedOpts?.recipientRouting,
+        discussion: mergedOpts?.discussion,
+        permissionMode: mergedOpts?.permissionMode,
+        rhythmId: mergedOpts?.rhythmId,
+        loopEnabled: mergedOpts?.loopEnabled,
+        loopMaxRounds: mergedOpts?.loopMaxRounds,
+      });
+      if (!ok) {
+        throw new Error("发送消息失败");
+      }
+    } catch (err) {
+      const sendError = err instanceof Error && err.message ? err.message : "发送消息失败";
+      const failedOptimistic: Message & { sendFailed: boolean; sendError: string } = {
+        ...optimistic,
+        sendFailed: true,
+        sendError,
+      };
+      pendingOptimisticMsgsRef.current.set(clientMsgId, {
+        threadId,
+        msg: failedOptimistic,
+        sentAt,
+        opts: mergedOpts,
+      });
+      setSnapshot((prev) => {
+        const existingList = prev.messagesByThread[threadId] ?? [];
+        const hasMsg = existingList.some((m) => m.id === clientMsgId);
+        const nextList = hasMsg
+          ? existingList.map((m) => (m.id === clientMsgId ? failedOptimistic : m))
+          : [...existingList, failedOptimistic];
+        return {
+          ...prev,
+          messagesByThread: {
+            ...prev.messagesByThread,
+            [threadId]: nextList,
+          },
+        };
+      });
+      throw err instanceof Error ? err : new Error(sendError);
     }
   };
 

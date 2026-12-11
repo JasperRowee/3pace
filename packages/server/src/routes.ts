@@ -227,6 +227,7 @@ import { getSystemPermissionsStatusAsync, requestMacPermission } from "./system-
 import {
   TOOL_DESCRIPTORS,
   type ToolInvokeInput,
+  findActiveBubbleAnchorMessage,
   invokeBrowserToolAsync,
   invokeRegisteredTool,
   invokeRenderPdfTemplateAsync,
@@ -3381,9 +3382,22 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           };
 
           if (op === "start") {
-            const taskLineId = requestedTaskLineId || `wf_prog_${now}_${Math.random().toString(36).slice(2, 7)}`;
+            const requestedCardMessageId =
+              typeof body.cardMessageId === "string" && body.cardMessageId.trim()
+                ? body.cardMessageId.trim()
+                : null;
+            const anchorMsg = findActiveBubbleAnchorMessage(snap, threadId, leadBotId, {
+              preferredCardMessageId: requestedCardMessageId,
+              preferredTaskLineId: requestedTaskLineId || null,
+            });
+            const taskLineId =
+              requestedTaskLineId ||
+              anchorMsg?.liveTaskCard?.taskLineId ||
+              `wf_prog_${now}_${Math.random().toString(36).slice(2, 7)}`;
             const title =
-              typeof body.title === "string" && body.title.trim() ? body.title.trim() : "自动化工作流执行中";
+              typeof body.title === "string" && body.title.trim()
+                ? body.title.trim()
+                : anchorMsg?.liveTaskCard?.title || "自动化工作流执行中";
             const rawSteps = Array.isArray(body.steps) ? body.steps : [];
             const steps: NonNullable<LiveTaskCardPayload["steps"]> = rawSteps.map((st, idx) => {
               const rec = st && typeof st === "object" ? (st as Record<string, unknown>) : {};
@@ -3400,36 +3414,39 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
               };
             });
 
-            const existing = findExistingMsg(taskLineId);
-            if (existing && existing.liveTaskCard) {
-              existing.text = title;
-              existing.liveTaskCard = {
-                ...existing.liveTaskCard,
-                title,
-                phase: "running",
-                steps: steps.length > 0 ? steps : existing.liveTaskCard.steps,
-                updatedAt: now,
-              };
+            const card: LiveTaskCardPayload = {
+              taskLineId,
+              mode: anchorMsg?.liveTaskCard?.mode ?? "solo",
+              specEnabled: anchorMsg?.liveTaskCard?.specEnabled ?? false,
+              approvalRequired: anchorMsg?.liveTaskCard?.approvalRequired ?? false,
+              phase: "running",
+              leadBotId,
+              title,
+              startedAt: anchorMsg?.liveTaskCard?.startedAt ?? now,
+              updatedAt: now,
+              steps: steps.length > 0 ? steps : (anchorMsg?.liveTaskCard?.steps ?? []),
+            };
+
+            if (anchorMsg) {
+              anchorMsg.kind = "task_card";
+              anchorMsg.text = title;
+              anchorMsg.liveTaskCard = card;
+              const linkedTl = (snap.taskLines ?? []).find(
+                (t) => t.id === taskLineId || t.cardMessageId === anchorMsg.id,
+              );
+              if (linkedTl) {
+                linkedTl.cardMessageId = anchorMsg.id;
+                linkedTl.liveTaskCard = structuredClone(card);
+              }
               const thread = snap.threads.find((t) => t.id === threadId);
               if (thread) {
                 thread.lastMessagePreview = title.slice(0, 120);
                 thread.lastMessageAt = now;
               }
-              return { ok: true as const, created: false, taskLineId, message: structuredClone(existing) };
+              helpers.emitMessage(anchorMsg);
+              return { ok: true as const, created: false, taskLineId, message: structuredClone(anchorMsg) };
             }
 
-            const card: LiveTaskCardPayload = {
-              taskLineId,
-              mode: "solo",
-              specEnabled: false,
-              approvalRequired: false,
-              phase: "running",
-              leadBotId,
-              title,
-              startedAt: now,
-              updatedAt: now,
-              steps,
-            };
             const msg: Message = {
               id: `msg_wf_${now}_${Math.random().toString(36).slice(2, 7)}`,
               threadId,

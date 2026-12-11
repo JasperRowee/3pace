@@ -1,8 +1,5 @@
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import {
-  avatarCropRadius,
-  clampAvatarFocus,
-  clampAvatarZoom,
   MAUS_STATES,
   parseLivingAvatarSpec,
   type BotAvatarCrop,
@@ -304,6 +301,7 @@ export function GrokAvatar({
     const canHoverWake = !staticOnly && playing;
     return (
       <div
+        key="static"
         title={title}
         aria-hidden={title ? undefined : true}
         className={cn("tp-grok-avatar", !playing && "tp-grok-avatar--paused", className)}
@@ -328,6 +326,7 @@ export function GrokAvatar({
 
   return (
     <div
+      key="live"
       ref={hostRef}
       title={title}
       aria-hidden={title ? undefined : true}
@@ -386,11 +385,11 @@ export function BotAvatar({
   state,
   motion,
   motionKey,
-  crop,
-  avatarUrl,
-  zoom,
-  focusX,
-  focusY,
+  crop: _crop,
+  avatarUrl: _avatarUrl,
+  zoom: _zoom,
+  focusX: _focusX,
+  focusY: _focusY,
   fill = DEFAULT_FILL,
   playing = true,
   staticOnly = false,
@@ -401,19 +400,8 @@ export function BotAvatar({
   className,
   onClick,
 }: BotAvatarProps) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const resolvedUrl = avatarUrl ?? bot?.avatarUrl ?? null;
-  const resolvedCrop: BotAvatarCrop = crop ?? bot?.avatarCrop ?? (resolvedUrl ? "circle" : "mascot");
-
-  useEffect(() => {
-    setImgFailed(false);
-  }, [resolvedUrl]);
-
   const derivedState = state ?? stateForBot(bot);
-  const useCustomImage = resolvedCrop !== "mascot" && Boolean(resolvedUrl) && !imgFailed;
-  const safeZoom = clampAvatarZoom(zoom ?? bot?.avatarZoom ?? 1);
-  const safeX = clampAvatarFocus(focusX ?? bot?.avatarFocusX ?? 0.5);
-  const safeY = clampAvatarFocus(focusY ?? bot?.avatarFocusY ?? 0.5);
+  // AI bots always render native 3pace Living Shapes (custom image uploads disabled).
   const dotSize = Math.max(7, Math.round(size * 0.24));
 
   const resolvedTitle = title === undefined ? bot?.name : (title || undefined);
@@ -434,47 +422,19 @@ export function BotAvatar({
         cursor: onClick ? "pointer" : undefined,
       }}
     >
-      {useCustomImage && resolvedUrl ? (
-        <span
-          style={{
-            width: size,
-            height: size,
-            borderRadius: avatarCropRadius(resolvedCrop),
-            overflow: "hidden",
-            border: "0.5px solid var(--edge-hairline)",
-            background: "var(--bg-subtle)",
-            display: "block",
-          }}
-        >
-          <img
-            src={resolvedUrl}
-            alt={bot?.name ?? "Bot"}
-            onError={() => setImgFailed(true)}
-            style={{
-              width: "100%",
-              height: "100%",
-              objectFit: "cover",
-              objectPosition: `${Math.round(safeX * 100)}% ${Math.round(safeY * 100)}%`,
-              transform: safeZoom > 1 ? `scale(${safeZoom})` : undefined,
-              display: "block",
-            }}
-          />
-        </span>
-      ) : (
-        <GrokAvatar
-          agentId={bot?.id || bot?.agentId || bot?.name || "bot"}
-          shape={bot?.avatarShape}
-          color={bot?.avatarColor}
-          state={derivedState}
-          motion={motion}
-          motionKey={motionKey}
-          size={size}
-          fill={fill}
-          playing={playing}
-          staticOnly={staticOnly}
-          followPointer={followPointer}
-        />
-      )}
+      <GrokAvatar
+        agentId={bot?.id || bot?.agentId || bot?.name || "bot"}
+        shape={bot?.avatarShape}
+        color={bot?.avatarColor}
+        state={derivedState}
+        motion={motion}
+        motionKey={motionKey}
+        size={size}
+        fill={fill}
+        playing={playing}
+        staticOnly={staticOnly}
+        followPointer={followPointer}
+      />
       {showBusyDot && bot?.busy ? (
         <span
           style={{

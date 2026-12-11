@@ -1,6 +1,6 @@
 import type { ComposioAccountSlot } from "@3pace/shared";
 import { Button, Modal, Switch } from "@3pace/ui";
-import { Check, ExternalLink, KeyRound, Loader2, Pencil, Plug, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { Check, ExternalLink, KeyRound, Loader2, Mail, Pencil, Plug, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import {
@@ -21,6 +21,7 @@ interface DirectAppAccountSummary {
   email: string;
   provider: string;
   label?: string;
+  imapHost?: string;
 }
 
 interface DirectAppItem {
@@ -45,15 +46,21 @@ interface DirectAppItem {
   gmailAccounts?: DirectAppAccountSummary[];
 }
 
-type MailProviderId = "gmail" | "qq" | "163" | "outlook" | "icloud" | "custom";
+type MailProviderId = "gmail" | "outlook" | "icloud" | "qq" | "163" | "custom";
 
 interface MailProviderPreset {
   id: MailProviderId;
+  providerKey: MailProviderId;
   label: string;
+  cardTitle: string;
+  subtitle: string;
+  iconSlug?: string;
   imapHost: string;
   imapPort: number;
+  imapTls: "SSL/TLS" | "STARTTLS";
   smtpHost: string;
   smtpPort: number;
+  smtpTls: "SSL/TLS" | "STARTTLS";
   placeholder: string;
   hint: string;
 }
@@ -61,65 +68,206 @@ interface MailProviderPreset {
 const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
   {
     id: "gmail",
+    providerKey: "gmail",
     label: "Gmail",
+    cardTitle: "Gmail",
+    subtitle: "Google 邮箱直连 · OAuth / 应用专用密码",
+    iconSlug: "gmail",
     imapHost: "imap.gmail.com",
     imapPort: 993,
+    imapTls: "SSL/TLS",
     smtpHost: "smtp.gmail.com",
     smtpPort: 465,
+    smtpTls: "SSL/TLS",
     placeholder: "name@gmail.com",
     hint: "需开启 Google 两步验证并生成 16 位应用专用密码 (App Password)",
   },
   {
-    id: "qq",
-    label: "QQ 邮箱",
-    imapHost: "imap.qq.com",
-    imapPort: 993,
-    smtpHost: "smtp.qq.com",
-    smtpPort: 465,
-    placeholder: "123456@qq.com",
-    hint: "QQ 邮箱设置 → 账户 → 开启 POP3/IMAP 并生成 16 位授权码",
-  },
-  {
-    id: "163",
-    label: "163 邮箱",
-    imapHost: "imap.163.com",
-    imapPort: 993,
-    smtpHost: "smtp.163.com",
-    smtpPort: 465,
-    placeholder: "name@163.com",
-    hint: "163 邮箱设置 → POP3/SMTP/IMAP → 开启并获取客户端授权密码",
-  },
-  {
     id: "outlook",
+    providerKey: "outlook",
     label: "Outlook",
+    cardTitle: "Outlook",
+    subtitle: "Microsoft 365 / Outlook 邮箱直连",
+    iconSlug: "outlook",
     imapHost: "outlook.office365.com",
     imapPort: 993,
+    imapTls: "SSL/TLS",
     smtpHost: "smtp.office365.com",
     smtpPort: 587,
+    smtpTls: "STARTTLS",
     placeholder: "name@outlook.com",
     hint: "支持 Outlook.com / Microsoft 365 账号密码或应用密码",
   },
   {
     id: "icloud",
+    providerKey: "icloud",
     label: "iCloud",
+    cardTitle: "iCloud 邮箱",
+    subtitle: "Apple iCloud 邮件直连 · 应用专用密码",
+    iconSlug: "icloud",
     imapHost: "imap.mail.me.com",
     imapPort: 993,
+    imapTls: "SSL/TLS",
     smtpHost: "smtp.mail.me.com",
     smtpPort: 587,
+    smtpTls: "STARTTLS",
     placeholder: "name@icloud.com",
     hint: "前往 appleid.apple.com → 登录与安全 → 生成 App 专用密码",
   },
   {
+    id: "qq",
+    providerKey: "qq",
+    label: "QQ 邮箱",
+    cardTitle: "QQ 邮箱",
+    subtitle: "QQ / 腾讯邮箱直连 · 授权码登录",
+    iconSlug: "qq",
+    imapHost: "imap.qq.com",
+    imapPort: 993,
+    imapTls: "SSL/TLS",
+    smtpHost: "smtp.qq.com",
+    smtpPort: 465,
+    smtpTls: "SSL/TLS",
+    placeholder: "123456@qq.com",
+    hint: "QQ 邮箱设置 → 账户 → 开启 POP3/IMAP 并生成 16 位授权码",
+  },
+  {
+    id: "163",
+    providerKey: "163",
+    label: "网易 163",
+    cardTitle: "网易 163 邮箱",
+    subtitle: "163 / 126 邮箱直连 · 授权码登录",
+    imapHost: "imap.163.com",
+    imapPort: 993,
+    imapTls: "SSL/TLS",
+    smtpHost: "smtp.163.com",
+    smtpPort: 465,
+    smtpTls: "SSL/TLS",
+    placeholder: "name@163.com",
+    hint: "163 邮箱设置 → POP3/SMTP/IMAP → 开启并获取客户端授权密码",
+  },
+  {
     id: "custom",
+    providerKey: "custom",
     label: "自定义",
+    cardTitle: "自定义企业邮箱",
+    subtitle: "飞书 / 腾讯 / 阿里 / Zoho 等任意 IMAP / SMTP",
     imapHost: "",
     imapPort: 993,
+    imapTls: "SSL/TLS",
     smtpHost: "",
     smtpPort: 465,
+    smtpTls: "SSL/TLS",
     placeholder: "name@company.com",
     hint: "填写企业邮箱或自建邮局的 IMAP / SMTP 服务器地址与端口",
   },
 ];
+
+function classifyMailProvider(acc: DirectAppAccountSummary): MailProviderId {
+  const provider = String(acc.provider ?? "").trim().toLowerCase();
+  const email = String(acc.email ?? "").trim().toLowerCase();
+  const domain = email.includes("@") ? email.slice(email.lastIndexOf("@") + 1) : "";
+  const host = String(acc.imapHost ?? "").trim().toLowerCase();
+
+  if (
+    provider === "gmail" ||
+    provider === "google" ||
+    provider === "composio_gmail" ||
+    domain === "gmail.com" ||
+    domain === "googlemail.com" ||
+    host.includes("imap.gmail.com")
+  ) {
+    return "gmail";
+  }
+
+  if (
+    provider === "outlook" ||
+    provider === "microsoft" ||
+    provider === "office365" ||
+    domain === "outlook.com" ||
+    domain.startsWith("outlook.") ||
+    domain === "hotmail.com" ||
+    domain.startsWith("hotmail.") ||
+    domain === "live.com" ||
+    domain.startsWith("live.") ||
+    domain === "msn.com" ||
+    host.includes("office365.com") ||
+    host.includes("outlook.")
+  ) {
+    return "outlook";
+  }
+
+  if (
+    provider === "icloud" ||
+    provider === "apple" ||
+    domain === "icloud.com" ||
+    domain === "me.com" ||
+    domain === "mac.com" ||
+    host.includes("mail.me.com")
+  ) {
+    return "icloud";
+  }
+
+  if (
+    provider === "qq" ||
+    domain === "qq.com" ||
+    domain === "vip.qq.com" ||
+    domain === "foxmail.com" ||
+    host.includes("imap.qq.com")
+  ) {
+    return "qq";
+  }
+
+  if (
+    provider === "163" ||
+    provider === "126" ||
+    provider === "netease" ||
+    domain === "163.com" ||
+    domain === "126.com" ||
+    domain === "yeah.net" ||
+    host.includes("imap.163.com") ||
+    host.includes("imap.126.com")
+  ) {
+    return "163";
+  }
+
+  return "custom";
+}
+
+function renderMailProviderIcon(preset: MailProviderPreset) {
+  if (preset.iconSlug) {
+    return <BrandLogo slug={preset.iconSlug} name={preset.cardTitle} />;
+  }
+  return (
+    <div
+      className="flex shrink-0 items-center justify-center"
+      style={{
+        width: 32,
+        height: 32,
+        borderRadius: 9,
+        background: "#ffffff",
+        border: "0.5px solid var(--edge-hairline)",
+        boxShadow: "0 1px 2px rgba(13, 13, 13, 0.04)",
+      }}
+      title={preset.cardTitle}
+    >
+      {preset.id === "163" ? (
+        <span
+          className="font-mono-code"
+          style={{
+            fontSize: 10.5,
+            fontWeight: 650,
+            letterSpacing: "-0.04em",
+            color: "#D43C33",
+          }}
+        >
+          163
+        </span>
+      ) : (
+        <Mail size={16} strokeWidth={1.75} style={{ color: "var(--ink-secondary)" }} />
+      )}
+    </div>
+  );
+}
 
 const LOCAL_APPLE_APP_SLUGS = new Set([
   "apple_mail",
@@ -429,10 +577,77 @@ export function ConnectAppsPanel() {
     }
   };
 
-  const directConnectedCount = useMemo(
-    () => directApps.filter((a) => a.connected).length,
+  const mailNativeApp = useMemo(
+    () => directApps.find((a) => a.authKind === "imap" || a.slug === "mail_native") ?? null,
     [directApps],
   );
+
+  const nonMailDirectApps = useMemo(
+    () => directApps.filter((a) => a.authKind !== "imap" && a.slug !== "mail_native"),
+    [directApps],
+  );
+
+  const mailAccountsByProvider = useMemo(() => {
+    const grouped: Record<MailProviderId, DirectAppAccountSummary[]> = {
+      gmail: [],
+      outlook: [],
+      icloud: [],
+      qq: [],
+      "163": [],
+      custom: [],
+    };
+    const mailHubAccounts = Array.isArray(mailNativeApp?.accounts) ? mailNativeApp.accounts : [];
+    for (const acc of mailHubAccounts) {
+      const bucket = classifyMailProvider(acc);
+      grouped[bucket].push(acc);
+    }
+
+    const seenGmail = new Set(grouped.gmail.map((acc) => acc.email.trim().toLowerCase()).filter(Boolean));
+    const directGmailAccounts = Array.isArray(mailNativeApp?.gmailAccounts) ? mailNativeApp.gmailAccounts : [];
+    for (const acc of directGmailAccounts) {
+      const key = acc.email.trim().toLowerCase();
+      if (key && seenGmail.has(key)) continue;
+      if (key) seenGmail.add(key);
+      grouped.gmail.push(acc);
+    }
+
+    // Fallback to live Composio Gmail status if direct-apps did not attach gmailAccounts
+    const composioGmail = status.apps.find((a) => a.slug.toLowerCase() === "gmail");
+    if (composioGmail?.connected) {
+      const slots = normalizeAppAccountSlots(composioGmail).filter((s) => s.status === "connected");
+      if (slots.length > 0 && directGmailAccounts.length === 0) {
+        for (const slot of slots) {
+          const emailOrLabel = slot.label || "Gmail OAuth";
+          const key = emailOrLabel.trim().toLowerCase();
+          if (seenGmail.has(key)) continue;
+          seenGmail.add(key);
+          grouped.gmail.push({
+            email: emailOrLabel,
+            provider: "composio_gmail",
+            label: slot.label,
+          });
+        }
+      } else if (grouped.gmail.length === 0) {
+        grouped.gmail.push({
+          email: "Gmail OAuth",
+          provider: "composio_gmail",
+          label: "Gmail OAuth",
+        });
+      }
+    }
+
+    return grouped;
+  }, [mailNativeApp, status.apps]);
+
+  const directConnectedCount = useMemo(() => {
+    const connectedMailProviders = MAIL_PROVIDER_PRESETS.filter(
+      (preset) => mailAccountsByProvider[preset.id].length > 0,
+    ).length;
+    const connectedNonMail = nonMailDirectApps.filter((a) => a.connected).length;
+    return connectedMailProviders + connectedNonMail;
+  }, [mailAccountsByProvider, nonMailDirectApps]);
+
+  const directTotalCount = MAIL_PROVIDER_PRESETS.length + nonMailDirectApps.length;
 
   const loadStatus = useCallback(
     async (silent = false) => {
@@ -789,11 +1004,10 @@ export function ConnectAppsPanel() {
     [snapshot.mcpServers],
   );
 
-  const orderedDirectApps = useMemo(() => {
-    const imapApps = directApps.filter((a) => a.authKind === "imap" || a.slug === "mail_native");
-    const restApps = directApps.filter((a) => a.authKind !== "imap" && a.slug !== "mail_native");
-    return [...imapApps, ...restApps];
-  }, [directApps]);
+  const activeMailPreset = useMemo(
+    () => MAIL_PROVIDER_PRESETS.find((p) => p.id === mailProvider) ?? MAIL_PROVIDER_PRESETS[0]!,
+    [mailProvider],
+  );
 
   const showKeySetup = !status.configured || editingKey;
   const visibleError = actionError ?? status.error ?? null;
@@ -816,7 +1030,7 @@ export function ConnectAppsPanel() {
                 原生直连
               </h2>
               <span className="tp-tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                已连接 {directConnectedCount} / {orderedDirectApps.length || 7}
+                已连接 {directConnectedCount} / {directTotalCount}
               </span>
             </div>
             <p className="m-0" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
@@ -837,17 +1051,97 @@ export function ConnectAppsPanel() {
         </div>
 
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-          {orderedDirectApps.map((app) => {
+          {MAIL_PROVIDER_PRESETS.map((preset) => {
+            const providerAccounts = mailAccountsByProvider[preset.id];
+            const isConnected = providerAccounts.length > 0;
+            const primarySubtitle = isConnected
+              ? `${providerAccounts[0]!.email}${providerAccounts.length > 1 ? ` 等 ${providerAccounts.length} 个账号` : ""}`
+              : preset.subtitle;
+
+            return (
+              <div
+                key={`mail-provider-${preset.providerKey}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => openMailConfigModal(preset.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    openMailConfigModal(preset.id);
+                  }
+                }}
+                className="flex items-center justify-between gap-3 rounded-[12px] px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                style={{
+                  background: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  {renderMailProviderIcon(preset)}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="truncate font-medium"
+                        style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}
+                      >
+                        {preset.cardTitle}
+                      </span>
+                      <span
+                        className="shrink-0"
+                        style={{ fontSize: 10.5, fontWeight: 450, color: "var(--ink-muted)" }}
+                      >
+                        直连
+                      </span>
+                      {isConnected ? (
+                        <span
+                          className="tp-tabular inline-flex shrink-0 items-center gap-1"
+                          style={{ fontSize: 11, fontWeight: 450, color: "var(--ink-tertiary)" }}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ background: "var(--status-online)" }}
+                          />
+                          已连接 · {providerAccounts.length}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div
+                      className="mt-0.5 truncate"
+                      title={primarySubtitle}
+                      style={{ fontSize: 12, color: "var(--ink-tertiary)" }}
+                    >
+                      {primarySubtitle}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openMailConfigModal(preset.id);
+                    }}
+                    className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
+                    style={{
+                      background: "var(--bg-subtle)",
+                      border: "0.5px solid var(--edge-hairline)",
+                      color: "var(--ink-primary)",
+                      fontSize: 12,
+                      fontWeight: 500,
+                    }}
+                  >
+                    {isConnected ? "管理" : "配置"}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+
+          {nonMailDirectApps.map((app) => {
             const isBusy = directBusySlug === app.slug;
-            const isImap = app.authKind === "imap" || app.slug === "mail_native";
-            const mailAccounts = Array.isArray(app.accounts) ? app.accounts : [];
-            const primarySubtitle = isImap
-              ? mailAccounts.length > 0
-                ? `${mailAccounts[0]!.email}${mailAccounts.length > 1 ? ` 等 ${mailAccounts.length} 个邮箱` : ""}`
-                : app.connected && app.accountLabel
-                  ? app.accountLabel
-                  : app.description
-              : app.connected && app.accountLabel
+            const primarySubtitle =
+              app.connected && app.accountLabel
                 ? app.tokenHint
                   ? `${app.accountLabel} · ${app.tokenHint}`
                   : app.accountLabel
@@ -902,22 +1196,7 @@ export function ConnectAppsPanel() {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {isImap ? (
-                    <button
-                      type="button"
-                      onClick={() => openMailConfigModal()}
-                      className="tp-press inline-flex h-[27px] items-center justify-center rounded-full px-3 font-medium transition-colors hover:bg-[var(--bg-raised)] cursor-pointer"
-                      style={{
-                        background: "var(--bg-subtle)",
-                        border: "0.5px solid var(--edge-hairline)",
-                        color: "var(--ink-primary)",
-                        fontSize: 12,
-                        fontWeight: 500,
-                      }}
-                    >
-                      {mailAccounts.length > 0 || app.connected ? "管理" : "配置"}
-                    </button>
-                  ) : app.connected && app.canDisconnect ? (
+                  {app.connected && app.canDisconnect ? (
                     <>
                       <button
                         type="button"
@@ -1803,7 +2082,7 @@ export function ConnectAppsPanel() {
           setMailModalOpen(false);
           setMailError(null);
         }}
-        title="配置原生邮箱直连（IMAP / SMTP）"
+        title={`配置 ${activeMailPreset.cardTitle} 直连（IMAP / SMTP）`}
         subtitle="直连官方邮局服务器收发邮件，凭证仅以本机文件保存，无需任何云端中转。"
         footer={
           <>
@@ -1835,15 +2114,15 @@ export function ConnectAppsPanel() {
         }
       >
         {(() => {
-          const activePreset =
-            MAIL_PROVIDER_PRESETS.find((p) => p.id === mailProvider) ?? MAIL_PROVIDER_PRESETS[0]!;
-          const mailApp = directApps.find((a) => a.authKind === "imap" || a.slug === "mail_native");
-          const boundMailAccounts = Array.isArray(mailApp?.accounts) ? mailApp.accounts : [];
+          const activePreset = activeMailPreset;
+          const boundMailAccounts = mailAccountsByProvider[activePreset.id];
           return (
             <div className="flex flex-col gap-3.5">
               {boundMailAccounts.length > 0 ? (
                 <div className="flex flex-col gap-1.5">
-                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>已绑定邮箱</span>
+                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                    已连接 {activePreset.cardTitle} 账号
+                  </span>
                   <div className="flex flex-wrap gap-1.5">
                     {boundMailAccounts.map((acc) => {
                       const deleting = Boolean(acc.id && mailDeletingId === acc.id);
@@ -1966,7 +2245,9 @@ export function ConnectAppsPanel() {
                   />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>IMAP 端口</span>
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                    IMAP 端口 · {activePreset.imapTls}
+                  </span>
                   <input
                     type="number"
                     value={mailImapPort}
@@ -1987,7 +2268,9 @@ export function ConnectAppsPanel() {
                   />
                 </label>
                 <label className="flex flex-col gap-1">
-                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>SMTP 端口</span>
+                  <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                    SMTP 端口 · {activePreset.smtpTls}
+                  </span>
                   <input
                     type="number"
                     value={mailSmtpPort}

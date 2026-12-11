@@ -10,12 +10,9 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
-  ExternalLink,
   Globe,
-  Layers,
   Loader2,
   LogIn,
-  Monitor,
   PanelRightClose,
   PanelRightOpen,
   Play,
@@ -56,21 +53,6 @@ const CLEAN_CHROME_USER_AGENT =
         .replace(/\s*3pace\/[^\s]+/gi, "")
         .trim()
     : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-const STRICT_OAUTH_HOSTS = new Set([
-  "accounts.google.com",
-  "login.microsoftonline.com",
-  "appleid.apple.com",
-]);
-
-function isStrictOAuthUrl(rawUrl?: string | null): boolean {
-  if (!rawUrl) return false;
-  try {
-    return STRICT_OAUTH_HOSTS.has(new URL(rawUrl).hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
 
 const PRESET_URLS: ReadonlyArray<{ label: string; url: string }> = [
   { label: "Google", url: "https://www.google.com" },
@@ -151,9 +133,6 @@ export function LiveBrowserPanel({
   const [syncingCookies, setSyncingCookies] = useState(false);
   const [headedLoginActive, setHeadedLoginActive] = useState(false);
   const [cookieSyncNotice, setCookieSyncNotice] = useState<string | null>(null);
-  const [renderMode, setRenderMode] = useState<"native" | "canvas">(
-    IS_ELECTRON ? "native" : "canvas",
-  );
   const [webviewSrc, setWebviewSrc] = useState<string | null>(
     IS_ELECTRON && initialUrl ? normalizeNavUrl(initialUrl) : null,
   );
@@ -188,7 +167,7 @@ export function LiveBrowserPanel({
   const currentUrlRef = useRef(currentUrl);
   currentUrlRef.current = currentUrl;
 
-  const useNativeWebview = IS_ELECTRON && renderMode === "native" && !activeBotName && !detached;
+  const useNativeWebview = IS_ELECTRON && !activeBotName && !detached;
   const isSurfaceActive = useNativeWebview ? Boolean(webviewSrc || running) : running;
 
   const webviewPartition = useMemo(() => {
@@ -200,8 +179,7 @@ export function LiveBrowserPanel({
     typeof (window.threePace?.syncBrowserCookies ?? window.threePaceDesktop?.syncBrowserCookies) ===
       "function";
   const showHeadedLoginBanner =
-    !headedBannerDismissed &&
-    (headedLoginActive || requiresHeadedLogin || isStrictOAuthUrl(currentUrl));
+    !headedBannerDismissed && (headedLoginActive || requiresHeadedLogin);
 
   const hasActiveBotTurnInRoom = useMemo(() => {
     if (!roomId) return false;
@@ -814,7 +792,6 @@ export function LiveBrowserPanel({
       setHeadedLoginTip(null);
       setCookieSyncNotice(`已同步 ${importedRes.imported} 条登录态并刷新`);
       if (IS_ELECTRON) {
-        setRenderMode("native");
         const target = normalizeNavUrl(currentUrl || urlInput || "https://www.google.com");
         setWebviewSrc(target);
         try {
@@ -827,25 +804,6 @@ export function LiveBrowserPanel({
       }
     } finally {
       setSyncingCookies(false);
-    }
-  };
-
-  const handleToggleRenderMode = () => {
-    if (!IS_ELECTRON) return;
-    const nextMode = renderMode === "native" ? "canvas" : "native";
-    setRenderMode(nextMode);
-    if (nextMode === "native") {
-      const target = normalizeNavUrl(currentUrl || urlInput || "https://www.google.com");
-      setWebviewSrc(target);
-      setCurrentUrl(target);
-    } else if (!running && (webviewSrc || currentUrl)) {
-      const target = normalizeNavUrl(currentUrl || webviewSrc || urlInput || "https://www.google.com");
-      void desktopApi.browserLaunch(target, roomId, activeProfileId).then((res) => {
-        if (res.ok && res.running) {
-          applyStatusResponse(res);
-          setRunning(true);
-        }
-      });
     }
   };
 
@@ -1004,8 +962,45 @@ export function LiveBrowserPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Top (flex-1): Clean, Unobstructed Screen Canvas or Native 60fps Electron <webview> */}
-      {isSurfaceActive ? (
+      {/* Top (flex-1): Room Browser Preview / Launch Canvas + Quiet Top-Right Expand Button */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <button
+          type="button"
+          disabled={togglingDetach || launching}
+          onClick={() => void handleToggleDetach()}
+          title={
+            detached
+              ? "收进后台小屏预览（保持页面与登录态）"
+              : splitBrowserOpen
+                ? "浏览器已在右侧分屏展开"
+                : "展开分屏浏览器"
+          }
+          aria-label={detached ? "收进后台" : splitBrowserOpen ? "已展开" : "展开"}
+          className={cn(
+            "tp-press absolute top-2 right-2 z-20 inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[7px] outline-none transition-colors disabled:opacity-45",
+            detached || splitBrowserOpen
+              ? "text-[var(--ink-primary)]"
+              : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+          )}
+          style={{
+            background: "color-mix(in srgb, var(--bg-elevated) 86%, transparent)",
+            border:
+              detached || splitBrowserOpen
+                ? "0.5px solid var(--edge-strong)"
+                : "0.5px solid var(--edge-hairline)",
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          {togglingDetach ? (
+            <Loader2 size={12.5} className="animate-spin" />
+          ) : detached || splitBrowserOpen ? (
+            <PanelRightClose size={13} strokeWidth={1.85} />
+          ) : (
+            <PanelRightOpen size={13} strokeWidth={1.85} />
+          )}
+        </button>
+
+        {isSurfaceActive ? (
         useNativeWebview ? (
           <div className="relative min-h-[260px] flex-1 overflow-hidden bg-white">
             <webview
@@ -1202,6 +1197,7 @@ export function LiveBrowserPanel({
           ) : null}
         </div>
       )}
+      </div>
 
       {/* Inline OAuth Headed-Chrome Login Banner */}
       {showHeadedLoginBanner ? (
@@ -1385,81 +1381,8 @@ export function LiveBrowserPanel({
           </div>
         ) : null}
 
-        {/* Compact URL Bar */}
-        <div className="flex shrink-0 items-center gap-1 px-2 pt-1.5 pb-1">
-          {isSurfaceActive ? (
-            <>
-              <button
-                type="button"
-                onClick={() => void sendSimpleAction("back")}
-                title="后退"
-                aria-label="后退"
-                className="tp-press inline-flex h-[24px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-              >
-                <ArrowLeft size={12} strokeWidth={1.8} />
-              </button>
-              <button
-                type="button"
-                onClick={() => void sendSimpleAction("forward")}
-                title="前进"
-                aria-label="前进"
-                className="tp-press inline-flex h-[24px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-              >
-                <ArrowRight size={12} strokeWidth={1.8} />
-              </button>
-              <button
-                type="button"
-                onClick={() => void sendSimpleAction("reload")}
-                title="刷新"
-                aria-label="刷新"
-                className="tp-press inline-flex h-[24px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-              >
-                <RotateCw size={11.5} strokeWidth={1.8} />
-              </button>
-            </>
-          ) : null}
-
-          <input
-            type="text"
-            value={urlInput}
-            onFocus={() => {
-              urlFocusedRef.current = true;
-            }}
-            onBlur={() => {
-              urlFocusedRef.current = false;
-            }}
-            onChange={(e) => setUrlInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void handleNavigate();
-              }
-            }}
-            placeholder="输入网址或搜索词…"
-            className="font-mono-code h-[24px] min-w-0 flex-1 rounded-[6px] bg-transparent px-2 text-[11px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-subtle)]"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
-          />
-
-          {isSurfaceActive ? (
-            <button
-              type="button"
-              disabled={stopping}
-              onClick={() => void handleStop()}
-              title="停止本房浏览器"
-              aria-label="停止本房浏览器"
-              className="tp-press inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
-            >
-              {stopping ? (
-                <Loader2 size={11.5} className="animate-spin" />
-              ) : (
-                <Square size={10} fill="currentColor" />
-              )}
-            </button>
-          ) : null}
-        </div>
-
-        {/* Compact Action Row (Profile Selector | 展开/收进后台 | 系统 Chrome 打开) */}
-        <div className="flex shrink-0 items-center justify-between gap-1.5 px-2 pt-0.5 pb-1.5">
+        {/* Middle: Clean Single Row (Profile Selector + URL Input Bar) */}
+        <div className="flex shrink-0 items-center gap-1.5 px-2 py-1.5">
           {/* 账号身份 Profile Selector */}
           <button
             ref={profileBtnRef}
@@ -1481,7 +1404,7 @@ export function LiveBrowserPanel({
                 typeof window !== "undefined" ? Math.max(pad, window.innerHeight - r.top + 6) : 64;
               setProfileMenuAnchor({ left, bottom });
             }}
-            className="tp-press inline-flex h-[24px] max-w-[128px] min-w-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+            className="tp-press inline-flex h-[26px] max-w-[140px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2 text-[11px] font-medium whitespace-nowrap text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
             style={{ border: "0.5px solid var(--edge-hairline)" }}
           >
             <UserRound size={11} strokeWidth={1.85} className="shrink-0 text-[var(--ink-tertiary)]" />
@@ -1489,82 +1412,75 @@ export function LiveBrowserPanel({
             <ChevronDown size={10.5} className="shrink-0 opacity-60" />
           </button>
 
-          <div className="flex shrink-0 items-center gap-1">
-            {/* Electron Native / Remote Canvas Mode Toggle */}
-            {IS_ELECTRON ? (
+          {isSurfaceActive ? (
+            <div className="flex shrink-0 items-center gap-0.5">
               <button
                 type="button"
-                onClick={handleToggleRenderMode}
-                title={
-                  useNativeWebview
-                    ? "当前为原生 60fps 内嵌浏览（点击切换为远程 CDP 画布）"
-                    : "当前为远程 CDP 画布（点击切换为原生 60fps 内嵌浏览）"
-                }
-                className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
+                onClick={() => void sendSimpleAction("back")}
+                title="后退"
+                aria-label="后退"
+                className="tp-press inline-flex h-[24px] w-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
               >
-                {useNativeWebview ? (
-                  <Monitor size={11} strokeWidth={1.85} />
-                ) : (
-                  <Layers size={11} strokeWidth={1.85} />
-                )}
-                <span>{useNativeWebview ? "原生内嵌" : "远程画布"}</span>
+                <ArrowLeft size={11.5} strokeWidth={1.8} />
               </button>
-            ) : null}
+              <button
+                type="button"
+                onClick={() => void sendSimpleAction("forward")}
+                title="前进"
+                aria-label="前进"
+                className="tp-press inline-flex h-[24px] w-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <ArrowRight size={11.5} strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void sendSimpleAction("reload")}
+                title="刷新"
+                aria-label="刷新"
+                className="tp-press inline-flex h-[24px] w-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+              >
+                <RotateCw size={11} strokeWidth={1.8} />
+              </button>
+            </div>
+          ) : null}
 
-            {/* 展开 / 收进后台 button */}
-            <button
-              type="button"
-              disabled={togglingDetach || launching}
-              onClick={() => void handleToggleDetach()}
-              title={
-                detached
-                  ? "收进后台小屏预览（保持页面与登录态）"
-                  : splitBrowserOpen
-                    ? "浏览器已在右侧分屏展开"
-                    : "在主窗口右侧展开分屏浏览器"
+          <input
+            type="text"
+            value={urlInput}
+            onFocus={() => {
+              urlFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              urlFocusedRef.current = false;
+            }}
+            onChange={(e) => setUrlInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void handleNavigate();
               }
-              className={cn(
-                "tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium outline-none transition-colors disabled:opacity-45",
-                detached || splitBrowserOpen
-                  ? "bg-[var(--bg-active)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                  : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
-              )}
-              style={{
-                border:
-                  detached || splitBrowserOpen
-                    ? "0.5px solid var(--edge-strong)"
-                    : "0.5px solid var(--edge-hairline)",
-              }}
-            >
-              {togglingDetach ? (
-                <Loader2 size={11} className="animate-spin" />
-              ) : detached || splitBrowserOpen ? (
-                <PanelRightClose size={11.5} strokeWidth={1.85} />
-              ) : (
-                <PanelRightOpen size={11.5} strokeWidth={1.85} />
-              )}
-              <span>{detached ? "收进后台" : splitBrowserOpen ? "已展开" : "展开"}</span>
-            </button>
+            }}
+            placeholder="输入网址或搜索词…"
+            className="font-mono-code h-[26px] min-w-0 flex-1 rounded-[6px] bg-transparent px-2 text-[11px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] focus:bg-[var(--bg-subtle)]"
+            style={{ border: "0.5px solid var(--edge-hairline)" }}
+          />
 
-            {/* 1-Click Real Headed Chrome Login (shared profile, Google / MS / Apple OAuth) */}
+          {isSurfaceActive ? (
             <button
               type="button"
-              disabled={openingHeadedChrome}
-              onClick={() => void handleOpenHeadedChrome()}
-              title="在真实 Chrome 窗口中打开当前账号身份（适合 Google / Microsoft / Apple OAuth 登录，登录态自动共享）"
-              aria-label="Chrome 登录"
-              className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2 text-[11px] font-medium text-[var(--ink-secondary)] outline-none transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-45"
-              style={{ border: "0.5px solid var(--edge-hairline)" }}
+              disabled={stopping}
+              onClick={() => void handleStop()}
+              title="停止本房浏览器"
+              aria-label="停止本房浏览器"
+              className="tp-press inline-flex h-[26px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--status-danger)]"
             >
-              {openingHeadedChrome ? (
-                <Loader2 size={11} className="animate-spin" />
+              {stopping ? (
+                <Loader2 size={11.5} className="animate-spin" />
               ) : (
-                <ExternalLink size={11} strokeWidth={1.85} />
+                <Square size={10} fill="currentColor" />
               )}
-              <span>Chrome 登录</span>
             </button>
-          </div>
+          ) : null}
         </div>
       </div>
 

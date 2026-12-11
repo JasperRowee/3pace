@@ -17,6 +17,7 @@ import {
   type FileAccessLevel,
   type LiveBrowserActionPayload,
   type LiveBrowserActionType,
+  type LiveTaskCardPayload,
   type Message,
   type MessageDocRef,
   type MountedFolder,
@@ -49,7 +50,7 @@ import {
   generateVideo,
   listAvailableMediaCapabilities,
 } from "./ai/media-gen.ts";
-import { dispatchBotToThread, pushMessageToP2pIfRegistered } from "./chat-engine.ts";
+import { dispatchBotToThread, pushMessageToP2pIfRegistered, sanitizeGroupNonMemberMentions } from "./chat-engine.ts";
 import { recordDocRefsForActiveRun } from "./ai/runner.ts";
 import {
   appendEmailBrandSignature,
@@ -733,6 +734,54 @@ export function createLoginChallengeCard(
   return { ok: true, ...created };
 }
 
+/**
+ * Single-bubble anchor lookup: find an existing active/recent task_card or streaming/empty bot placeholder
+ * from the same bot in `threadId` so workflow_progress / schedule_wakeup / worker spawns upgrade in place
+ * instead of pushing a 2nd or 3rd bubble.
+ */
+export function findActiveBubbleAnchorMessage(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  botId: string | null | undefined,
+  opts?: { preferredCardMessageId?: string | null; preferredTaskLineId?: string | null },
+): Message | undefined {
+  const msgs = snap.messagesByThread[threadId] ?? [];
+  if (msgs.length === 0) return undefined;
+  if (opts?.preferredCardMessageId) {
+    const byId = msgs.find((m) => m.id === opts.preferredCardMessageId);
+    if (byId) return byId;
+  }
+  if (opts?.preferredTaskLineId) {
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const m = msgs[i];
+      if (m?.liveTaskCard?.taskLineId === opts.preferredTaskLineId) return m;
+    }
+  }
+  const activeTl = (snap.taskLines ?? []).find(
+    (t) =>
+      t.threadId === threadId &&
+      (!botId || t.leadBotId === botId) &&
+      (t.status === "running" || t.status === "waiting_user") &&
+      Boolean(t.cardMessageId),
+  );
+  if (activeTl?.cardMessageId) {
+    const byTlCard = msgs.find((m) => m.id === activeTl.cardMessageId);
+    if (byTlCard) return byTlCard;
+  }
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i] as (Message & { streaming?: boolean }) | undefined;
+    if (!m || m.role !== "bot") continue;
+    if (botId && m.senderBotId !== botId) continue;
+    if (m.liveTaskCard?.phase === "running" || m.liveTaskCard?.phase === "dispatching") {
+      return m;
+    }
+    if (m.streaming === true || (m.kind === "text" && !m.text?.trim())) {
+      return m;
+    }
+  }
+  return undefined;
+}
+
 export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInput): ToolInvokeResult {
   if (input.tool === "request_email_send_card") {
     const args = input.args ?? {};
@@ -1066,16 +1115,150 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     };
   }
 
+  if (input.tool === "workflow_progress") {
+    const args = input.args ?? {};
+    const snapNow = store.getSnapshot();
+    const resolvedThreadId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      snapNow.bots.find((b) => b.id === input.botId)?.dmThreadId ||
+      "";
+    if (!resolvedThreadId) {
+      return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "workflow_progress requires threadId" };
+    }
+    const op = typeof args.op === "string" ? args.op.trim() : "start";
+    const now = Date.now();
+    const requestedBotId =
+      (typeof args.botId === "string" && args.botId.trim()) || input.botId || "";
+    const requestedTaskLineId =
+      typeof args.taskLineId === "string" && args.taskLineId.trim() ? args.taskLineId.trim() : "";
+    const requestedCardMessageId =
+      typeof args.cardMessageId === "string" && args.cardMessageId.trim()
+        ? args.cardMessageId.trim()
+        : null;
+    const normalizeStepStatus = (raw: unknown): "pending" | "running" | "done" | "blocked" => {
+      const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (s === "running" || s === "in_progress") return "running";
+      if (s === "done" || s === "completed" || s === "success") return "done";
+      if (s === "blocked" || s === "failed" || s === "error") return "blocked";
+      return "pending";
+    };
+
+    const outcome = store.mutate("workflow_progress_tool", (draft, helpers) => {
+      const msgs = (draft.messagesByThread[resolvedThreadId] ??= []);
+      const bot =
+        (requestedBotId ? draft.bots.find((b) => b.id === requestedBotId) : null) ??
+        draft.bots.find((b) => b.dmThreadId === resolvedThreadId) ??
+        draft.bots.find((b) => !b.isRemoteFriendBot) ??
+        null;
+      const leadBotId = requestedBotId || bot?.id || "bot_system";
+      const senderName = bot?.name || "Workflow";
+
+      // Single-bubble anchor: upgrade existing active/recent task_card or bot placeholder from the same bot in place!
+      const anchorMsg = findActiveBubbleAnchorMessage(draft, resolvedThreadId, leadBotId, {
+        preferredCardMessageId: requestedCardMessageId,
+        preferredTaskLineId: requestedTaskLineId || null,
+      });
+
+      const resolvedTaskLineId =
+        requestedTaskLineId ||
+        anchorMsg?.liveTaskCard?.taskLineId ||
+        `wf_prog_${now}_${Math.random().toString(36).slice(2, 7)}`;
+      const title =
+        typeof args.title === "string" && args.title.trim()
+          ? args.title.trim()
+          : anchorMsg?.liveTaskCard?.title || "自动化工作流执行中";
+      const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+      const steps: NonNullable<LiveTaskCardPayload["steps"]> = rawSteps.map((st, idx) => {
+        const rec = st && typeof st === "object" ? (st as Record<string, unknown>) : {};
+        const stepStatus = normalizeStepStatus(rec.status);
+        return {
+          id: typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `step_${idx + 1}`,
+          title: typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : `步骤 ${idx + 1}`,
+          status: stepStatus,
+          ...(typeof rec.assigneeName === "string" && rec.assigneeName.trim()
+            ? { prompt: rec.assigneeName.trim() }
+            : {}),
+          ...(stepStatus === "running" ? { startedAt: now } : {}),
+          ...(stepStatus === "done" ? { completedAt: now } : {}),
+        };
+      });
+
+      const phase: LiveTaskCardPayload["phase"] =
+        op === "finish"
+          ? args.status === "failed" || args.status === "error" || args.status === "cancelled"
+            ? "cancelled"
+            : "completed"
+          : op === "gate"
+            ? "awaiting_approval"
+            : "running";
+
+      const card: LiveTaskCardPayload = {
+        taskLineId: resolvedTaskLineId,
+        mode: anchorMsg?.liveTaskCard?.mode ?? "solo",
+        specEnabled: anchorMsg?.liveTaskCard?.specEnabled ?? false,
+        approvalRequired: anchorMsg?.liveTaskCard?.approvalRequired ?? false,
+        phase,
+        leadBotId,
+        title,
+        startedAt: anchorMsg?.liveTaskCard?.startedAt ?? now,
+        updatedAt: now,
+        ...(phase === "completed" || phase === "cancelled" ? { completedAt: now } : {}),
+        steps: steps.length > 0 ? steps : (anchorMsg?.liveTaskCard?.steps ?? []),
+      };
+
+      if (anchorMsg) {
+        anchorMsg.kind = "task_card";
+        anchorMsg.text = title;
+        anchorMsg.liveTaskCard = card;
+        const linkedTl = (draft.taskLines ?? []).find(
+          (t) => t.id === resolvedTaskLineId || t.cardMessageId === anchorMsg.id,
+        );
+        if (linkedTl) {
+          linkedTl.cardMessageId = anchorMsg.id;
+          linkedTl.liveTaskCard = structuredClone(card);
+        }
+        helpers.emitMessage(anchorMsg);
+        return { ok: true as const, created: false, taskLineId: resolvedTaskLineId, cardMessageId: anchorMsg.id };
+      }
+
+      const msg: Message = {
+        id: `msg_wf_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        threadId: resolvedThreadId,
+        role: "bot",
+        senderBotId: leadBotId,
+        senderName,
+        kind: "task_card",
+        text: title,
+        liveTaskCard: card,
+        createdAt: now,
+      };
+      msgs.push(msg);
+      helpers.emitMessage(msg);
+      return { ok: true as const, created: true, taskLineId: resolvedTaskLineId, cardMessageId: msg.id };
+    });
+
+    return { ok: true, status: "executed", code: "OK", data: outcome };
+  }
+
   if (input.tool === "schedule_wakeup") {
     const args = input.args ?? {};
     const snapNow = store.getSnapshot();
     const fallbackBotId = input.botId || snapNow.bots[0]?.id || "";
+    const wakeupThreadId =
+      typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : (input.threadId ?? "");
+    const wakeupSubBotId =
+      typeof args.subscriberBotId === "string" && args.subscriberBotId.trim()
+        ? args.subscriberBotId.trim()
+        : fallbackBotId;
+    const explicitCardMsgId =
+      typeof args.cardMessageId === "string" && args.cardMessageId.trim() ? args.cardMessageId.trim() : null;
+    const resolvedCardMsgId =
+      explicitCardMsgId ??
+      (wakeupThreadId ? findActiveBubbleAnchorMessage(snapNow, wakeupThreadId, wakeupSubBotId)?.id ?? null : null);
     const created = createWakeup(store, {
-      threadId: typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : (input.threadId ?? ""),
-      subscriberBotId:
-        typeof args.subscriberBotId === "string" && args.subscriberBotId.trim()
-          ? args.subscriberBotId.trim()
-          : fallbackBotId,
+      threadId: wakeupThreadId,
+      subscriberBotId: wakeupSubBotId,
       triggerKind: args.triggerKind as Parameters<typeof createWakeup>[1]["triggerKind"],
       targetBotId: typeof args.targetBotId === "string" ? args.targetBotId : null,
       targetProcessId: typeof args.targetProcessId === "string" ? args.targetProcessId : null,
@@ -1084,7 +1267,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       delaySeconds: typeof args.delaySeconds === "number" ? args.delaySeconds : null,
       instruction: typeof args.instruction === "string" ? args.instruction : "",
       createdBy: args.createdBy === "user" ? "user" : "bot",
-      cardMessageId: typeof args.cardMessageId === "string" ? args.cardMessageId : null,
+      cardMessageId: resolvedCardMsgId,
     });
     if (!created.ok) {
       return { ok: false, status: "confirmation_required", code: "WAKEUP_INVALID", reason: created.error };
@@ -1252,6 +1435,12 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       };
     });
 
+    const existingParallelTl = (snapNow.taskLines ?? []).find(
+      (t) =>
+        t.threadId === resolvedThreadId &&
+        t.leadBotId === fromBot.id &&
+        (t.status === "running" || t.status === "waiting_user"),
+    );
     const spawnRes = spawnWorkers(store, {
       parentThreadId: resolvedThreadId,
       fromBotId: fromBot.id,
@@ -1260,6 +1449,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         typeof args.title === "string" && args.title.trim()
           ? args.title.trim()
           : `并行派单 (${workers.length} 子任务)`,
+      ...(existingParallelTl ? { taskLineId: existingParallelTl.id } : {}),
       workers,
       approved: true,
       triggerAsync: process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST,
@@ -1370,6 +1560,12 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       task: prompt,
     }));
 
+    const existingBlindTl = (snapNow.taskLines ?? []).find(
+      (t) =>
+        t.threadId === resolvedThreadId &&
+        t.leadBotId === fromBot.id &&
+        (t.status === "running" || t.status === "waiting_user"),
+    );
     const spawnRes = spawnWorkers(store, {
       parentThreadId: resolvedThreadId,
       fromBotId: fromBot.id,
@@ -1378,6 +1574,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         typeof args.title === "string" && args.title.trim()
           ? args.title.trim()
           : `盲选对比 · ${prompt.slice(0, 32)}`,
+      ...(existingBlindTl ? { taskLineId: existingBlindTl.id } : {}),
       workers,
       approved: true,
       triggerAsync: process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST,
@@ -1537,11 +1734,14 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         };
       }
     }
+    const sanitizedContactMessage = targetGroup
+      ? sanitizeGroupNonMemberMentions(snapNow, targetGroup, message)
+      : message;
     const assignRes = createAssignments(store, {
       parentThreadId: resolvedThreadId,
       fromBotId: fromBot?.id ?? "bot_system",
       botIds: [targetBot.id],
-      message,
+      message: sanitizedContactMessage,
       ...(targetGroup ? { groupId: targetGroup.id } : {}),
       ...(args.triggerAsync === true ? { triggerAsync: true } : {}),
     });

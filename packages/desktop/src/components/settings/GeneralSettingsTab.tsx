@@ -40,6 +40,13 @@ const VOICE_POLISH_MODEL_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "gpt-6.1-terra", label: "GPT-6.1 Terra ($1.00/1M)" },
 ];
 
+const TURN_TIMEOUT_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 0, label: "不限时（默认 · 手动停止）" },
+  { value: 180, label: "3 分钟" },
+  { value: 300, label: "5 分钟" },
+  { value: 600, label: "10 分钟" },
+];
+
 const CATEGORIES: Array<{
   id: AboutMeCategory;
   label: string;
@@ -194,6 +201,30 @@ export function GeneralSettingsTab({
       // ignore storage errors
     }
     void onPatch({ voice: { polishModel: next } });
+  };
+
+  const configuredTurnTimeoutSec = (settings.ai as { turnTimeoutSec?: number } | undefined)?.turnTimeoutSec;
+  const [turnTimeoutSec, setTurnTimeoutSec] = useState<number>(() =>
+    typeof configuredTurnTimeoutSec === "number" &&
+    TURN_TIMEOUT_OPTIONS.some((opt) => opt.value === configuredTurnTimeoutSec)
+      ? configuredTurnTimeoutSec
+      : 0,
+  );
+
+  useEffect(() => {
+    if (
+      typeof configuredTurnTimeoutSec === "number" &&
+      TURN_TIMEOUT_OPTIONS.some((opt) => opt.value === configuredTurnTimeoutSec)
+    ) {
+      setTurnTimeoutSec(configuredTurnTimeoutSec);
+    } else if (configuredTurnTimeoutSec === undefined) {
+      setTurnTimeoutSec(0);
+    }
+  }, [configuredTurnTimeoutSec]);
+
+  const handleChangeTurnTimeout = (next: number) => {
+    setTurnTimeoutSec(next);
+    void onPatch({ ai: { turnTimeoutSec: next } });
   };
 
   // Language Packs state
@@ -995,6 +1026,28 @@ export function GeneralSettingsTab({
                 void onPatch({ profile: { launchAtLogin: v } });
               }}
             />
+          }
+        />
+        <SettingsRow
+          title="任务无响应超时"
+          description="单轮任务长时间无新输出时自动停止；设为不限时需手动点击停止"
+          control={
+            <select
+              value={String(turnTimeoutSec)}
+              onChange={(e) => handleChangeTurnTimeout(Number(e.target.value))}
+              className="tp-input"
+              style={{
+                width: 220,
+                height: 32,
+                fontSize: 12.5,
+              }}
+            >
+              {TURN_TIMEOUT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={String(opt.value)}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           }
         />
       </SettingsGroup>

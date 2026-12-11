@@ -433,6 +433,103 @@ function findBotMentionSpans(
   return Array.from(firstByBot.values()).sort((a, b) => a.start - b.start);
 }
 
+const GROUP_BROADCAST_MENTION_TOKENS = new Set([
+  "all",
+  "everyone",
+  "here",
+  "channel",
+  "所有人",
+  "全体成员",
+]);
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Validate `@Name` tokens in a bot message targeting a group chat against the group's actual
+ * `memberBotIds` + `memberFriendIds` (+ `snap.me.name`). Strips the `@` prefix from any
+ * non-member mention so phantom out-of-group `@mentions` never appear in a group thread,
+ * while preserving code blocks, emails, scoped packages (`@scope/pkg`), and valid members.
+ */
+export function sanitizeGroupNonMemberMentions(
+  snap: AppBootstrapSnapshot,
+  group: Group | null | undefined,
+  text: string,
+): string {
+  if (!group || !text || !text.includes("@")) return text;
+
+  const memberBotIdSet = new Set(group.memberBotIds ?? []);
+  const memberFriendIdSet = new Set(group.memberFriendIds ?? []);
+
+  const allowedNames = new Set<string>(GROUP_BROADCAST_MENTION_TOKENS);
+  for (const bot of snap.bots) {
+    if (memberBotIdSet.has(bot.id)) {
+      const name = bot.name.trim().toLowerCase();
+      if (name) allowedNames.add(name);
+      allowedNames.add(bot.id.toLowerCase());
+    }
+  }
+  for (const friend of snap.friends ?? []) {
+    if (memberFriendIdSet.has(friend.id)) {
+      const name = friend.name.trim().toLowerCase();
+      if (name) allowedNames.add(name);
+    }
+  }
+  const meName = snap.me?.name?.trim().toLowerCase();
+  if (meName) allowedNames.add(meName);
+
+  const knownNonMemberNames: string[] = [];
+  const seenNonMember = new Set<string>();
+  for (const bot of snap.bots) {
+    if (memberBotIdSet.has(bot.id)) continue;
+    const raw = bot.name.trim();
+    const lower = raw.toLowerCase();
+    if (raw && !allowedNames.has(lower) && !seenNonMember.has(lower)) {
+      seenNonMember.add(lower);
+      knownNonMemberNames.push(raw);
+    }
+  }
+  for (const friend of snap.friends ?? []) {
+    if (memberFriendIdSet.has(friend.id)) continue;
+    const raw = friend.name.trim();
+    const lower = raw.toLowerCase();
+    if (raw && !allowedNames.has(lower) && !seenNonMember.has(lower)) {
+      seenNonMember.add(lower);
+      knownNonMemberNames.push(raw);
+    }
+  }
+  knownNonMemberNames.sort((a, b) => b.length - a.length);
+
+  const sanitizeProse = (segment: string): string => {
+    let out = segment;
+    for (const nonMemberName of knownNonMemberNames) {
+      const endsWithAscii = /[A-Za-z0-9_]$/.test(nonMemberName);
+      const pattern = new RegExp(
+        `(^|[^A-Za-z0-9._%+-])@(${escapeRegExpLiteral(nonMemberName)})${endsWithAscii ? "(?![A-Za-z0-9_/-])" : "(?![/])"}`,
+        "gi",
+      );
+      out = out.replace(pattern, "$1$2");
+    }
+    // Strip any remaining unknown `@Token` mentions not belonging to group members (preserving emails, @scope/pkg, @Decorator(), @a.b)
+    out = out.replace(
+      /(^|[^A-Za-z0-9._%+-])@([\p{L}\p{N}_-]{2,32})(?![/(.])/gu,
+      (full, prefix: string, token: string) => {
+        if (allowedNames.has(token.toLowerCase())) {
+          return full;
+        }
+        return `${prefix}${token}`;
+      },
+    );
+    return out;
+  };
+
+  const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? part : sanitizeProse(part)))
+    .join("");
+}
+
 export function extractBotHandoffTargets(
   snap: AppBootstrapSnapshot,
   group: Group | null | undefined,
@@ -1224,6 +1321,20 @@ function finalizeCompletedBotTurn(
       isDuplicateOfPrecedingBotMessage(msgs, msgIdx),
   );
 
+  const groupForSanitize = snapNow.groups.find((g) => g.threadId === opts.threadId);
+  const sanitizedGroupText =
+    !shouldRemoveGhost &&
+    !shouldRemoveDup &&
+    targetMsg &&
+    targetMsg.role === "bot" &&
+    groupForSanitize &&
+    targetMsg.text.includes("@")
+      ? sanitizeGroupNonMemberMentions(snapNow, groupForSanitize, targetMsg.text)
+      : null;
+  const shouldSanitizeMentions = Boolean(
+    sanitizedGroupText !== null && targetMsg && sanitizedGroupText !== targetMsg.text,
+  );
+
   const botNow = snapNow.bots.find((b) => b.id === opts.botId);
   const hasQueued = (botTurnQueues.get(opts.botId)?.length ?? 0) > 0;
   const hasOtherActiveRun = isThreadAiRunActive(undefined, opts.botId);
@@ -1234,12 +1345,12 @@ function finalizeCompletedBotTurn(
       (botNow.busy || (botNow.turnPhase && botNow.turnPhase !== "idle")),
   );
 
-  if (!shouldRemoveGhost && !shouldRemoveDup && !shouldResetBot) {
+  if (!shouldRemoveGhost && !shouldRemoveDup && !shouldResetBot && !shouldSanitizeMentions) {
     return { removed: false };
   }
 
   let removedMessageId: string | null = null;
-  store.mutate("bot_turn_post_cleanup", (draft) => {
+  store.mutate("bot_turn_post_cleanup", (draft, helpers) => {
     if ((shouldRemoveGhost || shouldRemoveDup) && opts.botMessageId) {
       const list = draft.messagesByThread[opts.threadId];
       if (list) {
@@ -1252,6 +1363,17 @@ function finalizeCompletedBotTurn(
         ) {
           list.splice(idx, 1);
           removedMessageId = opts.botMessageId;
+        }
+      }
+    } else if (shouldSanitizeMentions && opts.botMessageId && sanitizedGroupText !== null) {
+      const list = draft.messagesByThread[opts.threadId];
+      const msg = list?.find((m) => m.id === opts.botMessageId);
+      if (msg && msg.text !== sanitizedGroupText) {
+        msg.text = sanitizedGroupText;
+        helpers.emitMessage(msg);
+        const th = draft.threads.find((t) => t.id === opts.threadId);
+        if (th && list && list[list.length - 1]?.id === msg.id) {
+          th.lastMessagePreview = sanitizedGroupText.slice(0, 120);
         }
       }
     }
@@ -1479,6 +1601,20 @@ registerWakeupDispatcher((store, wakeup, triggerSummary) => {
     text: prompt,
     createdAt: Date.now(),
   };
+  // Type-2 in-task wakeup reuse: inherit parent workflow's cardMessageId & taskLineId so zero extra bubbles are spawned
+  const wakeupCardMessageId =
+    typeof wakeup.cardMessageId === "string" && wakeup.cardMessageId.trim()
+      ? wakeup.cardMessageId.trim()
+      : null;
+  const wakeupParentCardMsg = wakeupCardMessageId
+    ? (snap.messagesByThread[wakeup.threadId] ?? []).find((m) => m.id === wakeupCardMessageId)
+    : undefined;
+  const wakeupParentTaskLineId =
+    wakeupParentCardMsg?.liveTaskCard?.taskLineId ??
+    (wakeupCardMessageId
+      ? (snap.taskLines ?? []).find((t) => t.cardMessageId === wakeupCardMessageId)?.id ?? null
+      : null);
+
   enqueueBotTurn(store, bot.id, wakeup.threadId, () =>
     runQueuedBotAiTurn(store, {
       threadId: wakeup.threadId,
@@ -1488,6 +1624,8 @@ registerWakeupDispatcher((store, wakeup, triggerSummary) => {
       isGroup,
       allowConcurrentInThread: isGroup,
       omitReplyTo: true,
+      ...(wakeupCardMessageId ? { reuseCardMessageId: wakeupCardMessageId } : {}),
+      ...(wakeupParentTaskLineId ? { taskLineId: wakeupParentTaskLineId } : {}),
       onTurnComplete: (info: TurnCompleteInfo) => {
         handleBotTurnCompleteHandoff(store, info, {
           handoffDepth: 0,
@@ -1496,6 +1634,7 @@ registerWakeupDispatcher((store, wakeup, triggerSummary) => {
           isDispatchMode: false,
           dispatchStrategy: "auto",
           leadBotId: bot.id,
+          ...(wakeupParentTaskLineId ? { parentTaskLineId: wakeupParentTaskLineId } : {}),
         });
       },
     }),
@@ -1518,6 +1657,9 @@ registerLoopRoundDispatcher((store, input) => {
     text: input.promptText,
     createdAt: Date.now(),
   };
+  const loopCardMessageId = input.taskLineId
+    ? (snap.taskLines ?? []).find((t) => t.id === input.taskLineId)?.cardMessageId ?? null
+    : null;
   enqueueBotTurn(store, bot.id, input.threadId, () =>
     runQueuedBotAiTurn(store, {
       threadId: input.threadId,
@@ -1527,6 +1669,7 @@ registerLoopRoundDispatcher((store, input) => {
       isGroup,
       allowConcurrentInThread: isGroup,
       taskLineId: input.taskLineId,
+      ...(loopCardMessageId ? { reuseCardMessageId: loopCardMessageId } : {}),
       omitReplyTo: true,
       onTurnComplete: (info: TurnCompleteInfo) => {
         handleBotTurnCompleteHandoff(store, info, {
@@ -2674,6 +2817,9 @@ export function dispatchBotToThread(
       };
     }
 
+    const sanitizedText = targetGroup
+      ? sanitizeGroupNonMemberMentions(snap, targetGroup, cleanText)
+      : cleanText;
     const now = Date.now();
     const dispatchedMsg: Message = {
       id: makeId("msg"),
@@ -2682,7 +2828,7 @@ export function dispatchBotToThread(
       senderBotId: fromBot.id,
       senderName: fromBot.name,
       kind: "text",
-      text: cleanText,
+      text: sanitizedText,
       createdAt: now,
     };
     if (workMode === "dispatch") {
@@ -2692,7 +2838,7 @@ export function dispatchBotToThread(
     }
     (snap.messagesByThread[targetThread.id] ??= []).push(dispatchedMsg);
     targetThread.hidden = false;
-    targetThread.lastMessagePreview = cleanText.slice(0, 120);
+    targetThread.lastMessagePreview = sanitizedText.slice(0, 120);
     targetThread.lastMessageAt = now;
     helpers.emitMessage(dispatchedMsg);
 
@@ -2700,7 +2846,7 @@ export function dispatchBotToThread(
     const isGroup = targetThread.kind === "group" && Boolean(targetGroup);
     let candidateBots: Bot[] = [];
     if (isGroup && targetGroup) {
-      const mentionedTargets = extractBotHandoffTargets(snap, targetGroup, fromBot.id, cleanText);
+      const mentionedTargets = extractBotHandoffTargets(snap, targetGroup, fromBot.id, sanitizedText);
       if (mentionedTargets.length > 0) {
         candidateBots = workMode === "dispatch" ? mentionedTargets : [mentionedTargets[0]!];
       } else {
@@ -3351,7 +3497,8 @@ function handleBotTurnCompleteHandoff(
       const threadMsgs = (draft.messagesByThread[info.threadId] ??= []);
       const existingCard =
         (tl.cardMessageId ? threadMsgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
-        threadMsgs.find((m) => m.liveTaskCard?.taskLineId === tl.id);
+        threadMsgs.find((m) => m.liveTaskCard?.taskLineId === tl.id) ??
+        (info.botMessageId ? threadMsgs.find((m) => m.id === info.botMessageId) : undefined);
       if (existingCard) {
         const mergedCard = mergeLiveTaskCardPayloads(existingCard.liveTaskCard, tl.liveTaskCard);
         tl.liveTaskCard = structuredClone(mergedCard);

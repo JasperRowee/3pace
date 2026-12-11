@@ -269,6 +269,44 @@ const DISCUSS_EXEC_INTENT_RE =
   /(?:修改|改动|改一下|改成|改掉|重构|修复|修一下|修好|实现|写一个|写代码|编写|新增|新建|创建文件|添加|加上|删除|删掉|移除|替换|部署|发布|提交|运行|执行|跑一下|安装|升级|初始化|生成代码|改文件|写文件|\bfix\b|\brefactor\b|\bimplement\b|\bedit\b|\bmodify\b|\bcreate\b|\bdelete\b|\bremove\b|\bdeploy\b|\brun\b|\bbuild\b|\bcommit\b|\binstall\b|\bwrite\s+(?:a|the|code|file))/i;
 
 /**
+ * Empty pre-response bot placeholder check:
+ * Hide bot bubbles that have no text, no liveTaskCard, no actionCard, no attachments,
+ * no toolCalls/toolTrace, and no other card content until the first real payload arrives.
+ */
+function isEmptyBotPlaceholder(msg: Message, matchedDiffsCount: number): boolean {
+  if (msg.role !== "bot") return false;
+  const raw = msg as Message & {
+    isRemoteFriend?: boolean;
+    senderFriendId?: string | null;
+    toolCalls?: unknown[];
+    toolTrace?: unknown[];
+  };
+  if (raw.isRemoteFriend || raw.senderFriendId) return false;
+  const hasText = Boolean((msg.text || "").trim());
+  const hasLiveTaskCard = Boolean(msg.liveTaskCard);
+  const hasActionCard = Boolean(msg.actionCard);
+  const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
+  const hasToolCalls =
+    (Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0) ||
+    (Array.isArray(raw.toolTrace) && raw.toolTrace.length > 0);
+  const hasOtherCard = Boolean(
+    msg.skillShare ||
+      msg.blindResult ||
+      msg.interviewSession ||
+      (msg.workflowSteps?.length ?? 0) > 0 ||
+      matchedDiffsCount > 0,
+  );
+  return (
+    !hasText &&
+    !hasLiveTaskCard &&
+    !hasActionCard &&
+    !hasAttachments &&
+    !hasToolCalls &&
+    !hasOtherCard
+  );
+}
+
+/**
  * Confirm-Before-Render gate:
  * Suppress premature empty bot placeholders and early unconfirmed `task_card`s
  * (planning / dispatching with no confirmed workers, claim pool, or approval plan yet)
@@ -280,6 +318,7 @@ function isUnconfirmedPendingMessage(msg: Message, matchedDiffsCount: number): b
     isRemoteFriend?: boolean;
     senderFriendId?: string | null;
     toolCalls?: Array<{ name?: string }>;
+    toolTrace?: unknown[];
   };
   if (raw.isRemoteFriend || raw.senderFriendId) return false;
 
@@ -324,7 +363,9 @@ function isUnconfirmedPendingMessage(msg: Message, matchedDiffsCount: number): b
 
   if (msg.kind === "text") {
     const hasText = Boolean(msg.text && msg.text.trim().length > 0);
-    const hasToolCalls = Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0;
+    const hasToolCalls =
+      (Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0) ||
+      (Array.isArray(raw.toolTrace) && raw.toolTrace.length > 0);
     const hasAttachments = (msg.attachments?.length ?? 0) > 0;
     const hasExtras = Boolean(
       msg.actionCard ||
@@ -557,6 +598,8 @@ export function ChatStream({
     botId?: string | null;
     at: number;
   } | null>(null);
+  const [retryingMsgIds, setRetryingMsgIds] = useState<Set<string>>(() => new Set());
+  const shownBotMessageIdsRef = useRef<Set<string>>(new Set());
 
   const lastMarkedReadRef = useRef<string>("");
   const lastSentGuardRef = useRef<{ threadId: string; text: string; at: number } | null>(null);
@@ -2204,7 +2247,8 @@ export function ChatStream({
         }
       }
       const diffsCount = reviewDiffsByMessageId.get(m.id)?.length ?? 0;
-      if (isUnconfirmedPendingMessage(m, diffsCount)) {
+      const isAlreadyShown = m.role === "bot" && shownBotMessageIdsRef.current.has(m.id);
+      if (!isAlreadyShown && (isEmptyBotPlaceholder(m, diffsCount) || isUnconfirmedPendingMessage(m, diffsCount))) {
         suppressed.push(m);
       } else {
         rawVisible.push(m);
@@ -2296,6 +2340,16 @@ export function ChatStream({
       }
       return true;
     });
+
+    for (const m of visible) {
+      if (m.role === "bot") {
+        shownBotMessageIdsRef.current.add(m.id);
+      }
+    }
+    if (shownBotMessageIdsRef.current.size > 1200) {
+      const keep = new Set(visible.filter((m) => m.role === "bot").map((m) => m.id));
+      shownBotMessageIdsRef.current = keep;
+    }
 
     return { visibleMessages: visible, suppressedPendingMessages: suppressed };
   }, [messages, reviewDiffsByMessageId]);
@@ -2923,6 +2977,39 @@ export function ChatStream({
       }
     }
   };
+
+  const handleRetryFailedMessage = useCallback(
+    async (failedMsg: Message) => {
+      const targetThreadId = failedMsg.threadId || currentThreadIdRef.current;
+      if (!targetThreadId || retryingMsgIds.has(failedMsg.id)) return;
+      setRetryingMsgIds((prev) => {
+        const next = new Set(prev);
+        next.add(failedMsg.id);
+        return next;
+      });
+      try {
+        await sendMessage(targetThreadId, failedMsg.text ?? "", {
+          clientMsgId: failedMsg.id,
+          replyToId: failedMsg.replyToId ?? null,
+          attachments: failedMsg.attachments,
+          contextCapsule: failedMsg.contextCapsule ?? null,
+          ...(failedMsg.contextCapsules?.length ? { contextCapsules: failedMsg.contextCapsules } : {}),
+        });
+      } catch {
+        // Error state remains visible on the message bubble via AppStateContext
+      } finally {
+        if (!isUnmountedRef.current) {
+          setRetryingMsgIds((prev) => {
+            if (!prev.has(failedMsg.id)) return prev;
+            const next = new Set(prev);
+            next.delete(failedMsg.id);
+            return next;
+          });
+        }
+      }
+    },
+    [retryingMsgIds, sendMessage],
+  );
 
   const handleSendQueuedNow = async (item: QueuedChatItem) => {
     setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));
@@ -3715,9 +3802,33 @@ export function ChatStream({
 
               if (!useUnifiedContainer) {
                 const onlyMsg = chain.items[0]!;
+                const failedMeta = onlyMsg as Message & { sendFailed?: boolean; sendError?: string };
+                const isFailedUserMsg = onlyMsg.role === "user" && Boolean(failedMeta.sendFailed);
+                const isRetrying = retryingMsgIds.has(onlyMsg.id);
                 return (
                   <div key={onlyMsg.id} className="flex flex-col">
                     {renderRow(onlyMsg, 0, false)}
+                    {isFailedUserMsg ? (
+                      <div className="mt-1 flex justify-end pr-1">
+                        <button
+                          type="button"
+                          disabled={isRetrying}
+                          onClick={() => void handleRetryFailedMessage(onlyMsg)}
+                          title={failedMeta.sendError || "发送失败，点击重试"}
+                          className="tp-press inline-flex items-center gap-1 rounded-full border-0 bg-transparent px-2 py-0.5 text-[11px] font-medium transition-colors hover:bg-[color-mix(in_srgb,var(--status-danger)_10%,transparent)] cursor-pointer disabled:opacity-50"
+                          style={{ color: "var(--status-danger)" }}
+                        >
+                          {isRetrying ? (
+                            <>
+                              <Loader2 size={11} className="animate-spin" />
+                              <span>重试中…</span>
+                            </>
+                          ) : (
+                            <span>发送失败 · 点击重试</span>
+                          )}
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
                 );
               }

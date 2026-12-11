@@ -154,6 +154,9 @@ export function ChatComposerBar({
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceTranscribing, setVoiceTranscribing] = useState(false);
   const [voiceHint, setVoiceHint] = useState<string | null>(null);
+  const [polishedUndoRaw, setPolishedUndoRaw] = useState<string | null>(null);
+  const voiceLastSpokenRef = useRef("");
+  const voiceUndoTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastConsumedMentionIdRef = useRef<number | null>(null);
@@ -183,6 +186,60 @@ export function ChatComposerBar({
     }, durationMs);
   };
 
+  const runVoiceAutoPolish = async (prefix: string, rawSpoken: string) => {
+    const cleaned = rawSpoken.trim();
+    if (cleaned.length < 4) return;
+    let enabled = true;
+    let preferredModel: string | undefined;
+    try {
+      if (typeof localStorage !== "undefined") {
+        if (localStorage.getItem("3pace:voice-polish-enabled") === "false") enabled = false;
+        const m = localStorage.getItem("3pace:voice-polish-model");
+        if (m) preferredModel = m;
+      }
+    } catch {
+      // ignore
+    }
+    if (!enabled) return;
+
+    setVoiceTranscribing(true);
+    setVoiceHint("正在自动润色…");
+    try {
+      const apiBase = (getNativeConfig()?.apiBase || "").replace(/\/+$/, "");
+      const res = await fetch(`${apiBase}/api/voice/polish`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({ text: cleaned, ...(preferredModel ? { model: preferredModel } : {}) }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        text?: string;
+        polished?: boolean;
+      } | null;
+      if (isUnmountedRef.current) return;
+      if (data?.ok && data.text?.trim() && data.text.trim() !== cleaned) {
+        const rawMerged = mergeVoiceText(prefix, cleaned);
+        setDraft(mergeVoiceText(prefix, data.text.trim()));
+        setPolishedUndoRaw(rawMerged);
+        if (voiceUndoTimerRef.current !== null) window.clearTimeout(voiceUndoTimerRef.current);
+        voiceUndoTimerRef.current = window.setTimeout(() => {
+          voiceUndoTimerRef.current = null;
+          if (!isUnmountedRef.current) setPolishedUndoRaw(null);
+        }, 6500);
+        setVoiceHint(null);
+      } else {
+        setVoiceHint(null);
+      }
+    } catch {
+      if (!isUnmountedRef.current) setVoiceHint(null);
+    } finally {
+      if (!isUnmountedRef.current) setVoiceTranscribing(false);
+    }
+  };
+
   // Subscribe to iOS native Apple Speech.framework live dictation events
   useEffect(() => {
     const handleNativeVoice = (ev: Event) => {
@@ -191,18 +248,26 @@ export function ChatComposerBar({
       const spoken = typeof detail.text === "string" ? detail.text : "";
 
       if (spoken.trim()) {
+        voiceLastSpokenRef.current = spoken.trim();
         setDraft(mergeVoiceText(voicePrefixRef.current, spoken));
       }
 
       if (state === "listening") {
         setVoiceActive(true);
         setVoiceHint("正在聆听…");
+        setPolishedUndoRaw(null);
       } else if (state === "error") {
         setVoiceActive(false);
+        voiceLastSpokenRef.current = "";
         showTransientVoiceHint(detail.error || "语音识别失败", 3200);
       } else if (state === "idle" || detail.isFinal) {
         setVoiceActive(false);
+        const finalSpoken = spoken.trim() || voiceLastSpokenRef.current;
+        voiceLastSpokenRef.current = "";
         setVoiceHint(null);
+        if (finalSpoken) {
+          void runVoiceAutoPolish(voicePrefixRef.current, finalSpoken);
+        }
       }
     };
 
@@ -505,9 +570,11 @@ export function ChatComposerBar({
             if (isUnmountedRef.current) return;
             if (data?.ok && data.text?.trim()) {
               const spoken = data.text.trim();
+              const prefixBefore = draft;
               setDraft((prev) => mergeVoiceText(prev, spoken));
               setVoiceHint(null);
               textareaRef.current?.focus();
+              void runVoiceAutoPolish(prefixBefore, spoken);
             } else if (data?.ok) {
               showTransientVoiceHint("未识别到清晰文字");
             } else {
@@ -1006,18 +1073,44 @@ export function ChatComposerBar({
               )}
             </button>
 
-            {(voiceActive || voiceTranscribing || voiceHint) && (
-              <span
-                style={{
-                  fontSize: 11,
-                  color: voiceActive ? "#DC2626" : "var(--m-ink-3)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {voiceHint ?? (voiceTranscribing ? "正在转文字…" : "正在聆听…")}
-              </span>
+            {(voiceActive || voiceTranscribing || voiceHint || polishedUndoRaw) && (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                {(voiceActive || voiceTranscribing || voiceHint) && (
+                  <span
+                    style={{
+                      fontSize: 11,
+                      color: voiceActive ? "#DC2626" : "var(--m-ink-3)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {voiceHint ?? (voiceTranscribing ? "正在转文字…" : "正在聆听…")}
+                  </span>
+                )}
+                {!voiceActive && !voiceTranscribing && polishedUndoRaw && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraft(polishedUndoRaw);
+                      setPolishedUndoRaw(null);
+                    }}
+                    style={{
+                      padding: "2px 8px",
+                      borderRadius: 999,
+                      border: "0.5px solid #E4E4E7",
+                      background: "#FAFAFA",
+                      color: "#52525B",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    已润色 · 还原原文
+                  </button>
+                )}
+              </div>
             )}
             {!voiceActive && !voiceTranscribing && !voiceHint && !disabled && threadKind !== "friend_dm" && onOpenPermissionSheet && (() => {
               const effPerm = normalizeMobilePermissionMode(permissionMode);

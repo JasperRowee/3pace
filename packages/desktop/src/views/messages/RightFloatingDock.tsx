@@ -77,6 +77,7 @@ import { BotAppearanceModal } from "../contacts/BotAppearanceModal.tsx";
 import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { AssistantProactiveSettingsCard } from "../../components/AssistantProactiveSettingsCard.tsx";
 import { stripMarkdownFileLinks } from "./LiveTaskCard.tsx";
 import { LiveBrowserPanel } from "./LiveBrowserPanel.tsx";
 import { LivePtyTerminalPanel } from "./LivePtyTerminalPanel.tsx";
@@ -4027,6 +4028,9 @@ function DockSettingsTab({
 
   return (
     <div className="flex flex-col gap-3">
+      {/* Personal Assistant DM: Proactive Mode, Briefings, Tone & Filter Rules */}
+      {isPersonalAssistantDm ? <AssistantProactiveSettingsCard compact /> : null}
+
       {/* Pin Chat & Visibility (Hidden for Personal Assistant DM; shown for Regular Bot DM, Friend DM, and Groups) */}
       {!isPersonalAssistantDm ? (
         <div

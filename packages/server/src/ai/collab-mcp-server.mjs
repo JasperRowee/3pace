@@ -809,7 +809,7 @@ const TOOLS = [
   {
     name: "manage_heartbeat",
     description:
-      "Inspect or manage the Personal Assistant's own heartbeat schedule, quiet hours, include/exclude rules, dailyBriefingTimes (e.g. ['09:00', '21:00']), customChecks, or trigger an immediate briefing.",
+      "Inspect or manage the Personal Assistant's proactive mode ('reactive' | 'balanced' | 'active'), toneStyle, schedule, quiet hours, include/exclude rules, dailyBriefingTimes (default ['09:00', '21:00']), customChecks, or trigger an immediate briefing.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -820,7 +820,18 @@ const TOOLS = [
           description: "Heartbeat management action.",
         },
         enabled: { type: "boolean", description: "Enable or disable proactive heartbeat." },
-        intervalMinutes: { type: "number", description: "Heartbeat check interval in minutes." },
+        proactiveMode: {
+          type: "string",
+          enum: ["reactive", "balanced", "active"],
+          description:
+            "Proactive cadence: 'reactive' (quiet/on-demand only), 'balanced' (morning/evening briefings + urgent emails only), 'active' (periodic interval checks).",
+        },
+        toneStyle: {
+          type: "string",
+          description:
+            "Optional user-coachable communication tone / partner style preference (e.g. '像真人搭档，直接给结论和方案，少客套').",
+        },
+        intervalMinutes: { type: "number", description: "Heartbeat check interval in minutes (used in active mode)." },
         quietHoursStart: { type: "string", description: "Quiet hours start HH:MM (e.g. '23:00')." },
         quietHoursEnd: { type: "string", description: "Quiet hours end HH:MM (e.g. '08:00')." },
         includeRules: { type: "array", items: { type: "string" }, description: "Keywords/rules to always surface." },

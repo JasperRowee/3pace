@@ -371,98 +371,136 @@ export function radiiToPath(
 
 export function renderLivingBgSvg(pattern: LivingPattern, palette: LivingPalette): string {
   const { c1, c2, c3 } = palette;
+  const sheenTopOp = palette.dark ? "0.10" : "0.15";
+  const sheenDotOp = palette.dark ? "0.09" : "0.13";
+  const shadeBotFill = palette.dark ? "#000000" : palette.ink;
+  const shadeBotOp = palette.dark ? "0.16" : "0.10";
+  const sheen =
+    `<g class="bg-sheen" pointer-events="none">` +
+    `<ellipse cx="32" cy="23" rx="34" ry="19" transform="rotate(-18 32 23)" fill="#FFFFFF" opacity="${sheenTopOp}"/>` +
+    `<ellipse cx="26" cy="18" rx="14" ry="7" transform="rotate(-18 26 18)" fill="#FFFFFF" opacity="${sheenDotOp}"/>` +
+    `<ellipse cx="52" cy="91" rx="48" ry="18" fill="${shadeBotFill}" opacity="${shadeBotOp}"/>` +
+    `</g>`;
+
+  const base = (fill: string) => `<g class="bg-base"><rect x="-50" y="-50" width="200" height="200" fill="${fill}"/></g>`;
+
   switch (pattern) {
     case "wave":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<path d="M-10 42 Q25 18 55 42 T115 38 L115 110 L-10 110 Z" fill="${c2}"/>` +
-        `<path d="M-10 78 Q30 62 65 80 T115 74 L115 110 L-10 110 Z" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow"><path d="M-50 38 Q-12 56 12 34 Q32 16 55 42 Q84 62 118 36 Q135 24 150 36 L150 150 L-50 150 Z" fill="${c2}"/></g>` +
+        `<g class="bg-accent"><path d="M-50 76 Q-12 86 14 72 Q38 60 66 80 Q96 94 128 74 Q140 68 150 74 L150 150 L-50 150 Z" fill="${c3}"/></g>` +
+        sheen
       );
     case "horizon":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<rect y="56" width="100" height="44" fill="${c2}"/>` +
-        `<rect y="84" width="100" height="16" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow"><rect x="-48" y="55" width="196" height="95" fill="${c2}"/></g>` +
+        `<g class="bg-accent"><rect x="-48" y="83" width="196" height="67" fill="${c3}"/></g>` +
+        sheen
       );
     case "diagonal":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<polygon points="0,0 100,0 0,100" fill="${c2}"/>` +
-        `<circle cx="84" cy="84" r="24" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow"><polygon points="-50,-50 150,-50 -50,150" fill="${c2}"/></g>` +
+        `<g class="bg-accent"><circle cx="82" cy="82" r="26" fill="${c3}"/></g>` +
+        sheen
       );
     case "arch":
       return (
-        `<rect width="100" height="100" fill="${c3}"/>` +
-        `<path d="M12 105 L12 46 A38 38 0 0 1 88 46 L88 105 Z" fill="${c1}"/>` +
-        `<path d="M12 46 A38 38 0 0 1 88 46 Z" fill="${c2}"/>`
+        base(c3) +
+        `<g class="bg-flow">` +
+        `<path d="M10 148 L10 46 A40 40 0 0 1 90 46 L90 148 Z" fill="${c1}"/>` +
+        `<path d="M10 46.8 A40 40 0 0 1 90 46.8 Z" fill="${c2}"/>` +
+        `</g>` +
+        sheen
       );
     case "orb":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<circle cx="28" cy="26" r="44" fill="${c2}"/>` +
-        `<circle cx="82" cy="82" r="26" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow"><circle cx="28" cy="26" r="46" fill="${c2}"/></g>` +
+        `<g class="bg-accent"><circle cx="82" cy="82" r="28" fill="${c3}"/></g>` +
+        sheen
       );
     case "stripes":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<polygon points="-20,65 65,-20 112,-20 -20,112" fill="${c2}"/>` +
-        `<polygon points="28,120 120,28 120,66 66,120" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow"><polygon points="-50,92 92,-50 144,-50 -50,144" fill="${c2}"/></g>` +
+        `<g class="bg-accent"><polygon points="0,150 150,0 150,50 50,150" fill="${c3}"/></g>` +
+        sheen
       );
     case "rings":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<circle cx="56" cy="54" r="44" fill="${c2}"/>` +
-        `<circle cx="56" cy="54" r="24" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow"><circle cx="56" cy="54" r="46" fill="${c2}"/></g>` +
+        `<g class="bg-accent"><circle cx="56" cy="54" r="25" fill="${c3}"/></g>` +
+        sheen
       );
     case "checker":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<rect x="33.33" y="0" width="33.34" height="33.34" fill="${c2}"/>` +
-        `<rect x="0" y="33.33" width="33.34" height="33.34" fill="${c2}"/>` +
-        `<rect x="66.66" y="33.33" width="33.34" height="33.34" fill="${c2}"/>` +
-        `<rect x="33.33" y="66.66" width="33.34" height="33.34" fill="${c2}"/>` +
-        `<rect x="66.66" y="0" width="33.34" height="33.34" fill="${c3}"/>` +
-        `<rect x="0" y="66.66" width="33.34" height="33.34" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow">` +
+        `<rect x="33.1" y="-48" width="33.9" height="81.9" fill="${c2}"/>` +
+        `<rect x="-48" y="33.1" width="81.9" height="33.9" fill="${c2}"/>` +
+        `<rect x="66.4" y="33.1" width="81.9" height="33.9" fill="${c2}"/>` +
+        `<rect x="33.1" y="66.4" width="33.9" height="81.9" fill="${c2}"/>` +
+        `<rect x="66.4" y="-48" width="81.9" height="81.9" fill="${c3}"/>` +
+        `<rect x="-48" y="66.4" width="81.9" height="81.9" fill="${c3}"/>` +
+        `</g>` +
+        sheen
       );
     case "sunrise":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<path d="M12 66 A38 38 0 0 1 88 66 Z" fill="${c3}"/>` +
-        `<rect y="64" width="100" height="36" fill="${c2}"/>`
+        base(c1) +
+        `<g class="bg-accent"><circle cx="50" cy="66" r="38" fill="${c3}"/></g>` +
+        `<g class="bg-flow"><rect x="-48" y="64" width="196" height="86" fill="${c2}"/></g>` +
+        sheen
       );
     case "split":
       return (
-        `<rect width="50" height="100" fill="${c1}"/>` +
-        `<rect x="50" width="50" height="100" fill="${c2}"/>` +
-        `<circle cx="84" cy="20" r="22" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow"><rect x="50" y="-48" width="98" height="196" fill="${c2}"/></g>` +
+        `<g class="bg-accent"><circle cx="84" cy="20" r="24" fill="${c3}"/></g>` +
+        sheen
       );
     case "dots":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<circle cx="18" cy="20" r="15" fill="${c2}"/>` +
-        `<circle cx="82" cy="24" r="18" fill="${c3}"/>` +
-        `<circle cx="22" cy="82" r="19" fill="${c3}"/>` +
-        `<circle cx="80" cy="80" r="14" fill="${c2}"/>`
+        base(c1) +
+        `<g class="bg-flow">` +
+        `<circle cx="18" cy="20" r="16" fill="${c2}"/>` +
+        `<circle cx="80" cy="80" r="15" fill="${c2}"/>` +
+        `</g>` +
+        `<g class="bg-accent">` +
+        `<circle cx="82" cy="24" r="19" fill="${c3}"/>` +
+        `<circle cx="22" cy="82" r="20" fill="${c3}"/>` +
+        `</g>` +
+        sheen
       );
     case "ribbon":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<path d="M-12 22 C22 -6 44 58 112 20 L112 60 C46 98 20 34 -12 62 Z" fill="${c2}"/>` +
-        `<path d="M-12 66 C26 42 54 96 112 68 L112 112 L-12 112 Z" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow"><path d="M-48 26 C4 -10 42 58 148 16 L148 58 C44 100 2 32 -48 68 Z" fill="${c2}"/></g>` +
+        `<g class="bg-accent"><path d="M-48 68 C10 40 54 96 148 64 L148 150 L-48 150 Z" fill="${c3}"/></g>` +
+        sheen
       );
     case "prism":
       return (
-        `<rect width="100" height="100" fill="${c1}"/>` +
-        `<polygon points="0,0 100,0 52,58" fill="${c2}"/>` +
-        `<polygon points="100,0 100,100 52,58" fill="${c3}"/>`
+        base(c1) +
+        `<g class="bg-flow">` +
+        `<polygon points="-48,-48 148,-48 52,58" fill="${c2}"/>` +
+        `<polygon points="148,-48 148,148 51.5,57.5" fill="${c3}"/>` +
+        `</g>` +
+        sheen
       );
     case "quarter":
     default:
       return (
-        `<rect width="50" height="50" fill="${c1}"/>` +
-        `<rect x="50" width="50" height="50" fill="${c2}"/>` +
-        `<rect y="50" width="50" height="50" fill="${c3}"/>` +
-        `<rect x="50" y="50" width="50" height="50" fill="${c1}"/>`
+        base(c1) +
+        `<g class="bg-flow">` +
+        `<rect x="49.7" y="-48" width="98.6" height="98.6" fill="${c2}"/>` +
+        `<rect x="-48" y="49.7" width="98.6" height="98.6" fill="${c3}"/>` +
+        `</g>` +
+        sheen
       );
   }
 }
@@ -538,7 +576,40 @@ function resolveAccessoriesFromOptions(opts: {
 
 const HEADWEAR_SET = new Set<LivingAccessory>(["beanie", "beret", "tophat", "crown"]);
 const TOP_AURA_SET = new Set<LivingAccessory>(["antenna", "halo"]);
-const NECK_SET = new Set<LivingAccessory>(["scarf", "tie", "bowtie", "badge"]);
+const NECK_SET = new Set<LivingAccessory>(["scarf", "tie", "bowtie"]);
+const LIVING_REF_RADIUS = 44;
+
+type PatternMotionFamily = "fluid" | "orbs" | "facets";
+
+function getPatternMotionFamily(pattern: LivingPattern): PatternMotionFamily {
+  switch (pattern) {
+    case "wave":
+    case "ribbon":
+    case "horizon":
+    case "sunrise":
+      return "fluid";
+    case "orb":
+    case "rings":
+    case "dots":
+      return "orbs";
+    default:
+      return "facets";
+  }
+}
+
+function clampVal(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function computeContourMetrics(
+  radii: ArrayLike<number>,
+  bodyScaleFactor: number,
+): { liveTopY: number; liveBottomY: number; bottomWidthRatio: number } {
+  const liveTopY = (LIVING_REF_RADIUS - radii[48]!) * bodyScaleFactor;
+  const liveBottomY = (radii[16]! - LIVING_REF_RADIUS) * bodyScaleFactor;
+  const bottomWidthRatio = clampVal(((radii[12]! + radii[20]!) * 0.5) / LIVING_REF_RADIUS, 0.72, 1.12);
+  return { liveTopY, liveBottomY, bottomWidthRatio };
+}
 
 export function isHatAccessory(accessory: LivingAccessoriesInput): boolean {
   const list = toAccessoryList(accessory);
@@ -561,10 +632,10 @@ export function getBodyTransformForAccessory(accessory: LivingAccessoriesInput):
   const hasTopAura = list.some((a) => TOP_AURA_SET.has(a));
   const hasHeadphones = list.includes("headphones");
   if (hasHat || hasTopAura) {
-    return "translate(50 56) scale(0.86) translate(-50 -50)";
+    return "translate(50 55) scale(0.90) translate(-50 -50)";
   }
   if (hasHeadphones) {
-    return "translate(50 53) scale(0.86) translate(-50 -50)";
+    return "translate(50 52.5) scale(0.90) translate(-50 -50)";
   }
   return "";
 }
@@ -583,34 +654,39 @@ export function renderLivingAuraSvg(
 
   let out = "";
 
-  // 1. Signal Antenna — minimalist precision mast + luminous orb + clean signal arc
+  // 1. Signal Antenna — anodized collar seated into the head contour + tapered mast + concentric signal arcs
   if (set.has("antenna")) {
     out +=
       `<g class="acc-antenna">` +
-      `<rect x="46" y="16.2" width="8" height="3.2" rx="1.6" fill="${main}"/>` +
-      `<line x1="50" y1="16.5" x2="50" y2="7.2" stroke="${main}" stroke-width="2.4" stroke-linecap="round"/>` +
-      `<path d="M43.2 4.6 A7.8 7.8 0 0 1 56.8 4.6" fill="none" stroke="${accent}" stroke-width="1.35" stroke-linecap="round" opacity="0.52"/>` +
-      `<circle cx="50" cy="6.2" r="3.4" fill="${accent}"/>` +
-      `<circle cx="48.9" cy="5.1" r="1.15" fill="#FFFFFF" opacity="0.88"/>` +
+      `<ellipse cx="50" cy="14.6" rx="6.2" ry="1.8" fill="rgba(0,0,0,0.14)"/>` +
+      `<rect x="45.6" y="12.2" width="8.8" height="3.6" rx="1.8" fill="${main}"/>` +
+      `<rect x="47.2" y="12.8" width="5.6" height="1.1" rx="0.55" fill="#FFFFFF" opacity="0.24"/>` +
+      `<line x1="50" y1="12.8" x2="50" y2="5.4" stroke="${main}" stroke-width="2.2" stroke-linecap="round"/>` +
+      `<path d="M43.8 3.8 A7.2 7.2 0 0 1 56.2 3.8" fill="none" stroke="${accent}" stroke-width="1.25" stroke-linecap="round" opacity="0.48"/>` +
+      `<path d="M40.6 1.6 A10.8 10.8 0 0 1 59.4 1.6" fill="none" stroke="${trim}" stroke-width="1.05" stroke-linecap="round" opacity="0.24"/>` +
+      `<circle cx="50" cy="4.8" r="3.6" fill="${accent}"/>` +
+      `<circle cx="50" cy="4.8" r="2.2" fill="#FFFFFF" opacity="0.22"/>` +
+      `<circle cx="48.8" cy="3.6" r="1.15" fill="#FFFFFF" opacity="0.9"/>` +
       `</g>`;
   }
 
-  // 2. Floating Halo — minimalist tilted luminous golden ring
+  // 2. Floating Halo — luminous translucent concentric golden aura + subtle head-top light spill
   if (set.has("halo")) {
-    const cy = 6.8;
+    const cy = 5.4;
     out +=
-      `<g class="acc-halo" transform="rotate(-4 50 ${cy})">` +
-      `<ellipse cx="50" cy="${cy}" rx="21.5" ry="4.8" fill="none" stroke="#FDE047" stroke-width="4.6" opacity="0.24"/>` +
-      `<ellipse cx="50" cy="${cy}" rx="20.8" ry="4.3" fill="none" stroke="#F59E0B" stroke-width="2.6"/>` +
-      `<ellipse cx="50" cy="${(cy - 0.3).toFixed(1)}" rx="20.8" ry="4.3" fill="none" stroke="#FEF08A" stroke-width="1.35"/>` +
-      `<path d="M34 ${(cy - 1.3).toFixed(1)} Q50 ${(cy - 4.6).toFixed(1)} 66 ${(cy - 1.3).toFixed(1)}" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.85"/>` +
+      `<g class="acc-halo" transform="rotate(-3.5 50 ${cy})">` +
+      `<ellipse cx="50" cy="13.8" rx="16.5" ry="2.6" fill="#FDE68A" opacity="0.16"/>` +
+      `<ellipse cx="50" cy="${cy}" rx="22.4" ry="4.9" fill="none" stroke="#FDE68A" stroke-width="6.2" opacity="0.18"/>` +
+      `<ellipse cx="50" cy="${cy}" rx="21.4" ry="4.4" fill="none" stroke="#FBBF24" stroke-width="3.2" opacity="0.46"/>` +
+      `<ellipse cx="50" cy="${(cy - 0.15).toFixed(2)}" rx="21.2" ry="4.2" fill="none" stroke="#FEF08A" stroke-width="1.8" opacity="0.92"/>` +
+      `<path d="M34.5 ${(cy - 1.4).toFixed(1)} Q50 ${(cy - 4.5).toFixed(1)} 65.5 ${(cy - 1.4).toFixed(1)}" fill="none" stroke="#FFFFFF" stroke-width="1.15" stroke-linecap="round" opacity="0.88"/>` +
       `</g>`;
   }
 
   return out;
 }
 
-/** Neck accessories (`scarf`, `tie`, `bowtie`, `badge`) rendered cleanly at the lower edge inside clip-path. */
+/** Neck accessories (`scarf`, `tie`, `bowtie`) rendered on an UNCLIPPED `.neck-g` layer hugging the lower contour. */
 export function renderLivingNeckSvg(
   palette: LivingPalette,
   accessoriesInput: LivingAccessoriesInput,
@@ -620,69 +696,65 @@ export function renderLivingNeckSvg(
   const set = new Set<LivingAccessory>(list);
 
   const main = palette.dark ? palette.c3 : palette.ink;
-  const deep = palette.dark ? "#0B0D12" : palette.ink;
   const trim = palette.c2;
   const accent = palette.dark ? palette.c2 : palette.c1;
-  const light = palette.dark ? palette.c1 : palette.eyeBg;
+  const light = palette.dark ? "#F8FAFC" : palette.eyeBg;
 
   let out = "";
 
-  // 1. Scarf — minimalist tailored wrap + clean hanging drape
+  // 1. Scarf — self-contained wrapped collar seated cleanly around lower contour (y ~ 80..95) + tailored drape tail
   if (set.has("scarf")) {
     out +=
       `<g class="acc-scarf">` +
-      `<path d="M1 80.5 Q50 87 99 80.5 L99 93 Q50 99 1 93 Z" fill="${deep}" opacity="0.16"/>` +
-      `<path d="M1 79 Q50 85.5 99 79 L99 91 Q50 97 1 91 Z" fill="${main}"/>` +
-      `<path d="M3 85.2 Q50 91.2 97 85.2" fill="none" stroke="${trim}" stroke-width="2.6" opacity="0.88"/>` +
-      `<path d="M62 83.4 Q69.5 84.4 76.5 83.2 L78.5 100.5 L61.5 100.5 Z" fill="${main}"/>` +
-      `<line x1="62" y1="92.2" x2="77.8" y2="92.2" stroke="${trim}" stroke-width="2.4" opacity="0.88"/>` +
-      `<path d="M69 84.5 L69.8 99" stroke="#FFFFFF" stroke-width="1" opacity="0.16"/>` +
+      `<path d="M20.5 81.2 Q50 89.2 79.5 81.2 C81.4 83.2 81.4 86.2 79.2 87.8 Q50 96.0 20.8 87.8 C18.6 86.2 18.6 83.2 20.5 81.2 Z" fill="rgba(0,0,0,0.14)" transform="translate(0 1.4)"/>` +
+      `<path d="M58.8 86.0 Q64.8 87.2 70.6 85.4 L72.2 98.2 Q65.5 100.2 58.6 98.4 Z" fill="rgba(0,0,0,0.14)" transform="translate(-1.0 1.1)"/>` +
+      `<path d="M59.2 85.6 Q64.8 86.8 70.4 85.0 L71.8 98.0 Q65.4 99.8 59.0 98.0 Z" fill="${main}"/>` +
+      `<line x1="59.4" y1="92.0" x2="71.2" y2="92.0" stroke="${trim}" stroke-width="2.1" opacity="0.88"/>` +
+      `<line x1="59.3" y1="95.2" x2="71.5" y2="95.2" stroke="${accent}" stroke-width="1.2" opacity="0.72"/>` +
+      `<path d="M20.5 80.6 Q50 88.6 79.5 80.6 C81.4 82.6 81.4 86.4 79.0 88.2 Q50 96.4 21.0 88.2 C18.6 86.4 18.6 82.6 20.5 80.6 Z" fill="${main}"/>` +
+      `<path d="M22.8 82.2 Q50 89.6 77.2 82.2" fill="none" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.20"/>` +
+      `<path d="M22.2 86.2 Q50 93.4 77.8 86.2" fill="none" stroke="${trim}" stroke-width="2.2" stroke-linecap="round" opacity="0.86"/>` +
       `</g>`;
   }
 
-  // 2. Tie — crisp architectural collar + sculpted Windsor knot + clean silk blade
+  // 2. Tie — crisp frosted collar lapels + sculpted Windsor knot & pointed satin blade (y ~ 79..99)
   if (set.has("tie")) {
     out +=
       `<g class="acc-tie">` +
-      `<polygon points="35,76.5 50,84.8 41.2,89.4" fill="${light}" opacity="0.95"/>` +
-      `<polygon points="65,76.5 50,84.8 58.8,89.4" fill="${light}" opacity="0.95"/>` +
-      `<polygon points="46.8,83.8 53.2,83.8 57.2,100 42.8,100" fill="${main}"/>` +
-      `<polygon points="46.8,83.8 49.4,83.8 46.6,100 42.8,100" fill="#FFFFFF" opacity="0.13"/>` +
-      `<line x1="46.2" y1="90.5" x2="54.8" y2="94.4" stroke="${trim}" stroke-width="1.8" stroke-linecap="round" opacity="0.72"/>` +
-      `<path d="M45 77.2 Q50 76.2 55 77.2 L53.2 84.2 Q50 85 46.8 84.2 Z" fill="${main}"/>` +
-      `<path d="M46.8 78.6 Q50 77.9 53.2 78.6" fill="none" stroke="#FFFFFF" stroke-width="1" stroke-linecap="round" opacity="0.28"/>` +
+      `<polygon points="36.2,80.4 50,87.4 42.4,91.0" fill="rgba(0,0,0,0.14)"/>` +
+      `<polygon points="63.8,80.4 50,87.4 57.6,91.0" fill="rgba(0,0,0,0.14)"/>` +
+      `<polygon points="36.6,79.4 50,86.2 42.6,89.8" fill="${light}" opacity="0.94"/>` +
+      `<polygon points="63.4,79.4 50,86.2 57.4,89.8" fill="${light}" opacity="0.94"/>` +
+      `<path d="M46.8 85.4 L53.2 85.4 L55.4 95.4 L50 99.6 L44.6 95.4 Z" fill="rgba(0,0,0,0.14)" transform="translate(0 1.0)"/>` +
+      `<path d="M46.8 85.0 L53.2 85.0 L55.4 95.0 L50 99.2 L44.6 95.0 Z" fill="${main}"/>` +
+      `<path d="M46.8 85.0 L49.4 85.0 L47.4 96.4 L44.6 95.0 Z" fill="#FFFFFF" opacity="0.14"/>` +
+      `<line x1="46.2" y1="89.8" x2="54.0" y2="92.8" stroke="${trim}" stroke-width="1.6" stroke-linecap="round" opacity="0.78"/>` +
+      `<line x1="45.6" y1="93.4" x2="53.4" y2="96.4" stroke="${accent}" stroke-width="1.15" stroke-linecap="round" opacity="0.58"/>` +
+      `<path d="M45.4 79.8 Q50 78.8 54.6 79.8 L53.1 85.8 Q50 86.7 46.9 85.8 Z" fill="${main}"/>` +
+      `<path d="M47.2 81.2 Q50 80.5 52.8 81.2" fill="none" stroke="#FFFFFF" stroke-width="1.0" stroke-linecap="round" opacity="0.30"/>` +
       `</g>`;
   }
 
-  // 3. Bowtie — minimalist geometric bow wings + refined center knot
+  // 3. Bowtie — sculpted geometric silk wings with inward pinch pleats + refined center knot (y ~ 81..93)
   if (set.has("bowtie")) {
     out +=
       `<g class="acc-bowtie">` +
-      `<ellipse cx="50" cy="86.8" rx="18" ry="4.4" fill="${deep}" opacity="0.14"/>` +
-      `<path d="M48 84.2 L32.2 76.6 Q29.2 84.2 32.2 91.8 Z" fill="${main}"/>` +
-      `<path d="M52 84.2 L67.8 76.6 Q70.8 84.2 67.8 91.8 Z" fill="${main}"/>` +
-      `<path d="M46.5 83.2 L33.4 78 Q32 80.8 32.4 83.4 Z" fill="#FFFFFF" opacity="0.15"/>` +
-      `<path d="M53.5 83.2 L66.6 78 Q68 80.8 67.6 83.4 Z" fill="#FFFFFF" opacity="0.15"/>` +
-      `<rect x="45.8" y="79.4" width="8.4" height="9.6" rx="3.2" fill="${accent}"/>` +
-      `<line x1="48.5" y1="81.2" x2="48.5" y2="87.2" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.34"/>` +
-      `</g>`;
-  }
-
-  // 4. Badge — minimalist enamel shield pin with gold rim & 4-point emblem
-  if (set.has("badge")) {
-    out +=
-      `<g class="acc-badge" transform="translate(27.5 82)">` +
-      `<path d="M0.5 -6.2 L6.2 -4 L5.7 2.2 Q3.6 6.2 0.5 7.6 Q-2.6 6.2 -4.7 2.2 L-5.2 -4 Z" fill="${deep}" opacity="0.18"/>` +
-      `<path d="M0 -6.8 L6 -4.5 L5.4 2 Q3.4 5.9 0 7.4 Q-3.4 5.9 -5.4 2 L-6 -4.5 Z" fill="#F5C451"/>` +
-      `<path d="M0 -5.1 L4.4 -3.4 L3.9 1.6 Q2.4 4.5 0 5.7 Q-2.4 4.5 -3.9 1.6 L-4.4 -3.4 Z" fill="${accent}"/>` +
-      `<path d="M0 -2.9 L0.9 -0.7 L3.1 0.1 L0.9 0.9 L0 3.1 L-0.9 0.9 L-3.1 0.1 L-0.9 -0.7 Z" fill="#FFFFFF"/>` +
+      `<ellipse cx="50" cy="89.2" rx="18.2" ry="4.2" fill="rgba(0,0,0,0.14)"/>` +
+      `<path d="M47.8 86.6 C41.2 82.0 34.8 79.4 31.8 81.0 C29.6 84.2 29.6 89.0 31.8 92.2 C34.8 93.8 41.2 91.2 47.8 86.6 Z" fill="${main}"/>` +
+      `<path d="M52.2 86.6 C58.8 82.0 65.2 79.4 68.2 81.0 C70.4 84.2 70.4 89.0 68.2 92.2 C65.2 93.8 58.8 91.2 52.2 86.6 Z" fill="${main}"/>` +
+      `<path d="M46.4 85.6 C41.2 82.4 36.0 80.8 33.0 81.9 C32.0 83.6 32.2 85.2 33.0 86.1 Z" fill="#FFFFFF" opacity="0.16"/>` +
+      `<path d="M53.6 85.6 C58.8 82.4 64.0 80.8 67.0 81.9 C68.0 83.6 67.8 85.2 67.0 86.1 Z" fill="#FFFFFF" opacity="0.16"/>` +
+      `<line x1="45.6" y1="86.6" x2="39.0" y2="86.6" stroke="rgba(0,0,0,0.2)" stroke-width="1.05" stroke-linecap="round"/>` +
+      `<line x1="54.4" y1="86.6" x2="61.0" y2="86.6" stroke="rgba(0,0,0,0.2)" stroke-width="1.05" stroke-linecap="round"/>` +
+      `<rect x="45.8" y="82.0" width="8.4" height="9.2" rx="3.2" fill="${accent}"/>` +
+      `<line x1="48.4" y1="83.6" x2="48.4" y2="89.6" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.36"/>` +
       `</g>`;
   }
 
   return out;
 }
 
-/** Headwear & headphones rendered on an UNCLIPPED `.hat-g` layer at the front-top of the SVG. */
+/** Headwear & headphones rendered on an UNCLIPPED `.hat-g` layer contoured to hug the top/side silhouette curve. */
 export function renderLivingHatSvg(
   palette: LivingPalette,
   accessoriesInput: LivingAccessoriesInput,
@@ -692,80 +764,89 @@ export function renderLivingHatSvg(
   const set = new Set<LivingAccessory>(list);
 
   const main = palette.dark ? palette.c3 : palette.ink;
-  const deep = palette.dark ? "#0B0D12" : palette.ink;
   const trim = palette.c2;
   const accent = palette.dark ? palette.c2 : palette.c1;
 
   let out = "";
 
-  // 1. Beanie — clean architectural dome + refined folded cuff + minimal tag
+  // 1. Beanie — contoured dome + curved folded cuff seated cleanly at y = 14..21 (generous forehead clearance)
   if (set.has("beanie")) {
     out +=
       `<g class="acc-beanie">` +
-      `<path d="M24 23.6 Q50 26.2 76 23.6" fill="none" stroke="${deep}" stroke-width="2.2" stroke-linecap="round" opacity="0.18"/>` +
-      `<circle cx="50" cy="6.4" r="4.2" fill="${trim}"/>` +
-      `<path d="M47.8 4.6 A2.6 2.6 0 0 1 51.8 4.4" fill="none" stroke="#FFFFFF" stroke-width="1.15" stroke-linecap="round" opacity="0.6"/>` +
-      `<path d="M25.5 20.6 C25.5 7.4 74.5 7.4 74.5 20.6 Z" fill="${main}"/>` +
-      `<path d="M32 15.2 Q38 10 47 9.8" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" opacity="0.24"/>` +
-      `<rect x="22.5" y="16.2" width="55" height="8.2" rx="4.1" fill="${trim}"/>` +
-      `<line x1="33" y1="17.8" x2="33" y2="22.8" stroke="${main}" stroke-width="1.35" stroke-linecap="round" opacity="0.28"/>` +
-      `<line x1="44" y1="17.8" x2="44" y2="22.8" stroke="${main}" stroke-width="1.35" stroke-linecap="round" opacity="0.28"/>` +
-      `<line x1="55" y1="17.8" x2="55" y2="22.8" stroke="${main}" stroke-width="1.35" stroke-linecap="round" opacity="0.28"/>` +
-      `<rect x="61.5" y="18" width="6.2" height="4.6" rx="1.2" fill="${accent}"/>` +
+      `<path d="M24.2 19.8 Q50 23.4 75.8 19.8" fill="none" stroke="rgba(0,0,0,0.14)" stroke-width="2.2" stroke-linecap="round"/>` +
+      `<circle cx="50" cy="3.8" r="3.6" fill="${trim}"/>` +
+      `<path d="M48.2 2.3 A2.2 2.2 0 0 1 51.8 2.2" fill="none" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.62"/>` +
+      `<path d="M25.5 16.4 C25.5 4.2 74.5 4.2 74.5 16.4 Q50 13.8 25.5 16.4 Z" fill="${main}"/>` +
+      `<path d="M33.0 11.4 Q40.5 6.8 49.5 6.8" fill="none" stroke="#FFFFFF" stroke-width="1.35" stroke-linecap="round" opacity="0.22"/>` +
+      `<path d="M22.8 14.4 Q50 18.2 77.2 14.4 C78.4 17.4 77.2 19.8 74.6 20.4 Q50 23.4 25.4 20.4 C22.8 19.8 21.6 17.4 22.8 14.4 Z" fill="${trim}"/>` +
+      `<path d="M25.0 15.6 Q50 19.2 75.0 15.6" fill="none" stroke="#FFFFFF" stroke-width="0.95" stroke-linecap="round" opacity="0.32"/>` +
+      `<line x1="34.2" y1="16.4" x2="33.8" y2="20.6" stroke="${main}" stroke-width="1.15" stroke-linecap="round" opacity="0.24"/>` +
+      `<line x1="44.4" y1="17.2" x2="44.4" y2="21.4" stroke="${main}" stroke-width="1.15" stroke-linecap="round" opacity="0.24"/>` +
+      `<line x1="55.6" y1="17.2" x2="55.6" y2="21.4" stroke="${main}" stroke-width="1.15" stroke-linecap="round" opacity="0.24"/>` +
+      `<rect x="61.6" y="16.2" width="5.8" height="3.8" rx="1.1" transform="rotate(-5 64.5 18.1)" fill="${accent}"/>` +
+      `<line x1="63.0" y1="18.1" x2="65.9" y2="17.8" stroke="#FFFFFF" stroke-width="0.8" stroke-linecap="round" opacity="0.65"/>` +
       `</g>`;
   }
 
-  // 2. Beret — sculpted tilted silhouette + satin highlight + crisp band rim
+  // 2. Beret — sculpted tilted silhouette contoured to the head dome + recessed band & satin highlight
   if (set.has("beret")) {
     out +=
-      `<g class="acc-beret" transform="rotate(-7 50 19)">` +
-      `<ellipse cx="50" cy="21.6" rx="25" ry="3" fill="${deep}" opacity="0.2"/>` +
-      `<path d="M49.2 9.4 Q50.6 5.4 52.5 4.2" fill="none" stroke="${main}" stroke-width="2.5" stroke-linecap="round"/>` +
-      `<path d="M20 20 C20.8 7.8 45.5 6.4 63.5 9.2 C77 11.4 81.5 16 78.6 20.2 C67 24.2 32.5 24.2 20 20 Z" fill="${main}"/>` +
-      `<path d="M29.5 12.8 Q46.5 8.8 65.5 11.6" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" opacity="0.24"/>` +
-      `<path d="M27.5 21.2 Q50 23.6 72.5 20.6" fill="none" stroke="${trim}" stroke-width="2.3" stroke-linecap="round"/>` +
+      `<g class="acc-beret" transform="rotate(-6 50 18)">` +
+      `<path d="M23 23.2 Q50 27.4 77 22.0" fill="none" stroke="rgba(0,0,0,0.15)" stroke-width="2.6" stroke-linecap="round"/>` +
+      `<path d="M49.2 8.8 Q50.6 4.8 52.6 3.6" fill="none" stroke="${main}" stroke-width="2.3" stroke-linecap="round"/>` +
+      `<path d="M19.5 19.8 C20.4 7.2 45.5 5.8 64.0 8.8 C77.6 11.0 82.0 15.8 79.0 20.2 C67.0 25.2 32.0 25.2 19.5 19.8 Z" fill="${main}"/>` +
+      `<path d="M29.2 12.4 Q46.5 8.2 66.0 11.2" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" opacity="0.24"/>` +
+      `<path d="M25.5 21.6 Q50 25.6 74.5 20.8" fill="none" stroke="${trim}" stroke-width="2.4" stroke-linecap="round"/>` +
       `</g>`;
   }
 
-  // 3. Top Hat — architectural flared cylinder + contrast ribbon + sleek brim
+  // 3. Top Hat — refined cylinder + curved head-hugging brim seated cleanly at y = 14..18 (zero forehead overlap)
   if (set.has("tophat")) {
     out +=
       `<g class="acc-tophat">` +
-      `<ellipse cx="50" cy="22.6" rx="30" ry="3.4" fill="${deep}" opacity="0.22"/>` +
-      `<path d="M33.8 4.8 Q50 2.8 66.2 4.8 L68.4 20.4 L31.6 20.4 Z" fill="${main}"/>` +
-      `<path d="M37.5 5.6 L42.2 5.2 L41.4 18.8 L36.8 18.8 Z" fill="#FFFFFF" opacity="0.14"/>` +
-      `<path d="M32 15 Q50 17 68 15 L68.4 19.2 Q50 21.2 31.6 19.2 Z" fill="${accent}"/>` +
-      `<path d="M19.5 19.8 Q50 24.4 80.5 19.8 Q81.4 22.4 78.2 23.2 Q50 26.6 21.8 23.2 Q18.6 22.4 19.5 19.8 Z" fill="${main}"/>` +
-      `<path d="M24 20.8 Q50 24 76 20.8" fill="none" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round" opacity="0.28"/>` +
+      `<path d="M23.5 18.2 Q50 21.6 76.5 18.2" fill="none" stroke="rgba(0,0,0,0.15)" stroke-width="2.4" stroke-linecap="round"/>` +
+      `<path d="M34.8 1.6 Q50 0.2 65.2 1.6 L66.8 15.2 Q50 17.4 33.2 15.2 Z" fill="${main}"/>` +
+      `<path d="M38.2 2.4 L41.8 2.1 L41.2 14.4 L37.6 14.2 Z" fill="#FFFFFF" opacity="0.14"/>` +
+      `<path d="M33.6 11.2 Q50 13.0 66.4 11.2 L66.7 14.6 Q50 16.6 33.3 14.6 Z" fill="${accent}"/>` +
+      `<rect x="47.2" y="12.2" width="5.6" height="3.2" rx="0.9" fill="none" stroke="#F3D37A" stroke-width="1.05" opacity="0.9"/>` +
+      `<path d="M22.2 14.6 Q50 18.8 77.8 14.6 Q78.6 16.8 75.8 17.6 Q50 21.2 24.2 17.6 Q21.4 16.8 22.2 14.6 Z" fill="${main}"/>` +
+      `<path d="M26.2 15.6 Q50 18.8 73.8 15.6" fill="none" stroke="#FFFFFF" stroke-width="1.0" stroke-linecap="round" opacity="0.28"/>` +
       `</g>`;
   }
 
-  // 4. Crown — minimalist architectural gold crown with clean bevels & single center gem
+  // 4. Crown — brushed-gold architectural diadem hugging the top curve + palette-harmonized center jewel
   if (set.has("crown")) {
     out +=
       `<g class="acc-crown">` +
-      `<ellipse cx="50" cy="23.2" rx="22" ry="2.2" fill="${deep}" opacity="0.18"/>` +
-      `<polygon points="27.5,22.2 24.5,9.6 38.2,15.4 50,5.6 61.8,15.4 75.5,9.6 72.5,22.2" fill="#F5C451" stroke="#C27803" stroke-width="0.9" stroke-linejoin="round"/>` +
-      `<polygon points="29,20.2 26.6,12 38.2,16.8 50,7.8 50,20.2" fill="#FEF08A" opacity="0.44"/>` +
-      `<rect x="27" y="19" width="46" height="4" rx="2" fill="#D97706"/>` +
-      `<line x1="29.5" y1="20" x2="70.5" y2="20" stroke="#FEF9C3" stroke-width="0.95" stroke-linecap="round" opacity="0.68"/>` +
-      `<circle cx="50" cy="5.2" r="2.1" fill="#FDE047"/>` +
-      `<polygon points="50,19.4 52,21 50,22.6 48,21" fill="#FFFFFF" opacity="0.92"/>` +
+      `<path d="M25.5 23.2 Q50 27.0 74.5 23.2" fill="none" stroke="rgba(0,0,0,0.15)" stroke-width="2.5" stroke-linecap="round"/>` +
+      `<path d="M26.5 20.2 L23.8 8.8 L37.8 14.6 L50 4.6 L62.2 14.6 L76.2 8.8 L73.5 20.2 Q50 23.4 26.5 20.2 Z" fill="#EBBF4E" stroke="#B7791F" stroke-width="0.85" stroke-linejoin="round"/>` +
+      `<path d="M27.8 19.6 L25.6 11.0 L37.8 15.8 L50 6.8 L50 21.4 Q38 21.2 27.8 19.6 Z" fill="#FEF08A" opacity="0.40"/>` +
+      `<path d="M25.6 18.8 Q50 22.6 74.4 18.8 L73.4 22.8 Q50 26.2 26.6 22.8 Z" fill="#D49523"/>` +
+      `<path d="M28.2 20.2 Q50 23.6 71.8 20.2" fill="none" stroke="#FEF9C3" stroke-width="0.95" stroke-linecap="round" opacity="0.72"/>` +
+      `<circle cx="23.8" cy="8.4" r="1.55" fill="#FDE047"/>` +
+      `<circle cx="50" cy="4.4" r="2.0" fill="#FEF08A"/>` +
+      `<circle cx="76.2" cy="8.4" r="1.55" fill="#FDE047"/>` +
+      `<polygon points="50,19.8 52.4,21.6 50,23.4 47.6,21.6" fill="${accent}" stroke="#FFFFFF" stroke-width="0.65" stroke-linejoin="round"/>` +
       `</g>`;
   }
 
-  // 5. Headphones — minimalist studio over-ear silhouette (clean single arc + brushed pill earcups)
+  // 5. Headphones — AirPods Max / studio over-ear silhouette clamping onto the sides with inner cushion shadows
   if (set.has("headphones")) {
     out +=
       `<g class="acc-headphones">` +
-      `<path d="M10 51.5 C10 6.5 90 6.5 90 51.5" fill="none" stroke="${main}" stroke-width="5.2" stroke-linecap="round"/>` +
-      `<path d="M27 13.8 C40 7.4 60 7.4 73 13.8" fill="none" stroke="${trim}" stroke-width="2.6" stroke-linecap="round"/>` +
-      `<rect x="2.2" y="39" width="11" height="24.5" rx="5.5" fill="${main}"/>` +
-      `<rect x="10.2" y="42" width="3.8" height="18.5" rx="1.9" fill="${trim}"/>` +
-      `<rect x="4.2" y="44" width="4.4" height="14.5" rx="2.2" fill="${accent}"/>` +
-      `<rect x="86.8" y="39" width="11" height="24.5" rx="5.5" fill="${main}"/>` +
-      `<rect x="86" y="42" width="3.8" height="18.5" rx="1.9" fill="${trim}"/>` +
-      `<rect x="91.4" y="44" width="4.4" height="14.5" rx="2.2" fill="${accent}"/>` +
+      `<rect x="10.2" y="40.5" width="3.2" height="23" rx="1.6" fill="rgba(0,0,0,0.15)"/>` +
+      `<rect x="86.6" y="40.5" width="3.2" height="23" rx="1.6" fill="rgba(0,0,0,0.15)"/>` +
+      `<path d="M8.8 49.5 C8.8 4.8 91.2 4.8 91.2 49.5" fill="none" stroke="${main}" stroke-width="4.8" stroke-linecap="round"/>` +
+      `<path d="M13 31 C22 10.5 78 10.5 87 31" fill="none" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.22"/>` +
+      `<path d="M25 12.6 C38.5 6.2 61.5 6.2 75 12.6" fill="none" stroke="${trim}" stroke-width="2.5" stroke-linecap="round"/>` +
+      `<rect x="1.6" y="39.5" width="10.8" height="24.5" rx="5.4" fill="${main}"/>` +
+      `<rect x="9.4" y="42.2" width="3.6" height="19.1" rx="1.8" fill="${trim}"/>` +
+      `<rect x="3.5" y="44.2" width="4.4" height="15.1" rx="2.2" fill="${accent}"/>` +
+      `<line x1="4.4" y1="45.8" x2="4.4" y2="57.8" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.34"/>` +
+      `<rect x="87.6" y="39.5" width="10.8" height="24.5" rx="5.4" fill="${main}"/>` +
+      `<rect x="87.0" y="42.2" width="3.6" height="19.1" rx="1.8" fill="${trim}"/>` +
+      `<rect x="92.1" y="44.2" width="4.4" height="15.1" rx="2.2" fill="${accent}"/>` +
+      `<line x1="95.6" y1="45.8" x2="95.6" y2="57.8" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.34"/>` +
       `</g>`;
   }
 
@@ -778,88 +859,92 @@ function renderFaceAccessoriesSvg(
 ): string {
   if (accessories.length === 0) return "";
   const set = new Set<LivingAccessory>(accessories);
-  const stroke = palette.dark ? "#F5C451" : palette.ink;
-  const deep = palette.dark ? "#0B0D12" : palette.ink;
-  const metal = palette.dark ? "#FDE047" : "#D97706";
+  const stroke = palette.dark ? "#F3D37A" : palette.ink;
+  const metal = palette.dark ? "#FDE047" : "#D49523";
 
   let out = "";
 
-  // 1. Blush — soft minimalist dual-layer rosy cheek glow (no cartoon hash marks)
-  if (set.has("blush")) {
-    out +=
-      `<g class="acc-blush">` +
-      `<ellipse cx="20.5" cy="61.5" rx="9" ry="4.8" fill="#FF7B9C" opacity="0.24"/>` +
-      `<ellipse cx="79.5" cy="61.5" rx="9" ry="4.8" fill="#FF7B9C" opacity="0.24"/>` +
-      `<ellipse cx="20.5" cy="61.5" rx="5.6" ry="3" fill="#FF5C8A" opacity="0.42"/>` +
-      `<ellipse cx="79.5" cy="61.5" rx="5.6" ry="3" fill="#FF5C8A" opacity="0.42"/>` +
-      `</g>`;
-  }
-
-  // 2. Bandaid — minimalist warm-beige adhesive strip + clean center gauze
+  // 1. Bandaid — minimalist translucent matte plaster + frosted center gauze + micro perforations
   if (set.has("bandaid")) {
     out +=
-      `<g class="acc-bandaid" transform="translate(76 62) rotate(-16)">` +
-      `<rect x="-9" y="-3.2" width="18" height="7" rx="3.5" fill="${deep}" opacity="0.14"/>` +
-      `<rect x="-9" y="-3.6" width="18" height="7" rx="3.5" fill="#F2C8A0" stroke="#D49B6A" stroke-width="0.75"/>` +
-      `<rect x="-3.4" y="-2.7" width="6.8" height="5.2" rx="1.2" fill="#FFF8F0"/>` +
-      `<circle cx="-6" cy="0" r="0.6" fill="#B87D4B" opacity="0.65"/>` +
-      `<circle cx="6" cy="0" r="0.6" fill="#B87D4B" opacity="0.65"/>` +
+      `<g class="acc-bandaid" transform="translate(76.5 61.8) rotate(-14)">` +
+      `<rect x="-8.4" y="-2.5" width="16.8" height="6.4" rx="3.2" fill="rgba(0,0,0,0.12)"/>` +
+      `<rect x="-8.4" y="-3.2" width="16.8" height="6.4" rx="3.2" fill="#F5D0A9" fill-opacity="0.92" stroke="#D9A373" stroke-width="0.65"/>` +
+      `<rect x="-3.1" y="-2.4" width="6.2" height="4.8" rx="1.1" fill="#FFF9F2" fill-opacity="0.92"/>` +
+      `<circle cx="-5.8" cy="-1.0" r="0.48" fill="#B87D4B" opacity="0.55"/>` +
+      `<circle cx="-5.8" cy="1.0" r="0.48" fill="#B87D4B" opacity="0.55"/>` +
+      `<circle cx="5.8" cy="-1.0" r="0.48" fill="#B87D4B" opacity="0.55"/>` +
+      `<circle cx="5.8" cy="1.0" r="0.48" fill="#B87D4B" opacity="0.55"/>` +
       `</g>`;
   }
 
-  // 3. Star — crisp geometric star cheek charm with clean white rim
+  // 3. Star — sleek 4-point sparkle cheek charm + tiny companion glint
   if (set.has("star")) {
     out +=
-      `<g class="acc-star" transform="translate(22 61.5) rotate(-10)">` +
-      `<path d="M0 -6.6 L1.9 -2.1 L6.8 -1.6 L3.1 1.6 L4.2 6.4 L0 3.8 L-4.2 6.4 L-3.1 1.6 L-6.8 -1.6 L-1.9 -2.1 Z" fill="${deep}" opacity="0.12" transform="translate(0.4 0.7)"/>` +
-      `<path d="M0 -6.6 L1.9 -2.1 L6.8 -1.6 L3.1 1.6 L4.2 6.4 L0 3.8 L-4.2 6.4 L-3.1 1.6 L-6.8 -1.6 L-1.9 -2.1 Z" fill="#FACC15" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>` +
-      `<path d="M0 -6.6 L1.9 -2.1 L6.8 -1.6 L3.1 1.6 L4.2 6.4 L0 3.8 L-4.2 6.4 L-3.1 1.6 L-6.8 -1.6 L-1.9 -2.1 Z" fill="#FACC15"/>` +
-      `<circle cx="-1.5" cy="-1.3" r="0.85" fill="#FFFFFF" opacity="0.85"/>` +
+      `<g class="acc-star" transform="translate(21.8 61.4) rotate(-8)">` +
+      `<path d="M0 -6.0 Q0.9 -1.1 6.0 0 Q0.9 1.1 0 6.0 Q-0.9 1.1 -6.0 0 Q-0.9 -1.1 0 -6.0 Z" fill="rgba(0,0,0,0.12)" transform="translate(0.5 0.8)"/>` +
+      `<path d="M0 -6.0 Q0.9 -1.1 6.0 0 Q0.9 1.1 0 6.0 Q-0.9 1.1 -6.0 0 Q-0.9 -1.1 0 -6.0 Z" fill="#FACC15" stroke="#FFFFFF" stroke-width="1.35" stroke-linejoin="round"/>` +
+      `<path d="M0 -6.0 Q0.9 -1.1 6.0 0 Q0.9 1.1 0 6.0 Q-0.9 1.1 -6.0 0 Q-0.9 -1.1 0 -6.0 Z" fill="#FACC15"/>` +
+      `<circle cx="5.8" cy="-3.8" r="1.05" fill="#FEF08A" opacity="0.92"/>` +
       `</g>`;
   }
 
-  // 4. Glasses — minimalist architectural thin-rimmed round glasses
+  // 4. Glasses — sleek architectural thin-rimmed round frames proportioned cleanly around eyes (y=48)
   if (set.has("glasses")) {
     out +=
       `<g class="acc-glasses">` +
-      `<circle cx="34" cy="48" r="13.8" fill="#FFFFFF" opacity="0.12"/>` +
-      `<circle cx="66" cy="48" r="13.8" fill="#FFFFFF" opacity="0.12"/>` +
-      `<line x1="26.2" y1="43.4" x2="31.8" y2="37.8" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" opacity="0.52"/>` +
-      `<line x1="58.2" y1="43.4" x2="63.8" y2="37.8" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" opacity="0.52"/>` +
-      `<g fill="none" stroke="${stroke}" stroke-width="2.65" stroke-linecap="round">` +
-      `<circle cx="34" cy="48" r="14"/>` +
-      `<circle cx="66" cy="48" r="14"/>` +
-      `<path d="M48 47.4 Q50 44.8 52 47.4"/>` +
-      `<line x1="20" y1="46.6" x2="15" y2="45.6" stroke-width="2.3"/>` +
-      `<line x1="80" y1="46.6" x2="85" y2="45.6" stroke-width="2.3"/>` +
+      `<circle cx="34" cy="49.2" r="13.6" fill="none" stroke="rgba(0,0,0,0.10)" stroke-width="2.2"/>` +
+      `<circle cx="66" cy="49.2" r="13.6" fill="none" stroke="rgba(0,0,0,0.10)" stroke-width="2.2"/>` +
+      `<circle cx="34" cy="48" r="13.4" fill="#E0F2FE" opacity="0.13"/>` +
+      `<circle cx="66" cy="48" r="13.4" fill="#E0F2FE" opacity="0.13"/>` +
+      `<line x1="25.8" y1="43.8" x2="31.4" y2="38.2" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" opacity="0.56"/>` +
+      `<line x1="28.6" y1="45.2" x2="31.2" y2="42.6" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.38"/>` +
+      `<line x1="57.8" y1="43.8" x2="63.4" y2="38.2" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" opacity="0.56"/>` +
+      `<line x1="60.6" y1="45.2" x2="63.2" y2="42.6" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.38"/>` +
+      `<g fill="none" stroke="${stroke}" stroke-width="2.15" stroke-linecap="round">` +
+      `<circle cx="34" cy="48" r="13.6"/>` +
+      `<circle cx="66" cy="48" r="13.6"/>` +
+      `<path d="M47.6 47.2 Q50 44.6 52.4 47.2"/>` +
+      `<path d="M20.4 46.6 Q15.5 45.8 11.4 44.6" stroke-width="2.0"/>` +
+      `<path d="M79.6 46.6 Q84.5 45.8 88.6 44.6" stroke-width="2.0"/>` +
       `</g>` +
+      `<circle cx="20.6" cy="46.6" r="1.0" fill="${metal}" opacity="0.85"/>` +
+      `<circle cx="79.4" cy="46.6" r="1.0" fill="${metal}" opacity="0.85"/>` +
       `</g>`;
   }
 
-  // 5. Shades — crisp minimalist geometric wayfarer sunglasses
+  // 5. Shades — sleek architectural tinted sunglasses with translucent smoked lenses & crisp diagonal glass glint
   if (set.has("shades")) {
-    const lensFill = palette.dark ? "#0B0D12" : palette.ink;
-    const frameStroke = palette.dark ? "#F5C451" : palette.ink;
+    const lensFill = palette.dark ? "#090B10" : palette.ink;
+    const frameStroke = palette.dark ? "#F3D37A" : palette.ink;
     out +=
       `<g class="acc-shades">` +
-      `<path d="M17.2 40.6 Q17.6 37.8 21.4 37.8 L44.2 37.8 Q47.2 37.8 46.9 41 L45.5 52.8 Q44.6 57.6 38.6 57.6 L24.2 57.6 Q19 57.6 18.2 52.4 Z" fill="${lensFill}" stroke="${frameStroke}" stroke-width="2" stroke-linejoin="round"/>` +
-      `<path d="M53.1 41 Q52.8 37.8 55.8 37.8 L78.6 37.8 Q82.4 37.8 82.8 40.6 L81.8 52.4 Q81 57.6 75.8 57.6 L61.4 57.6 Q55.4 57.6 54.5 52.8 Z" fill="${lensFill}" stroke="${frameStroke}" stroke-width="2" stroke-linejoin="round"/>` +
-      `<path d="M46.6 40.8 Q50 39 53.4 40.8" fill="none" stroke="${frameStroke}" stroke-width="2.8" stroke-linecap="round"/>` +
-      `<line x1="23" y1="53" x2="31.5" y2="41.6" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" opacity="0.36"/>` +
-      `<line x1="59" y1="53" x2="67.5" y2="41.6" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" opacity="0.36"/>` +
-      `<rect x="19.4" y="40.2" width="2.2" height="1.2" rx="0.6" fill="#E2E8F0" opacity="0.8"/>` +
-      `<rect x="78.4" y="40.2" width="2.2" height="1.2" rx="0.6" fill="#E2E8F0" opacity="0.8"/>` +
+      `<path d="M18.2 42.8 Q18.6 39.8 22.4 39.8 L43.6 39.8 Q46.8 39.8 46.6 43.0 L45.4 53.6 Q44.4 58.2 38.4 58.2 L24.6 58.2 Q19.4 58.2 18.6 53.2 Z" fill="rgba(0,0,0,0.14)"/>` +
+      `<path d="M53.4 43.0 Q53.2 39.8 56.4 39.8 L77.6 39.8 Q81.4 39.8 81.8 42.8 L81.4 53.2 Q80.6 58.2 75.4 58.2 L61.6 58.2 Q55.6 58.2 54.6 53.6 Z" fill="rgba(0,0,0,0.14)"/>` +
+      `<path d="M18.0 41.4 Q18.4 38.6 22.2 38.6 L43.8 38.6 Q47.0 38.6 46.8 41.8 L45.5 52.6 Q44.5 57.2 38.5 57.2 L24.5 57.2 Q19.3 57.2 18.5 52.2 Z" fill="${lensFill}" fill-opacity="0.88" stroke="${frameStroke}" stroke-width="1.8" stroke-linejoin="round"/>` +
+      `<path d="M53.2 41.8 Q53.0 38.6 56.2 38.6 L77.8 38.6 Q81.6 38.6 82.0 41.4 L81.5 52.2 Q80.7 57.2 75.5 57.2 L61.5 57.2 Q55.5 57.2 54.5 52.6 Z" fill="${lensFill}" fill-opacity="0.88" stroke="${frameStroke}" stroke-width="1.8" stroke-linejoin="round"/>` +
+      `<path d="M46.6 41.6 Q50 39.6 53.4 41.6" fill="none" stroke="${frameStroke}" stroke-width="2.3" stroke-linecap="round"/>` +
+      `<path d="M18.2 41.6 Q14.4 41.2 11.4 40.2" fill="none" stroke="${frameStroke}" stroke-width="2.0" stroke-linecap="round"/>` +
+      `<path d="M81.8 41.6 Q85.6 41.2 88.6 40.2" fill="none" stroke="${frameStroke}" stroke-width="2.0" stroke-linecap="round"/>` +
+      `<line x1="23.2" y1="53.0" x2="31.2" y2="41.8" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" opacity="0.34"/>` +
+      `<line x1="27.2" y1="53.6" x2="33.2" y2="45.2" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.22"/>` +
+      `<line x1="59.2" y1="53.0" x2="67.2" y2="41.8" stroke="#FFFFFF" stroke-width="2.0" stroke-linecap="round" opacity="0.34"/>` +
+      `<line x1="63.2" y1="53.6" x2="69.2" y2="45.2" stroke="#FFFFFF" stroke-width="1.05" stroke-linecap="round" opacity="0.22"/>` +
+      `<rect x="19.6" y="40.6" width="2.0" height="1.1" rx="0.55" fill="#E2E8F0" opacity="0.82"/>` +
+      `<rect x="78.4" y="40.6" width="2.0" height="1.1" rx="0.55" fill="#E2E8F0" opacity="0.82"/>` +
       `</g>`;
   }
 
-  // 6. Monocle — refined gold-rimmed right-eye monocle with delicate chain arc
+  // 6. Monocle — refined brushed-gold right-eye monocle with translucent tint, glint & delicate chain
   if (set.has("monocle")) {
     out +=
       `<g class="acc-monocle">` +
-      `<path d="M80.4 49.4 Q86 62.5 80.8 78.5" fill="none" stroke="${metal}" stroke-width="1.45" stroke-dasharray="2 1.8" stroke-linecap="round"/>` +
-      `<circle cx="66" cy="48" r="13.8" fill="#E0F2FE" opacity="0.18"/>` +
-      `<path d="M57.2 42.8 A10.6 10.6 0 0 1 67 37.6" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" opacity="0.6"/>` +
-      `<circle cx="66" cy="48" r="14.1" fill="none" stroke="${metal}" stroke-width="2.65"/>` +
+      `<path d="M80.4 49.4 Q86.6 62.5 81.0 78.6" fill="none" stroke="${metal}" stroke-width="1.25" stroke-dasharray="1.8 1.6" stroke-linecap="round" opacity="0.88"/>` +
+      `<circle cx="66" cy="49.2" r="13.8" fill="none" stroke="rgba(0,0,0,0.10)" stroke-width="2.1"/>` +
+      `<circle cx="66" cy="48" r="13.5" fill="#E0F2FE" opacity="0.16"/>` +
+      `<path d="M57.6 42.8 A10.2 10.2 0 0 1 67.2 37.8" fill="none" stroke="#FFFFFF" stroke-width="1.65" stroke-linecap="round" opacity="0.62"/>` +
+      `<circle cx="66" cy="48" r="13.8" fill="none" stroke="${metal}" stroke-width="2.15"/>` +
+      `<circle cx="80.1" cy="48.8" r="1.35" fill="${metal}"/>` +
       `</g>`;
   }
 
@@ -1017,24 +1102,36 @@ export function renderThreePaceBotSvg(opts: StaticBotSvgOptions): string {
     return cached.split(CLIP_ID_PLACEHOLDER).join(clipId);
   }
 
-  const d = radiiToPath(getShapeRadii(shape));
+  const shapeRadii = getShapeRadii(shape);
+  const d = radiiToPath(shapeRadii);
   const bodyTransform = getBodyTransformForAccessory(accessories);
+  const bodyScaleFactor = isOuterAccessory(accessories) ? 0.90 : 1;
+  const { liveTopY, liveBottomY, bottomWidthRatio } = computeContourMetrics(shapeRadii, bodyScaleFactor);
   const auraSvg = renderLivingAuraSvg(palette, accessories);
   const neckSvg = renderLivingNeckSvg(palette, accessories);
   const hatSvg = renderLivingHatSvg(palette, accessories);
+  const auraTf = isAuraAccessory(accessories) ? ` transform="translate(0 ${liveTopY.toFixed(2)})"` : "";
+  const hatTf = isHatAccessory(accessories)
+    ? ` transform="translate(0 ${liveTopY.toFixed(2)})"`
+    : accessories.includes("headphones")
+      ? ` transform="translate(0 ${(liveTopY * 0.25).toFixed(2)})"`
+      : "";
+  const neckTf = accessories.some((a) => NECK_SET.has(a))
+    ? ` transform="translate(50 ${(86 + liveBottomY).toFixed(2)}) scale(${bottomWidthRatio.toFixed(4)} 1) translate(-50 -86)"`
+    : "";
   const bodyOpen = bodyTransform ? `<g class="body-scale-g" transform="${bodyTransform}">` : `<g class="body-scale-g">`;
   const template =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 100 100" shape-rendering="geometricPrecision" style="display:block;overflow:visible;">` +
     `<defs><clipPath id="${CLIP_ID_PLACEHOLDER}"><path class="morph-clip-path" d="${d}"/></clipPath></defs>` +
-    `<g class="aura-g">${auraSvg}</g>` +
+    `<g class="aura-g"${auraTf}>${auraSvg}</g>` +
     bodyOpen +
     `<g clip-path="url(#${CLIP_ID_PLACEHOLDER})">` +
     `<g class="bg-g">${renderLivingBgSvg(pattern, palette)}</g>` +
-    `<g class="neck-g">${neckSvg}</g>` +
     `<g class="face-g">${renderLivingFaceSvg(palette, state, accessories)}</g>` +
     `</g>` +
+    `<g class="neck-g"${neckTf}>${neckSvg}</g>` +
     `</g>` +
-    `<g class="hat-g">${hatSvg}</g>` +
+    `<g class="hat-g"${hatTf}>${hatSvg}</g>` +
     `</svg>`;
 
   if (STATIC_SVG_CACHE.size >= MAX_STATIC_CACHE) {
@@ -1213,6 +1310,9 @@ class LiveLivingBotActor implements ThreePaceBotController {
   private auraGroupEl: SVGGElement;
   private bodyScaleGroupEl: SVGGElement;
   private bgGroupEl: SVGGElement;
+  private bgFlowEl: SVGGElement | null = null;
+  private bgAccentEl: SVGGElement | null = null;
+  private bgSheenEl: SVGGElement | null = null;
   private neckGroupEl: SVGGElement;
   private faceGroupEl: SVGGElement;
   private hatGroupEl: SVGGElement;
@@ -1241,6 +1341,28 @@ class LiveLivingBotActor implements ThreePaceBotController {
   private settled = true;
   private clipPathDirty = false;
   private lastBlinkVal = 1.0;
+
+  // Spring-lagged internal color slosh & squeeze state
+  private colorLagX = 0;
+  private colorLagVX = 0;
+  private colorLagY = 0;
+  private colorLagVY = 0;
+  private colorSquashX = 1;
+  private colorSquashVX = 0;
+  private colorSquashY = 1;
+  private colorSquashVY = 0;
+  private colorRotDeg = 0;
+  private colorRotVel = 0;
+
+  // Spring-lagged accessory follow-through state
+  private accLagY = 0;
+  private accLagVY = 0;
+  private accLagTilt = 0;
+  private accLagTiltV = 0;
+  private accSquashX = 1;
+  private accSquashVX = 0;
+  private accSquashY = 1;
+  private accSquashVY = 0;
 
   private observer: IntersectionObserver | null = null;
   private clickHandler: (() => void) | null = null;
@@ -1314,9 +1436,9 @@ class LiveLivingBotActor implements ThreePaceBotController {
     hatG.innerHTML = renderLivingHatSvg(this.palette, this.accessories);
 
     contentG.appendChild(bgG);
-    contentG.appendChild(neckG);
     contentG.appendChild(faceG);
     bodyScaleG.appendChild(contentG);
+    bodyScaleG.appendChild(neckG);
     rigG.appendChild(auraG);
     rigG.appendChild(bodyScaleG);
     rigG.appendChild(hatG);
@@ -1332,7 +1454,9 @@ class LiveLivingBotActor implements ThreePaceBotController {
     this.faceGroupEl = faceG;
     this.hatGroupEl = hatG;
 
+    this.cacheBgLayers();
     this.syncFaceDom(this.state);
+    this.applyStaticAccessoryContourTransforms();
 
     container.replaceChildren(svg);
 
@@ -1379,13 +1503,40 @@ class LiveLivingBotActor implements ThreePaceBotController {
     return true;
   }
 
-  shouldRunLoop(nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()): boolean {
-    if (!this.isDomVisible()) return false;
-    if (nowMs < this.pokeUntilMs) return true;
-    if (this.hovered || this.followPointer) return true;
-    if (!this.settled) return true;
-    const isQuietState = this.state === "idle" || this.state === "listening" || this.state === "sleeping";
-    return !isQuietState;
+  private applyStaticAccessoryContourTransforms() {
+    const bodyScaleFactor = isOuterAccessory(this.accessories) ? 0.90 : 1;
+    const { liveTopY, liveBottomY, bottomWidthRatio } = computeContourMetrics(this.curr, bodyScaleFactor);
+    this.accLagY = liveTopY;
+    if (isHatAccessory(this.accessories)) {
+      this.hatGroupEl.setAttribute("transform", `translate(0 ${liveTopY.toFixed(2)})`);
+    } else if (this.accessories.includes("headphones")) {
+      this.hatGroupEl.setAttribute("transform", `translate(0 ${(liveTopY * 0.25).toFixed(2)})`);
+    } else if (this.hatGroupEl.hasAttribute("transform")) {
+      this.hatGroupEl.removeAttribute("transform");
+    }
+    if (isAuraAccessory(this.accessories)) {
+      this.auraGroupEl.setAttribute("transform", `translate(0 ${liveTopY.toFixed(2)})`);
+    } else if (this.auraGroupEl.hasAttribute("transform")) {
+      this.auraGroupEl.removeAttribute("transform");
+    }
+    if (this.accessories.some((a) => NECK_SET.has(a))) {
+      this.neckGroupEl.setAttribute(
+        "transform",
+        `translate(50 ${(86 + liveBottomY).toFixed(2)}) scale(${bottomWidthRatio.toFixed(4)} 1) translate(-50 -86)`,
+      );
+    } else if (this.neckGroupEl.hasAttribute("transform")) {
+      this.neckGroupEl.removeAttribute("transform");
+    }
+  }
+
+  private cacheBgLayers() {
+    this.bgFlowEl = this.bgGroupEl.querySelector(".bg-flow");
+    this.bgAccentEl = this.bgGroupEl.querySelector(".bg-accent");
+    this.bgSheenEl = this.bgGroupEl.querySelector(".bg-sheen");
+  }
+
+  shouldRunLoop(_nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()): boolean {
+    return this.isDomVisible();
   }
 
   private resetToNeutralPose() {
@@ -1403,6 +1554,15 @@ class LiveLivingBotActor implements ThreePaceBotController {
     }
     if (this.neckGroupEl.hasAttribute("transform")) {
       this.neckGroupEl.removeAttribute("transform");
+    }
+    if (this.bgFlowEl?.hasAttribute("transform")) {
+      this.bgFlowEl.removeAttribute("transform");
+    }
+    if (this.bgAccentEl?.hasAttribute("transform")) {
+      this.bgAccentEl.removeAttribute("transform");
+    }
+    if (this.bgSheenEl?.hasAttribute("transform")) {
+      this.bgSheenEl.removeAttribute("transform");
     }
     if (this.pupilsGroupEl?.hasAttribute("transform")) {
       this.pupilsGroupEl.removeAttribute("transform");
@@ -1434,6 +1594,7 @@ class LiveLivingBotActor implements ThreePaceBotController {
   private forceRebuildVisuals() {
     this.auraGroupEl.innerHTML = renderLivingAuraSvg(this.palette, this.accessories);
     this.bgGroupEl.innerHTML = renderLivingBgSvg(this.pattern, this.palette);
+    this.cacheBgLayers();
     const bodyTf = getBodyTransformForAccessory(this.accessories);
     if (bodyTf) {
       this.bodyScaleGroupEl.setAttribute("transform", bodyTf);
@@ -1442,6 +1603,7 @@ class LiveLivingBotActor implements ThreePaceBotController {
     }
     this.neckGroupEl.innerHTML = renderLivingNeckSvg(this.palette, this.accessories);
     this.hatGroupEl.innerHTML = renderLivingHatSvg(this.palette, this.accessories);
+    this.applyStaticAccessoryContourTransforms();
     this.lastFaceMode = null;
     const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
     const isPoking = nowMs < this.pokeUntilMs;
@@ -1517,6 +1679,32 @@ class LiveLivingBotActor implements ThreePaceBotController {
       const th = (i / LIVING_POLAR_POINTS) * Math.PI * 2;
       this.vel[i] = this.vel[i]! + Math.cos(2 * th) * 140;
     }
+    // Inject disciplined elastic impulse into internal color layers (scale always >= 1.0) + accessories
+    const dir = Math.sin(nowMs * 0.017 + this.phase) >= 0 ? 1 : -1;
+    const motionFamily = getPatternMotionFamily(this.pattern);
+    if (motionFamily === "fluid") {
+      this.colorLagVX += dir * 18;
+      this.colorLagVY += 16;
+      this.colorSquashVX += 0.42;
+      this.colorSquashVY += 0.18;
+      this.colorRotVel += -dir * 18;
+    } else if (motionFamily === "orbs") {
+      this.colorLagVX += dir * 20;
+      this.colorLagVY += 18;
+      this.colorSquashVX += 0.52;
+      this.colorSquashVY += 0.44;
+      this.colorRotVel += dir * 12;
+    } else {
+      this.colorLagVX += dir * 10;
+      this.colorLagVY += 9;
+      this.colorSquashVX += 0.36;
+      this.colorSquashVY += 0.24;
+      this.colorRotVel += dir * 4;
+    }
+    this.accLagVY += 22;
+    this.accLagTiltV += dir * 52;
+    this.accSquashVX += 0.95;
+    this.accSquashVY -= 0.95;
     this.syncFaceDom("poke");
     wakeSharedLoop();
   }
@@ -1531,12 +1719,6 @@ class LiveLivingBotActor implements ThreePaceBotController {
     this.syncFaceDom(mode);
 
     const isQuietState = mode === "idle" || mode === "listening" || mode === "sleeping";
-    const needsActiveLoop = !isQuietState || isPoking || this.hovered || this.followPointer || !this.settled;
-
-    if (!needsActiveLoop) {
-      this.resetToNeutralPose();
-      return false;
-    }
 
     const effectiveDt =
       this.lastTickMs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - this.lastTickMs) * 0.001)) : dt;
@@ -1608,29 +1790,28 @@ class LiveLivingBotActor implements ThreePaceBotController {
       this.clipPathDirty = false;
     }
 
-    // If settled into a quiet state (not hovered/poked/following pointer), reset to neutral static pose & stop rAF!
-    if (isQuietState && !isPoking && !this.hovered && !this.followPointer && this.settled) {
-      this.resetToNeutralPose();
-      return false;
-    }
-
     // Unified body rig motion (bob, bounce, tilt, squash & stretch) inherited by body + ALL accessories
-    let bodyY = Math.sin(t * 2.1 + this.phase) * 0.85;
-    let bodyTiltDeg = Math.sin(t * 1.4 + this.phase) * 1.2;
-    let sx = 1;
-    let sy = 1;
+    const idleBreath = Math.sin(t * 1.7 + this.phase) * 0.014;
+    let bodyY = Math.sin(t * 1.7 + this.phase) * 0.72;
+    let bodyTiltDeg = Math.sin(t * 1.15 + this.phase) * 1.05;
+    let sx = 1 + idleBreath;
+    let sy = 1 - idleBreath * 0.85;
 
     if (isCelebrate) {
       bodyY = -Math.abs(Math.sin(t * 7)) * 4.2;
       bodyTiltDeg = Math.sin(t * 6) * 7.5;
-      sx = 1 + Math.sin(t * 7.5) * 0.06;
-      sy = 1 - Math.sin(t * 7.5) * 0.06;
+      sx = 1 + Math.sin(t * 7.5) * 0.065;
+      sy = 1 - Math.sin(t * 7.5) * 0.065;
     } else if (isWorking) {
       bodyY = Math.sin(t * 8.5) * 1.4;
       bodyTiltDeg = Math.sin(t * 4.5) * 2.4;
+      sx = 1 + Math.sin(t * 8.5) * 0.025;
+      sy = 1 - Math.sin(t * 8.5) * 0.025;
     } else if (isThinking) {
       bodyY = Math.sin(t * 2.5 + this.phase) * 1.1;
       bodyTiltDeg = Math.sin(t * 1.8 + this.phase) * 3.4;
+      sx = 1 + Math.sin(t * 2.5 + this.phase) * 0.022;
+      sy = 1 - Math.sin(t * 2.5 + this.phase) * 0.022;
     } else if (isHandoff) {
       bodyY = Math.sin(t * 5.2 + this.phase) * 1.9;
       bodyTiltDeg = Math.sin(t * 4.2 + this.phase) * 4.2;
@@ -1648,13 +1829,18 @@ class LiveLivingBotActor implements ThreePaceBotController {
     } else if (isSad) {
       bodyY = 1.8 + Math.sin(t * 1.6 + this.phase) * 0.4;
       bodyTiltDeg = -2.5;
+      sx = 1.015;
+      sy = 0.985;
     } else if (isPoking) {
       const elapsed = (nowMs - this.pokeStartMs) * 0.001;
       const decay = Math.exp(-elapsed * 5.2);
       bodyY = -Math.sin(elapsed * 18) * decay * 2.8;
       bodyTiltDeg = Math.sin(elapsed * 22) * decay * 6.5;
+      sx = 1 + Math.sin(elapsed * 18) * decay * 0.08;
+      sy = 1 - Math.sin(elapsed * 18) * decay * 0.08;
     }
 
+    const trackingPointer = this.hovered || this.followPointer;
     if (this.hovered && !isPoking) {
       bodyTiltDeg += pointerNx * 0.75;
       sx *= 1.02;
@@ -1666,10 +1852,165 @@ class LiveLivingBotActor implements ThreePaceBotController {
       `translate(50 ${(50 + bodyY).toFixed(2)}) rotate(${bodyTiltDeg.toFixed(2)}) scale(${sx.toFixed(4)} ${sy.toFixed(4)}) translate(-50 -50)`,
     );
 
-    // Secondary polar squish tracking so headwear/aura/neckwear hug the silhouette during poke/morph
-    const bodyScaleFactor = isOuterAccessory(this.accessories) ? 0.86 : 1;
-    const topSquishY = (baseArr[48]! - this.curr[48]!) * bodyScaleFactor;
-    const bottomSquishY = (this.curr[16]! - baseArr[16]!) * bodyScaleFactor;
+    // Live shape-contour tracking relative to reference circle (REF_R = 44)
+    const bodyScaleFactor = isOuterAccessory(this.accessories) ? 0.90 : 1;
+    const { liveTopY, liveBottomY, bottomWidthRatio } = computeContourMetrics(this.curr, bodyScaleFactor);
+    const polarBulgeX = ((this.curr[0]! - baseArr[0]!) + (this.curr[32]! - baseArr[32]!)) * 0.5 / 46;
+    const polarBulgeY = ((this.curr[16]! - baseArr[16]!) + (this.curr[48]! - baseArr[48]!)) * 0.5 / 46;
+
+    // ── 1. Disciplined Pattern-Family Motion (scales ALWAYS >= 1.0 to prevent edge exposure) ──
+    const pX = trackingPointer ? pointerNx : 0;
+    const pY = trackingPointer ? pointerNy : 0;
+    const motionFamily = getPatternMotionFamily(this.pattern);
+
+    let tgtColorX = 0;
+    let tgtColorY = 0;
+    let tgtColorRot = 0;
+    let tgtColorSx = 1;
+    let tgtColorSy = 1;
+
+    const outwardStretchX = Math.max(0, (sx - 1) * 0.72 + Math.max(0, polarBulgeX) * 0.55);
+    const outwardStretchY = Math.max(0, (sy - 1) * 0.72 + Math.max(0, polarBulgeY) * 0.55);
+
+    if (motionFamily === "fluid") {
+      // Fluid Band (wave, ribbon, horizon, sunrise): liquid counter-tilt + gentle wave drift + subtle vertical surge
+      let waveX = Math.sin(t * 1.05 + this.phase) * 2.2;
+      let surgeY = Math.cos(t * 0.85 + this.phase) * 1.0;
+      if (isWorking) {
+        waveX += Math.cos(t * 3.8 + this.phase) * 1.6;
+        surgeY += Math.sin(t * 5.5) * 1.1;
+      } else if (isThinking) {
+        waveX += Math.cos(t * 1.8 + this.phase) * 2.2;
+        surgeY += Math.sin(t * 1.5 + this.phase) * 1.2;
+      } else if (isCelebrate) {
+        surgeY += Math.sin(t * 6.5) * 2.0;
+      } else if (isHandoff) {
+        waveX += Math.sin(t * 3.8 + this.phase) * 2.4;
+      } else if (isSleeping) {
+        waveX *= 0.4;
+        surgeY *= 0.4;
+      } else if (isSad) {
+        waveX *= 0.3;
+        surgeY += 2.2;
+      } else if (isPoking) {
+        surgeY += 1.6;
+      }
+      tgtColorX = waveX + pX * 0.42;
+      tgtColorY = surgeY + bodyY * 0.45 + pY * 0.34;
+      // Counter-tilt like real liquid staying level inside a tilting vessel
+      tgtColorRot = -bodyTiltDeg * 0.35 + Math.sin(t * 0.9 + this.phase) * 0.75;
+      const fluidBreath = (0.5 + 0.5 * Math.sin(t * 1.25 + this.phase)) * 0.016;
+      tgtColorSx = clampVal(1 + outwardStretchX + fluidBreath, 1.0, 1.07);
+      tgtColorSy = clampVal(1 + outwardStretchY + fluidBreath * 0.8, 1.0, 1.07);
+    } else if (motionFamily === "orbs") {
+      // Floating Orbs (orb, rings, dots): jelly-suspended orbital buoyancy + elastic outward squeeze + 3D parallax
+      let orbX = Math.cos(t * 0.95 + this.phase) * 1.8;
+      let orbY = Math.sin(t * 0.95 + this.phase) * 1.6;
+      if (isWorking) {
+        orbX += Math.cos(t * 3.6 + this.phase) * 1.6;
+        orbY += Math.sin(t * 3.6 + this.phase) * 1.4;
+      } else if (isThinking) {
+        orbX += Math.cos(t * 1.85 + this.phase) * 2.4;
+        orbY += Math.sin(t * 1.55 + this.phase) * 2.0;
+      } else if (isCelebrate) {
+        orbY += Math.sin(t * 6.8) * 2.4;
+      } else if (isHandoff) {
+        orbX += Math.sin(t * 3.8 + this.phase) * 2.2;
+      } else if (isSleeping) {
+        orbX *= 0.4;
+        orbY *= 0.4;
+      } else if (isSad) {
+        orbX *= 0.3;
+        orbY += 2.0;
+      }
+      tgtColorX = orbX + bodyTiltDeg * 0.28 + pX * 0.68;
+      tgtColorY = orbY + bodyY * 0.55 + pY * 0.58;
+      tgtColorRot = bodyTiltDeg * 0.22 + Math.sin(t * 0.75 + this.phase) * 1.1;
+      const orbPulse = (0.5 + 0.5 * Math.sin(t * 1.55 + this.phase)) * 0.024;
+      tgtColorSx = clampVal(1 + orbPulse + outwardStretchX * 1.1, 1.0, 1.07);
+      tgtColorSy = clampVal(1 + orbPulse + outwardStretchY * 1.1, 1.0, 1.07);
+    } else {
+      // Architectural Facets (split, diagonal, stripes, prism, arch, quarter, checker): crisp discipline + acrylic parallax
+      let facetX = Math.sin(t * 0.7 + this.phase) * 0.65;
+      let facetY = Math.cos(t * 0.65 + this.phase) * 0.55;
+      if (isWorking || isCelebrate) {
+        facetX += Math.sin(t * 4.0 + this.phase) * 0.65;
+        facetY += Math.cos(t * 4.0 + this.phase) * 0.55;
+      } else if (isSleeping) {
+        facetX *= 0.35;
+        facetY *= 0.35;
+      } else if (isSad) {
+        facetX *= 0.3;
+        facetY += 1.2;
+      }
+      tgtColorX = facetX + pX * 0.40;
+      tgtColorY = facetY + bodyY * 0.30 + pY * 0.32;
+      tgtColorRot = bodyTiltDeg * 0.10;
+      const facetLift = isWorking || isCelebrate ? 0.014 : 0.006;
+      tgtColorSx = clampVal(1 + outwardStretchX + facetLift, 1.0, 1.07);
+      tgtColorSy = clampVal(1 + outwardStretchY + facetLift, 1.0, 1.07);
+    }
+
+    const cStiff = isPoking ? 112 : motionFamily === "facets" ? 92 : 76;
+    const cDamp = isPoking ? 6.8 : motionFamily === "facets" ? 9.5 : 8.2;
+    [this.colorLagX, this.colorLagVX] = stepSpring(this.colorLagX, this.colorLagVX, tgtColorX, cStiff, cDamp, effectiveDt);
+    [this.colorLagY, this.colorLagVY] = stepSpring(this.colorLagY, this.colorLagVY, tgtColorY, cStiff, cDamp, effectiveDt);
+    [this.colorSquashX, this.colorSquashVX] = stepSpring(this.colorSquashX, this.colorSquashVX, tgtColorSx, cStiff * 1.15, cDamp, effectiveDt);
+    [this.colorSquashY, this.colorSquashVY] = stepSpring(this.colorSquashY, this.colorSquashVY, tgtColorSy, cStiff * 1.15, cDamp, effectiveDt);
+    [this.colorRotDeg, this.colorRotVel] = stepSpring(this.colorRotDeg, this.colorRotVel, tgtColorRot, cStiff * 0.9, cDamp, effectiveDt);
+
+    if (this.bgFlowEl) {
+      const fSx = clampVal(this.colorSquashX, 1.0, 1.07);
+      const fSy = clampVal(this.colorSquashY, 1.0, 1.07);
+      this.bgFlowEl.setAttribute(
+        "transform",
+        `translate(${(50 + this.colorLagX).toFixed(2)} ${(50 + this.colorLagY).toFixed(2)}) rotate(${this.colorRotDeg.toFixed(2)}) scale(${fSx.toFixed(4)} ${fSy.toFixed(4)}) translate(-50 -50)`,
+      );
+    }
+
+    if (this.bgAccentEl) {
+      let accX: number;
+      let accY: number;
+      let accRot: number;
+      if (motionFamily === "fluid") {
+        accX = this.colorLagX * 1.26 + Math.cos(t * 1.2 + this.phase * 1.7) * 1.3 + pX * 0.32;
+        accY = this.colorLagY * 1.20 + Math.sin(t * 1.0 + this.phase) * 0.85 + pY * 0.25;
+        accRot = this.colorRotDeg * 1.12;
+      } else if (motionFamily === "orbs") {
+        accX = this.colorLagX * 1.38 + Math.sin(t * 1.15 + this.phase * 2.0) * 1.4 + pX * 0.46;
+        accY = this.colorLagY * 1.38 + Math.cos(t * 1.05 + this.phase * 1.5) * 1.2 + pY * 0.38;
+        accRot = this.colorRotDeg * 1.1;
+      } else {
+        accX = this.colorLagX * 1.32 + pX * 0.30;
+        accY = this.colorLagY * 1.32 + pY * 0.24;
+        accRot = this.colorRotDeg * 0.9;
+      }
+      const aSx = clampVal(1 + Math.max(0, this.colorSquashX - 1) * 1.15, 1.0, 1.07);
+      const aSy = clampVal(1 + Math.max(0, this.colorSquashY - 1) * 1.15, 1.0, 1.07);
+      this.bgAccentEl.setAttribute(
+        "transform",
+        `translate(${(50 + accX).toFixed(2)} ${(50 + accY).toFixed(2)}) rotate(${accRot.toFixed(2)}) scale(${aSx.toFixed(4)} ${aSy.toFixed(4)}) translate(-50 -50)`,
+      );
+    }
+
+    if (this.bgSheenEl) {
+      const sheenX = -this.colorLagX * 0.42 - pX * 0.85;
+      const sheenY = -this.colorLagY * 0.34 - pY * 0.65;
+      this.bgSheenEl.setAttribute("transform", `translate(${sheenX.toFixed(2)} ${sheenY.toFixed(2)})`);
+    }
+
+    // ── 2. Spring-Lagged Accessory Follow-Through & Live Contour Tracking ─────
+    const aStiff = isPoking ? 150 : 105;
+    const aDamp = isPoking ? 6.4 : 8.8;
+    const tgtAccY = liveTopY + bodyY * 0.22;
+    const tgtAccTilt = bodyTiltDeg * 1.15;
+    const tgtAccSx = clampVal(sx * (1 + polarBulgeX * 0.85), 0.86, 1.20);
+    const tgtAccSy = clampVal(sy * (1 + polarBulgeY * 0.85), 0.86, 1.20);
+
+    [this.accLagY, this.accLagVY] = stepSpring(this.accLagY, this.accLagVY, tgtAccY, aStiff, aDamp, effectiveDt);
+    [this.accLagTilt, this.accLagTiltV] = stepSpring(this.accLagTilt, this.accLagTiltV, tgtAccTilt, aStiff * 0.95, aDamp, effectiveDt);
+    [this.accSquashX, this.accSquashVX] = stepSpring(this.accSquashX, this.accSquashVX, tgtAccSx, aStiff * 1.1, aDamp, effectiveDt);
+    [this.accSquashY, this.accSquashVY] = stepSpring(this.accSquashY, this.accSquashVY, tgtAccSy, aStiff * 1.1, aDamp, effectiveDt);
 
     const faceSecondaryY = isCelebrate
       ? -Math.abs(Math.sin(t * 7)) * 0.9
@@ -1677,39 +2018,48 @@ class LiveLivingBotActor implements ThreePaceBotController {
         ? Math.sin(t * 8.5) * 0.5
         : isSad
           ? 0.9
-          : Math.sin(t * 2.1 + this.phase) * 0.3;
-    this.faceGroupEl.setAttribute("transform", `translate(0 ${faceSecondaryY.toFixed(2)})`);
+          : Math.sin(t * 1.7 + this.phase) * 0.28;
+    // Strongest 3D pointer parallax on face layer (bg-flow < bg-accent < face, bg-sheen inverse)
+    const facePx = pX * 0.85;
+    const facePy = faceSecondaryY + pY * 0.68;
+    this.faceGroupEl.setAttribute("transform", `translate(${facePx.toFixed(2)} ${facePy.toFixed(2)})`);
 
     if (isHatAccessory(this.accessories) || this.accessories.includes("headphones")) {
-      const hatY = topSquishY + faceSecondaryY * 0.25;
-      if (Math.abs(hatY) > 0.02) {
-        this.hatGroupEl.setAttribute("transform", `translate(0 ${hatY.toFixed(2)})`);
-      } else if (this.hatGroupEl.hasAttribute("transform")) {
-        this.hatGroupEl.removeAttribute("transform");
-      }
+      const isHeadphonesOnly = !isHatAccessory(this.accessories) && this.accessories.includes("headphones");
+      const hatY = (isHeadphonesOnly ? this.accLagY * 0.25 : this.accLagY) + faceSecondaryY * 0.25;
+      const hatDeltaTilt = (this.accLagTilt - bodyTiltDeg) * 0.45 + bodyTiltDeg * 0.15;
+      const hatSx = clampVal(1 + (this.accSquashX - 1) * 0.7, 0.86, 1.18);
+      const hatSy = clampVal(1 + (this.accSquashY - 1) * 0.85, 0.86, 1.18);
+      this.hatGroupEl.setAttribute(
+        "transform",
+        `translate(50 ${(20 + hatY).toFixed(2)}) rotate(${hatDeltaTilt.toFixed(2)}) scale(${hatSx.toFixed(4)} ${hatSy.toFixed(4)}) translate(-50 -20)`,
+      );
     } else if (this.hatGroupEl.hasAttribute("transform")) {
       this.hatGroupEl.removeAttribute("transform");
     }
 
     if (isAuraAccessory(this.accessories)) {
-      const haloFloat = this.accessories.includes("halo") ? Math.sin(t * 2.6 + this.phase) * 0.65 : 0;
-      const auraY = topSquishY + haloFloat;
-      if (Math.abs(auraY) > 0.02) {
-        this.auraGroupEl.setAttribute("transform", `translate(0 ${auraY.toFixed(2)})`);
-      } else if (this.auraGroupEl.hasAttribute("transform")) {
-        this.auraGroupEl.removeAttribute("transform");
-      }
+      const haloFloat = this.accessories.includes("halo")
+        ? Math.sin(t * 2.6 + this.phase) * 0.85
+        : Math.sin(t * 2.2 + this.phase) * 0.35;
+      const auraY = this.accLagY * 0.92 + haloFloat;
+      const auraTilt = (this.accLagTilt - bodyTiltDeg) * 0.55 + Math.sin(t * 1.9 + this.phase) * 1.2;
+      this.auraGroupEl.setAttribute(
+        "transform",
+        `translate(50 ${(12 + auraY).toFixed(2)}) rotate(${auraTilt.toFixed(2)}) translate(-50 -12)`,
+      );
     } else if (this.auraGroupEl.hasAttribute("transform")) {
       this.auraGroupEl.removeAttribute("transform");
     }
 
     if (this.accessories.some((a) => NECK_SET.has(a))) {
-      const neckY = bottomSquishY * 0.5;
-      if (Math.abs(neckY) > 0.02) {
-        this.neckGroupEl.setAttribute("transform", `translate(0 ${neckY.toFixed(2)})`);
-      } else if (this.neckGroupEl.hasAttribute("transform")) {
-        this.neckGroupEl.removeAttribute("transform");
-      }
+      const neckY = liveBottomY + (this.accLagY - liveTopY) * 0.35;
+      const neckSx = clampVal(bottomWidthRatio * (1 + (this.accSquashX - 1) * 0.65 + polarBulgeX * 0.45), 0.68, 1.22);
+      const neckSy = clampVal(1 + (this.accSquashY - 1) * 0.60 + polarBulgeY * 0.40, 0.88, 1.15);
+      this.neckGroupEl.setAttribute(
+        "transform",
+        `translate(50 ${(86 + neckY).toFixed(2)}) scale(${neckSx.toFixed(4)} ${neckSy.toFixed(4)}) translate(-50 -86)`,
+      );
     } else if (this.neckGroupEl.hasAttribute("transform")) {
       this.neckGroupEl.removeAttribute("transform");
     }
@@ -1736,7 +2086,7 @@ class LiveLivingBotActor implements ThreePaceBotController {
     } else if (isSad) {
       gx = 0;
       gy = 1.4;
-    } else if (this.hovered || this.followPointer) {
+    } else if (trackingPointer) {
       gx = pointerNx;
       gy = pointerNy;
     }
@@ -1745,15 +2095,16 @@ class LiveLivingBotActor implements ThreePaceBotController {
       this.pupilsGroupEl.setAttribute("transform", `translate(${gx.toFixed(1)}, ${gy.toFixed(1)})`);
     }
 
-    // Subtle eye-gaze parallax on face accessories (glasses, shades, monocle, blush, star, bandaid)
+    // Eye-gaze parallax + subtle squash follow-through on face accessories (glasses, shades, monocle, blush, star, bandaid)
     if (this.faceAccGroupEl) {
       const ax = gx * 0.28;
       const ay = gy * 0.22;
-      if (Math.abs(ax) > 0.03 || Math.abs(ay) > 0.03) {
-        this.faceAccGroupEl.setAttribute("transform", `translate(${ax.toFixed(2)}, ${ay.toFixed(2)})`);
-      } else if (this.faceAccGroupEl.hasAttribute("transform")) {
-        this.faceAccGroupEl.removeAttribute("transform");
-      }
+      const faSx = Math.max(0.92, Math.min(1.10, 1 + (this.accSquashX - 1) * 0.45));
+      const faSy = Math.max(0.92, Math.min(1.10, 1 + (this.accSquashY - 1) * 0.45));
+      this.faceAccGroupEl.setAttribute(
+        "transform",
+        `translate(${(50 + ax).toFixed(2)} ${(48 + ay).toFixed(2)}) scale(${faSx.toFixed(4)} ${faSy.toFixed(4)}) translate(-50 -48)`,
+      );
     }
 
     return true;

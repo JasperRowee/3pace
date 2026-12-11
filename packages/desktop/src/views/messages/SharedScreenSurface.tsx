@@ -695,6 +695,16 @@ function SandboxScreen({
 /* 3. 本机屏幕 (host_screen) — Live Mac feed + Computer Use badge/toggle       */
 /* -------------------------------------------------------------------------- */
 
+function buildLocalRemoteControlWsUrl(width: number, quality = 65): string | null {
+  if (typeof window === "undefined") return null;
+  const path = `/api/remote-control/ws?target=local&width=${width}&quality=${quality}`;
+  if (API_ORIGIN) {
+    return `${API_ORIGIN.replace(/^http/i, "ws")}${path}`;
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}${path}`;
+}
+
 function HostLiveScreen({
   computerUseEnabled,
   compact,
@@ -704,9 +714,146 @@ function HostLiveScreen({
   compact?: boolean;
   onToggleComputerUse: () => void;
 }) {
-  const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pausedFeed, setPausedFeed] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const pausedFeedRef = useRef(pausedFeed);
+  pausedFeedRef.current = pausedFeed;
+  const activeBlobUrlRef = useRef<string | null>(null);
+  const revokeQueueRef = useRef<string[]>([]);
+
+  const pushBlobFrame = useCallback((blob: Blob) => {
+    if (blob.size === 0) return;
+    const nextUrl = URL.createObjectURL(blob);
+    if (activeBlobUrlRef.current?.startsWith("blob:")) {
+      revokeQueueRef.current.push(activeBlobUrlRef.current);
+      while (revokeQueueRef.current.length > 2) {
+        const stale = revokeQueueRef.current.shift();
+        if (stale) URL.revokeObjectURL(stale);
+      }
+    }
+    activeBlobUrlRef.current = nextUrl;
+    setFrameUrl(nextUrl);
+    setErrorMsg(null);
+  }, []);
+
+  const handleFrameLoad = useCallback(() => {
+    const queue = revokeQueueRef.current;
+    if (queue.length === 0) return;
+    const current = activeBlobUrlRef.current;
+    for (const url of queue) {
+      if (url !== current) URL.revokeObjectURL(url);
+    }
+    revokeQueueRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (activeBlobUrlRef.current?.startsWith("blob:")) {
+        URL.revokeObjectURL(activeBlobUrlRef.current);
+        activeBlobUrlRef.current = null;
+      }
+      for (const url of revokeQueueRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      revokeQueueRef.current = [];
+    };
+  }, []);
+
+  // Fast WebSocket binary JPEG stream with automatic reconnect
+  useEffect(() => {
+    const width = compact ? 640 : 1280;
+    const wsUrl = buildLocalRemoteControlWsUrl(width, 65);
+    if (!wsUrl) return;
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (cancelled) return;
+      try {
+        const ws = new WebSocket(wsUrl);
+        ws.binaryType = "blob";
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (cancelled) {
+            ws.close();
+            return;
+          }
+          setWsConnected(true);
+          setErrorMsg(null);
+          if (pausedFeedRef.current) {
+            ws.send(JSON.stringify({ type: "config", paused: true }));
+          }
+        };
+
+        ws.onmessage = (event) => {
+          if (cancelled) return;
+          if (event.data instanceof Blob) {
+            pushBlobFrame(event.data);
+            return;
+          }
+          if (event.data instanceof ArrayBuffer) {
+            pushBlobFrame(new Blob([event.data], { type: "image/jpeg" }));
+            return;
+          }
+          if (typeof event.data === "string") {
+            try {
+              const msg = JSON.parse(event.data) as {
+                type?: string;
+                error?: string;
+                message?: string;
+              };
+              if (msg.type === "status" && msg.error) {
+                setErrorMsg(msg.message || msg.error);
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+          }
+        };
+
+        ws.onerror = () => {
+          // onclose handles fallback and reconnect scheduling
+        };
+
+        ws.onclose = () => {
+          if (wsRef.current === ws) wsRef.current = null;
+          if (cancelled) return;
+          setWsConnected(false);
+          retryTimer = window.setTimeout(connect, 5000);
+        };
+      } catch {
+        setWsConnected(false);
+        retryTimer = window.setTimeout(connect, 5000);
+      }
+    };
+
+    connect();
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+      setWsConnected(false);
+    };
+  }, [compact, pushBlobFrame]);
+
+  // Sync paused state to active WebSocket stream
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "config", paused: pausedFeed }));
+    }
+  }, [pausedFeed]);
 
   const fetchFrame = useCallback(async () => {
     try {
@@ -724,21 +871,27 @@ function HostLiveScreen({
         setErrorMsg(data?.message || data?.error || "获取本机屏幕失败，请检查屏幕录制权限");
         return;
       }
-      setDataUrl(data.dataUrl);
+      if (activeBlobUrlRef.current?.startsWith("blob:")) {
+        revokeQueueRef.current.push(activeBlobUrlRef.current);
+      }
+      activeBlobUrlRef.current = data.dataUrl;
+      setFrameUrl(data.dataUrl);
       setErrorMsg(null);
     } catch {
       setErrorMsg("连接本机屏幕流失败");
     }
   }, [compact]);
 
+  // Automatic HTTP fallback polling when WebSocket is not connected
   useEffect(() => {
+    if (wsConnected) return;
     void fetchFrame();
     if (pausedFeed) return;
     const timer = window.setInterval(() => {
       void fetchFrame();
     }, compact ? 1500 : 1000);
     return () => window.clearInterval(timer);
-  }, [fetchFrame, pausedFeed, compact]);
+  }, [wsConnected, fetchFrame, pausedFeed, compact]);
 
   return (
     <div
@@ -747,11 +900,12 @@ function HostLiveScreen({
     >
       {/* Live Video/Frame Viewport */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
-        {dataUrl ? (
+        {frameUrl ? (
           <img
-            src={dataUrl}
+            src={frameUrl}
             alt="本机实时屏幕"
             draggable={false}
+            onLoad={handleFrameLoad}
             className="h-full w-full object-contain select-none"
           />
         ) : (

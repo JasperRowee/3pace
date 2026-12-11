@@ -3,9 +3,7 @@ import { createPortal } from "react-dom";
 import type { Friend } from "@3pace/shared";
 import {
   AlertCircle,
-  ArrowDown,
   ArrowLeft,
-  ArrowUp,
   Coffee,
   CornerDownLeft,
   Keyboard,
@@ -14,7 +12,6 @@ import {
   Maximize2,
   Minimize2,
   Monitor,
-  MousePointer2,
   Power,
   RefreshCw,
   Send,
@@ -51,33 +48,17 @@ export interface RemoteControlSheetProps {
   onClose: () => void;
 }
 
-const HOTKEY_SHORTCUTS: ReadonlyArray<{ label: string; keys: string }> = [
+const KEYBOARD_HELPER_KEYS: ReadonlyArray<{ label: string; keys: string }> = [
   { label: "Esc", keys: "escape" },
-  { label: "退格", keys: "backspace" },
-  { label: "回车", keys: "return" },
-  { label: "空格", keys: "space" },
+  { label: "Tab", keys: "tab" },
   { label: "⌘C", keys: "cmd+c" },
   { label: "⌘V", keys: "cmd+v" },
   { label: "⌘Z", keys: "cmd+z" },
-  { label: "⌘W", keys: "cmd+w" },
   { label: "⌘Tab", keys: "cmd+tab" },
-];
-
-const FULLSCREEN_HELPER_KEYS: ReadonlyArray<{ label: string; keys: string }> = [
-  { label: "Esc", keys: "escape" },
-  { label: "Tab", keys: "tab" },
   { label: "←", keys: "left" },
   { label: "→", keys: "right" },
   { label: "↑", keys: "up" },
   { label: "↓", keys: "down" },
-  { label: "⌫", keys: "backspace" },
-  { label: "⏎", keys: "return" },
-  { label: "⌘C", keys: "cmd+c" },
-  { label: "⌘V", keys: "cmd+v" },
-  { label: "⌘Z", keys: "cmd+z" },
-  { label: "⌘A", keys: "cmd+a" },
-  { label: "⌘W", keys: "cmd+w" },
-  { label: "Space", keys: "space" },
 ];
 
 interface TrackpadTouchState {
@@ -176,6 +157,19 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     [resolvedBase, canUseRelativeOrigin],
   );
 
+  const buildWsUrl = useCallback(
+    (path: string): string | null => {
+      const httpUrl = buildUrl(path, true);
+      if (!httpUrl || typeof window === "undefined") return null;
+      if (/^https?:\/\//i.test(httpUrl)) {
+        return httpUrl.replace(/^http/i, "ws");
+      }
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      return `${proto}//${window.location.host}${httpUrl.startsWith("/") ? httpUrl : `/${httpUrl}`}`;
+    },
+    [buildUrl],
+  );
+
   const [status, setStatus] = useState<RemoteControlStatus | null>(null);
   const [statusError, setStatusError] = useState<{ code: string; message: string } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -187,7 +181,8 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   const [screenError, setScreenError] = useState<{ code: string; message: string } | null>(null);
   const [screenLoading, setScreenLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [clickMode, setClickMode] = useState<"left" | "double" | "right">("left");
+  const [wsConnected, setWsConnected] = useState(false);
+  const [powerMenuOpen, setPowerMenuOpen] = useState(false);
 
   // Exact display/image aspect ratio so tap coordinates map 1:1 with zero letterboxing drift
   const [displayAspect, setDisplayAspect] = useState<number>(16 / 10);
@@ -199,17 +194,15 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   const manualExitLandscapeRef = useRef(false);
   const [viewportBottomInset, setViewportBottomInset] = useState(0);
 
-  // Normalized virtual cursor (0..1, 0..1)
-  const [cursor, setCursor] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  // Normalized cursor coordinate (0..1, 0..1) — real native macOS cursor is rendered in the screen stream
   const cursorRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
-  const [clickPulse, setClickPulse] = useState(false);
+  const lastMoveSentAtRef = useRef<number>(0);
   const [clickRipple, setClickRipple] = useState<{
     id: number;
     x: number;
     y: number;
     kind: "left" | "double" | "right";
   } | null>(null);
-  const [isDraggingCursor, setIsDraggingCursor] = useState(false);
   const trackpadStateRef = useRef<TrackpadTouchState | null>(null);
   const lastSingleTapAtRef = useRef<number>(0);
   const lastTouchTapAtRef = useRef<number>(0);
@@ -223,17 +216,76 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   const keyboardInputRef = useRef<HTMLInputElement | null>(null);
   const fullscreenInputRef = useRef<HTMLInputElement | null>(null);
   const isComposingRef = useRef(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const autoRefreshRef = useRef(autoRefresh);
+  autoRefreshRef.current = autoRefresh;
   const blobUrlRef = useRef<string | null>(null);
+  const revokeQueueRef = useRef<string[]>([]);
   const screenInFlightRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
 
-  const updateCursor = useCallback((next: { x: number; y: number }) => {
+  const pushFrameUrl = useCallback((nextUrl: string) => {
+    if (blobUrlRef.current?.startsWith("blob:")) {
+      revokeQueueRef.current.push(blobUrlRef.current);
+      while (revokeQueueRef.current.length > 2) {
+        const stale = revokeQueueRef.current.shift();
+        if (stale) URL.revokeObjectURL(stale);
+      }
+    }
+    blobUrlRef.current = nextUrl;
+    setScreenBlobUrl(nextUrl);
+    setScreenError(null);
+  }, []);
+
+  const clearBlobUrls = useCallback(() => {
+    if (blobUrlRef.current?.startsWith("blob:")) {
+      URL.revokeObjectURL(blobUrlRef.current);
+    }
+    blobUrlRef.current = null;
+    for (const url of revokeQueueRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    revokeQueueRef.current = [];
+  }, []);
+
+  const handleScreenImgLoad = useCallback(
+    (img: HTMLImageElement) => {
+      const queue = revokeQueueRef.current;
+      if (queue.length > 0) {
+        const current = blobUrlRef.current;
+        for (const url of queue) {
+          if (url !== current) URL.revokeObjectURL(url);
+        }
+        revokeQueueRef.current = [];
+      }
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        const nextAspect = img.naturalWidth / img.naturalHeight;
+        if (Math.abs(nextAspect - displayAspect) > 0.01) {
+          setDisplayAspect(nextAspect);
+        }
+      }
+    },
+    [displayAspect],
+  );
+
+  const updateCursor = useCallback((next: { x: number; y: number }, emitRemoteMove = false) => {
     const clamped = {
       x: Math.max(0, Math.min(1, next.x)),
       y: Math.max(0, Math.min(1, next.y)),
     };
     cursorRef.current = clamped;
-    setCursor(clamped);
+    if (emitRemoteMove) {
+      const now = Date.now();
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && now - lastMoveSentAtRef.current >= 45) {
+        lastMoveSentAtRef.current = now;
+        try {
+          ws.send(JSON.stringify({ type: "action", payload: { action: "move", x: clamped.x, y: clamped.y } }));
+        } catch {
+          // ignore transient ws send error
+        }
+      }
+    }
   }, []);
 
   const showToast = useCallback((text: string, ok = true) => {
@@ -271,10 +323,10 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       if (trackpadStateRef.current?.longPressTimer) {
         window.clearTimeout(trackpadStateRef.current.longPressTimer);
       }
-      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+      clearBlobUrls();
       void endActivePeerSession();
     };
-  }, [endActivePeerSession]);
+  }, [clearBlobUrls, endActivePeerSession]);
 
   const handleClose = useCallback(() => {
     void endActivePeerSession();
@@ -316,12 +368,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
           setDisplayAspect(data.displayWidth / data.displayHeight);
         }
         const mime = data.mimeType || "image/jpeg";
-        if (blobUrlRef.current) {
-          URL.revokeObjectURL(blobUrlRef.current);
-          blobUrlRef.current = null;
-        }
-        setScreenBlobUrl(`data:${mime};base64,${data.base64}`);
-        setScreenError(null);
+        pushFrameUrl(`data:${mime};base64,${data.base64}`);
       } catch {
         setScreenError({ code: "network_error", message: "无法获取好友屏幕画面" });
       } finally {
@@ -329,7 +376,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         setScreenLoading(false);
       }
     },
-    [api, buildUrl],
+    [api, buildUrl, pushFrameUrl],
   );
 
   const startPeerRequest = useCallback(
@@ -339,10 +386,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       setPeerError(null);
       setScreenError(null);
       setActionError(null);
-      if (blobUrlRef.current) {
-        URL.revokeObjectURL(blobUrlRef.current);
-        blobUrlRef.current = null;
-      }
+      clearBlobUrls();
       setScreenBlobUrl(null);
       setPeerState("requesting");
 
@@ -387,13 +431,14 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         setPeerError("连接好友节点失败，请稍后重试");
       }
     },
-    [api, buildUrl, endActivePeerSession, fetchPeerScreen],
+    [api, buildUrl, clearBlobUrls, endActivePeerSession, fetchPeerScreen],
   );
 
   const handleSelectTarget = useCallback(
     (nextTarget: "self" | string) => {
       if (nextTarget === selectedTarget) return;
       setSelectedTarget(nextTarget);
+      setPowerMenuOpen(false);
       if (nextTarget === "self") {
         void endActivePeerSession();
         setPeerSessionId(null);
@@ -401,12 +446,13 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         setPeerError(null);
         setScreenError(null);
         setActionError(null);
+        clearBlobUrls();
         setScreenBlobUrl(null);
       } else {
         void startPeerRequest(nextTarget);
       }
     },
-    [selectedTarget, endActivePeerSession, startPeerRequest],
+    [selectedTarget, clearBlobUrls, endActivePeerSession, startPeerRequest],
   );
 
   // Poll peer approval status while pending
@@ -450,16 +496,25 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     };
   }, [selectedTarget, peerState, peerSessionId, api, buildUrl, fetchPeerScreen]);
 
-  // Auto-refresh peer screen while active
+  // Auto-refresh peer screen while active via HTTP fallback (only when WS is not connected)
   useEffect(() => {
-    if (selectedTarget === "self" || peerState !== "active" || !peerSessionId) return;
-    void fetchPeerScreen(selectedTarget, peerSessionId);
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => {
-      void fetchPeerScreen(selectedTarget, peerSessionId);
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [selectedTarget, peerState, peerSessionId, autoRefresh, fetchPeerScreen]);
+    if (selectedTarget === "self" || peerState !== "active" || !peerSessionId || wsConnected) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const loop = async () => {
+      const started = Date.now();
+      await fetchPeerScreen(selectedTarget, peerSessionId);
+      if (cancelled || !autoRefresh) return;
+      const elapsed = Date.now() - started;
+      const nextDelay = Math.max(420, Math.min(1200, Math.round(elapsed * 0.7)));
+      timer = window.setTimeout(() => void loop(), nextDelay);
+    };
+    void loop();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [selectedTarget, peerState, peerSessionId, wsConnected, autoRefresh, fetchPeerScreen]);
 
   const fetchStatus = useCallback(async () => {
     const url = buildUrl("/api/remote-control/status");
@@ -569,11 +624,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         });
         return;
       }
-      const nextUrl = URL.createObjectURL(blob);
-      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
-      blobUrlRef.current = nextUrl;
-      setScreenBlobUrl(nextUrl);
-      setScreenError(null);
+      pushFrameUrl(URL.createObjectURL(blob));
     } catch {
       setScreenError({
         code: "network_error",
@@ -583,15 +634,168 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       screenInFlightRef.current = false;
       setScreenLoading(false);
     }
-  }, [buildUrl]);
+  }, [buildUrl, pushFrameUrl]);
 
   useEffect(() => {
     void fetchStatus();
   }, [fetchStatus]);
 
+  // Fast WebSocket binary JPEG stream + low-latency action channel (auto-reconnects every 5s)
+  useEffect(() => {
+    const isPeer = selectedTarget !== "self";
+    const ready = isPeer ? peerState === "active" && Boolean(peerSessionId) : Boolean(status?.enabled);
+    if (!ready) {
+      setWsConnected(false);
+      return;
+    }
+
+    const params = new URLSearchParams({
+      width: "960",
+      quality: "65",
+    });
+    if (isPeer && peerSessionId) {
+      params.set("target", "peer");
+      params.set("friendId", selectedTarget);
+      params.set("sessionId", peerSessionId);
+    } else {
+      params.set("target", "local");
+    }
+    const wsUrl = buildWsUrl(`/api/remote-control/ws?${params.toString()}`);
+    if (!wsUrl) return;
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (cancelled) return;
+      try {
+        const ws = new WebSocket(wsUrl);
+        ws.binaryType = "blob";
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (cancelled) {
+            ws.close();
+            return;
+          }
+          setWsConnected(true);
+          setScreenError(null);
+          if (!autoRefreshRef.current) {
+            ws.send(JSON.stringify({ type: "config", paused: true }));
+          }
+        };
+
+        ws.onmessage = (event) => {
+          if (cancelled) return;
+          if (event.data instanceof Blob) {
+            if (event.data.size > 0) {
+              pushFrameUrl(URL.createObjectURL(event.data));
+            }
+            return;
+          }
+          if (event.data instanceof ArrayBuffer) {
+            if (event.data.byteLength > 0) {
+              pushFrameUrl(URL.createObjectURL(new Blob([event.data], { type: "image/jpeg" })));
+            }
+            return;
+          }
+          if (typeof event.data === "string") {
+            try {
+              const msg = JSON.parse(event.data) as {
+                type?: string;
+                phase?: string;
+                ok?: boolean;
+                error?: string;
+                message?: string;
+                caffeinateActive?: boolean;
+              };
+              if (msg.type === "status") {
+                if (msg.error === "remote_control_disabled") {
+                  setStatus((prev) => (prev ? { ...prev, enabled: false } : prev));
+                  setScreenError(null);
+                } else if (msg.phase === "ended" || msg.error === "session_ended" || msg.error === "session_not_found") {
+                  activePeerRef.current = null;
+                  setPeerState("error");
+                  setPeerError("远程控制会话已结束");
+                } else if (msg.phase === "denied" || msg.phase === "rejected") {
+                  activePeerRef.current = null;
+                  setPeerState("error");
+                  setPeerError("对方拒绝了远程控制请求");
+                } else if (msg.error) {
+                  setScreenError({
+                    code: msg.error,
+                    message: classifyErrorHint(msg.error, msg.message),
+                  });
+                }
+              } else if (msg.type === "ack") {
+                if (typeof msg.caffeinateActive === "boolean") {
+                  setStatus((prev) =>
+                    prev ? { ...prev, caffeinateActive: msg.caffeinateActive! } : prev,
+                  );
+                  showToast(msg.caffeinateActive ? "已开启防休眠" : "已关闭防休眠");
+                }
+                if (msg.ok === false && msg.error && msg.error !== "unknown_action") {
+                  const code = msg.error;
+                  const hint = classifyErrorHint(code, msg.message);
+                  if (
+                    code === "accessibility_denied" ||
+                    code === "screen_recording_denied" ||
+                    code === "remote_control_disabled"
+                  ) {
+                    setActionError({ code, message: hint });
+                  } else {
+                    showToast(hint, false);
+                  }
+                }
+              }
+            } catch {
+              // ignore malformed JSON
+            }
+          }
+        };
+
+        ws.onerror = () => {
+          // onclose handles HTTP fallback and reconnect
+        };
+
+        ws.onclose = () => {
+          if (wsRef.current === ws) wsRef.current = null;
+          if (cancelled) return;
+          setWsConnected(false);
+          retryTimer = window.setTimeout(connect, 5000);
+        };
+      } catch {
+        setWsConnected(false);
+        retryTimer = window.setTimeout(connect, 5000);
+      }
+    };
+
+    connect();
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+      setWsConnected(false);
+    };
+  }, [selectedTarget, peerState, peerSessionId, status?.enabled, buildWsUrl, pushFrameUrl, showToast]);
+
+  // Sync pause/resume state to active WS stream
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "config", paused: !autoRefresh }));
+    }
+  }, [autoRefresh]);
+
+  // Automatic HTTP fallback polling for local Mac when WS is not connected
   useEffect(() => {
     if (selectedTarget !== "self") return;
-    if (!status?.enabled) return;
+    if (!status?.enabled || wsConnected) return;
     let cancelled = false;
     let timer: number | null = null;
     const loop = async () => {
@@ -599,8 +803,8 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       await fetchScreen();
       if (cancelled || !autoRefresh) return;
       const elapsed = Date.now() - started;
-      // Adaptive cadence: ~420ms gap on fast LAN (~2-3 FPS), backs off gracefully on slow WAN
-      const nextDelay = Math.max(360, Math.min(1400, elapsed < 250 ? 380 : elapsed));
+      // Snappy adaptive cadence: ~110ms gap on fast LAN (~6-8 FPS), backs off gracefully on slow WAN
+      const nextDelay = Math.max(110, Math.min(900, elapsed < 160 ? 120 : Math.round(elapsed * 0.65)));
       timer = window.setTimeout(() => {
         void loop();
       }, nextDelay);
@@ -610,7 +814,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [selectedTarget, status?.enabled, autoRefresh, fetchScreen]);
+  }, [selectedTarget, status?.enabled, wsConnected, autoRefresh, fetchScreen]);
 
   const handleToggleEnabled = async (next: boolean) => {
     const url = buildUrl("/api/connect/mobile/config");
@@ -643,7 +847,19 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
 
   const runAction = useCallback(
     async (payload: Record<string, unknown>, refreshAfter = false) => {
-      // Peer computer remote control action forwarding
+      // Fast path: send directly over open WebSocket (sub-50ms)
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "action", payload }));
+          setActionError(null);
+          return;
+        } catch {
+          // fall through to HTTP fallback
+        }
+      }
+
+      // Peer computer remote control action forwarding (HTTP fallback)
       if (selectedTarget !== "self") {
         if (!peerSessionId || peerState !== "active") {
           showToast("好友远程会话未就绪", false);
@@ -676,7 +892,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
           }
           setActionError(null);
           if (refreshAfter) {
-            window.setTimeout(() => void fetchPeerScreen(selectedTarget, peerSessionId), 260);
+            window.setTimeout(() => void fetchPeerScreen(selectedTarget, peerSessionId), 90);
           }
         } catch {
           showToast("网络异常，操作未送达", false);
@@ -747,16 +963,13 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   );
 
   const triggerClickAt = useCallback(
-    (x: number, y: number, modeOverride?: "left" | "double" | "right") => {
-      const btn = modeOverride ?? clickMode;
-      setClickPulse(true);
-      window.setTimeout(() => setClickPulse(false), 260);
-      setClickRipple({ id: Date.now() + Math.random(), x, y, kind: btn });
+    (x: number, y: number, button: "left" | "double" | "right" = "left") => {
+      setClickRipple({ id: Date.now() + Math.random(), x, y, kind: button });
       if (clickRippleTimerRef.current) window.clearTimeout(clickRippleTimerRef.current);
       clickRippleTimerRef.current = window.setTimeout(() => setClickRipple(null), 420);
-      void runAction({ action: "click", x, y, button: btn }, true);
+      void runAction({ action: "click", x, y, button }, true);
     },
-    [clickMode, runAction],
+    [runAction],
   );
 
   const handleScreenStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -841,7 +1054,6 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         const t2 = e.touches[2]!;
         const midX = (t0.clientX + t1.clientX + t2.clientX) / 3;
         const midY = (t0.clientY + t1.clientY + t2.clientY) / 3;
-        setIsDraggingCursor(false);
         trackpadStateRef.current = {
           mode: "three",
           startTime: now,
@@ -877,7 +1089,6 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         const midX = (t0.clientX + t1.clientX) / 2;
         const midY = (t0.clientY + t1.clientY) / 2;
         const startDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-        setIsDraggingCursor(false);
         trackpadStateRef.current = {
           mode: "two",
           startTime: now,
@@ -912,9 +1123,6 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
 
       const isQuickSecondTap = now - lastSingleTapAtRef.current < 280;
       const mode: TrackpadTouchState["mode"] = isQuickSecondTap ? "double_drag" : "one";
-      if (mode === "double_drag") {
-        setIsDraggingCursor(true);
-      }
 
       const nextState: TrackpadTouchState = {
         mode,
@@ -1069,10 +1277,13 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         const activeStage = isFullscreen ? fullscreenStageRef.current : screenStageRef.current;
         const stageW = Math.max(260, activeStage?.clientWidth ?? 340);
         const stageH = Math.max(170, activeStage?.clientHeight ?? 220);
-        updateCursor({
-          x: cursorRef.current.x + (dx * accel) / stageW,
-          y: cursorRef.current.y + (dy * accel) / stageH,
-        });
+        updateCursor(
+          {
+            x: cursorRef.current.x + (dx * accel) / stageW,
+            y: cursorRef.current.y + (dy * accel) / stageH,
+          },
+          true,
+        );
       }
     },
     [flushScrollDelta, isFullscreen, sendHotkey, triggerLightHaptic, updateCursor],
@@ -1094,7 +1305,6 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       }
 
       trackpadStateRef.current = null;
-      setIsDraggingCursor(false);
       const now = Date.now();
       const elapsed = now - state.startTime;
       lastTouchTapAtRef.current = now;
@@ -1129,10 +1339,10 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
 
       if (!state.longPressFired && !state.moved && state.totalMove < 8 && elapsed < 280) {
         lastSingleTapAtRef.current = now;
-        triggerClickAt(cursorRef.current.x, cursorRef.current.y, isFullscreen ? "left" : undefined);
+        triggerClickAt(cursorRef.current.x, cursorRef.current.y, "left");
       }
     },
-    [flushScrollDelta, isFullscreen, triggerClickAt, triggerLightHaptic],
+    [flushScrollDelta, triggerClickAt, triggerLightHaptic],
   );
 
   const isPeerMode = selectedTarget !== "self";
@@ -1215,7 +1425,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     }
   }, [isPeerMode, peerSessionId, selectedTarget, fetchPeerScreen, fetchScreen]);
 
-  const renderVirtualCursorOverlay = (cursorSize = 18) => (
+  const renderVirtualCursorOverlay = () => (
     <>
       {clickRipple && (
         <div
@@ -1224,45 +1434,18 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
             position: "absolute",
             left: `${clickRipple.x * 100}%`,
             top: `${clickRipple.y * 100}%`,
-            width: 26,
-            height: 26,
-            marginLeft: -13,
-            marginTop: -13,
+            width: 24,
+            height: 24,
+            marginLeft: -12,
+            marginTop: -12,
             borderRadius: 999,
-            border: `2px solid ${clickRipple.kind === "right" ? "#F59E0B" : "#FFFFFF"}`,
-            boxShadow: "0 0 8px rgba(0,0,0,0.45)",
+            border: `1.5px solid ${clickRipple.kind === "right" ? "#F59E0B" : "rgba(255,255,255,0.92)"}`,
+            boxShadow: "0 0 8px rgba(0,0,0,0.35)",
             pointerEvents: "none",
-            animation: "tpCursorRipple 380ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards",
+            animation: "tpCursorRipple 340ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards",
           }}
         />
       )}
-      <div
-        style={{
-          position: "absolute",
-          left: `${cursor.x * 100}%`,
-          top: `${cursor.y * 100}%`,
-          transform: `translate(-2px, -2px) scale(${clickPulse ? 1.24 : isDraggingCursor ? 1.12 : 1})`,
-          transition: "transform 110ms ease",
-          pointerEvents: "none",
-          filter: "drop-shadow(0 1px 3px rgba(0,0,0,0.75))",
-        }}
-      >
-        {isDraggingCursor && (
-          <span
-            style={{
-              position: "absolute",
-              left: -6,
-              top: -6,
-              width: 14,
-              height: 14,
-              borderRadius: 999,
-              border: "1.5px solid rgba(56, 189, 248, 0.9)",
-              background: "rgba(56, 189, 248, 0.22)",
-            }}
-          />
-        )}
-        <MousePointer2 size={cursorSize} fill="#FFFFFF" color="#111315" strokeWidth={1.85} />
-      </div>
     </>
   );
 
@@ -1310,15 +1493,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
               src={screenBlobUrl}
               alt="Mac 全屏画面"
               draggable={false}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                  const nextAspect = img.naturalWidth / img.naturalHeight;
-                  if (Math.abs(nextAspect - displayAspect) > 0.01) {
-                    setDisplayAspect(nextAspect);
-                  }
-                }
-              }}
+              onLoad={(e) => handleScreenImgLoad(e.currentTarget)}
               style={{
                 width: "100%",
                 height: "100%",
@@ -1328,7 +1503,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                 pointerEvents: "none",
               }}
             />
-            {renderVirtualCursorOverlay(20)}
+            {renderVirtualCursorOverlay()}
           </div>
         ) : (
           <div style={{ color: "rgba(255,255,255,0.75)", fontSize: 13 }}>
@@ -1567,7 +1742,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
               overflowX: "auto",
             }}
           >
-            {FULLSCREEN_HELPER_KEYS.map((hk) => (
+            {KEYBOARD_HELPER_KEYS.map((hk) => (
               <button
                 key={hk.keys}
                 type="button"
@@ -1699,27 +1874,6 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                 <button
                   type="button"
-                  onClick={() => (isFullscreen ? exitFullscreen() : enterFullscreen())}
-                  aria-label={isFullscreen ? "退出全屏" : "全屏"}
-                  className="tp-tap"
-                  style={{
-                    height: 28,
-                    minHeight: 28,
-                    padding: "0 9px",
-                    borderRadius: 999,
-                    border: "none",
-                    background: isFullscreen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                    color: isFullscreen ? "var(--m-capsule-ink)" : "var(--m-ink)",
-                    fontSize: 11.5,
-                    fontWeight: 500,
-                    gap: 4,
-                  }}
-                >
-                  {isFullscreen ? <Minimize2 size={12.5} /> : <Maximize2 size={12.5} />}
-                  <span>全屏</span>
-                </button>
-                <button
-                  type="button"
                   onClick={() => setAutoRefresh((v) => !v)}
                   className="tp-tap"
                   style={{
@@ -1734,42 +1888,11 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                     fontWeight: 500,
                   }}
                 >
-                  {autoRefresh ? "实时" : "暂停"}
+                  {autoRefresh ? (wsConnected ? "极速" : "实时") : "暂停"}
                 </button>
-                {!isPeerMode && status && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void runAction({
-                        action: "toggle_caffeinate",
-                        active: !status.caffeinateActive,
-                      })
-                    }
-                    aria-label="防休眠"
-                    className="tp-tap"
-                    style={{
-                      width: 30,
-                      minWidth: 30,
-                      height: 30,
-                      minHeight: 30,
-                      borderRadius: 999,
-                      border: "none",
-                      background: status.caffeinateActive ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                      color: status.caffeinateActive ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                    }}
-                  >
-                    <Coffee size={13.5} />
-                  </button>
-                )}
                 <button
                   type="button"
-                  onClick={() => {
-                    if (isPeerMode && peerSessionId) {
-                      void fetchPeerScreen(selectedTarget, peerSessionId);
-                    } else {
-                      void fetchScreen();
-                    }
-                  }}
+                  onClick={handleRefreshScreen}
                   aria-label="刷新画面"
                   className="tp-tap"
                   style={{
@@ -1785,26 +1908,6 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                 >
                   <RefreshCw size={13.5} className={screenLoading ? "animate-spin" : undefined} />
                 </button>
-                {!isPeerMode && (
-                  <button
-                    type="button"
-                    onClick={() => void runAction({ action: "lock_screen" })}
-                    aria-label="锁屏"
-                    className="tp-tap"
-                    style={{
-                      width: 30,
-                      minWidth: 30,
-                      height: 30,
-                      minHeight: 30,
-                      borderRadius: 999,
-                      border: "none",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink-2)",
-                    }}
-                  >
-                    <Lock size={13.5} />
-                  </button>
-                )}
               </div>
             )}
           </div>
@@ -2223,15 +2326,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                       src={screenBlobUrl}
                       alt="Mac 屏幕"
                       draggable={false}
-                      onLoad={(e) => {
-                        const img = e.currentTarget;
-                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                          const nextAspect = img.naturalWidth / img.naturalHeight;
-                          if (Math.abs(nextAspect - displayAspect) > 0.01) {
-                            setDisplayAspect(nextAspect);
-                          }
-                        }
-                      }}
+                      onLoad={(e) => handleScreenImgLoad(e.currentTarget)}
                       style={{
                         width: "100%",
                         height: "100%",
@@ -2242,8 +2337,8 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                       }}
                     />
 
-                    {/* Virtual Cursor Overlay (aligned 1:1 to screenStageRef) */}
-                    {renderVirtualCursorOverlay(18)}
+                    {/* Touch Ripple Overlay (native macOS cursor is included in stream) */}
+                    {renderVirtualCursorOverlay()}
                   </div>
                 ) : (
                   <div
@@ -2316,130 +2411,45 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                   userSelect: "none",
                 }}
               >
-                <MousePointer2 size={20} style={{ color: "var(--m-ink-3)", opacity: 0.6 }} />
                 <span style={{ fontSize: 12.5, color: "var(--m-ink-3)", fontWeight: 500 }}>
-                  单指滑动 / 轻点{clickMode === "left" ? "左键" : clickMode === "double" ? "双击" : "右键"} · 双指滚动 / 轻点右键
+                  单指移动/轻点 · 双指滚动/右键
                 </span>
               </div>
 
-              {/* 3. Quick Hotkeys Row */}
+              {/* 3. Clean Minimal Control Bar: Fullscreen + Keyboard + Power/Lock Menu */}
               <div
-                className="tp-no-scrollbar"
                 style={{
+                  position: "relative",
                   display: "flex",
                   alignItems: "center",
-                  gap: 6,
-                  overflowX: "auto",
+                  justifyContent: "space-between",
+                  gap: 8,
                   flexShrink: 0,
                 }}
               >
-                {HOTKEY_SHORTCUTS.map((hk) => (
-                  <button
-                    key={hk.keys}
-                    type="button"
-                    onClick={() => sendHotkey(hk.keys)}
-                    className="tp-tap"
-                    style={{
-                      height: 30,
-                      minHeight: 30,
-                      padding: "0 10px",
-                      borderRadius: 9,
-                      border: "0.5px solid var(--m-border)",
-                      background: "var(--m-surface)",
-                      color: "var(--m-ink-2)",
-                      fontSize: 11.5,
-                      fontWeight: 500,
-                      whiteSpace: "nowrap",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {hk.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* 4. Minimal Bottom Bar: Click Mode + Scroll + Keyboard Trigger */}
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexShrink: 0 }}>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  {(["left", "double", "right"] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setClickMode(m)}
-                      style={{
-                        height: 34,
-                        padding: "0 11px",
-                        borderRadius: 11,
-                        border: "none",
-                        background: clickMode === m ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                        color: clickMode === m ? "var(--m-capsule-ink)" : "var(--m-ink-2)",
-                        fontSize: 12,
-                        fontWeight: 500,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {m === "left" ? "单击" : m === "double" ? "双击" : "右键"}
-                    </button>
-                  ))}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => (isFullscreen ? exitFullscreen() : enterFullscreen())}
+                  aria-label={isFullscreen ? "退出全屏" : "全屏"}
+                  className="tp-tap"
+                  style={{
+                    height: 34,
+                    minHeight: 34,
+                    padding: "0 13px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: isFullscreen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                    color: isFullscreen ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                    fontSize: 12.5,
+                    fontWeight: 500,
+                    gap: 5,
+                  }}
+                >
+                  {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                  <span>全屏</span>
+                </button>
 
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <button
-                    type="button"
-                    aria-label="上滚"
-                    onClick={() =>
-                      void runAction(
-                        {
-                          action: "scroll",
-                          dy: 300,
-                          x: Math.max(0, Math.min(1, cursorRef.current.x)),
-                          y: Math.max(0, Math.min(1, cursorRef.current.y)),
-                        },
-                        true,
-                      )
-                    }
-                    className="tp-tap"
-                    style={{
-                      width: 34,
-                      minWidth: 34,
-                      height: 34,
-                      minHeight: 34,
-                      borderRadius: 11,
-                      border: "none",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink)",
-                    }}
-                  >
-                    <ArrowUp size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="下滚"
-                    onClick={() =>
-                      void runAction(
-                        {
-                          action: "scroll",
-                          dy: -300,
-                          x: Math.max(0, Math.min(1, cursorRef.current.x)),
-                          y: Math.max(0, Math.min(1, cursorRef.current.y)),
-                        },
-                        true,
-                      )
-                    }
-                    className="tp-tap"
-                    style={{
-                      width: 34,
-                      minWidth: 34,
-                      height: 34,
-                      minHeight: 34,
-                      borderRadius: 11,
-                      border: "none",
-                      background: "var(--m-subtle)",
-                      color: "var(--m-ink)",
-                    }}
-                  >
-                    <ArrowDown size={15} />
-                  </button>
                   <button
                     type="button"
                     onClick={openKeyboard}
@@ -2448,7 +2458,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                       height: 34,
                       minHeight: 34,
                       padding: "0 13px",
-                      borderRadius: 11,
+                      borderRadius: 999,
                       border: "none",
                       background: keyboardOpen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
                       color: keyboardOpen ? "var(--m-capsule-ink)" : "var(--m-ink)",
@@ -2460,8 +2470,145 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                     <Keyboard size={15} />
                     <span>键盘</span>
                   </button>
+
+                  {!isPeerMode && (
+                    <button
+                      type="button"
+                      aria-label="电源与锁屏"
+                      onClick={() => setPowerMenuOpen((v) => !v)}
+                      className="tp-tap"
+                      style={{
+                        width: 34,
+                        minWidth: 34,
+                        height: 34,
+                        minHeight: 34,
+                        borderRadius: 999,
+                        border: "none",
+                        background: powerMenuOpen ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                        color: powerMenuOpen ? "var(--m-capsule-ink)" : "var(--m-ink)",
+                      }}
+                    >
+                      <Power size={14.5} />
+                    </button>
+                  )}
                 </div>
+
+                {!isPeerMode && powerMenuOpen && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      right: 0,
+                      bottom: 42,
+                      zIndex: 50,
+                      minWidth: 148,
+                      padding: 6,
+                      borderRadius: 14,
+                      border: "0.5px solid var(--m-border-strong)",
+                      background: "var(--m-surface)",
+                      boxShadow: "0 10px 28px rgba(0,0,0,0.18)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                    }}
+                  >
+                    {status && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPowerMenuOpen(false);
+                          void runAction({
+                            action: "toggle_caffeinate",
+                            active: !status.caffeinateActive,
+                          });
+                        }}
+                        className="tp-tap"
+                        style={{
+                          height: 34,
+                          minHeight: 34,
+                          padding: "0 10px",
+                          borderRadius: 10,
+                          border: "none",
+                          background: status.caffeinateActive ? "var(--m-subtle)" : "transparent",
+                          color: "var(--m-ink)",
+                          fontSize: 12.5,
+                          fontWeight: 500,
+                          justifyContent: "flex-start",
+                          gap: 8,
+                        }}
+                      >
+                        <Coffee size={14} />
+                        <span>{status.caffeinateActive ? "关闭防休眠" : "开启防休眠"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPowerMenuOpen(false);
+                        void runAction({ action: "lock_screen" });
+                      }}
+                      className="tp-tap"
+                      style={{
+                        height: 34,
+                        minHeight: 34,
+                        padding: "0 10px",
+                        borderRadius: 10,
+                        border: "none",
+                        background: "transparent",
+                        color: "var(--m-ink)",
+                        fontSize: 12.5,
+                        fontWeight: 500,
+                        justifyContent: "flex-start",
+                        gap: 8,
+                      }}
+                    >
+                      <Lock size={14} />
+                      <span>立即锁屏</span>
+                    </button>
+                  </div>
+                )}
               </div>
+
+              {/* 4. Compact Helper Keys — ONLY visible when keyboard is open, docked cleanly above keyboard */}
+              {keyboardOpen && (
+                <div
+                  className="tp-no-scrollbar"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    overflowX: "auto",
+                    flexShrink: 0,
+                  }}
+                >
+                  {KEYBOARD_HELPER_KEYS.map((hk) => (
+                    <button
+                      key={hk.keys}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        sendHotkey(hk.keys);
+                        keyboardInputRef.current?.focus();
+                      }}
+                      className="tp-tap"
+                      style={{
+                        height: 28,
+                        minHeight: 28,
+                        padding: "0 10px",
+                        borderRadius: 999,
+                        border: "0.5px solid var(--m-border)",
+                        background: "var(--m-surface)",
+                        color: "var(--m-ink-2)",
+                        fontSize: 11.5,
+                        fontWeight: 500,
+                        whiteSpace: "nowrap",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {hk.label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {/* 5. Native Keyboard Input Row (always mounted so iOS synchronous .focus() works 100%) */}
               <div

@@ -411,6 +411,8 @@ function resolveTargetDisplay(displayIndex) {
   return { display: primary, index: primaryIdx };
 }
 
+const inflightElectronScreenCaptures = new Map();
+
 async function captureScreenInElectron(options = {}) {
   if (process.platform !== "darwin") {
     return { ok: false, status: 400, error: "unsupported_platform", message: "当前仅支持 macOS 屏幕捕获" };
@@ -434,108 +436,130 @@ async function captureScreenInElectron(options = {}) {
     thumbWidth = Math.max(160, Math.round(logicalWidth * scaleFactor * clampedScale));
   }
   const thumbHeight = Math.max(1, Math.round((thumbWidth * logicalHeight) / logicalWidth));
+  const jpegQuality =
+    typeof options.quality === "number" && Number.isFinite(options.quality)
+      ? Math.min(95, Math.max(25, Math.round(options.quality)))
+      : 78;
 
-  // Primary path: Electron desktopCapturer (uses 3pace.app's own Screen Recording TCC grant directly)
-  try {
-    const sources = await desktopCapturer.getSources({
-      types: ["screen"],
-      thumbnailSize: { width: thumbWidth, height: thumbHeight },
-    });
-    const matched =
-      sources.find((s) => String(s.display_id) === String(targetDisplay.id)) ||
-      sources[displayIdx] ||
-      sources[0];
-
-    if (matched && matched.thumbnail && !matched.thumbnail.isEmpty()) {
-      const imgSize = matched.thumbnail.getSize();
-      const buffer = matched.thumbnail.toJPEG(82);
-      if (buffer && buffer.length > 0 && imgSize.width > 0 && imgSize.height > 0) {
-        return {
-          ok: true,
-          buffer,
-          mime: "image/jpeg",
-          width: imgSize.width,
-          height: imgSize.height,
-          displayWidth: logicalWidth,
-          displayHeight: logicalHeight,
-          source: "electron-desktop-capturer",
-        };
-      }
-    }
-  } catch (err) {
-    console.warn("[3pace] desktopCapturer fallback triggered:", err instanceof Error ? err.message : String(err));
+  const coalesceKey = `${displayIdx}:${thumbWidth}x${thumbHeight}:q${jpegQuality}`;
+  const existing = inflightElectronScreenCaptures.get(coalesceKey);
+  if (existing) {
+    return existing;
   }
 
-  // Fallback path: /usr/sbin/screencapture spawned directly from Electron main
-  const tmpFile = path.join(os.tmpdir(), `3pace-electron-screen-${crypto.randomUUID()}.jpg`);
-  try {
-    const args = ["-x", "-t", "jpg"];
-    if (typeof options.display === "number" && Number.isInteger(options.display) && options.display >= 1 && options.display <= 16) {
-      args.push("-D", String(options.display));
-    }
-    args.push(tmpFile);
-    await execFileAsync("/usr/sbin/screencapture", args, { timeout: 6000 });
-    if (fs.existsSync(tmpFile)) {
-      if (thumbWidth > 0) {
-        try {
-          await execFileAsync("/usr/bin/sips", ["-Z", String(Math.max(thumbWidth, thumbHeight)), tmpFile], {
-            timeout: 4000,
-          });
-        } catch {
-          // keep original capture if sips fails
-        }
-      }
-      const buffer = fs.readFileSync(tmpFile);
-      if (buffer.length > 0) {
-        let outW = thumbWidth;
-        let outH = thumbHeight;
-        try {
-          const { stdout } = await execFileAsync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", tmpFile], {
-            timeout: 3000,
-            encoding: "utf8",
-          });
-          const wm = stdout.match(/pixelWidth:\s*(\d+)/);
-          const hm = stdout.match(/pixelHeight:\s*(\d+)/);
-          if (wm?.[1]) outW = Number(wm[1]);
-          if (hm?.[1]) outH = Number(hm[1]);
-        } catch {
-          // ignore
-        }
-        return {
-          ok: true,
-          buffer,
-          mime: "image/jpeg",
-          width: outW,
-          height: outH,
-          displayWidth: logicalWidth,
-          displayHeight: logicalHeight,
-          source: "screencapture-fallback",
-        };
-      }
-    }
-  } catch {
-    // fall through to error
-  } finally {
+  const capturePromise = (async () => {
+    // Primary path: Electron desktopCapturer (uses 3pace.app's own Screen Recording TCC grant directly,
+    // captures native cursor in memory, encodes via nativeImage.toJPEG without /tmp writes or sips)
     try {
-      fs.rmSync(tmpFile, { force: true });
-    } catch {
-      // ignore
-    }
-  }
+      const sources = await desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize: { width: thumbWidth, height: thumbHeight },
+      });
+      const matched =
+        sources.find((s) => String(s.display_id) === String(targetDisplay.id)) ||
+        sources[displayIdx] ||
+        sources[0];
 
-  const scrStatus = (() => {
-    try {
-      return systemPreferences.getMediaAccessStatus("screen");
-    } catch {
-      return "denied";
+      if (matched && matched.thumbnail && !matched.thumbnail.isEmpty()) {
+        const imgSize = matched.thumbnail.getSize();
+        const buffer = matched.thumbnail.toJPEG(jpegQuality);
+        if (buffer && buffer.length > 0 && imgSize.width > 0 && imgSize.height > 0) {
+          return {
+            ok: true,
+            buffer,
+            mime: "image/jpeg",
+            width: imgSize.width,
+            height: imgSize.height,
+            displayWidth: logicalWidth,
+            displayHeight: logicalHeight,
+            source: "electron-desktop-capturer",
+          };
+        }
+      }
+    } catch (err) {
+      console.warn("[3pace] desktopCapturer fallback triggered:", err instanceof Error ? err.message : String(err));
     }
+
+    // Fallback path: /usr/sbin/screencapture spawned directly from Electron main (with -C for native cursor)
+    const tmpFile = path.join(os.tmpdir(), `3pace-electron-screen-${crypto.randomUUID()}.jpg`);
+    try {
+      const args = ["-x", "-C", "-t", "jpg"];
+      if (typeof options.display === "number" && Number.isInteger(options.display) && options.display >= 1 && options.display <= 16) {
+        args.push("-D", String(options.display));
+      }
+      args.push(tmpFile);
+      await execFileAsync("/usr/sbin/screencapture", args, { timeout: 6000 });
+      if (fs.existsSync(tmpFile)) {
+        if (thumbWidth > 0) {
+          try {
+            await execFileAsync("/usr/bin/sips", ["-Z", String(Math.max(thumbWidth, thumbHeight)), tmpFile], {
+              timeout: 4000,
+            });
+          } catch {
+            // keep original capture if sips fails
+          }
+        }
+        const buffer = fs.readFileSync(tmpFile);
+        if (buffer.length > 0) {
+          let outW = thumbWidth;
+          let outH = thumbHeight;
+          try {
+            const { stdout } = await execFileAsync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", tmpFile], {
+              timeout: 3000,
+              encoding: "utf8",
+            });
+            const wm = stdout.match(/pixelWidth:\s*(\d+)/);
+            const hm = stdout.match(/pixelHeight:\s*(\d+)/);
+            if (wm?.[1]) outW = Number(wm[1]);
+            if (hm?.[1]) outH = Number(hm[1]);
+          } catch {
+            // ignore
+          }
+          return {
+            ok: true,
+            buffer,
+            mime: "image/jpeg",
+            width: outW,
+            height: outH,
+            displayWidth: logicalWidth,
+            displayHeight: logicalHeight,
+            source: "screencapture-fallback",
+          };
+        }
+      }
+    } catch {
+      // fall through to error
+    } finally {
+      try {
+        fs.rmSync(tmpFile, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+
+    const scrStatus = (() => {
+      try {
+        return systemPreferences.getMediaAccessStatus("screen");
+      } catch {
+        return "denied";
+      }
+    })();
+    return {
+      ok: false,
+      status: scrStatus !== "granted" ? 403 : 500,
+      error: scrStatus !== "granted" ? "screen_recording_denied" : "screen_capture_failed",
+      message: SCREEN_RECORDING_HINT,
+    };
   })();
-  return {
-    ok: false,
-    status: scrStatus !== "granted" ? 403 : 500,
-    error: scrStatus !== "granted" ? "screen_recording_denied" : "screen_capture_failed",
-    message: SCREEN_RECORDING_HINT,
-  };
+
+  inflightElectronScreenCaptures.set(coalesceKey, capturePromise);
+  try {
+    return await capturePromise;
+  } finally {
+    if (inflightElectronScreenCaptures.get(coalesceKey) === capturePromise) {
+      inflightElectronScreenCaptures.delete(coalesceKey);
+    }
+  }
 }
 
 function parseHotkeyInMain(rawKeys) {
@@ -654,10 +678,16 @@ async function executeRemoteActionInElectron(body) {
     action = "type_text";
   } else if (rawAction === "media") {
     action = "media_toggle";
+  } else if (rawAction === "key") {
+    action = "hotkey";
   }
 
   const requiresAccessibility =
     action === "click" ||
+    action === "move" ||
+    action === "drag" ||
+    action === "mouse_down" ||
+    action === "mouse_up" ||
     action === "scroll" ||
     action === "type_text" ||
     action === "hotkey" ||
@@ -767,6 +797,180 @@ async function executeRemoteActionInElectron(body) {
       }
       const coordLabel = `(${Math.round(x * 100)}%, ${Math.round(y * 100)}%) ${button}`;
       return { ok: true, action: rawAction, detail: `已点击 ${coordLabel}` };
+    }
+
+    if (action === "move") {
+      const x = body.x;
+      const y = body.y;
+      if (
+        typeof x !== "number" ||
+        !Number.isFinite(x) ||
+        x < 0 ||
+        x > 1 ||
+        typeof y !== "number" ||
+        !Number.isFinite(y) ||
+        y < 0 ||
+        y > 1
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_coords",
+          message: "坐标 x、y 需为 0 到 1 之间的归一化数值",
+        };
+      }
+      const { display: targetDisplay } = resolveTargetDisplay(
+        typeof body.display === "number" ? body.display : undefined,
+      );
+      const absX = Math.round(targetDisplay.bounds.x + x * targetDisplay.bounds.width);
+      const absY = Math.round(targetDisplay.bounds.y + y * targetDisplay.bounds.height);
+      const jxa = [
+        'ObjC.import("CoreGraphics");',
+        "function run(argv) {",
+        "  const pt = $.CGPointMake(parseFloat(argv[0]), parseFloat(argv[1]));",
+        "  $.CGWarpMouseCursorPosition(pt);",
+        "  const moveEv = $.CGEventCreateMouseEvent(null, 5, pt, 0);",
+        "  $.CGEventPost(0, moveEv);",
+        "}",
+      ].join("\n");
+      await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", jxa, String(absX), String(absY)], {
+        timeout: 5000,
+      });
+      return { ok: true, action: rawAction, detail: `已移动光标 (${Math.round(x * 100)}%, ${Math.round(y * 100)}%)` };
+    }
+
+    if (action === "mouse_down" || action === "mouse_up") {
+      const x = body.x;
+      const y = body.y;
+      const button = typeof body.button === "string" ? body.button.trim() : "left";
+      if (
+        typeof x !== "number" ||
+        !Number.isFinite(x) ||
+        x < 0 ||
+        x > 1 ||
+        typeof y !== "number" ||
+        !Number.isFinite(y) ||
+        y < 0 ||
+        y > 1
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_coords",
+          message: "坐标 x、y 需为 0 到 1 之间的归一化数值",
+        };
+      }
+      if (button !== "left" && button !== "right") {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_button",
+          message: "button 仅支持 left 或 right",
+        };
+      }
+      const { display: targetDisplay } = resolveTargetDisplay(
+        typeof body.display === "number" ? body.display : undefined,
+      );
+      const absX = Math.round(targetDisplay.bounds.x + x * targetDisplay.bounds.width);
+      const absY = Math.round(targetDisplay.bounds.y + y * targetDisplay.bounds.height);
+      const eventType =
+        action === "mouse_down" ? (button === "right" ? 3 : 1) : button === "right" ? 4 : 2;
+      const btnCode = button === "right" ? 1 : 0;
+      const jxa = [
+        'ObjC.import("CoreGraphics");',
+        "function run(argv) {",
+        "  const pt = $.CGPointMake(parseFloat(argv[0]), parseFloat(argv[1]));",
+        "  const evType = parseInt(argv[2], 10);",
+        "  const btn = parseInt(argv[3], 10);",
+        "  $.CGWarpMouseCursorPosition(pt);",
+        "  const ev = $.CGEventCreateMouseEvent(null, evType, pt, btn);",
+        "  $.CGEventPost(0, ev);",
+        "}",
+      ].join("\n");
+      await execFileAsync(
+        "/usr/bin/osascript",
+        ["-l", "JavaScript", "-e", jxa, String(absX), String(absY), String(eventType), String(btnCode)],
+        { timeout: 5000 },
+      );
+      return { ok: true, action: rawAction, detail: `${action} (${Math.round(x * 100)}%, ${Math.round(y * 100)}%)` };
+    }
+
+    if (action === "drag") {
+      const fromX = typeof body.fromX === "number" ? body.fromX : body.x;
+      const fromY = typeof body.fromY === "number" ? body.fromY : body.y;
+      const toX = body.toX;
+      const toY = body.toY;
+      if (
+        typeof fromX !== "number" ||
+        !Number.isFinite(fromX) ||
+        fromX < 0 ||
+        fromX > 1 ||
+        typeof fromY !== "number" ||
+        !Number.isFinite(fromY) ||
+        fromY < 0 ||
+        fromY > 1 ||
+        typeof toX !== "number" ||
+        !Number.isFinite(toX) ||
+        toX < 0 ||
+        toX > 1 ||
+        typeof toY !== "number" ||
+        !Number.isFinite(toY) ||
+        toY < 0 ||
+        toY > 1
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          action: rawAction,
+          error: "invalid_coords",
+          message: "拖拽坐标 fromX/fromY/toX/toY 需为 0 到 1 之间的归一化数值",
+        };
+      }
+      const { display: targetDisplay } = resolveTargetDisplay(
+        typeof body.display === "number" ? body.display : undefined,
+      );
+      const sx = Math.round(targetDisplay.bounds.x + fromX * targetDisplay.bounds.width);
+      const sy = Math.round(targetDisplay.bounds.y + fromY * targetDisplay.bounds.height);
+      const ex = Math.round(targetDisplay.bounds.x + toX * targetDisplay.bounds.width);
+      const ey = Math.round(targetDisplay.bounds.y + toY * targetDisplay.bounds.height);
+      const steps =
+        typeof body.steps === "number" && Number.isFinite(body.steps)
+          ? Math.max(2, Math.min(20, Math.round(body.steps)))
+          : 6;
+      const jxa = [
+        'ObjC.import("CoreGraphics");',
+        'ObjC.import("unistd");',
+        "function run(argv) {",
+        "  const sx = parseFloat(argv[0]);",
+        "  const sy = parseFloat(argv[1]);",
+        "  const ex = parseFloat(argv[2]);",
+        "  const ey = parseFloat(argv[3]);",
+        "  const steps = parseInt(argv[4], 10);",
+        "  const startPt = $.CGPointMake(sx, sy);",
+        "  $.CGWarpMouseCursorPosition(startPt);",
+        "  $.CGEventPost(0, $.CGEventCreateMouseEvent(null, 5, startPt, 0));",
+        "  $.usleep(12000);",
+        "  $.CGEventPost(0, $.CGEventCreateMouseEvent(null, 1, startPt, 0));",
+        "  $.usleep(15000);",
+        "  for (let i = 1; i <= steps; i++) {",
+        "    const t = i / steps;",
+        "    const pt = $.CGPointMake(Math.round(sx + (ex - sx) * t), Math.round(sy + (ey - sy) * t));",
+        "    $.CGEventPost(0, $.CGEventCreateMouseEvent(null, 6, pt, 0));",
+        "    $.usleep(10000);",
+        "  }",
+        "  const endPt = $.CGPointMake(ex, ey);",
+        "  $.CGEventPost(0, $.CGEventCreateMouseEvent(null, 2, endPt, 0));",
+        "}",
+      ].join("\n");
+      await execFileAsync(
+        "/usr/bin/osascript",
+        ["-l", "JavaScript", "-e", jxa, String(sx), String(sy), String(ex), String(ey), String(steps)],
+        { timeout: 5000 },
+      );
+      return { ok: true, action: rawAction, detail: "已完成拖拽" };
     }
 
     if (action === "scroll") {
@@ -890,7 +1094,8 @@ async function executeRemoteActionInElectron(body) {
     }
 
     if (action === "hotkey") {
-      const keys = typeof body.keys === "string" ? body.keys.trim() : "";
+      const rawKeyStr = typeof body.keys === "string" ? body.keys : typeof body.key === "string" ? body.key : "";
+      const keys = rawKeyStr.trim();
       const parsed = parseHotkeyInMain(keys);
       if (!parsed) {
         return {
@@ -1042,13 +1247,16 @@ async function ensureElectronBridgeServer() {
         const widthParam = reqUrl.searchParams.get("width");
         const scaleParam = reqUrl.searchParams.get("scale");
         const displayParam = reqUrl.searchParams.get("display");
+        const qualityParam = reqUrl.searchParams.get("quality");
         const width = widthParam !== null ? Number(widthParam) : undefined;
         const scale = scaleParam !== null ? Number(scaleParam) : undefined;
         const display = displayParam !== null ? Number(displayParam) : undefined;
+        const quality = qualityParam !== null ? Number(qualityParam) : undefined;
         const shot = await captureScreenInElectron({
           width: Number.isFinite(width) ? width : undefined,
           scale: Number.isFinite(scale) ? scale : undefined,
           display: Number.isFinite(display) ? display : undefined,
+          quality: Number.isFinite(quality) ? quality : undefined,
         });
         if (!shot.ok) {
           sendBridgeJson(res, shot.status || 500, shot);

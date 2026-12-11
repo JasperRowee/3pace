@@ -2400,13 +2400,21 @@ export interface I18nStateSnapshot {
   activeSkills?: Record<string, LanguagePackSkillMeta>;
 }
 
+export type AssistantProactiveMode = "reactive" | "balanced" | "active";
+
 export interface AssistantHeartbeatConfig {
   enabled: boolean;
+  /** Proactive cadence: "reactive" (quiet/on-demand only), "balanced" (morning/evening briefings + urgent emails), "active" (periodic interval checks). */
+  proactiveMode?: AssistantProactiveMode;
+  /** Optional user-coachable communication tone / partner style preference. */
+  toneStyle?: string;
   intervalMinutes: number;
   quietHoursStart?: string | null; // e.g. "23:00"
   quietHoursEnd?: string | null;   // e.g. "08:00"
   includeRules: string[];
   excludeRules: string[];
+  /** Scheduled daily briefing slots in HH:MM format, e.g. ["09:00", "21:00"]. */
+  dailyBriefingTimes?: string[];
   /** Future-only email polling watermark (epoch ms). Emails with createdAt <= emailWatermarkAt are skipped. */
   emailWatermarkAt?: number | null;
   lastRunAt?: number | null;

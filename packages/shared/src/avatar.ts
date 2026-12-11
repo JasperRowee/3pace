@@ -115,12 +115,12 @@ export const ACCESSORY_CATEGORIES: readonly AccessoryCategoryMeta[] = [
   {
     id: "face",
     label: "眼部与面部",
-    items: ["glasses", "shades", "monocle", "blush", "star", "bandaid"],
+    items: ["glasses", "shades", "monocle", "star", "bandaid"],
   },
   {
     id: "neckwear",
     label: "领部",
-    items: ["scarf", "tie", "bowtie", "badge"],
+    items: ["scarf", "tie", "bowtie"],
   },
 ] as const;
 

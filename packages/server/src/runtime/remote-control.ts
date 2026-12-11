@@ -301,6 +301,7 @@ function parseHotkeySpec(rawKeys: string): {
 export class RemoteControlManager {
   private caffeinateProc: ChildProcess | null = null;
   private readonly recentActions: RemoteControlActionLog[] = [];
+  private readonly inflightCaptures = new Map<string, Promise<ScreenCaptureResult>>();
 
   private recordAction(action: string, detail: string, ok: boolean): void {
     this.recentActions.unshift({
@@ -389,11 +390,57 @@ export class RemoteControlManager {
     display?: number;
     scale?: number;
     maxWidth?: number;
+    quality?: number;
   }): Promise<ScreenCaptureResult> {
     if (process.platform !== "darwin") {
       throw new Error("当前仅支持 macOS 屏幕捕获");
     }
 
+    const clampedQuality =
+      typeof options?.quality === "number" && Number.isFinite(options.quality)
+        ? Math.min(95, Math.max(25, Math.round(options.quality)))
+        : undefined;
+    const normDisplay =
+      typeof options?.display === "number" && Number.isInteger(options.display) && options.display >= 1
+        ? options.display
+        : 0;
+    const normMaxWidth =
+      typeof options?.maxWidth === "number" && Number.isFinite(options.maxWidth) && options.maxWidth >= 160
+        ? Math.min(2560, Math.round(options.maxWidth))
+        : 0;
+    const normScale =
+      typeof options?.scale === "number" && Number.isFinite(options.scale) && options.scale > 0 && options.scale < 1
+        ? Math.round(options.scale * 100)
+        : 0;
+
+    const coalesceKey = `${normDisplay}:${normMaxWidth}:${normScale}:${clampedQuality ?? "default"}`;
+    const inflight = this.inflightCaptures.get(coalesceKey);
+    if (inflight) {
+      return inflight;
+    }
+
+    const capturePromise = this.performCaptureScreen({
+      display: options?.display,
+      scale: options?.scale,
+      maxWidth: options?.maxWidth,
+      quality: clampedQuality,
+    });
+    this.inflightCaptures.set(coalesceKey, capturePromise);
+    try {
+      return await capturePromise;
+    } finally {
+      if (this.inflightCaptures.get(coalesceKey) === capturePromise) {
+        this.inflightCaptures.delete(coalesceKey);
+      }
+    }
+  }
+
+  private async performCaptureScreen(options?: {
+    display?: number;
+    scale?: number;
+    maxWidth?: number;
+    quality?: number;
+  }): Promise<ScreenCaptureResult> {
     // Primary path: Electron main bridge (desktopCapturer using 3pace.app's own Screen Recording TCC grant)
     const bridge = getElectronBridgeConfig();
     if (bridge) {
@@ -406,6 +453,9 @@ export class RemoteControlManager {
       }
       if (typeof options?.display === "number" && Number.isInteger(options.display)) {
         qs.set("display", String(options.display));
+      }
+      if (typeof options?.quality === "number" && Number.isFinite(options.quality)) {
+        qs.set("quality", String(Math.min(95, Math.max(25, Math.round(options.quality)))));
       }
       const query = qs.toString();
       const targetUrl = query
@@ -454,7 +504,8 @@ export class RemoteControlManager {
 
     const tmpFile = path.join(os.tmpdir(), `3pace-rc-screen-${crypto.randomUUID()}.jpg`);
     try {
-      const args = ["-x", "-t", "jpg"];
+      // -C captures the native macOS cursor alongside the screen image
+      const args = ["-x", "-C", "-t", "jpg"];
       if (
         typeof options?.display === "number" &&
         Number.isInteger(options.display) &&
@@ -576,11 +627,20 @@ export class RemoteControlManager {
         return this.handleClick({ ...body, button: "double" });
       case "right_click":
         return this.handleClick({ ...body, button: "right" });
+      case "move":
+        return this.handleMove(body);
+      case "mouse_down":
+        return this.handleMouseButton(body, "down");
+      case "mouse_up":
+        return this.handleMouseButton(body, "up");
+      case "drag":
+        return this.handleDrag(body);
       case "scroll":
         return this.handleScroll(body);
       case "type":
       case "type_text":
         return this.handleTypeText(body);
+      case "key":
       case "hotkey":
         return this.handleHotkey(body);
       default:
@@ -952,6 +1012,325 @@ export class RemoteControlManager {
     }
   }
 
+  private async handleMove(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const x = body.x;
+    const y = body.y;
+    if (
+      typeof x !== "number" ||
+      !Number.isFinite(x) ||
+      x < 0 ||
+      x > 1 ||
+      typeof y !== "number" ||
+      !Number.isFinite(y) ||
+      y < 0 ||
+      y > 1
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        action: "move",
+        error: "invalid_coords",
+        message: "坐标 x、y 需为 0 到 1 之间的归一化数值",
+      };
+    }
+
+    const bridged = await callElectronBridgeAction({
+      action: "move",
+      x,
+      y,
+      display: typeof body.display === "number" ? body.display : undefined,
+    });
+    if (bridged) {
+      return bridged;
+    }
+
+    const displayIndex =
+      typeof body.display === "number" && Number.isInteger(body.display) && body.display >= 1
+        ? body.display
+        : 0;
+
+    const jxa = [
+      'ObjC.import("AppKit");',
+      'ObjC.import("CoreGraphics");',
+      'ObjC.import("ApplicationServices");',
+      "function run(argv) {",
+      "  if (!$.AXIsProcessTrusted()) {",
+      '    throw new Error("ACCESSIBILITY_DENIED");',
+      "  }",
+      "  const nx = parseFloat(argv[0]);",
+      "  const ny = parseFloat(argv[1]);",
+      "  const displayArg = parseInt(argv[2] || '0', 10);",
+      "  let targetDisplayId = $.CGMainDisplayID();",
+      "  try {",
+      "    const screens = $.NSScreen.screens;",
+      "    const count = Number(screens.count);",
+      "    if (displayArg >= 1 && displayArg <= count) {",
+      "      const scr = screens.objectAtIndex(displayArg - 1);",
+      '      const numObj = scr.deviceDescription.objectForKey($("NSScreenNumber"));',
+      "      if (numObj) targetDisplayId = Number(numObj.unsignedIntValue);",
+      "    }",
+      "  } catch (_e) {}",
+      "  const bounds = $.CGDisplayBounds(targetDisplayId);",
+      "  const pt = $.CGPointMake(Math.round(Number(bounds.origin.x) + nx * Number(bounds.size.width)), Math.round(Number(bounds.origin.y) + ny * Number(bounds.size.height)));",
+      "  $.CGWarpMouseCursorPosition(pt);",
+      "  const moveEv = $.CGEventCreateMouseEvent($(), 5, pt, 0);",
+      "  $.CGEventPost($.kCGHIDEventTap, moveEv);",
+      "}",
+    ].join("\n");
+
+    try {
+      await execFileAsync(
+        BIN_OSASCRIPT(),
+        ["-l", "JavaScript", "-e", jxa, String(x), String(y), String(displayIndex)],
+        { timeout: ACTION_CMD_TIMEOUT_MS },
+      );
+      return { ok: true, action: "move", detail: `已移动光标 (${Math.round(x * 100)}%, ${Math.round(y * 100)}%)` };
+    } catch (err) {
+      const denied = isAccessibilityError(err);
+      const message = denied ? ACCESSIBILITY_HINT : err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: denied ? 403 : 500,
+        action: "move",
+        error: denied ? "accessibility_denied" : "move_failed",
+        message,
+      };
+    }
+  }
+
+  private async handleMouseButton(
+    body: Record<string, unknown>,
+    phase: "down" | "up",
+  ): Promise<RemoteControlActionResult> {
+    const actionName = phase === "down" ? "mouse_down" : "mouse_up";
+    const x = body.x;
+    const y = body.y;
+    const button = typeof body.button === "string" ? body.button.trim() : "left";
+    if (
+      typeof x !== "number" ||
+      !Number.isFinite(x) ||
+      x < 0 ||
+      x > 1 ||
+      typeof y !== "number" ||
+      !Number.isFinite(y) ||
+      y < 0 ||
+      y > 1
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        action: actionName,
+        error: "invalid_coords",
+        message: "坐标 x、y 需为 0 到 1 之间的归一化数值",
+      };
+    }
+    if (button !== "left" && button !== "right") {
+      return {
+        ok: false,
+        status: 400,
+        action: actionName,
+        error: "invalid_button",
+        message: "button 仅支持 left 或 right",
+      };
+    }
+
+    const bridged = await callElectronBridgeAction({
+      action: actionName,
+      x,
+      y,
+      button,
+      display: typeof body.display === "number" ? body.display : undefined,
+    });
+    if (bridged) {
+      return bridged;
+    }
+
+    const displayIndex =
+      typeof body.display === "number" && Number.isInteger(body.display) && body.display >= 1
+        ? body.display
+        : 0;
+    const eventType = phase === "down" ? (button === "right" ? 3 : 1) : button === "right" ? 4 : 2;
+    const btnCode = button === "right" ? 1 : 0;
+
+    const jxa = [
+      'ObjC.import("AppKit");',
+      'ObjC.import("CoreGraphics");',
+      'ObjC.import("ApplicationServices");',
+      "function run(argv) {",
+      "  if (!$.AXIsProcessTrusted()) {",
+      '    throw new Error("ACCESSIBILITY_DENIED");',
+      "  }",
+      "  const nx = parseFloat(argv[0]);",
+      "  const ny = parseFloat(argv[1]);",
+      "  const evType = parseInt(argv[2], 10);",
+      "  const btn = parseInt(argv[3], 10);",
+      "  const displayArg = parseInt(argv[4] || '0', 10);",
+      "  let targetDisplayId = $.CGMainDisplayID();",
+      "  try {",
+      "    const screens = $.NSScreen.screens;",
+      "    const count = Number(screens.count);",
+      "    if (displayArg >= 1 && displayArg <= count) {",
+      "      const scr = screens.objectAtIndex(displayArg - 1);",
+      '      const numObj = scr.deviceDescription.objectForKey($("NSScreenNumber"));',
+      "      if (numObj) targetDisplayId = Number(numObj.unsignedIntValue);",
+      "    }",
+      "  } catch (_e) {}",
+      "  const bounds = $.CGDisplayBounds(targetDisplayId);",
+      "  const pt = $.CGPointMake(Math.round(Number(bounds.origin.x) + nx * Number(bounds.size.width)), Math.round(Number(bounds.origin.y) + ny * Number(bounds.size.height)));",
+      "  $.CGWarpMouseCursorPosition(pt);",
+      "  const ev = $.CGEventCreateMouseEvent($(), evType, pt, btn);",
+      "  $.CGEventPost($.kCGHIDEventTap, ev);",
+      "}",
+    ].join("\n");
+
+    try {
+      await execFileAsync(
+        BIN_OSASCRIPT(),
+        ["-l", "JavaScript", "-e", jxa, String(x), String(y), String(eventType), String(btnCode), String(displayIndex)],
+        { timeout: ACTION_CMD_TIMEOUT_MS },
+      );
+      return { ok: true, action: actionName, detail: `${actionName} (${Math.round(x * 100)}%, ${Math.round(y * 100)}%)` };
+    } catch (err) {
+      const denied = isAccessibilityError(err);
+      const message = denied ? ACCESSIBILITY_HINT : err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: denied ? 403 : 500,
+        action: actionName,
+        error: denied ? "accessibility_denied" : `${actionName}_failed`,
+        message,
+      };
+    }
+  }
+
+  private async handleDrag(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
+    const fromX = typeof body.fromX === "number" ? body.fromX : body.x;
+    const fromY = typeof body.fromY === "number" ? body.fromY : body.y;
+    const toX = body.toX;
+    const toY = body.toY;
+    if (
+      typeof fromX !== "number" ||
+      !Number.isFinite(fromX) ||
+      fromX < 0 ||
+      fromX > 1 ||
+      typeof fromY !== "number" ||
+      !Number.isFinite(fromY) ||
+      fromY < 0 ||
+      fromY > 1 ||
+      typeof toX !== "number" ||
+      !Number.isFinite(toX) ||
+      toX < 0 ||
+      toX > 1 ||
+      typeof toY !== "number" ||
+      !Number.isFinite(toY) ||
+      toY < 0 ||
+      toY > 1
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        action: "drag",
+        error: "invalid_coords",
+        message: "拖拽坐标 fromX/fromY/toX/toY 需为 0 到 1 之间的归一化数值",
+      };
+    }
+
+    const steps =
+      typeof body.steps === "number" && Number.isFinite(body.steps)
+        ? Math.max(2, Math.min(20, Math.round(body.steps)))
+        : 6;
+
+    const bridged = await callElectronBridgeAction({
+      action: "drag",
+      fromX,
+      fromY,
+      toX,
+      toY,
+      steps,
+      display: typeof body.display === "number" ? body.display : undefined,
+    });
+    if (bridged) {
+      this.recordAction("drag", bridged.ok ? "拖拽" : "拖拽失败", bridged.ok);
+      return bridged;
+    }
+
+    const displayIndex =
+      typeof body.display === "number" && Number.isInteger(body.display) && body.display >= 1
+        ? body.display
+        : 0;
+
+    const jxa = [
+      'ObjC.import("AppKit");',
+      'ObjC.import("CoreGraphics");',
+      'ObjC.import("ApplicationServices");',
+      'ObjC.import("unistd");',
+      "function run(argv) {",
+      "  if (!$.AXIsProcessTrusted()) {",
+      '    throw new Error("ACCESSIBILITY_DENIED");',
+      "  }",
+      "  const fx = parseFloat(argv[0]);",
+      "  const fy = parseFloat(argv[1]);",
+      "  const tx = parseFloat(argv[2]);",
+      "  const ty = parseFloat(argv[3]);",
+      "  const steps = parseInt(argv[4], 10);",
+      "  const displayArg = parseInt(argv[5] || '0', 10);",
+      "  let targetDisplayId = $.CGMainDisplayID();",
+      "  try {",
+      "    const screens = $.NSScreen.screens;",
+      "    const count = Number(screens.count);",
+      "    if (displayArg >= 1 && displayArg <= count) {",
+      "      const scr = screens.objectAtIndex(displayArg - 1);",
+      '      const numObj = scr.deviceDescription.objectForKey($("NSScreenNumber"));',
+      "      if (numObj) targetDisplayId = Number(numObj.unsignedIntValue);",
+      "    }",
+      "  } catch (_e) {}",
+      "  const bounds = $.CGDisplayBounds(targetDisplayId);",
+      "  const ox = Number(bounds.origin.x);",
+      "  const oy = Number(bounds.origin.y);",
+      "  const w = Number(bounds.size.width);",
+      "  const h = Number(bounds.size.height);",
+      "  const sx = Math.round(ox + fx * w);",
+      "  const sy = Math.round(oy + fy * h);",
+      "  const ex = Math.round(ox + tx * w);",
+      "  const ey = Math.round(oy + ty * h);",
+      "  const startPt = $.CGPointMake(sx, sy);",
+      "  $.CGWarpMouseCursorPosition(startPt);",
+      "  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), 5, startPt, 0));",
+      "  $.usleep(12000);",
+      "  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), 1, startPt, 0));",
+      "  $.usleep(15000);",
+      "  for (let i = 1; i <= steps; i++) {",
+      "    const t = i / steps;",
+      "    const pt = $.CGPointMake(Math.round(sx + (ex - sx) * t), Math.round(sy + (ey - sy) * t));",
+      "    $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), 6, pt, 0));",
+      "    $.usleep(10000);",
+      "  }",
+      "  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), 2, $.CGPointMake(ex, ey), 0));",
+      "}",
+    ].join("\n");
+
+    try {
+      await execFileAsync(
+        BIN_OSASCRIPT(),
+        ["-l", "JavaScript", "-e", jxa, String(fromX), String(fromY), String(toX), String(toY), String(steps), String(displayIndex)],
+        { timeout: ACTION_CMD_TIMEOUT_MS },
+      );
+      this.recordAction("drag", "拖拽", true);
+      return { ok: true, action: "drag", detail: "已完成拖拽" };
+    } catch (err) {
+      const denied = isAccessibilityError(err);
+      const message = denied ? ACCESSIBILITY_HINT : err instanceof Error ? err.message : String(err);
+      this.recordAction("drag", "拖拽失败", false);
+      return {
+        ok: false,
+        status: denied ? 403 : 500,
+        action: "drag",
+        error: denied ? "accessibility_denied" : "drag_failed",
+        message,
+      };
+    }
+  }
+
   private async handleScroll(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
     const dy = body.dy;
     const dx = body.dx === undefined ? 0 : body.dx;
@@ -1187,7 +1566,13 @@ export class RemoteControlManager {
   }
 
   private async handleHotkey(body: Record<string, unknown>): Promise<RemoteControlActionResult> {
-    const keys = typeof body.keys === "string" ? body.keys.trim() : "";
+    const rawKeys =
+      typeof body.keys === "string"
+        ? body.keys
+        : typeof body.key === "string"
+          ? body.key
+          : "";
+    const keys = rawKeys.trim();
     const parsed = parseHotkeySpec(keys);
     if (!parsed) {
       return {

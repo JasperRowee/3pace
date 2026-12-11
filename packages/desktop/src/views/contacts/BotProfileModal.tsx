@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { AssistantProactiveSettingsCard } from "../../components/AssistantProactiveSettingsCard.tsx";
 import { ThreePaceActivitySection } from "../../components/ThreePaceActivitySection.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
@@ -563,6 +564,11 @@ export function BotProfileModal({ open, botId, onClose }: BotProfileModalProps) 
                     })}
                   </div>
                 </div>
+              ) : null}
+
+              {/* 2b. Personal Assistant Proactive Mode & Briefing Preferences */}
+              {isPersonalAssistant && isLocalOwner ? (
+                <AssistantProactiveSettingsCard />
               ) : null}
 
               {/* 2. Bot-scoped 3pace Token Squares & Model Usage Share */}

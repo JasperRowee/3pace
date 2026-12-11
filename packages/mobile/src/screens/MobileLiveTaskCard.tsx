@@ -32,6 +32,18 @@ const PHASE_LABELS: Record<LiveTaskCardPayload["phase"], string> = {
   cancelled: "已中断",
 };
 
+function formatSilentDuration(totalSec: number): string {
+  const sec = Math.max(0, Math.floor(totalSec));
+  if (sec < 60) return `${sec}s`;
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const remSec = sec % 60;
+  if (hrs > 0) {
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  }
+  return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+}
+
 export function parseWaveStepTitle(title: string): { waveLabel: string | null; cleanTitle: string } {
   const m = /^\[\s*(Wave\s*\d+[^\]]*)\s*\]\s*(.*)$/i.exec((title ?? "").trim());
   if (!m) return { waveLabel: null, cleanTitle: title };
@@ -189,6 +201,54 @@ export function MobileLiveTaskCard({
     (card.phase === "dispatching" || card.phase === "running" || card.phase === "summarizing") &&
     localResolved !== "stopped" &&
     localResolved !== "cancelled";
+
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!isActive) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isActive]);
+
+  const lastActivityTs = useMemo(() => {
+    let latest = card.updatedAt || card.startedAt || 0;
+    for (const st of steps) {
+      if ((st.completedAt ?? 0) > latest) latest = st.completedAt ?? latest;
+      if ((st.startedAt ?? 0) > latest) latest = st.startedAt ?? latest;
+      for (const tc of st.toolCalls ?? []) {
+        const tcExt = tc as { finishedAt?: number; startedAt?: number };
+        const ts = tcExt.finishedAt ?? tcExt.startedAt ?? 0;
+        if (ts > latest) latest = ts;
+      }
+    }
+    for (const w of workers) {
+      const wExt = w as { updatedAt?: number; startedAt?: number; completedAt?: number };
+      const wTs = wExt.updatedAt ?? wExt.completedAt ?? wExt.startedAt ?? 0;
+      if (wTs > latest) latest = wTs;
+      for (const tc of w.toolCalls ?? []) {
+        const tcExt = tc as { finishedAt?: number; startedAt?: number };
+        const ts = tcExt.finishedAt ?? tcExt.startedAt ?? 0;
+        if (ts > latest) latest = ts;
+      }
+    }
+    return latest;
+  }, [card.updatedAt, card.startedAt, steps, workers]);
+
+  const silentSec = useMemo(() => {
+    if (!isActive || lastActivityTs <= 0) return 0;
+    return Math.max(0, Math.floor((nowMs - lastActivityTs) / 1000));
+  }, [isActive, lastActivityTs, nowMs]);
+
+  const hasRunningTool = useMemo(() => {
+    if (!isActive) return false;
+    for (const st of steps) {
+      if (st.toolCalls?.some((tc) => tc.status === "running")) return true;
+    }
+    for (const w of workers) {
+      if (w.toolCalls?.some((tc) => tc.status === "running")) return true;
+    }
+    return false;
+  }, [isActive, steps, workers]);
 
   const handleApprove = async () => {
     if (!onApprove || busyAction) return;
@@ -448,6 +508,35 @@ export function MobileLiveTaskCard({
             </button>
           </div>
         </div>
+
+        {/* Silent / Running Tool Activity Indicator */}
+        {isActive && silentSec >= 20 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              marginTop: 2,
+              fontSize: 11,
+              color: hasRunningTool ? "#52525B" : "#A1A1AA",
+            }}
+          >
+            <span
+              style={{
+                width: 5,
+                height: 5,
+                borderRadius: 999,
+                background: hasRunningTool ? "#18181B" : "#D4D4D8",
+                flexShrink: 0,
+              }}
+            />
+            <span className="tp-tabular">
+              {hasRunningTool
+                ? `脚本执行中 · 已运行 ${formatSilentDuration(silentSec)}`
+                : `已静默 ${formatSilentDuration(silentSec)} 无新动作`}
+            </span>
+          </div>
+        )}
 
         {/* Progress Hairline (hidden when completed & collapsed into a single summary row) */}
         {totalCount > 0 && (expanded || card.phase !== "completed") && (

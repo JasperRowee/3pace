@@ -123,6 +123,12 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
     void handler(req, res);
   });
 
+  server.on("upgrade", (req, socket, head) => {
+    if (!handler.handleUpgrade(req, socket, head)) {
+      socket.destroy();
+    }
+  });
+
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(requestedPort, host, () => {
@@ -165,6 +171,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
     port: activePort,
     baseUrl: `http://${host}:${activePort}`,
     close: async () => {
+      handler.closeWs();
       setUpdaterEventBroadcaster(null);
       scheduler.stop();
       heartbeatScheduler.stop();

@@ -105,9 +105,14 @@ const ALLOWED_P2P_REMOTE_CONTROL_ACTIONS = new Set([
   "click",
   "double_click",
   "right_click",
+  "move",
+  "drag",
+  "mouse_down",
+  "mouse_up",
   "scroll",
   "type",
   "type_text",
+  "key",
   "hotkey",
   "media",
   "media_toggle",
@@ -2008,6 +2013,7 @@ export interface RemoteControlExecutorLike {
     display?: number;
     scale?: number;
     maxWidth?: number;
+    quality?: number;
   }) => Promise<ScreenCaptureResult>;
   executeAction: (body: Record<string, unknown>) => Promise<RemoteControlActionResult>;
 }
@@ -11181,12 +11187,14 @@ export class P2pSyncCoordinator {
     const widthNum = typeof rawWidth === "number" ? rawWidth : Number(rawWidth);
     const scaleNum = typeof body.scale === "number" ? body.scale : Number(body.scale);
     const displayNum = typeof body.display === "number" ? body.display : Number(body.display);
+    const qualityNum = typeof body.quality === "number" ? body.quality : Number(body.quality);
 
     try {
       const shot = await this.remoteControlMgr.captureScreen({
         maxWidth: Number.isFinite(widthNum) && widthNum > 0 ? widthNum : 960,
         scale: Number.isFinite(scaleNum) && scaleNum > 0 ? scaleNum : undefined,
         display: Number.isInteger(displayNum) && displayNum >= 1 ? displayNum : undefined,
+        quality: Number.isFinite(qualityNum) && qualityNum > 0 ? qualityNum : undefined,
       });
       return {
         ok: true,
@@ -11401,7 +11409,7 @@ export class P2pSyncCoordinator {
 
   public async getPeerRemoteControlScreen(
     friendId: string,
-    opts: { sessionId: string; width?: number; scale?: number; display?: number },
+    opts: { sessionId: string; width?: number; scale?: number; display?: number; quality?: number },
   ): Promise<Record<string, unknown>> {
     const resolved = this.resolveFriendForOutboundRemoteControl(friendId);
     if (!resolved.friend) {
@@ -11416,11 +11424,68 @@ export class P2pSyncCoordinator {
         ...(typeof opts.width === "number" && Number.isFinite(opts.width) ? { width: opts.width } : {}),
         ...(typeof opts.scale === "number" && Number.isFinite(opts.scale) ? { scale: opts.scale } : {}),
         ...(typeof opts.display === "number" && Number.isInteger(opts.display) ? { display: opts.display } : {}),
+        ...(typeof opts.quality === "number" && Number.isFinite(opts.quality) ? { quality: opts.quality } : {}),
       },
       { peerUrl: extractHttpUrl(resolved.friend.note), timeoutMs: 12_000 },
     );
     if (res.data) return res.data;
     return { ok: false, error: res.error ?? "获取好友屏幕失败" };
+  }
+
+  public async getPeerRemoteControlScreenBuffer(
+    friendId: string,
+    opts: { sessionId: string; width?: number; scale?: number; display?: number; quality?: number },
+  ): Promise<
+    | {
+        ok: true;
+        buffer: Buffer;
+        mime: string;
+        width: number;
+        height: number;
+        displayWidth?: number;
+        displayHeight?: number;
+        capturedAt: number;
+      }
+    | {
+        ok: false;
+        statusCode?: number;
+        error: string;
+        message?: string;
+      }
+  > {
+    const data = await this.getPeerRemoteControlScreen(friendId, opts);
+    if (data.ok !== true) {
+      return {
+        ok: false,
+        statusCode: typeof data.statusCode === "number" ? data.statusCode : undefined,
+        error: typeof data.error === "string" ? data.error : "peer_screen_failed",
+        message: typeof data.message === "string" ? data.message : undefined,
+      };
+    }
+    let buffer: Buffer | null = null;
+    if (Buffer.isBuffer(data.buffer)) {
+      buffer = data.buffer;
+    } else if (typeof data.base64 === "string" && data.base64.length > 0) {
+      buffer = Buffer.from(data.base64, "base64");
+    }
+    if (!buffer || buffer.length === 0) {
+      return {
+        ok: false,
+        statusCode: 500,
+        error: "empty_peer_frame",
+        message: "好友屏幕返回了空图像",
+      };
+    }
+    const width = typeof data.width === "number" && Number.isFinite(data.width) ? data.width : 0;
+    const height = typeof data.height === "number" && Number.isFinite(data.height) ? data.height : 0;
+    const displayWidth =
+      typeof data.displayWidth === "number" && Number.isFinite(data.displayWidth) ? data.displayWidth : undefined;
+    const displayHeight =
+      typeof data.displayHeight === "number" && Number.isFinite(data.displayHeight) ? data.displayHeight : undefined;
+    const capturedAt =
+      typeof data.capturedAt === "number" && Number.isFinite(data.capturedAt) ? data.capturedAt : Date.now();
+    const mime = typeof data.mimeType === "string" && data.mimeType ? data.mimeType : "image/jpeg";
+    return { ok: true, buffer, mime, width, height, displayWidth, displayHeight, capturedAt };
   }
 
   public async sendPeerRemoteControlAction(

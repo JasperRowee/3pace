@@ -4,6 +4,7 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzip as gzipCallback, gzipSync, inflateSync } from "node:zlib";
@@ -214,6 +215,7 @@ import {
 } from "./runtime/remote-access.ts";
 import { MCP_SESSION_HEADER, resolveToolInvokeCaller } from "./runtime/mcp-session.ts";
 import { RemoteControlManager } from "./runtime/remote-control.ts";
+import { RemoteControlWsHub } from "./runtime/remote-control-ws.ts";
 import { executeRoutineNow } from "./runtime/scheduler.ts";
 import { controlThreadLoop } from "./runtime/loop-engine.ts";
 import {
@@ -747,18 +749,32 @@ window.threePaceApp={
 })();</script>`;
 }
 
+export type ThreePaceRequestHandler = ((req: IncomingMessage, res: ServerResponse) => Promise<void>) & {
+  handleUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => boolean;
+  closeWs: () => void;
+};
+
 export function createRequestHandler(
   store: ThreePaceStore,
   getPort: () => number,
   p2pEngine?: IrohP2pEngine,
   remoteAccess?: RemoteAccessManager,
-) {
+): ThreePaceRequestHandler {
   const crud = handleEntityMutations(store);
   const p2pMiniApp = registerP2pAndMiniAppRoutes(null, { store, p2p: p2pEngine });
   const remoteAccessMgr = remoteAccess ?? new RemoteAccessManager(store.dataDir, getPort, { autoStart: false });
   const remoteControlMgr = new RemoteControlManager();
   p2pMiniApp.sync.setRemoteControlManager(remoteControlMgr);
-  remoteAccessMgr.onStop(() => remoteControlMgr.stop());
+  const remoteControlWsHub = new RemoteControlWsHub({
+    dataDir: store.dataDir,
+    remoteAccessMgr,
+    remoteControlMgr,
+    p2pSync: p2pMiniApp.sync,
+  });
+  remoteAccessMgr.onStop(() => {
+    remoteControlWsHub.closeAll();
+    remoteControlMgr.stop();
+  });
   p2pMiniApp.sync.startBackgroundPullSync();
   registerP2pMessagePusher(store, (threadId, message) => p2pMiniApp.sync.pushMessageToPeers(threadId, message));
   registerP2pBotStatusPusher(store, (payload) => p2pMiniApp.sync.pushBotTurnStatus(payload));
@@ -779,7 +795,7 @@ export function createRequestHandler(
     slimBootstrapCache = null;
   });
 
-  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  const requestHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const reqAcceptEncoding = req.headers["accept-encoding"];
     if (typeof reqAcceptEncoding === "string" && /\bgzip\b/i.test(reqAcceptEncoding)) {
       resAcceptsGzipMap.set(res, true);
@@ -1397,15 +1413,18 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           const displayParam = url.searchParams.get("display");
           const scaleParam = url.searchParams.get("scale");
           const widthParam = url.searchParams.get("width");
+          const qualityParam = url.searchParams.get("quality");
           const formatParam = url.searchParams.get("format");
           const display = displayParam !== null ? Number(displayParam) : undefined;
           const scale = scaleParam !== null ? Number(scaleParam) : undefined;
           const maxWidth = widthParam !== null ? Number(widthParam) : undefined;
+          const quality = qualityParam !== null ? Number(qualityParam) : undefined;
           try {
             const shot = await remoteControlMgr.captureScreen({
               display: Number.isFinite(display) ? display : undefined,
               scale: Number.isFinite(scale) ? scale : undefined,
               maxWidth: Number.isFinite(maxWidth) ? maxWidth : undefined,
+              quality: Number.isFinite(quality) ? quality : undefined,
             });
             if (formatParam === "json") {
               sendJson(res, 200, {
@@ -1626,7 +1645,22 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         const pluginsI18nGet = await handlePluginsI18nGetRoute(store, pathname, url.searchParams, matchPath);
         if (pluginsI18nGet.handled) return sendJson(res, pluginsI18nGet.status ?? 200, pluginsI18nGet.payload);
         const p2pGet = await p2pMiniApp.handleGet(pathname, url.searchParams);
-        if (p2pGet.handled) return sendJson(res, p2pGet.status ?? 200, p2pGet.payload);
+        if (p2pGet.handled) {
+          if (p2pGet.binaryBuffer) {
+            res.statusCode = p2pGet.status ?? 200;
+            res.setHeader("Content-Type", p2pGet.contentType ?? "application/octet-stream");
+            res.setHeader("Content-Length", String(p2pGet.binaryBuffer.length));
+            res.setHeader("Cache-Control", "no-store");
+            if (p2pGet.headers) {
+              for (const [k, v] of Object.entries(p2pGet.headers)) {
+                res.setHeader(k, v);
+              }
+            }
+            res.end(p2pGet.binaryBuffer);
+            return;
+          }
+          return sendJson(res, p2pGet.status ?? 200, p2pGet.payload);
+        }
       }
 
       let params: Record<string, string> | null = null;
@@ -5886,6 +5920,12 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
       sendJson(res, status, { ok: false, error: message, ...code });
     }
   };
+
+  return Object.assign(requestHandler, {
+    handleUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer): boolean =>
+      remoteControlWsHub.handleUpgrade(req, socket, head),
+    closeWs: (): void => remoteControlWsHub.closeAll(),
+  });
 }
 
 /**

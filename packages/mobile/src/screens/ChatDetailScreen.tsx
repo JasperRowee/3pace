@@ -952,7 +952,72 @@ export function ChatDetailScreen({
     // Intentionally omit snapshot.messagesByThread so hydration only runs once per thread open
   }, [thread.id, api, isOffline]);
 
+  const shownBotMsgIdsRef = useRef<Set<string>>(new Set());
+  const [failedSends, setFailedSends] = useState<
+    Record<
+      string,
+      {
+        text: string;
+        capsule?: FileContextCapsule | null;
+        attachments?: ChatAttachment[];
+        replyToId?: string | null;
+        workMode?: MobileComposerWorkMode;
+        loopEnabled?: boolean;
+        loopMaxRounds?: number | null;
+      }
+    >
+  >({});
+  const [retryingSendIds, setRetryingSendIds] = useState<Set<string>>(() => new Set());
+
   const messages = useMemo(() => {
+    const isHiddenInternal = (m: Message): boolean => {
+      const mFlags = m as Message & {
+        visibility?: "public" | "internal";
+        hiddenDispatch?: boolean;
+        internalBotComm?: boolean;
+      };
+      if (mFlags.visibility === "internal") return true;
+      if (mFlags.visibility !== "public") {
+        if (mFlags.hiddenDispatch === true || mFlags.internalBotComm === true) return true;
+        const trimmed = typeof m.text === "string" ? m.text.trim() : "";
+        if (m.role === "system" && /^-\s+\S+（已完成）[:：]/.test(trimmed)) return true;
+        if (trimmed.length > 0 && /^@\S+\s+\[工作流「/.test(trimmed)) return true;
+      }
+      return false;
+    };
+
+    const isEmptyBotPlaceholder = (m: Message): boolean => {
+      if (m.role !== "bot") return false;
+      const raw = m as Message & {
+        isRemoteFriend?: boolean;
+        senderFriendId?: string | null;
+        toolCalls?: unknown[];
+        toolTrace?: unknown[];
+      };
+      if (raw.isRemoteFriend || raw.senderFriendId) return false;
+      const hasText = Boolean((m.text || "").trim());
+      const hasLiveTaskCard = Boolean(m.liveTaskCard);
+      const hasActionCard = Boolean(m.actionCard);
+      const hasAttachments = Boolean(m.attachments && m.attachments.length > 0);
+      const hasToolCalls =
+        (Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0) ||
+        (Array.isArray(raw.toolTrace) && raw.toolTrace.length > 0);
+      const hasOtherCard = Boolean(
+        m.skillShare ||
+          m.blindResult ||
+          m.interviewSession ||
+          (m.workflowSteps?.length ?? 0) > 0,
+      );
+      return (
+        !hasText &&
+        !hasLiveTaskCard &&
+        !hasActionCard &&
+        !hasAttachments &&
+        !hasToolCalls &&
+        !hasOtherCard
+      );
+    };
+
     const snapMsgs = snapshot.messagesByThread[thread.id] ?? [];
     const serverById = new Map<string, Message>();
     for (const m of hydratedMessages) {
@@ -1030,7 +1095,19 @@ export function ChatDetailScreen({
           createdAt: s.startedAt,
         };
       });
-    return [...merged, ...streamOrphans].sort((a, b) => a.createdAt - b.createdAt);
+    const combined = [...merged, ...streamOrphans]
+      .filter((m) => {
+        if (isHiddenInternal(m)) return false;
+        if (m.role === "bot") {
+          if (isEmptyBotPlaceholder(m) && !shownBotMsgIdsRef.current.has(m.id)) {
+            return false;
+          }
+          shownBotMsgIdsRef.current.add(m.id);
+        }
+        return true;
+      })
+      .sort((a, b) => a.createdAt - b.createdAt);
+    return combined;
   }, [snapshot.messagesByThread, thread.id, hydratedMessages, localMessages, clearedAfterTs, streamsByMsgId, activeStreams, botMap, reactionOverrides]);
 
   const hasActiveThreadMessage = useMemo(() => {
@@ -1569,30 +1646,105 @@ export function ChatDetailScreen({
       scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
     });
 
-    await api.sendMessage(thread.id, text, capsule, attachments, {
-      clientMsgId,
-      ...(replyToId ? { replyToId } : {}),
-      workMode: effectiveMode,
-      permissionMode,
-      ...(targetGroup ? { recipientRouting: effectiveGroupRouting, workflowTopMode: workflowTab } : {}),
-      discussion: {
-        enabled: permissionMode === "discuss",
-        style: "free",
-        oneShotWriteUnlocked: effectiveDiscussionState.oneShotWriteUnlocked,
-        unlockedAt: effectiveDiscussionState.unlockedAt,
-      },
-      ...(permissionMode !== "discuss" && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
-      ...(permissionMode !== "discuss" ? { designFirst: designFirstMode } : {}),
-      ...(effectiveLoopEnabled
-        ? { loopEnabled: true, loopMaxRounds: effectiveLoopMaxRounds }
-        : { loopEnabled: false }),
-    });
+    try {
+      const ok = await api.sendMessage(thread.id, text, capsule, attachments, {
+        clientMsgId,
+        ...(replyToId ? { replyToId } : {}),
+        workMode: effectiveMode,
+        permissionMode,
+        ...(targetGroup ? { recipientRouting: effectiveGroupRouting, workflowTopMode: workflowTab } : {}),
+        discussion: {
+          enabled: permissionMode === "discuss",
+          style: "free",
+          oneShotWriteUnlocked: effectiveDiscussionState.oneShotWriteUnlocked,
+          unlockedAt: effectiveDiscussionState.unlockedAt,
+        },
+        ...(permissionMode !== "discuss" && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
+        ...(permissionMode !== "discuss" ? { designFirst: designFirstMode } : {}),
+        ...(effectiveLoopEnabled
+          ? { loopEnabled: true, loopMaxRounds: effectiveLoopMaxRounds }
+          : { loopEnabled: false }),
+      });
+      if (!ok) {
+        setFailedSends((prev) => ({
+          ...prev,
+          [clientMsgId]: {
+            text,
+            capsule,
+            attachments,
+            replyToId,
+            workMode: effectiveMode,
+            loopEnabled: effectiveLoopEnabled,
+            loopMaxRounds: effectiveLoopMaxRounds,
+          },
+        }));
+      }
+    } catch {
+      setFailedSends((prev) => ({
+        ...prev,
+        [clientMsgId]: {
+          text,
+          capsule,
+          attachments,
+          replyToId,
+          workMode: effectiveMode,
+          loopEnabled: effectiveLoopEnabled,
+          loopMaxRounds: effectiveLoopMaxRounds,
+        },
+      }));
+    }
     if (effectiveDiscussionState.enabled && effectiveDiscussionState.oneShotWriteUnlocked) {
       setLocalDiscussionOverride({
         enabled: true,
         style: "free",
         oneShotWriteUnlocked: false,
         unlockedAt: null,
+      });
+    }
+  };
+
+  const handleRetryFailedSend = async (clientMsgId: string) => {
+    const payload = failedSends[clientMsgId];
+    if (!payload || retryingSendIds.has(clientMsgId)) return;
+    setRetryingSendIds((prev) => {
+      const next = new Set(prev);
+      next.add(clientMsgId);
+      return next;
+    });
+    try {
+      const ok = await api.sendMessage(thread.id, payload.text, payload.capsule, payload.attachments, {
+        clientMsgId,
+        ...(payload.replyToId ? { replyToId: payload.replyToId } : {}),
+        workMode: payload.workMode ?? workMode,
+        permissionMode,
+        ...(targetGroup ? { recipientRouting: effectiveGroupRouting, workflowTopMode: workflowTab } : {}),
+        discussion: {
+          enabled: permissionMode === "discuss",
+          style: "free",
+          oneShotWriteUnlocked: effectiveDiscussionState.oneShotWriteUnlocked,
+          unlockedAt: effectiveDiscussionState.unlockedAt,
+        },
+        ...(permissionMode !== "discuss" && executionEffort !== "auto" ? { dispatchEffort: executionEffort } : {}),
+        ...(permissionMode !== "discuss" ? { designFirst: designFirstMode } : {}),
+        ...(payload.loopEnabled
+          ? { loopEnabled: true, loopMaxRounds: payload.loopMaxRounds }
+          : { loopEnabled: false }),
+      });
+      if (ok) {
+        setFailedSends((prev) => {
+          if (!(clientMsgId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[clientMsgId];
+          return copy;
+        });
+      }
+    } catch {
+      // Keep marked as failed so user can retry again
+    } finally {
+      setRetryingSendIds((prev) => {
+        const next = new Set(prev);
+        next.delete(clientMsgId);
+        return next;
       });
     }
   };
@@ -2948,6 +3100,40 @@ export function ChatDetailScreen({
                 stopping={stopping}
                 liveNow={isBotBusy ? liveNow : undefined}
               />
+              {Boolean(failedSends[msg.id]) && (
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "flex-end",
+                    marginTop: 4,
+                    paddingRight: 2,
+                  }}
+                >
+                  <button
+                    type="button"
+                    disabled={retryingSendIds.has(msg.id)}
+                    onClick={() => void handleRetryFailedSend(msg.id)}
+                    className="tp-tap"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      height: 24,
+                      padding: "0 10px",
+                      borderRadius: 999,
+                      border: "0.5px solid #FECACA",
+                      background: "#FEF2F2",
+                      color: "#DC2626",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      opacity: retryingSendIds.has(msg.id) ? 0.6 : 1,
+                    }}
+                  >
+                    <span>{retryingSendIds.has(msg.id) ? "重发中…" : "发送失败 · 点此重试"}</span>
+                  </button>
+                </div>
+              )}
               {showStartButton && (
                   <div
                     style={{
@@ -3066,7 +3252,11 @@ export function ChatDetailScreen({
                                 }}
                               >
                                 {statusText}
-                                {elapsedText ? `（${elapsedText}）` : ""}
+                                {elapsedText
+                                  ? elapsedMs >= 20_000
+                                    ? ` · 已静默 ${elapsedText} 无新动作`
+                                    : `（${elapsedText}）`
+                                  : ""}
                               </span>
                             </div>
                             {!isWaitingApproval && (

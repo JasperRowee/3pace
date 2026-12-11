@@ -4134,15 +4134,45 @@ export function registerP2pAndMiniAppRoutes(
     const widthParam = searchParams?.get("width");
     const scaleParam = searchParams?.get("scale");
     const displayParam = searchParams?.get("display");
+    const qualityParam = searchParams?.get("quality");
+    const formatParam = searchParams?.get("format")?.trim().toLowerCase();
     const width = widthParam !== null ? Number(widthParam) : 960;
     const scale = scaleParam !== null ? Number(scaleParam) : undefined;
     const display = displayParam !== null ? Number(displayParam) : undefined;
-    const result = await sync.getPeerRemoteControlScreen(friendId, {
+    const quality = qualityParam !== null ? Number(qualityParam) : undefined;
+    const opts = {
       sessionId,
       width: Number.isFinite(width) && width > 0 ? width : 960,
       scale: typeof scale === "number" && Number.isFinite(scale) ? scale : undefined,
       display: typeof display === "number" && Number.isInteger(display) ? display : undefined,
-    });
+      quality: typeof quality === "number" && Number.isFinite(quality) ? quality : undefined,
+    };
+
+    if (formatParam === "binary") {
+      const binRes = await sync.getPeerRemoteControlScreenBuffer(friendId, opts);
+      if (!binRes.ok) {
+        return {
+          handled: true,
+          status: binRes.statusCode ?? 500,
+          payload: { ok: false, error: binRes.error, ...(binRes.message ? { message: binRes.message } : {}) },
+        };
+      }
+      return {
+        handled: true,
+        status: 200,
+        binaryBuffer: binRes.buffer,
+        contentType: binRes.mime,
+        headers: {
+          "X-Image-Width": String(binRes.width),
+          "X-Image-Height": String(binRes.height),
+          ...(binRes.displayWidth !== undefined ? { "X-Display-Width": String(binRes.displayWidth) } : {}),
+          ...(binRes.displayHeight !== undefined ? { "X-Display-Height": String(binRes.displayHeight) } : {}),
+          "X-Captured-At": String(binRes.capturedAt),
+        },
+      };
+    }
+
+    const result = await sync.getPeerRemoteControlScreen(friendId, opts);
     return { handled: true, status: resolveRcHttpStatus(result, 500), payload: result };
   };
 

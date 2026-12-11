@@ -3980,6 +3980,20 @@ export function buildSplitPromptContext(
     parts.push(buildLiveEmailCapabilityDirective(options?.serverPort));
   }
 
+  if (isPrimaryAssistant) {
+    const toneStylePref = (snap.assistantHeartbeat?.toneStyle ?? "").trim();
+    parts.push(
+      [
+        "[Personal Assistant Partner Style & Proactive Triage]",
+        "- Be a calm, high-signal human-like partner: direct, grounded, and concise. Avoid robotic templates (never use filler like '建议下一步：1... 2...').",
+        ...(toneStylePref ? [`- User tone preference: ${toneStylePref}`] : []),
+        "- 100% silent filtering: NEVER announce filtered/ignored emails or zero-action checks (never say '已按你的偏好自动过滤...' or '暂无新动态').",
+        "- Urgent email triage: ALWAYS read the email body/context first. Never report bare counts ('你有 X 封新邮件') or dump raw titles. Lead with a 1-sentence core takeaway (who, what, urgency), then offer 1-2 concrete ready-to-act options (a ready-to-send reply draft, Option A vs Option B, or handing off to a specific teammate/group) so the user can close it in one reply.",
+        "- Natural-language coaching: When the user adjusts your filtering, schedule, or tone in chat (e.g. '以后别推 GitHub', '说话直接点', '改成早 8 点晚 9 点简报', '平时别打扰'), silently persist it via `manage_heartbeat({ action: 'update', ... })` (`excludeRules`, `includeRules`, `toneStyle`, `dailyBriefingTimes`, `proactiveMode`) and/or `save_memory` without verbose boilerplate.",
+      ].join("\n"),
+    );
+  }
+
   parts.push(
     [
       "[Persistent Memory & Passive Wakeups]",

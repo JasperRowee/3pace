@@ -899,9 +899,8 @@ export function PlansTab({
                 </div>
               </div>
 
-              {/* Weekday Row */}
-              <div style={{ display: "grid", gridTemplateColumns: "12px repeat(7, 1fr)", gap: 7, textAlign: "center" }}>
-                <span />
+              {/* Weekday Row (Full 7 columns, no left week rail) */}
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 4, textAlign: "center" }}>
                 {WEEKDAYS.map((w) => (
                   <span key={w} style={{ fontSize: 11, fontWeight: 500, color: "#A1A1AA" }}>
                     {w}
@@ -909,67 +908,56 @@ export function PlansTab({
                 ))}
               </div>
 
-              {/* Week Rows: Left 12px WeekRailCard + 7 Independent White-on-White Flip Cells */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                {weekRows.map((row, rIdx) => {
-                  const firstDateInRow = row.find((d): d is Date => d !== null);
-                  const weekStart = firstDateInRow ? getMonday(firstDateInRow) : null;
-                  return (
-                    <div key={rIdx} style={{ display: "grid", gridTemplateColumns: "12px repeat(7, 1fr)", gap: 7, alignItems: "stretch" }}>
-                      <button
-                        type="button"
-                        aria-label="查看本周安排"
-                        onClick={() => weekStart && setWeekSheetStart(weekStart)}
-                        className="tp-tap"
-                        style={{ width: 12, borderRadius: 999, border: "none", background: "#F4F4F5", padding: 0, cursor: "pointer" }}
-                      />
-                      {row.map((date, cIdx) => {
-                        if (!date) return <div key={`e_${rIdx}_${cIdx}`} style={{ aspectRatio: "1 / 1" }} />;
-                        const key = toDateKey(date);
-                        const isToday = key === todayKey;
-                        const isFlippingThis = flipSession && toDateKey(flipSession.date) === key;
-                        const dots = getDotsForDate(date);
-                        return (
-                          <button
-                            key={key}
-                            type="button"
-                            onClick={(e) => openFlipCard(date, e.currentTarget)}
-                            className="tp-tap"
-                            style={{
-                              position: "relative",
-                              aspectRatio: "1 / 1",
-                              borderRadius: 14,
-                              border: "none",
-                              background: "#FFFFFF",
-                              boxShadow: isToday
-                                ? "0 1px 4px rgba(15,23,42,0.06), inset 0 0 0 1.25px #18181B"
-                                : "0 1px 3px rgba(15,23,42,0.03), inset 0 0 0 0.5px rgba(15,23,42,0.05)",
-                              opacity: isFlippingThis ? 0 : 1,
-                              display: "flex",
-                              flexDirection: "column",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              padding: 0,
-                              cursor: "pointer",
-                            }}
-                          >
-                            <span style={{ fontSize: 14.5, fontWeight: isToday ? 700 : 500, color: "#18181B" }}>
-                              {date.getDate()}
-                            </span>
-                            <div style={{ position: "absolute", bottom: 5, display: "flex", alignItems: "center", gap: 2.5 }}>
-                              {dots.map((color, i) => (
-                                <span key={i} style={{ width: 3.5, height: 3.5, borderRadius: 999, background: color }} />
-                              ))}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
+              {/* Week Rows: 7 Larger Independent White-on-White Flip Cells */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {weekRows.map((row, rIdx) => (
+                  <div key={rIdx} style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 4, alignItems: "stretch" }}>
+                    {row.map((date, cIdx) => {
+                      if (!date) return <div key={`e_${rIdx}_${cIdx}`} style={{ aspectRatio: "0.84 / 1" }} />;
+                      const key = toDateKey(date);
+                      const isToday = key === todayKey;
+                      const isFlippingThis = flipSession && toDateKey(flipSession.date) === key;
+                      const dots = getDotsForDate(date);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={(e) => openFlipCard(date, e.currentTarget)}
+                          className="tp-tap"
+                          style={{
+                            position: "relative",
+                            aspectRatio: "0.84 / 1",
+                            borderRadius: 13,
+                            border: "none",
+                            background: "#FFFFFF",
+                            boxShadow: isToday
+                              ? "0 1px 4px rgba(15,23,42,0.06), inset 0 0 0 1.25px #18181B"
+                              : "0 1px 3px rgba(15,23,42,0.03), inset 0 0 0 0.5px rgba(15,23,42,0.05)",
+                            opacity: isFlippingThis ? 0 : 1,
+                            display: "flex",
+                            flexDirection: "column",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            padding: 0,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <span style={{ fontSize: 15.5, fontWeight: isToday ? 700 : 500, color: "#18181B" }}>
+                            {date.getDate()}
+                          </span>
+                          <div style={{ position: "absolute", bottom: 6, display: "flex", alignItems: "center", gap: 2.5 }}>
+                            {dots.map((color, i) => (
+                              <span key={i} style={{ width: 4, height: 4, borderRadius: 999, background: color }} />
+                            ))}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
               </div>
               <div style={{ fontSize: 11, color: "#A1A1AA", textAlign: "center", marginTop: 2 }}>
-                点日期翻卡看当天排期 · 点最左竖条看整周
+                点日期翻卡看当天排期
               </div>
             </div>
 

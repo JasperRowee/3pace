@@ -268,6 +268,78 @@ export function MeTab({
   const [remoteControlOpen, setRemoteControlOpen] = useState(false);
   const [remoteControlTarget, setRemoteControlTarget] = useState<"self" | string>("self");
   const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [turnTimeoutSec, setTurnTimeoutSec] = useState<number>(0);
+  const [voiceAutoPolish, setVoiceAutoPolish] = useState<boolean>(() => {
+    try {
+      if (typeof localStorage !== "undefined") {
+        const stored = localStorage.getItem("3pace:voice-polish-enabled");
+        if (stored === "false") return false;
+        if (stored === "true") return true;
+      }
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    let cancelled = false;
+    const base = (api?.baseUrl || "").replace(/\/+$/, "");
+    void fetch(`${base}/api/settings`, { headers: getAuthHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        const s = (data.settings ?? data) as {
+          ai?: { turnTimeoutSec?: number };
+          voice?: { autoPolish?: boolean };
+        };
+        const srvTimeout = s.ai?.turnTimeoutSec;
+        if (typeof srvTimeout === "number" && [0, 180, 300, 600].includes(srvTimeout)) {
+          setTurnTimeoutSec(srvTimeout);
+        }
+        if (typeof s.voice?.autoPolish === "boolean") {
+          setVoiceAutoPolish(s.voice.autoPolish);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsOpen, api?.baseUrl]);
+
+  const handleSelectTurnTimeout = async (next: number) => {
+    setTurnTimeoutSec(next);
+    try {
+      const base = (api?.baseUrl || "").replace(/\/+$/, "");
+      await fetch(`${base}/api/settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ ai: { turnTimeoutSec: next } }),
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleVoiceAutoPolish = async () => {
+    const next = !voiceAutoPolish;
+    setVoiceAutoPolish(next);
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("3pace:voice-polish-enabled", String(next));
+      }
+      const base = (api?.baseUrl || "").replace(/\/+$/, "");
+      await fetch(`${base}/api/settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ voice: { autoPolish: next } }),
+      });
+    } catch {
+      // ignore
+    }
+  };
   const [profileHomeOpen, setProfileHomeOpen] = useState(false);
   const [mobileConnectInfo, setMobileConnectInfo] = useState<{
     lanUrl?: string;
@@ -1727,6 +1799,103 @@ export function MeTab({
             }}
           >
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              {/* Group 0: AI Watchdog & Voice Auto-Polish (synced with desktop v0.8.7) */}
+              <div
+                style={{
+                  borderRadius: 20,
+                  border: "0.5px solid var(--m-hairline)",
+                  background: "var(--m-surface)",
+                  overflow: "hidden",
+                }}
+              >
+                <div style={{ padding: "13px 16px", display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 600, color: "var(--m-ink)" }}>任务无响应超时</div>
+                    <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                      单轮任务长时间无新输出时自动停止；设为不限时需手动停止
+                    </div>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
+                    {[
+                      { value: 0, label: "不限时" },
+                      { value: 180, label: "3 分钟" },
+                      { value: 300, label: "5 分钟" },
+                      { value: 600, label: "10 分钟" },
+                    ].map((opt) => {
+                      const active = turnTimeoutSec === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => void handleSelectTurnTimeout(opt.value)}
+                          className="tp-tap"
+                          style={{
+                            height: 32,
+                            borderRadius: 10,
+                            border: active ? "none" : "0.5px solid var(--m-hairline)",
+                            background: active ? "#18181B" : "#FAFAFA",
+                            color: active ? "#FFFFFF" : "#52525B",
+                            fontSize: 12,
+                            fontWeight: active ? 650 : 500,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div
+                  className="tp-hairline-t"
+                  style={{
+                    padding: "13px 16px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 600, color: "var(--m-ink)" }}>语音输入自动润色</div>
+                    <div style={{ fontSize: 11.5, color: "var(--m-ink-3)", marginTop: 2 }}>
+                      说完后自动去口语词并整理标点，可一键还原原文
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={voiceAutoPolish}
+                    onClick={() => void handleToggleVoiceAutoPolish()}
+                    style={{
+                      width: 44,
+                      height: 26,
+                      borderRadius: 999,
+                      border: "none",
+                      background: voiceAutoPolish ? "#18181B" : "#E4E4E7",
+                      padding: 3,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: voiceAutoPolish ? "flex-end" : "flex-start",
+                      cursor: "pointer",
+                      flexShrink: 0,
+                      transition: "background 160ms ease",
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 999,
+                        background: "#FFFFFF",
+                        boxShadow: "0 1px 3px rgba(0,0,0,0.18)",
+                      }}
+                    />
+                  </button>
+                </div>
+              </div>
+
               {/* Group 1: Notifications & Appearance */}
               <div
                 style={{

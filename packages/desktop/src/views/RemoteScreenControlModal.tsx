@@ -5,7 +5,6 @@ import {
   Keyboard,
   Loader2,
   Monitor,
-  MousePointerClick,
   Pause,
   Play,
   RefreshCw,
@@ -16,6 +15,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
@@ -36,31 +36,111 @@ const API_ORIGIN =
     ? "http://127.0.0.1:19300"
     : "";
 
-type ClickMode = "left" | "double" | "right";
 type PeerSessionPhase = "connecting" | "pending" | "active" | "denied" | "ended" | "error";
 
-const QUICK_HOTKEYS: ReadonlyArray<{ label: string; keys: string }> = [
-  { label: "Esc", keys: "escape" },
-  { label: "⌘C", keys: "cmd+c" },
-  { label: "⌘V", keys: "cmd+v" },
-  { label: "⌘Z", keys: "cmd+z" },
-  { label: "⌘Tab", keys: "cmd+tab" },
-  { label: "Enter", keys: "enter" },
-];
+const SPECIAL_KEY_MAP: Record<string, string> = {
+  Enter: "return",
+  Backspace: "backspace",
+  Delete: "forwarddelete",
+  Tab: "tab",
+  Escape: "escape",
+  ArrowUp: "up",
+  ArrowDown: "down",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+  Home: "home",
+  End: "end",
+  PageUp: "pageup",
+  PageDown: "pagedown",
+  " ": "space",
+};
+
+const MODIFIER_ONLY_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "CapsLock"]);
+
+function buildRemoteControlWsUrl(
+  target: RemoteScreenControlTarget,
+  sessionId: string | null,
+  width = 1280,
+  quality = 65,
+): string | null {
+  if (typeof window === "undefined") return null;
+  const params = new URLSearchParams({
+    width: String(width),
+    quality: String(quality),
+  });
+  if (target.mode === "local") {
+    params.set("target", "local");
+  } else {
+    if (!sessionId) return null;
+    params.set("target", "peer");
+    params.set("friendId", target.friendId);
+    params.set("sessionId", sessionId);
+  }
+  const path = `/api/remote-control/ws?${params.toString()}`;
+  if (API_ORIGIN) {
+    return `${API_ORIGIN.replace(/^http/i, "ws")}${path}`;
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}${path}`;
+}
+
+function mapKeyEventToAction(
+  e: ReactKeyboardEvent<HTMLElement>,
+): { action: string; [key: string]: unknown } | null {
+  if (e.nativeEvent.isComposing || e.key === "Process" || e.key === "Dead") return null;
+  if (MODIFIER_ONLY_KEYS.has(e.key)) return null;
+
+  const mods: string[] = [];
+  if (e.metaKey) mods.push("cmd");
+  if (e.ctrlKey) mods.push("ctrl");
+  if (e.altKey) mods.push("alt");
+  if (e.shiftKey) mods.push("shift");
+
+  const special = SPECIAL_KEY_MAP[e.key];
+  const isFnKey = /^F([1-9]|1[0-2])$/.test(e.key);
+  const hasCommandMod = e.metaKey || e.ctrlKey || e.altKey;
+
+  if (special) {
+    const keys = mods.length > 0 ? `${mods.join("+")}+${special}` : special;
+    return { action: "hotkey", keys };
+  }
+  if (isFnKey) {
+    const fnKey = e.key.toLowerCase();
+    const keys = mods.length > 0 ? `${mods.join("+")}+${fnKey}` : fnKey;
+    return { action: "hotkey", keys };
+  }
+  if (hasCommandMod && e.key.length === 1) {
+    const keys = `${mods.join("+")}+${e.key.toLowerCase()}`;
+    return { action: "hotkey", keys };
+  }
+  if (e.key.length === 1) {
+    return { action: "type_text", text: e.key };
+  }
+  return null;
+}
 
 export function RemoteScreenControlModal({ target, onClose }: RemoteScreenControlModalProps) {
   const [phase, setPhase] = useState<PeerSessionPhase>("connecting");
   const [sessionId, setSessionId] = useState<string | null>(null);
-  const [screenDataUrl, setScreenDataUrl] = useState<string | null>(null);
+  const [screenUrl, setScreenUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [clickMode, setClickMode] = useState<ClickMode>("left");
+  const [wsConnected, setWsConnected] = useState(false);
+  const [imeOpen, setImeOpen] = useState(false);
   const [textDraft, setTextDraft] = useState("");
   const [sendingAction, setSendingAction] = useState(false);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const [cursorPulse, setCursorPulse] = useState<{ x: number; y: number } | null>(null);
+  const [viewportFocused, setViewportFocused] = useState(false);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const imeInputRef = useRef<HTMLInputElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const autoRefreshRef = useRef(autoRefresh);
+  autoRefreshRef.current = autoRefresh;
+  const activeBlobUrlRef = useRef<string | null>(null);
+  const revokeQueueRef = useRef<string[]>([]);
   const activeSessionRef = useRef<{ friendId: string; sessionId: string } | null>(null);
   const wheelAccumRef = useRef<{
     dx: number;
@@ -81,6 +161,41 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
       : target.title || "远程控制 · 我的电脑"
     : "";
 
+  const clearBlobUrls = useCallback(() => {
+    if (activeBlobUrlRef.current?.startsWith("blob:")) {
+      URL.revokeObjectURL(activeBlobUrlRef.current);
+    }
+    activeBlobUrlRef.current = null;
+    for (const url of revokeQueueRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    revokeQueueRef.current = [];
+  }, []);
+
+  const pushFrameUrl = useCallback((nextUrl: string) => {
+    if (activeBlobUrlRef.current?.startsWith("blob:")) {
+      revokeQueueRef.current.push(activeBlobUrlRef.current);
+      while (revokeQueueRef.current.length > 2) {
+        const stale = revokeQueueRef.current.shift();
+        if (stale) URL.revokeObjectURL(stale);
+      }
+    }
+    activeBlobUrlRef.current = nextUrl;
+    setScreenUrl(nextUrl);
+    setErrorMsg(null);
+    setLastUpdatedAt(Date.now());
+  }, []);
+
+  const handleImgLoad = useCallback(() => {
+    const queue = revokeQueueRef.current;
+    if (queue.length === 0) return;
+    const current = activeBlobUrlRef.current;
+    for (const url of queue) {
+      if (url !== current) URL.revokeObjectURL(url);
+    }
+    revokeQueueRef.current = [];
+  }, []);
+
   const endPeerSessionIfAny = useCallback(() => {
     const active = activeSessionRef.current;
     if (!active) return;
@@ -93,16 +208,24 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
     onClose();
   }, [endPeerSessionIfAny, onClose]);
 
+  useEffect(() => {
+    return () => {
+      clearBlobUrls();
+    };
+  }, [clearBlobUrls]);
+
   // Initialize session when target opens
   useEffect(() => {
     if (!target) return;
     let cancelled = false;
 
-    setScreenDataUrl(null);
+    clearBlobUrls();
+    setScreenUrl(null);
     setErrorMsg(null);
     setSessionId(null);
     setAutoRefresh(true);
-    setClickMode("left");
+    setWsConnected(false);
+    setImeOpen(false);
     setTextDraft("");
     setLastUpdatedAt(null);
 
@@ -143,7 +266,14 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
       wheelAccumRef.current.dy = 0;
       endPeerSessionIfAny();
     };
-  }, [target, endPeerSessionIfAny]);
+  }, [target, clearBlobUrls, endPeerSessionIfAny]);
+
+  // Focus viewport automatically when session becomes active so direct keyboard pass-through works immediately
+  useEffect(() => {
+    if (phase === "active" && !imeOpen) {
+      viewportRef.current?.focus();
+    }
+  }, [phase, imeOpen, screenUrl !== null]);
 
   // Poll peer approval status while pending
   useEffect(() => {
@@ -177,12 +307,129 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
     };
   }, [isPeer, peerFriendId, sessionId, phase]);
 
+  // Fast WebSocket binary JPEG stream + low-latency action channel with periodic retry
+  useEffect(() => {
+    if (!target || phase !== "active") return;
+    const wsUrl = buildRemoteControlWsUrl(target, sessionId, 1280, 65);
+    if (!wsUrl) return;
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (cancelled) return;
+      try {
+        const ws = new WebSocket(wsUrl);
+        ws.binaryType = "blob";
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (cancelled) {
+            ws.close();
+            return;
+          }
+          setWsConnected(true);
+          setErrorMsg(null);
+          if (!autoRefreshRef.current) {
+            ws.send(JSON.stringify({ type: "config", paused: true }));
+          }
+        };
+
+        ws.onmessage = (event) => {
+          if (cancelled) return;
+          if (event.data instanceof Blob) {
+            if (event.data.size > 0) {
+              pushFrameUrl(URL.createObjectURL(event.data));
+            }
+            return;
+          }
+          if (event.data instanceof ArrayBuffer) {
+            if (event.data.byteLength > 0) {
+              const blob = new Blob([event.data], { type: "image/jpeg" });
+              pushFrameUrl(URL.createObjectURL(blob));
+            }
+            return;
+          }
+          if (typeof event.data === "string") {
+            try {
+              const msg = JSON.parse(event.data) as {
+                type?: string;
+                phase?: string;
+                ok?: boolean;
+                error?: string;
+                message?: string;
+              };
+              if (msg.type === "status") {
+                if (msg.phase === "ended" || msg.error === "session_ended" || msg.error === "session_not_found") {
+                  setPhase("ended");
+                  setErrorMsg(msg.message || "对方已断开远程控制会话");
+                  activeSessionRef.current = null;
+                } else if (msg.phase === "denied") {
+                  setPhase("denied");
+                  setErrorMsg(msg.message || "对方已拒绝远程控制");
+                  activeSessionRef.current = null;
+                } else if (msg.error) {
+                  setErrorMsg(msg.message || msg.error);
+                }
+              } else if (msg.type === "ack" && msg.ok === false && msg.error && msg.error !== "unknown_action") {
+                if (msg.error === "session_ended" || msg.error === "session_not_found") {
+                  setPhase("ended");
+                  setErrorMsg("对方已断开远程控制会话");
+                  activeSessionRef.current = null;
+                } else {
+                  setErrorMsg(msg.message || msg.error);
+                }
+              }
+            } catch {
+              // ignore malformed JSON frames
+            }
+          }
+        };
+
+        ws.onerror = () => {
+          // onclose handles fallback and reconnect
+        };
+
+        ws.onclose = () => {
+          if (wsRef.current === ws) wsRef.current = null;
+          if (cancelled) return;
+          setWsConnected(false);
+          retryTimer = window.setTimeout(connect, 5000);
+        };
+      } catch {
+        setWsConnected(false);
+        retryTimer = window.setTimeout(connect, 5000);
+      }
+    };
+
+    connect();
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+      setWsConnected(false);
+    };
+  }, [target, phase, sessionId, pushFrameUrl]);
+
+  // Sync paused state to active WS stream
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "config", paused: !autoRefresh }));
+    }
+  }, [autoRefresh]);
+
   const fetchFrame = useCallback(async () => {
     if (!target || phase !== "active") return;
     try {
       if (target.mode === "local") {
         const res = await fetch(
-          `${API_ORIGIN}/api/remote-control/screen?width=1200&format=json&t=${Date.now()}`,
+          `${API_ORIGIN}/api/remote-control/screen?width=1280&format=json&t=${Date.now()}`,
         );
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
@@ -194,9 +441,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           setErrorMsg(data?.message || data?.error || "获取本机屏幕失败，请检查屏幕录制权限");
           return;
         }
-        setScreenDataUrl(data.dataUrl);
-        setErrorMsg(null);
-        setLastUpdatedAt(Date.now());
+        pushFrameUrl(data.dataUrl);
       } else if (sessionId) {
         const res = await desktopApi.fetchPeerRemoteControlScreen(target.friendId, sessionId, 1120);
         if (!res.ok || !res.base64) {
@@ -210,18 +455,16 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           return;
         }
         const mime = res.mimeType || "image/jpeg";
-        setScreenDataUrl(`data:${mime};base64,${res.base64}`);
-        setErrorMsg(null);
-        setLastUpdatedAt(Date.now());
+        pushFrameUrl(`data:${mime};base64,${res.base64}`);
       }
     } catch {
       setErrorMsg("拉取屏幕画面时发生网络异常");
     }
-  }, [target, phase, sessionId]);
+  }, [target, phase, sessionId, pushFrameUrl]);
 
-  // Auto-refresh screen frames while active
+  // Automatic HTTP fallback polling when WS is not connected
   useEffect(() => {
-    if (!target || phase !== "active") return;
+    if (!target || phase !== "active" || wsConnected) return;
     void fetchFrame();
     if (!autoRefresh) return;
     const intervalMs = target.mode === "peer" ? 1300 : 1000;
@@ -229,26 +472,46 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
       void fetchFrame();
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [target, phase, autoRefresh, fetchFrame]);
+  }, [target, phase, wsConnected, autoRefresh, fetchFrame]);
 
-  // Escape closes modal
+  // Global Shift+Esc always closes modal; plain Esc closes modal when viewport is not focused
   useEffect(() => {
     if (!target) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        const tag = (document.activeElement?.tagName ?? "").toLowerCase();
-        if (tag === "input" || tag === "textarea") return;
+      if (e.key !== "Escape") return;
+      if (e.shiftKey) {
         e.preventDefault();
         handleClose();
+        return;
       }
+      const activeEl = document.activeElement;
+      const tag = (activeEl?.tagName ?? "").toLowerCase();
+      if (tag === "input" || tag === "textarea") return;
+      if (viewportRef.current && activeEl === viewportRef.current && phase === "active") {
+        return;
+      }
+      e.preventDefault();
+      handleClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [target, handleClose]);
+  }, [target, phase, handleClose]);
 
   const sendAction = useCallback(
     async (payload: { action: string; [key: string]: unknown }) => {
       if (!target || phase !== "active") return;
+
+      // Fast path: send directly over open WebSocket (sub-50ms)
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "action", payload }));
+          return;
+        } catch {
+          // fall through to HTTP fallback
+        }
+      }
+
       setSendingAction(true);
       try {
         if (target.mode === "local") {
@@ -303,14 +566,16 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
   };
 
   const handleScreenClick = (e: ReactMouseEvent<HTMLImageElement>) => {
+    viewportRef.current?.focus();
     const coords = computeNormalizedCoords(e);
     if (!coords) return;
     setCursorPulse(coords);
     window.setTimeout(() => setCursorPulse(null), 320);
-    void sendAction({ action: "click", x: coords.x, y: coords.y, button: clickMode });
+    void sendAction({ action: "click", x: coords.x, y: coords.y, button: "left" });
   };
 
   const handleScreenDoubleClick = (e: ReactMouseEvent<HTMLImageElement>) => {
+    viewportRef.current?.focus();
     const coords = computeNormalizedCoords(e);
     if (!coords) return;
     setCursorPulse(coords);
@@ -320,6 +585,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
 
   const handleScreenContextMenu = (e: ReactMouseEvent<HTMLImageElement>) => {
     e.preventDefault();
+    viewportRef.current?.focus();
     const coords = computeNormalizedCoords(e);
     if (!coords) return;
     setCursorPulse(coords);
@@ -353,8 +619,22 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           Math.abs(rawDy) >= 2 ? Math.max(-480, Math.min(480, Math.round(rawDy))) : 0;
         if (dx === 0 && dy === 0) return;
         void sendActionRef.current({ action: "scroll", dx, dy, x, y });
-      }, 55);
+      }, 45);
     }
+  };
+
+  const handleViewportKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (phase !== "active") return;
+    if (e.key === "Escape" && e.shiftKey) {
+      e.preventDefault();
+      handleClose();
+      return;
+    }
+    const actionPayload = mapKeyEventToAction(e);
+    if (!actionPayload) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void sendAction(actionPayload);
   };
 
   const handleSendText = () => {
@@ -424,7 +704,9 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
               />
               <span>
                 {phase === "active"
-                  ? "已连接"
+                  ? wsConnected
+                    ? "极速直连"
+                    : "已连接"
                   : phase === "pending"
                     ? "等待对方同意"
                     : phase === "connecting"
@@ -436,9 +718,9 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
                           : "连接失败"}
               </span>
             </span>
-            {lastUpdatedAt && phase === "active" ? (
-              <span className="tp-tabular hidden text-[11px] text-[var(--ink-muted)] sm:inline">
-                实时画面
+            {lastUpdatedAt && phase === "active" && viewportFocused ? (
+              <span className="hidden text-[11px] text-[var(--ink-muted)] sm:inline">
+                键盘直通已激活
               </span>
             ) : null}
           </div>
@@ -446,40 +728,6 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {phase === "active" ? (
               <>
-                {/* Click Mode Segmented Pill */}
-                <div
-                  className="flex items-center rounded-full p-[2px]"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  {(
-                    [
-                      { id: "left" as const, label: "左键" },
-                      { id: "double" as const, label: "双击" },
-                      { id: "right" as const, label: "右键" },
-                    ]
-                  ).map((m) => {
-                    const active = clickMode === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setClickMode(m.id)}
-                        className={cn(
-                          "h-[22px] rounded-full border-0 px-2 text-[11px] cursor-pointer transition-colors",
-                          active
-                            ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
-                            : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
-                        )}
-                      >
-                        {m.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
                 <button
                   type="button"
                   onClick={() => setAutoRefresh((v) => !v)}
@@ -490,7 +738,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
                   }}
                 >
                   {autoRefresh ? <Pause size={11} /> : <Play size={11} />}
-                  <span>{autoRefresh ? "暂停刷新" : "恢复刷新"}</span>
+                  <span>{autoRefresh ? "暂停画面" : "恢复画面"}</span>
                 </button>
 
                 <button
@@ -524,9 +772,14 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           </div>
         </div>
 
-        {/* Screen Canvas Stage */}
+        {/* Screen Canvas Stage (Focusable for Direct Keyboard Pass-Through) */}
         <div
-          className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4"
+          ref={viewportRef}
+          tabIndex={phase === "active" ? 0 : -1}
+          onKeyDown={handleViewportKeyDown}
+          onFocus={() => setViewportFocused(true)}
+          onBlur={() => setViewportFocused(false)}
+          className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4 outline-none"
           style={{ background: "var(--bg-canvas)" }}
         >
           {phase === "connecting" || phase === "pending" ? (
@@ -557,20 +810,23 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
                 </div>
               ) : null}
             </div>
-          ) : screenDataUrl ? (
+          ) : screenUrl ? (
             <div className="relative flex max-h-full max-w-full items-center justify-center">
               <img
                 ref={imgRef}
-                src={screenDataUrl}
+                src={screenUrl}
                 alt={headerTitle}
                 draggable={false}
+                onLoad={handleImgLoad}
                 onClick={handleScreenClick}
                 onDoubleClick={handleScreenDoubleClick}
                 onContextMenu={handleScreenContextMenu}
                 onWheel={handleScreenWheel}
-                className="block max-h-[calc(90vh-170px)] max-w-full select-none rounded-[10px] object-contain cursor-crosshair"
+                className="block max-h-[calc(90vh-140px)] max-w-full select-none rounded-[10px] object-contain cursor-default"
                 style={{
-                  border: "0.5px solid var(--edge-strong)",
+                  border: viewportFocused
+                    ? "1px solid color-mix(in srgb, var(--ink-primary) 32%, transparent)"
+                    : "0.5px solid var(--edge-strong)",
                   boxShadow: "var(--shadow-float)",
                 }}
               />
@@ -597,7 +853,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
             </div>
           )}
 
-          {errorMsg && phase === "active" && screenDataUrl ? (
+          {errorMsg && phase === "active" && screenUrl ? (
             <div
               className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full px-3 py-1 text-[11.5px]"
               style={{
@@ -612,66 +868,83 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           ) : null}
         </div>
 
-        {/* Bottom Input & Hotkey Bar */}
+        {/* Minimal Bottom Bar: Direct Control Hint + Optional Collapsible IME/Paste Input */}
         {phase === "active" ? (
           <div
-            className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+            className="flex shrink-0 items-center justify-between gap-2 px-4 py-2"
             style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
           >
-            <div className="flex min-w-[220px] flex-1 items-center gap-2">
-              <Keyboard size={13.5} className="shrink-0 text-[var(--ink-tertiary)]" />
-              <input
-                value={textDraft}
-                onChange={(e) => setTextDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    handleSendText();
-                  }
-                }}
-                placeholder="输入文字并按 Enter 发送到目标电脑…"
-                className="h-[30px] min-w-0 flex-1 rounded-[8px] px-2.5 text-[12px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                style={{
-                  background: "var(--bg-canvas)",
-                  border: "0.5px solid var(--edge-hairline)",
-                }}
-              />
-              <button
-                type="button"
-                disabled={!textDraft || sendingAction}
-                onClick={handleSendText}
-                className="tp-press inline-flex h-[30px] items-center gap-1 rounded-[8px] border-0 px-3 text-[12px] font-medium cursor-pointer disabled:opacity-45"
-                style={{
-                  background: "var(--ink-primary)",
-                  color: "var(--bg-canvas)",
-                }}
-              >
-                <CornerDownLeft size={11.5} />
-                <span>发送文本</span>
-              </button>
-            </div>
-
-            <div className="flex shrink-0 flex-wrap items-center gap-1">
-              <span className="mr-1 inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
-                <MousePointerClick size={11} />
-                <span>快捷键</span>
-              </span>
-              {QUICK_HOTKEYS.map((hk) => (
+            {imeOpen ? (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <Keyboard size={13.5} className="shrink-0 text-[var(--ink-tertiary)]" />
+                <input
+                  ref={imeInputRef}
+                  value={textDraft}
+                  onChange={(e) => setTextDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      handleSendText();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setImeOpen(false);
+                      viewportRef.current?.focus();
+                    }
+                  }}
+                  placeholder="中文输入法 / 粘贴文本，按 Enter 发送…"
+                  className="h-[28px] min-w-0 flex-1 rounded-[8px] px-2.5 text-[12px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                  style={{
+                    background: "var(--bg-canvas)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                />
                 <button
-                  key={hk.keys}
                   type="button"
-                  disabled={sendingAction}
-                  onClick={() => void sendAction({ action: "hotkey", keys: hk.keys })}
-                  className="tp-press h-[26px] rounded-[7px] px-2 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                  disabled={!textDraft || sendingAction}
+                  onClick={handleSendText}
+                  className="tp-press inline-flex h-[28px] items-center gap-1 rounded-[8px] border-0 px-2.5 text-[11.5px] font-medium cursor-pointer disabled:opacity-45"
+                  style={{
+                    background: "var(--ink-primary)",
+                    color: "var(--bg-canvas)",
+                  }}
+                >
+                  <CornerDownLeft size={11} />
+                  <span>发送</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImeOpen(false);
+                    viewportRef.current?.focus();
+                  }}
+                  className="tp-press inline-flex h-[28px] items-center rounded-[8px] px-2 text-[11.5px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  style={{ background: "transparent", border: "none" }}
+                >
+                  收起
+                </button>
+              </div>
+            ) : (
+              <>
+                <span className="truncate text-[11.5px] text-[var(--ink-muted)]">
+                  左键 / 双击 / 右键 / 滚轮与键盘直通 · Shift+Esc 退出
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImeOpen(true);
+                    window.setTimeout(() => imeInputRef.current?.focus(), 0);
+                  }}
+                  className="tp-press inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
                   style={{
                     background: "var(--bg-subtle)",
                     border: "0.5px solid var(--edge-hairline)",
                   }}
                 >
-                  {hk.label}
+                  <Keyboard size={12} />
+                  <span>中文 / 粘贴输入</span>
                 </button>
-              ))}
-            </div>
+              </>
+            )}
           </div>
         ) : null}
       </div>

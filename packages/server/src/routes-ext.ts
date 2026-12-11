@@ -438,6 +438,9 @@ export interface ExtRouteResult {
   handled: boolean;
   status?: number;
   payload?: unknown;
+  binaryBuffer?: Buffer;
+  contentType?: string;
+  headers?: Record<string, string>;
 }
 
 interface DynamicMediaGenModule {
@@ -3930,6 +3933,16 @@ export async function handleExtendedMutationRoute(
   if (method === "PATCH" && pathname === "/api/assistant/heartbeat") {
     const patch: Partial<ExtendedAssistantHeartbeatConfig> = {};
     if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+    if (
+      body.proactiveMode === "reactive" ||
+      body.proactiveMode === "balanced" ||
+      body.proactiveMode === "active"
+    ) {
+      patch.proactiveMode = body.proactiveMode;
+    }
+    if (typeof body.toneStyle === "string") {
+      patch.toneStyle = body.toneStyle;
+    }
     if (typeof body.intervalMinutes === "number" && Number.isFinite(body.intervalMinutes)) {
       patch.intervalMinutes = body.intervalMinutes;
     }

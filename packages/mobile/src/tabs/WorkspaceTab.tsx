@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type { ActionCardPayload, AppBootstrapSnapshot, DocItem } from "@3pace/shared";
 import { BotAvatar } from "@3pace/ui";
 import {
@@ -16,6 +16,7 @@ import {
   Globe,
   Layers,
   Link2,
+  Mail,
   Pencil,
   Plus,
   Search,
@@ -54,6 +55,107 @@ export interface WorkspaceTabProps {
 }
 
 type ActiveSubView = null | "docs" | "model_lab" | "workflows" | "skills" | "mcp" | "miniapps" | "project";
+
+type NativeMailProviderId = "gmail" | "outlook" | "icloud" | "qq" | "163" | "custom";
+interface NativeMailPreset {
+  id: NativeMailProviderId;
+  cardTitle: string;
+  subtitle: string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  placeholder: string;
+  hint: string;
+}
+interface NativeMailAccount {
+  id: string;
+  email: string;
+  label?: string;
+  provider?: string;
+  imapHost?: string;
+  status?: string;
+}
+
+const NATIVE_MAIL_PRESETS: readonly NativeMailPreset[] = [
+  {
+    id: "gmail",
+    cardTitle: "Gmail",
+    subtitle: "Google 邮箱直连 · App 密码",
+    imapHost: "imap.gmail.com",
+    imapPort: 993,
+    smtpHost: "smtp.gmail.com",
+    smtpPort: 587,
+    placeholder: "name@gmail.com",
+    hint: "前往 Google 账号 → 安全 → 两步验证 → 应用专用密码",
+  },
+  {
+    id: "outlook",
+    cardTitle: "Outlook",
+    subtitle: "Microsoft 365 / Hotmail",
+    imapHost: "outlook.office365.com",
+    imapPort: 993,
+    smtpHost: "smtp.office365.com",
+    smtpPort: 587,
+    placeholder: "name@outlook.com",
+    hint: "在 Microsoft 账号安全设置开启 IMAP 并生成应用密码",
+  },
+  {
+    id: "icloud",
+    cardTitle: "iCloud 邮箱",
+    subtitle: "Apple iCloud · App 专用密码",
+    imapHost: "imap.mail.me.com",
+    imapPort: 993,
+    smtpHost: "smtp.mail.me.com",
+    smtpPort: 587,
+    placeholder: "name@icloud.com",
+    hint: "前往 appleid.apple.com → 登录与安全 → 生成 App 专用密码",
+  },
+  {
+    id: "qq",
+    cardTitle: "QQ 邮箱",
+    subtitle: "QQ / 腾讯邮箱 · 授权码",
+    imapHost: "imap.qq.com",
+    imapPort: 993,
+    smtpHost: "smtp.qq.com",
+    smtpPort: 465,
+    placeholder: "123456@qq.com",
+    hint: "QQ 邮箱网页版 → 设置 → 账户 → 开启 IMAP 并获取 16 位授权码",
+  },
+  {
+    id: "163",
+    cardTitle: "网易 163",
+    subtitle: "163 / 126 邮箱 · 授权密码",
+    imapHost: "imap.163.com",
+    imapPort: 993,
+    smtpHost: "smtp.163.com",
+    smtpPort: 465,
+    placeholder: "name@163.com",
+    hint: "网易邮箱网页版 → 设置 → POP3/SMTP/IMAP → 新增授权密码",
+  },
+  {
+    id: "custom",
+    cardTitle: "自定义企业邮",
+    subtitle: "飞书 / 腾讯企业邮 / 自建",
+    imapHost: "",
+    imapPort: 993,
+    smtpHost: "",
+    smtpPort: 465,
+    placeholder: "name@company.com",
+    hint: "填写服务商提供的 IMAP / SMTP 主机地址与端口",
+  },
+];
+
+function matchMailPresetId(acc: NativeMailAccount): NativeMailProviderId {
+  const p = String(acc.provider ?? "").toLowerCase();
+  const h = String(acc.imapHost ?? "").toLowerCase();
+  if (p === "gmail" || h.includes("gmail")) return "gmail";
+  if (p === "outlook" || h.includes("office365") || h.includes("outlook")) return "outlook";
+  if (p === "icloud" || h.includes("mail.me.com") || h.includes("icloud")) return "icloud";
+  if (p === "qq" || h.includes("qq.com")) return "qq";
+  if (p === "163" || h.includes("163.com") || h.includes("126.com")) return "163";
+  return "custom";
+}
 type FileScopeFilter = "all" | "folder" | "pdf" | "doc" | "sheet" | "canvas" | "image";
 
 type ExtendedDoc = DocItem & {
@@ -119,6 +221,101 @@ export function WorkspaceTab({
   const snapExt = snapshot as SnapshotExt;
   const [subView, setSubView] = useState<ActiveSubView>(null);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+
+  // Native Mail Direct-Connect (6 brand cards)
+  const [nativeMailAccounts, setNativeMailAccounts] = useState<NativeMailAccount[]>([]);
+  const [mailModalPreset, setMailModalPreset] = useState<NativeMailPreset | null>(null);
+  const [mailEmail, setMailEmail] = useState("");
+  const [mailPassword, setMailPassword] = useState("");
+  const [mailImapHost, setMailImapHost] = useState("");
+  const [mailImapPort, setMailImapPort] = useState("993");
+  const [mailSmtpHost, setMailSmtpHost] = useState("");
+  const [mailSmtpPort, setMailSmtpPort] = useState("587");
+  const [mailSubmitting, setMailSubmitting] = useState(false);
+  const [mailFeedback, setMailFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (subView !== "mcp") return;
+    let cancelled = false;
+    void fetch(`${apiBase}/api/mail-hub/accounts`, { headers: getAuthHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.accounts)) {
+          setNativeMailAccounts(data.accounts as NativeMailAccount[]);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [subView, apiBase]);
+
+  const openMailPresetModal = (preset: NativeMailPreset) => {
+    setMailModalPreset(preset);
+    setMailEmail("");
+    setMailPassword("");
+    setMailImapHost(preset.imapHost);
+    setMailImapPort(String(preset.imapPort));
+    setMailSmtpHost(preset.smtpHost);
+    setMailSmtpPort(String(preset.smtpPort));
+    setMailFeedback(null);
+  };
+
+  const handleSaveNativeMail = async () => {
+    if (!mailModalPreset || mailSubmitting) return;
+    const email = mailEmail.trim();
+    const password = mailPassword.trim();
+    const imapHost = mailImapHost.trim();
+    if (!email || !password || !imapHost) {
+      setMailFeedback("请填写完整邮箱地址、密码/授权码与 IMAP 主机");
+      return;
+    }
+    setMailSubmitting(true);
+    setMailFeedback(null);
+    try {
+      const res = await fetch(`${apiBase}/api/mail-hub/accounts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({
+          provider: mailModalPreset.id,
+          label: mailModalPreset.cardTitle,
+          email,
+          password,
+          imapHost,
+          imapPort: Number(mailImapPort) || 993,
+          smtpHost: mailSmtpHost.trim() || imapHost.replace(/^imap\./i, "smtp."),
+          smtpPort: Number(mailSmtpPort) || 587,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok !== false) {
+        const listRes = await fetch(`${apiBase}/api/mail-hub/accounts`, { headers: getAuthHeaders() });
+        const listData = await listRes.json().catch(() => null);
+        if (listData && Array.isArray(listData.accounts)) {
+          setNativeMailAccounts(listData.accounts as NativeMailAccount[]);
+        }
+        setMailModalPreset(null);
+      } else {
+        setMailFeedback(data?.error || "连接失败，请检查账号或授权码");
+      }
+    } catch {
+      setMailFeedback("网络异常，连接邮箱失败");
+    } finally {
+      setMailSubmitting(false);
+    }
+  };
+
+  const handleDisconnectNativeMail = async (accId: string) => {
+    try {
+      await fetch(`${apiBase}/api/mail-hub/accounts/${encodeURIComponent(accId)}`, {
+        method: "DELETE",
+        headers: getAuthHeaders(),
+      });
+      setNativeMailAccounts((prev) => prev.filter((a) => a.id !== accId));
+    } catch {
+      // ignore
+    }
+  };
 
   // New Mobile Files Center state
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
@@ -565,128 +762,350 @@ export function WorkspaceTab({
         style={{
           flex: 1,
           overflowY: "auto",
-          padding: `10px 16px ${TAB_SCROLL_PAD}`,
+          padding: `12px 16px ${TAB_SCROLL_PAD}`,
           display: "flex",
           flexDirection: "column",
-          gap: 18,
+          gap: 24,
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
-          {/* DESIGN 1 — ROW 1: Compact Monochrome Duo (Obsidian Model Lab + Mist Workflows, 92px tall) */}
-          <div style={{ display: "grid", gridTemplateColumns: "1.18fr 1fr", gap: 10 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+          {/* ROW 1: Editorial Duo — Model Lab & Workflows (132px tall, layered micro-graphics) */}
+          <div style={{ display: "grid", gridTemplateColumns: "1.14fr 1fr", gap: 11 }}>
+            {/* Card 1: Model Lab — Obsidian Gradient + Frosted Tiered Leaderboard Micro-UI */}
             <button
               type="button"
               onClick={() => setSubView("model_lab")}
               className="tp-tap"
               style={{
+                position: "relative",
+                overflow: "hidden",
                 border: "none",
-                borderRadius: 18,
-                padding: "13px 14px",
-                background: "linear-gradient(145deg, #1E1F24 0%, #111216 100%)",
+                borderRadius: 22,
+                padding: "15px 15px 14px",
+                background: "linear-gradient(145deg, #22232A 0%, #111216 100%)",
                 color: "#FFFFFF",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
                 justifyContent: "space-between",
                 textAlign: "left",
-                height: 94,
-                boxShadow: "0 8px 22px -10px rgba(15,23,42,0.34)",
+                height: 132,
+                boxShadow: "0 12px 26px -12px rgba(15,23,42,0.38)",
+                cursor: "pointer",
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#FFFFFF", letterSpacing: "-0.02em" }}>
-                  模型实验室
-                </span>
-                <ChevronRight size={14} style={{ color: "rgba(255,255,255,0.45)" }} />
+              {/* Layered translucent ranking cards micro-graphic */}
+              <div
+                style={{
+                  pointerEvents: "none",
+                  position: "absolute",
+                  top: 8,
+                  right: -8,
+                  width: 96,
+                  height: 82,
+                }}
+              >
+                <div
+                  style={{
+                    position: "absolute",
+                    top: 12,
+                    right: 26,
+                    width: 58,
+                    height: 60,
+                    borderRadius: 11,
+                    background: "rgba(255,255,255,0.06)",
+                    border: "0.5px solid rgba(255,255,255,0.1)",
+                    transform: "rotate(-9deg)",
+                  }}
+                />
+                <div
+                  style={{
+                    position: "absolute",
+                    top: 4,
+                    right: 12,
+                    width: 66,
+                    height: 68,
+                    borderRadius: 12,
+                    background: "rgba(255,255,255,0.12)",
+                    border: "0.5px solid rgba(255,255,255,0.18)",
+                    backdropFilter: "blur(8px)",
+                    padding: "9px 8px",
+                    transform: "rotate(4deg)",
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <span style={{ width: 6, height: 6, borderRadius: 99, background: "#FFFFFF" }} />
+                    <span style={{ height: 3.5, flex: 1, borderRadius: 99, background: "rgba(255,255,255,0.82)" }} />
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <span style={{ width: 5, height: 5, borderRadius: 99, background: "rgba(255,255,255,0.45)" }} />
+                    <span style={{ height: 3, width: "74%", borderRadius: 99, background: "rgba(255,255,255,0.36)" }} />
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <span style={{ width: 5, height: 5, borderRadius: 99, background: "rgba(255,255,255,0.28)" }} />
+                    <span style={{ height: 3, width: "54%", borderRadius: 99, background: "rgba(255,255,255,0.22)" }} />
+                  </div>
+                  <div style={{ display: "flex", gap: 3, marginTop: 2 }}>
+                    <span style={{ height: 9, flex: 1, borderRadius: 4, background: "rgba(255,255,255,0.18)" }} />
+                    <span style={{ height: 9, flex: 1, borderRadius: 4, background: "rgba(255,255,255,0.09)" }} />
+                  </div>
+                </div>
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                <span style={{ fontSize: 11.5, fontWeight: 550, color: "rgba(255,255,255,0.82)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  #1 {(topThreeModels[0]?.name) || "Claude Fable 5.2"}
-                </span>
-                <span style={{ fontSize: 9.5, fontWeight: 700, padding: "2px 6px", borderRadius: 6, background: "rgba(255,255,255,0.14)", color: "#FFFFFF", flexShrink: 0 }}>
-                  T1–T4
-                </span>
+              <span
+                style={{
+                  position: "relative",
+                  zIndex: 2,
+                  fontSize: 9.5,
+                  fontWeight: 650,
+                  letterSpacing: "0.14em",
+                  color: "rgba(255,255,255,0.45)",
+                }}
+              >
+                MODEL LAB
+              </span>
+
+              <div style={{ position: "relative", zIndex: 2 }}>
+                <div style={{ fontSize: 17.5, fontWeight: 650, color: "#FFFFFF", letterSpacing: "-0.025em" }}>
+                  模型实验室
+                </div>
+                <div style={{ marginTop: 5, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "rgba(255,255,255,0.72)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    #1 {(topThreeModels[0]?.name) || "Claude Fable 5.2"}
+                  </span>
+                  <span style={{ fontSize: 9.5, fontWeight: 700, padding: "2px 6px", borderRadius: 6, background: "rgba(255,255,255,0.14)", color: "#FFFFFF", flexShrink: 0 }}>
+                    T1–T4
+                  </span>
+                </div>
               </div>
             </button>
 
+            {/* Card 2: Workflows — Alabaster Dot-Grid + Bezier Node Flow Micro-Graphic */}
             <button
               type="button"
               onClick={() => setSubView("workflows")}
               className="tp-tap"
               style={{
+                position: "relative",
+                overflow: "hidden",
                 border: "none",
-                borderRadius: 18,
-                padding: "13px 14px",
-                background: "#F5F6F8",
-                boxShadow: "inset 0 0 0 0.5px rgba(15,23,42,0.06)",
+                borderRadius: 22,
+                padding: "15px 15px 14px",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F3F4F6 100%)",
+                boxShadow: "0 8px 20px -12px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
                 justifyContent: "space-between",
                 textAlign: "left",
-                height: 94,
+                height: 132,
+                cursor: "pointer",
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
-                  工作流
-                </span>
-                <ChevronRight size={14} style={{ color: "#A1A1AA" }} />
-              </div>
+              {/* Subtle dot-grid + 3-node bezier flow SVG */}
+              <div
+                style={{
+                  pointerEvents: "none",
+                  position: "absolute",
+                  inset: 0,
+                  backgroundImage: "radial-gradient(rgba(24,24,27,0.065) 1px, transparent 1px)",
+                  backgroundSize: "11px 11px",
+                  opacity: 0.7,
+                }}
+              />
+              <svg
+                viewBox="0 0 110 74"
+                style={{
+                  pointerEvents: "none",
+                  position: "absolute",
+                  top: 8,
+                  right: 6,
+                  width: 96,
+                  height: 64,
+                }}
+              >
+                <path
+                  d="M16 44 C 36 44, 38 18, 58 18 C 76 18, 78 40, 96 40"
+                  fill="none"
+                  stroke="#18181B"
+                  strokeOpacity="0.22"
+                  strokeWidth="1.5"
+                  strokeDasharray="3 3"
+                />
+                <rect x="6" y="34" width="22" height="20" rx="6" fill="#FFFFFF" stroke="#18181B" strokeOpacity="0.14" />
+                <circle cx="17" cy="44" r="3" fill="#18181B" />
+                <rect x="46" y="8" width="24" height="20" rx="6" fill="#18181B" />
+                <circle cx="58" cy="18" r="3" fill="#FFFFFF" />
+                <rect x="82" y="30" width="22" height="20" rx="6" fill="#FFFFFF" stroke="#18181B" strokeOpacity="0.14" />
+                <circle cx="93" cy="40" r="3" fill="#71717A" />
+              </svg>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#18181B" }} />
-                  <span style={{ width: 14, height: 1, background: "#D4D4D8" }} />
-                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#FFFFFF", border: "1.5px solid #18181B" }} />
-                  <span style={{ width: 14, height: 1, background: "#D4D4D8" }} />
-                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#71717A" }} />
+              <span
+                style={{
+                  position: "relative",
+                  zIndex: 2,
+                  fontSize: 9.5,
+                  fontWeight: 650,
+                  letterSpacing: "0.14em",
+                  color: "#A1A1AA",
+                }}
+              >
+                WORKFLOW
+              </span>
+
+              <div style={{ position: "relative", zIndex: 2 }}>
+                <div style={{ fontSize: 17.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.025em" }}>
+                  工作流
                 </div>
-                <span className="tp-tabular" style={{ fontSize: 11, color: "#71717A", fontWeight: 550 }}>
-                  {workflowNets.length} 条自动链路
-                </span>
+                <div style={{ marginTop: 5, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                  <span className="tp-tabular" style={{ fontSize: 11.5, color: "#71717A", fontWeight: 500 }}>
+                    {workflowNets.length} 条自动链路
+                  </span>
+                  <ChevronRight size={13} style={{ color: "#A1A1AA" }} />
+                </div>
               </div>
             </button>
           </div>
 
-          {/* DESIGN 1 — ROW 2: Sleek Single-Line 3-Pill Bar (46px tall — Files immediately visible above the fold!) */}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-            {[
-              { id: "skills" as const, title: "思考模块", meta: `${allSkills.length}`, dot: "#059669" },
-              { id: "mcp" as const, title: "MCP", meta: `${mcpServers.length || 2}`, dot: "#D97706" },
-              { id: "miniapps" as const, title: "小程序", meta: `${miniApps.length}`, dot: "#18181B" },
-            ].map((cell) => (
-              <button
-                key={cell.id}
-                type="button"
-                onClick={() => setSubView(cell.id)}
-                className="tp-tap"
+          {/* ROW 2: Three Crafted Architectural Cards (94px tall, subtle tonal depth + micro-graphics) */}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 9 }}>
+            {/* Card 3: Thinking Modules */}
+            <button
+              type="button"
+              onClick={() => setSubView("skills")}
+              className="tp-tap"
+              style={{
+                position: "relative",
+                overflow: "hidden",
+                height: 94,
+                padding: "12px 11px 11px",
+                borderRadius: 18,
+                border: "none",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F7F6F2 100%)",
+                boxShadow: "0 4px 14px -8px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "flex-start",
+                justifyContent: "space-between",
+                textAlign: "left",
+                cursor: "pointer",
+              }}
+            >
+              {/* Layered mini-cards silhouette */}
+              <div style={{ pointerEvents: "none", position: "absolute", top: 8, right: 8, width: 34, height: 34 }}>
+                <div style={{ position: "absolute", top: 4, right: 8, width: 22, height: 24, borderRadius: 6, background: "rgba(24,24,27,0.05)", border: "0.5px solid rgba(24,24,27,0.08)", transform: "rotate(-10deg)" }} />
+                <div style={{ position: "absolute", top: 2, right: 2, width: 22, height: 24, borderRadius: 6, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.12)", transform: "rotate(5deg)", padding: "5px 4px", display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span style={{ height: 2, width: 10, borderRadius: 99, background: "#18181B" }} />
+                  <span style={{ height: 2, width: 13, borderRadius: 99, background: "#D4D4D8" }} />
+                  <span style={{ height: 2, width: 8, borderRadius: 99, background: "#E4E4E7" }} />
+                </div>
+              </div>
+              <span className="tp-tabular" style={{ position: "relative", zIndex: 2, fontSize: 10, fontWeight: 650, color: "#A1A1AA" }}>
+                {allSkills.length} 项
+              </span>
+              <div style={{ position: "relative", zIndex: 2 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
+                  思考模块
+                </div>
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 1.5 }}>技能与安全扫描</div>
+              </div>
+            </button>
+
+            {/* Card 4: MCP & Native Mail */}
+            <button
+              type="button"
+              onClick={() => setSubView("mcp")}
+              className="tp-tap"
+              style={{
+                position: "relative",
+                overflow: "hidden",
+                height: 94,
+                padding: "12px 11px 11px",
+                borderRadius: 18,
+                border: "none",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F2F4F8 100%)",
+                boxShadow: "0 4px 14px -8px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "flex-start",
+                justifyContent: "space-between",
+                textAlign: "left",
+                cursor: "pointer",
+              }}
+            >
+              {/* Dual-ring connector micro-graphic */}
+              <svg
+                viewBox="0 0 40 32"
+                style={{ pointerEvents: "none", position: "absolute", top: 9, right: 8, width: 34, height: 28 }}
+              >
+                <circle cx="13" cy="16" r="8" fill="#FFFFFF" stroke="#18181B" strokeOpacity="0.16" strokeWidth="1.2" />
+                <circle cx="25" cy="16" r="8" fill="rgba(24,24,27,0.06)" stroke="#18181B" strokeOpacity="0.28" strokeWidth="1.2" />
+                <circle cx="19" cy="16" r="2.2" fill="#18181B" />
+              </svg>
+              <span className="tp-tabular" style={{ position: "relative", zIndex: 2, fontSize: 10, fontWeight: 650, color: "#A1A1AA" }}>
+                {mcpServers.length || 2} 连接
+              </span>
+              <div style={{ position: "relative", zIndex: 2 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
+                  MCP
+                </div>
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 1.5 }}>工具与邮箱直连</div>
+              </div>
+            </button>
+
+            {/* Card 5: MiniApps */}
+            <button
+              type="button"
+              onClick={() => setSubView("miniapps")}
+              className="tp-tap"
+              style={{
+                position: "relative",
+                overflow: "hidden",
+                height: 94,
+                padding: "12px 11px 11px",
+                borderRadius: 18,
+                border: "none",
+                background: "linear-gradient(155deg, #FFFFFF 0%, #F4F4F6 100%)",
+                boxShadow: "0 4px 14px -8px rgba(15,23,42,0.12), inset 0 0 0 0.5px rgba(15,23,42,0.08)",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "flex-start",
+                justifyContent: "space-between",
+                textAlign: "left",
+                cursor: "pointer",
+              }}
+            >
+              {/* 2x2 Frosted App Tiles micro-graphic */}
+              <div
                 style={{
-                  height: 44,
-                  padding: "0 10px",
-                  borderRadius: 13,
-                  border: "none",
-                  background: "#FFFFFF",
-                  boxShadow: "0 1px 4px rgba(15,23,42,0.04), inset 0 0 0 0.5px rgba(15,23,42,0.07)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 4,
-                  cursor: "pointer",
+                  pointerEvents: "none",
+                  position: "absolute",
+                  top: 10,
+                  right: 10,
+                  display: "grid",
+                  gridTemplateColumns: "11px 11px",
+                  gap: 3.5,
+                  transform: "rotate(6deg)",
                 }}
               >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                  <span style={{ width: 5.5, height: 5.5, borderRadius: 99, background: cell.dot, flexShrink: 0 }} />
-                  <span style={{ fontSize: 12, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {cell.title}
-                  </span>
-                </span>
-                <span className="tp-tabular" style={{ fontSize: 10.5, fontWeight: 600, color: "#A1A1AA", flexShrink: 0 }}>
-                  {cell.meta}
-                </span>
-              </button>
-            ))}
+                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#18181B" }} />
+                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.16)" }} />
+                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "rgba(24,24,27,0.14)" }} />
+                <span style={{ width: 11, height: 11, borderRadius: 3.5, background: "#FFFFFF", border: "0.5px solid rgba(24,24,27,0.16)" }} />
+              </div>
+              <span className="tp-tabular" style={{ position: "relative", zIndex: 2, fontSize: 10, fontWeight: 650, color: "#A1A1AA" }}>
+                {miniApps.length} 个
+              </span>
+              <div style={{ position: "relative", zIndex: 2 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
+                  小程序
+                </div>
+                <div style={{ fontSize: 10, color: "#71717A", marginTop: 1.5 }}>轻应用与巡检</div>
+              </div>
+            </button>
           </div>
         </div>
 
@@ -1888,55 +2307,372 @@ export function WorkspaceTab({
         )}
 
       {/* ================================================================== */}
-      {/* SUB-VIEW 5: REAL MCP SERVERS                                       */}
+      {/* SUB-VIEW 5: REAL MCP SERVERS + 6 NATIVE MAIL BRAND CARDS           */}
       {/* ================================================================== */}
       {subView === "mcp" &&
         renderDedicatedSubView(
-          "MCP 工具连接",
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {(mcpServers.length > 0
-              ? mcpServers
-              : [
-                  { id: "builtin_collab", name: "threepace_collab", url: "内置协同协议", enabled: true, status: "已连接", toolsCount: 42 },
-                  { id: "builtin_chrome", name: "chrome_devtools", url: "本地浏览器控制", enabled: true, status: "已连接", toolsCount: 18 },
-                ]
-            ).map((rawSrv, idx) => {
-              const srv = rawSrv as { id?: string; name: string; url?: string; command?: string; enabled?: boolean; status?: string; toolsCount?: number };
-              return (
-              <div
-                key={srv.id || srv.name || idx}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  padding: "14px 15px",
-                  borderRadius: 16,
-                  background: "#FFFFFF",
-                  boxShadow: "0 2px 10px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.05)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
-                  <span style={{ width: 34, height: 34, borderRadius: 10, background: "#FFFBEB", color: "#D97706", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                    <Cpu size={16} />
-                  </span>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {srv.name}
-                    </div>
-                    <div style={{ fontSize: 11, color: "#71717A", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {srv.url || srv.command || "本地 MCP Server"}
-                      {srv.toolsCount ? ` · ${srv.toolsCount} 工具` : ""}
-                    </div>
-                  </div>
-                </div>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: srv.enabled !== false ? "#059669" : "#A1A1AA", flexShrink: 0 }}>
-                  <span style={{ width: 6, height: 6, borderRadius: 99, background: srv.enabled !== false ? "#10B981" : "#D4D4D8" }} />
-                  {srv.status || (srv.enabled !== false ? "在线" : "停用")}
+          "MCP 与邮箱直连",
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            {/* Native Mail Direct-Connect: 6 Split Brand Cards */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 2px" }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: "#71717A", letterSpacing: "0.02em" }}>
+                  原生邮箱直连 (IMAP / SMTP)
+                </span>
+                <span style={{ fontSize: 11, color: "#A1A1AA" }}>
+                  已连 {nativeMailAccounts.length} 个
                 </span>
               </div>
-              );
-            })}
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                {NATIVE_MAIL_PRESETS.map((preset) => {
+                  const connected = nativeMailAccounts.filter((a) => matchMailPresetId(a) === preset.id);
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => openMailPresetModal(preset)}
+                      className="tp-tap"
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "flex-start",
+                        gap: 6,
+                        padding: "12px 13px",
+                        borderRadius: 15,
+                        border: connected.length > 0 ? "1px solid #18181B" : "0.5px solid rgba(15,23,42,0.08)",
+                        background: "#FFFFFF",
+                        textAlign: "left",
+                        cursor: "pointer",
+                        boxShadow: "0 2px 8px rgba(15,23,42,0.04)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
+                        <span
+                          style={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: 8,
+                            background: connected.length > 0 ? "#18181B" : "#F4F4F5",
+                            color: connected.length > 0 ? "#FFFFFF" : "#18181B",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <Mail size={14} />
+                        </span>
+                        {connected.length > 0 ? (
+                          <span style={{ fontSize: 10.5, fontWeight: 650, color: "#059669" }}>
+                            已连 {connected.length}
+                          </span>
+                        ) : (
+                          <span style={{ fontSize: 10.5, fontWeight: 600, color: "#A1A1AA" }}>配置</span>
+                        )}
+                      </div>
+                      <div style={{ minWidth: 0, width: "100%" }}>
+                        <div style={{ fontSize: 13, fontWeight: 650, color: "#18181B" }}>{preset.cardTitle}</div>
+                        <div
+                          style={{
+                            fontSize: 10.5,
+                            color: "#71717A",
+                            marginTop: 2,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {connected[0]?.email ?? preset.subtitle}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {nativeMailAccounts.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                  {nativeMailAccounts.map((acc) => (
+                    <div
+                      key={acc.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "9px 12px",
+                        borderRadius: 12,
+                        background: "#F9FAFB",
+                        border: "0.5px solid rgba(15,23,42,0.06)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {acc.email}
+                        </div>
+                        <div style={{ fontSize: 10.5, color: "#71717A" }}>
+                          {acc.imapHost || acc.label || "IMAP 直连"}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDisconnectNativeMail(acc.id)}
+                        style={{
+                          padding: "4px 9px",
+                          borderRadius: 8,
+                          border: "0.5px solid #E4E4E7",
+                          background: "#FFFFFF",
+                          color: "#71717A",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          flexShrink: 0,
+                        }}
+                      >
+                        断开
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* MCP Servers */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <span style={{ fontSize: 12, fontWeight: 700, color: "#71717A", padding: "0 2px" }}>
+                MCP 服务
+              </span>
+              {(mcpServers.length > 0
+                ? mcpServers
+                : [
+                    { id: "builtin_collab", name: "threepace_collab", url: "内置协同协议", enabled: true, status: "已连接", toolsCount: 42 },
+                    { id: "builtin_chrome", name: "chrome_devtools", url: "本地浏览器控制", enabled: true, status: "已连接", toolsCount: 18 },
+                  ]
+              ).map((rawSrv, idx) => {
+                const srv = rawSrv as { id?: string; name: string; url?: string; command?: string; enabled?: boolean; status?: string; toolsCount?: number };
+                return (
+                <div
+                  key={srv.id || srv.name || idx}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "14px 15px",
+                    borderRadius: 16,
+                    background: "#FFFFFF",
+                    boxShadow: "0 2px 10px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.05)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+                    <span style={{ width: 34, height: 34, borderRadius: 10, background: "#F4F4F5", color: "#18181B", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                      <Cpu size={16} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 650, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {srv.name}
+                      </div>
+                      <div style={{ fontSize: 11, color: "#71717A", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {srv.url || srv.command || "本地 MCP Server"}
+                        {srv.toolsCount ? ` · ${srv.toolsCount} 工具` : ""}
+                      </div>
+                    </div>
+                  </div>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: srv.enabled !== false ? "#059669" : "#A1A1AA", flexShrink: 0 }}>
+                    <span style={{ width: 6, height: 6, borderRadius: 99, background: srv.enabled !== false ? "#10B981" : "#D4D4D8" }} />
+                    {srv.status || (srv.enabled !== false ? "在线" : "停用")}
+                  </span>
+                </div>
+                );
+              })}
+            </div>
+
+            {/* Pre-filled Native Mail Connect Sheet */}
+            {mailModalPreset && (
+              <div
+                onClick={() => !mailSubmitting && setMailModalPreset(null)}
+                style={{
+                  position: "fixed",
+                  inset: 0,
+                  zIndex: 999,
+                  background: "rgba(9, 9, 11, 0.42)",
+                  display: "flex",
+                  alignItems: "flex-end",
+                  justifyContent: "center",
+                }}
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    width: "100%",
+                    maxWidth: 460,
+                    background: "#FFFFFF",
+                    borderTopLeftRadius: 22,
+                    borderTopRightRadius: 22,
+                    padding: "18px 18px calc(24px + env(safe-area-inset-bottom, 0px))",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                    boxShadow: "0 -12px 36px rgba(15,23,42,0.16)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <div>
+                      <div style={{ fontSize: 15.5, fontWeight: 700, color: "#18181B" }}>
+                        连接 {mailModalPreset.cardTitle}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "#71717A", marginTop: 2 }}>
+                        {mailModalPreset.hint}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMailModalPreset(null)}
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: 99,
+                        border: "none",
+                        background: "#F4F4F5",
+                        color: "#52525B",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+
+                  <input
+                    type="email"
+                    value={mailEmail}
+                    onChange={(e) => setMailEmail(e.target.value)}
+                    placeholder={mailModalPreset.placeholder}
+                    style={{
+                      height: 40,
+                      padding: "0 12px",
+                      borderRadius: 11,
+                      border: "0.5px solid #E4E4E7",
+                      background: "#FAFAFA",
+                      fontSize: 13.5,
+                      color: "#18181B",
+                      outline: "none",
+                    }}
+                  />
+                  <input
+                    type="password"
+                    value={mailPassword}
+                    onChange={(e) => setMailPassword(e.target.value)}
+                    placeholder="应用专用密码 / 授权码"
+                    style={{
+                      height: 40,
+                      padding: "0 12px",
+                      borderRadius: 11,
+                      border: "0.5px solid #E4E4E7",
+                      background: "#FAFAFA",
+                      fontSize: 13.5,
+                      color: "#18181B",
+                      outline: "none",
+                    }}
+                  />
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 78px", gap: 8 }}>
+                    <input
+                      type="text"
+                      value={mailImapHost}
+                      onChange={(e) => setMailImapHost(e.target.value)}
+                      placeholder="IMAP 主机 (如 imap.example.com)"
+                      style={{
+                        height: 38,
+                        padding: "0 11px",
+                        borderRadius: 10,
+                        border: "0.5px solid #E4E4E7",
+                        background: "#FAFAFA",
+                        fontSize: 12.5,
+                        color: "#18181B",
+                        outline: "none",
+                      }}
+                    />
+                    <input
+                      type="text"
+                      value={mailImapPort}
+                      onChange={(e) => setMailImapPort(e.target.value)}
+                      placeholder="993"
+                      style={{
+                        height: 38,
+                        padding: "0 10px",
+                        borderRadius: 10,
+                        border: "0.5px solid #E4E4E7",
+                        background: "#FAFAFA",
+                        fontSize: 12.5,
+                        color: "#18181B",
+                        outline: "none",
+                      }}
+                    />
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 78px", gap: 8 }}>
+                    <input
+                      type="text"
+                      value={mailSmtpHost}
+                      onChange={(e) => setMailSmtpHost(e.target.value)}
+                      placeholder="SMTP 主机 (如 smtp.example.com)"
+                      style={{
+                        height: 38,
+                        padding: "0 11px",
+                        borderRadius: 10,
+                        border: "0.5px solid #E4E4E7",
+                        background: "#FAFAFA",
+                        fontSize: 12.5,
+                        color: "#18181B",
+                        outline: "none",
+                      }}
+                    />
+                    <input
+                      type="text"
+                      value={mailSmtpPort}
+                      onChange={(e) => setMailSmtpPort(e.target.value)}
+                      placeholder="587"
+                      style={{
+                        height: 38,
+                        padding: "0 10px",
+                        borderRadius: 10,
+                        border: "0.5px solid #E4E4E7",
+                        background: "#FAFAFA",
+                        fontSize: 12.5,
+                        color: "#18181B",
+                        outline: "none",
+                      }}
+                    />
+                  </div>
+
+                  {mailFeedback && (
+                    <div style={{ fontSize: 12, color: "#DC2626", padding: "0 2px" }}>
+                      {mailFeedback}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={mailSubmitting}
+                    onClick={() => void handleSaveNativeMail()}
+                    className="tp-tap"
+                    style={{
+                      height: 44,
+                      borderRadius: 13,
+                      border: "none",
+                      background: "#18181B",
+                      color: "#FFFFFF",
+                      fontSize: 14,
+                      fontWeight: 650,
+                      cursor: "pointer",
+                      opacity: mailSubmitting ? 0.6 : 1,
+                    }}
+                  >
+                    {mailSubmitting ? "正在验证连接…" : "验证并连接邮箱"}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>,
         )}
 

@@ -279,7 +279,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "start_blind_review", category: "automation", description: "向 2 个以上房间 Bot 发起独立盲选作答并汇总对比，避免互相干扰", surface: "read" },
   { name: "start_task_loop", category: "automation", description: "在当前会话启动带验收命令与最大轮次保护的持续迭代攻坚循环（Loop）", surface: "read" },
   { name: "contact_member", category: "automation", description: "向房间/工作区内的指定成员 Bot（按 botName 或 botId）发送定向交接或协作提问并记录派单", surface: "read" },
-  { name: "manage_heartbeat", category: "automation", description: "查看或管理个人助理主动巡检配置（频率、免打扰时段、关注/忽略规则、每日简报时间、自定义巡检项）或触发即时状态简报", surface: "read" },
+  { name: "manage_heartbeat", category: "automation", description: "查看或管理个人助理主动模式（reactive/balanced/active）、沟通语气偏好、早晚简报时间、关注/忽略规则、免打扰时段、自定义巡检项或触发即时简报", surface: "read" },
   { name: "request_email_send_card", category: "im", description: "生成邮件发送确认卡 (email_send_confirm)，展示收件人、抄送、主题与正文草稿，待用户确认或编辑后再通过 Gmail 发送", surface: "read" },
   { name: "assistant_watchlist_read", category: "automation", description: "读取个人助理持久化待办与新闻/告警去重账本 (assistant-watchlist.json)", surface: "read" },
   { name: "assistant_watchlist_upsert", category: "automation", description: "新增或更新个人助理持久化待办与去重账本条目 (assistant-watchlist.json)", surface: "read" },

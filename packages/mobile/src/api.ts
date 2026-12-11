@@ -230,6 +230,7 @@ export interface ThreePaceNativeConfig {
   pairToken?: string;
   isConnected?: boolean;
   duoSideEdge?: "trailing" | "leading" | "none";
+  devCockpit?: boolean;
 }
 
 export type MobileBrowserActionPayload = LiveBrowserActionPayload & {
@@ -909,7 +910,8 @@ function isEphemeralLoopbackProxyUrl(raw?: string | null): boolean {
     return (
       (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
       Boolean(parsed.port) &&
-      parsed.port !== "19300"
+      parsed.port !== "19300" &&
+      parsed.port !== "19310"
     );
   } catch {
     return false;

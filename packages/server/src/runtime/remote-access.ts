@@ -7,12 +7,40 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
 
+export interface PairedMobileDeviceRecord {
+  id: string;
+  name: string;
+  platform: "ios" | "android" | "mac" | "web";
+  token: string;
+  createdAt: number;
+  lastSeenAt: number;
+  lastIp?: string;
+  channel?: "lan" | "tailscale" | "remote";
+  revokedAt?: number | null;
+}
+
+export interface PairedMobileDeviceSummary {
+  id: string;
+  name: string;
+  platform: "ios" | "android" | "mac" | "web";
+  createdAt: number;
+  lastSeenAt: number;
+  online: boolean;
+  channel?: "lan" | "tailscale" | "remote";
+  tokenPreview: string;
+  credentialType: "device" | "shared";
+}
+
 export interface RemoteAccessConfig {
   tunnelEnabled: boolean;
   customDomain: string;
   pairToken: string;
   requireLanAuth: boolean;
   remoteControlEnabled: boolean;
+  pairTokenCreatedAt?: number;
+  pairTokenRotatedAt?: number | null;
+  pairedDevices?: PairedMobileDeviceRecord[];
+  revokedDeviceIds?: string[];
 }
 
 export type TailscaleState = "running" | "stopped" | "needs_login" | "missing";
@@ -37,12 +65,15 @@ export interface TailscaleStatusInfo {
 
 export interface MobileConnectStatus {
   ok: true;
+  devCockpit: boolean;
   lanUrl: string;
   tunnelEnabled: boolean;
   tunnelStatus: TunnelStatus;
   tunnelUrl: string | null;
   customDomain: string;
   pairToken: string;
+  pairTokenCreatedAt: number;
+  pairTokenRotatedAt: number | null;
   pairUri: string;
   pairQrSvg: string;
   requireLanAuth: boolean;
@@ -55,6 +86,12 @@ export interface MobileConnectStatus {
   tailscaleMagicDns: string | null;
   tailscaleUrl: string | null;
   tailscaleAuthUrl: string | null;
+  forwardedPorts?: number[];
+  tailscaleInheritedFromProd?: boolean;
+  tailscaleDevForwardReady?: boolean;
+  prodTailscaleIp?: string | null;
+  prodTailscaleDnsName?: string | null;
+  pairedDevices: PairedMobileDeviceSummary[];
   deviceName: string;
   installHint?: string;
   lastError?: string | null;
@@ -64,6 +101,7 @@ export interface RemoteAccessConfigPatch {
   tunnelEnabled?: boolean;
   customDomain?: string;
   rotateToken?: boolean;
+  revokeDevices?: boolean;
   requireLanAuth?: boolean;
   remoteControlEnabled?: boolean;
 }
@@ -103,8 +141,59 @@ export function normalizeCustomDomain(raw: string): string {
   return `https://${withoutScheme}`;
 }
 
+function normalizePairedPlatform(raw?: string): "ios" | "android" | "mac" | "web" {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "ios" || lower === "iphone" || lower === "ipad") return "ios";
+  if (lower === "android") return "android";
+  if (lower === "mac" || lower === "macos" || lower === "desktop") return "mac";
+  return "web";
+}
+
+function normalizePairedChannel(raw?: string): "lan" | "tailscale" | "remote" | undefined {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "lan" || lower === "tailscale" || lower === "remote") return lower;
+  return undefined;
+}
+
+function normalizePairedDevices(raw: unknown): PairedMobileDeviceRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PairedMobileDeviceRecord[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Partial<PairedMobileDeviceRecord>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const token = typeof rec.token === "string" ? rec.token.trim() : "";
+    if (!id || token.length < 16) continue;
+    const now = Date.now();
+    out.push({
+      id,
+      name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 64) : "Mobile Device",
+      platform: normalizePairedPlatform(rec.platform),
+      token,
+      createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : now,
+      lastSeenAt: typeof rec.lastSeenAt === "number" && Number.isFinite(rec.lastSeenAt) ? rec.lastSeenAt : now,
+      ...(typeof rec.lastIp === "string" && rec.lastIp.trim() ? { lastIp: rec.lastIp.trim() } : {}),
+      ...(normalizePairedChannel(rec.channel) ? { channel: normalizePairedChannel(rec.channel) } : {}),
+      revokedAt: typeof rec.revokedAt === "number" && Number.isFinite(rec.revokedAt) ? rec.revokedAt : null,
+    });
+  }
+  return out;
+}
+
+function normalizeRevokedDeviceIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim()),
+    ),
+  ).slice(-64);
+}
+
 export function loadRemoteAccessConfig(baseDir = DEFAULT_BASE_DIR): RemoteAccessConfig {
   const filePath = getConfigPath(baseDir);
+  const now = Date.now();
   if (fs.existsSync(filePath)) {
     try {
       const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<RemoteAccessConfig>;
@@ -112,12 +201,23 @@ export function loadRemoteAccessConfig(baseDir = DEFAULT_BASE_DIR): RemoteAccess
         typeof raw.pairToken === "string" && raw.pairToken.trim().length >= 16
           ? raw.pairToken.trim()
           : generatePairToken();
+      const pairTokenCreatedAt =
+        typeof raw.pairTokenCreatedAt === "number" && Number.isFinite(raw.pairTokenCreatedAt)
+          ? raw.pairTokenCreatedAt
+          : now;
       const cfg: RemoteAccessConfig = {
         tunnelEnabled: Boolean(raw.tunnelEnabled),
         customDomain: typeof raw.customDomain === "string" ? raw.customDomain.trim() : "",
         pairToken,
         requireLanAuth: Boolean(raw.requireLanAuth),
         remoteControlEnabled: Boolean(raw.remoteControlEnabled),
+        pairTokenCreatedAt,
+        pairTokenRotatedAt:
+          typeof raw.pairTokenRotatedAt === "number" && Number.isFinite(raw.pairTokenRotatedAt)
+            ? raw.pairTokenRotatedAt
+            : null,
+        pairedDevices: normalizePairedDevices(raw.pairedDevices),
+        revokedDeviceIds: normalizeRevokedDeviceIds(raw.revokedDeviceIds),
       };
       if (pairToken !== raw.pairToken) {
         saveRemoteAccessConfig(cfg, baseDir);
@@ -134,6 +234,10 @@ export function loadRemoteAccessConfig(baseDir = DEFAULT_BASE_DIR): RemoteAccess
     pairToken: generatePairToken(),
     requireLanAuth: false,
     remoteControlEnabled: false,
+    pairTokenCreatedAt: now,
+    pairTokenRotatedAt: null,
+    pairedDevices: [],
+    revokedDeviceIds: [],
   };
   saveRemoteAccessConfig(initial, baseDir);
   return initial;
@@ -144,6 +248,7 @@ export function saveRemoteAccessConfig(
   baseDir = DEFAULT_BASE_DIR,
 ): RemoteAccessConfig {
   fs.mkdirSync(baseDir, { recursive: true });
+  const now = Date.now();
   const normalized: RemoteAccessConfig = {
     tunnelEnabled: Boolean(config.tunnelEnabled),
     customDomain: (config.customDomain || "").trim(),
@@ -153,6 +258,16 @@ export function saveRemoteAccessConfig(
         : generatePairToken(),
     requireLanAuth: Boolean(config.requireLanAuth),
     remoteControlEnabled: Boolean(config.remoteControlEnabled),
+    pairTokenCreatedAt:
+      typeof config.pairTokenCreatedAt === "number" && Number.isFinite(config.pairTokenCreatedAt)
+        ? config.pairTokenCreatedAt
+        : now,
+    pairTokenRotatedAt:
+      typeof config.pairTokenRotatedAt === "number" && Number.isFinite(config.pairTokenRotatedAt)
+        ? config.pairTokenRotatedAt
+        : null,
+    pairedDevices: normalizePairedDevices(config.pairedDevices),
+    revokedDeviceIds: normalizeRevokedDeviceIds(config.revokedDeviceIds),
   };
   fs.writeFileSync(getConfigPath(baseDir), `${JSON.stringify(normalized, null, 2)}\n`, {
     encoding: "utf8",
@@ -185,6 +300,7 @@ export interface EmbeddedTailnetEvent {
   dnsName?: string;
   url?: string;
   message?: string;
+  forwardedPorts?: number[];
 }
 
 export function parseEmbeddedTailnetEvent(line: string): EmbeddedTailnetEvent | null {
@@ -196,6 +312,11 @@ export function parseEmbeddedTailnetEvent(line: string): EmbeddedTailnetEvent | 
     if (ev !== "starting" && ev !== "needs_login" && ev !== "connected" && ev !== "error") {
       return null;
     }
+    const rawPorts = Array.isArray(parsed.forwardedPorts)
+      ? parsed.forwardedPorts.filter(
+          (p): p is number => typeof p === "number" && Number.isInteger(p) && p > 0 && p <= 65535,
+        )
+      : undefined;
     return {
       event: ev,
       ...(typeof parsed.authUrl === "string" ? { authUrl: parsed.authUrl.trim() } : {}),
@@ -205,6 +326,7 @@ export function parseEmbeddedTailnetEvent(line: string): EmbeddedTailnetEvent | 
         : {}),
       ...(typeof parsed.url === "string" ? { url: parsed.url.trim() } : {}),
       ...(typeof parsed.message === "string" ? { message: parsed.message.trim() } : {}),
+      ...(rawPorts && rawPorts.length > 0 ? { forwardedPorts: rawPorts } : {}),
     };
   } catch {
     return null;
@@ -397,7 +519,9 @@ export function buildPairUri(params: {
   remoteUrl?: string | null;
   pairToken: string;
   deviceName: string;
+  scheme?: string;
 }): string {
+  const scheme = (params.scheme || "threepace").trim().replace(/:\/\/$/, "") || "threepace";
   const parts = [`lan=${encodeURIComponent(params.lanUrl)}`];
   if (params.tailscaleUrl && params.tailscaleUrl.trim()) {
     parts.push(`tailscale=${encodeURIComponent(params.tailscaleUrl.trim())}`);
@@ -414,7 +538,7 @@ export function buildPairUri(params: {
   }
   parts.push(`token=${encodeURIComponent(params.pairToken)}`);
   parts.push(`name=${encodeURIComponent(params.deviceName || "3pace")}`);
-  return `threepace://pair?${parts.join("&")}`;
+  return `${scheme}://pair?${parts.join("&")}`;
 }
 
 export function isLoopbackIp(rawIp: string): boolean {
@@ -493,6 +617,33 @@ function tokensEqual(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+function extractDeviceIdHeader(req: IncomingMessage): string | null {
+  const raw = req.headers["x-threepace-device-id"];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  const trimmed = typeof val === "string" ? val.trim() : "";
+  return trimmed || null;
+}
+
+function findMatchingDeviceByToken(
+  token: string,
+  config: RemoteAccessConfig,
+): PairedMobileDeviceRecord | null {
+  const list = config.pairedDevices ?? [];
+  for (const dev of list) {
+    if (dev.token && tokensEqual(token, dev.token)) {
+      return dev;
+    }
+  }
+  return null;
+}
+
+function isRevokedDeviceId(deviceId: string | null, config: RemoteAccessConfig): boolean {
+  if (!deviceId) return false;
+  if ((config.revokedDeviceIds ?? []).includes(deviceId)) return true;
+  const matched = (config.pairedDevices ?? []).find((d) => d.id === deviceId);
+  return Boolean(matched?.revokedAt);
+}
+
 export function isValidRemoteToken(
   token: string | null | undefined,
   config: RemoteAccessConfig,
@@ -500,7 +651,9 @@ export function isValidRemoteToken(
   if (!token || typeof token !== "string") return false;
   const trimmed = token.trim();
   if (!trimmed) return false;
-  return tokensEqual(trimmed, config.pairToken);
+  if (tokensEqual(trimmed, config.pairToken)) return true;
+  const matchedDevice = findMatchingDeviceByToken(trimmed, config);
+  return Boolean(matchedDevice && !matchedDevice.revokedAt);
 }
 
 function extractRequestToken(req: IncomingMessage, url: URL): string | null {
@@ -528,8 +681,10 @@ export function extractValidRequestToken(
   url: URL,
   config: RemoteAccessConfig,
 ): string | null {
+  const deviceId = extractDeviceIdHeader(req);
+  if (isRevokedDeviceId(deviceId, config)) return null;
   const token = extractRequestToken(req, url);
-  if (token && tokensEqual(token, config.pairToken)) {
+  if (token && isValidRemoteToken(token, config)) {
     return token;
   }
   return null;
@@ -540,7 +695,7 @@ export type RequestOrigin = "loopback" | "paired" | "lan_unpaired" | "external";
 /**
  * Who is really on the other end of an HTTP request, independent of `requireLanAuth`:
  *  - loopback: direct 127.0.0.1 / ::1 without proxy headers (desktop app, local tools)
- *  - paired:   any address presenting the valid pair token (mobile)
+ *  - paired:   any address presenting a valid master or device pair token (mobile)
  *  - lan_unpaired: private LAN without a valid token (passes the outer gate when requireLanAuth=false)
  *  - external: proxied / tunnelled / public without a valid token
  */
@@ -548,8 +703,10 @@ export function classifyRequestOrigin(req: IncomingMessage, url: URL, config: Re
   const remoteIp = req.socket?.remoteAddress ?? "";
   const viaProxy = hasProxyForwardHeaders(req);
   if (isLoopbackIp(remoteIp) && !viaProxy) return "loopback";
+  const deviceId = extractDeviceIdHeader(req);
+  if (isRevokedDeviceId(deviceId, config)) return "external";
   const token = extractRequestToken(req, url);
-  if (token && tokensEqual(token, config.pairToken)) return "paired";
+  if (token && isValidRemoteToken(token, config)) return "paired";
   return !viaProxy && isPrivateLanIp(remoteIp) ? "lan_unpaired" : "external";
 }
 
@@ -571,6 +728,33 @@ export function checkApiBearerAuth(
     return { allowed: true };
   }
 
+  const token = extractRequestToken(req, url);
+  const deviceId = extractDeviceIdHeader(req);
+  const isRePairEndpoint = req.method === "POST" && pathname === "/api/connect/mobile/pair";
+
+  // 1b. Explicitly revoked devices are blocked immediately across both LAN and external links,
+  // unless they are presenting the current master pairToken to re-pair on /api/connect/mobile/pair.
+  const canRePairWithMaster = Boolean(isRePairEndpoint && token && tokensEqual(token, config.pairToken));
+  if (!canRePairWithMaster && isRevokedDeviceId(deviceId, config)) {
+    return {
+      allowed: false,
+      status: 401,
+      error: "device_revoked",
+      message: "该设备访问已被撤销，请重新扫码配对",
+    };
+  }
+  if (token) {
+    const matchedDev = findMatchingDeviceByToken(token, config);
+    if (matchedDev?.revokedAt) {
+      return {
+        allowed: false,
+        status: 401,
+        error: "device_revoked",
+        message: "该设备配对凭据已被撤销，请重新扫码配对",
+      };
+    }
+  }
+
   const isExternal = viaProxy || !isPrivateLanIp(remoteIp);
 
   // 2. Private LAN without proxy headers when requireLanAuth is false -> allowed (backwards compatible)
@@ -578,9 +762,8 @@ export function checkApiBearerAuth(
     return { allowed: true };
   }
 
-  // 3. External/Tailscale/proxied requests OR LAN when requireLanAuth is true -> must present valid pairToken
-  const token = extractRequestToken(req, url);
-  if (token && tokensEqual(token, config.pairToken)) {
+  // 3. External/Tailscale/proxied requests OR LAN when requireLanAuth is true -> must present valid master or device token
+  if (token && isValidRemoteToken(token, config)) {
     return { allowed: true };
   }
 
@@ -592,9 +775,17 @@ export function checkApiBearerAuth(
   };
 }
 
+export interface ProductionTailscaleProbeResult {
+  tailscaleConnected: boolean;
+  tailscaleIp: string | null;
+  tailscaleDnsName: string | null;
+  forwardedPorts: number[];
+}
+
 export class RemoteAccessManager {
   private readonly baseDir: string;
   private readonly getPort: () => number;
+  private readonly probeProdFn?: () => Promise<ProductionTailscaleProbeResult | null>;
   private config: RemoteAccessConfig;
   private activeTunnelUrl: string | null = null;
   private tunnelStatus: TunnelStatus = "disabled";
@@ -602,10 +793,12 @@ export class RemoteAccessManager {
   private embeddedTailnetBin: string | null = null;
   private sidecarProc: ChildProcess | null = null;
   private sidecarPort: number | null = null;
+  private sidecarForwardedPorts: number[] = [];
   private sidecarStdoutBuf = "";
   private sidecarStderrBuf = "";
   private sidecarRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private sidecarRestartAttempt = 0;
+  private readonly lastDeviceTouchAt = new Map<string, number>();
   private tailscaleBin: string | null = null;
   private tailscaleInfo: TailscaleStatusInfo = {
     tailscaleInstalled: false,
@@ -623,10 +816,14 @@ export class RemoteAccessManager {
   constructor(
     baseDir = DEFAULT_BASE_DIR,
     getPort: () => number = () => 19300,
-    opts?: { autoStart?: boolean },
+    opts?: {
+      autoStart?: boolean;
+      probeProdFn?: () => Promise<ProductionTailscaleProbeResult | null>;
+    },
   ) {
     this.baseDir = baseDir;
     this.getPort = getPort;
+    this.probeProdFn = opts?.probeProdFn;
     this.config = loadRemoteAccessConfig(this.baseDir);
     this.embeddedTailnetBin = findEmbeddedTailnetBinary();
     this.tailscaleBin = findTailscaleBinary();
@@ -707,6 +904,7 @@ export class RemoteAccessManager {
     const proc = this.sidecarProc;
     this.sidecarProc = null;
     this.sidecarPort = null;
+    this.sidecarForwardedPorts = [];
     this.sidecarStdoutBuf = "";
     this.sidecarStderrBuf = "";
     if (!proc) return;
@@ -754,6 +952,10 @@ export class RemoteAccessManager {
       const dnsName = ev.dnsName || null;
       const resolvedUrl =
         ev.url || (ip ? `http://${ip}:${port}` : dnsName ? `http://${dnsName}:${port}` : null);
+      this.sidecarForwardedPorts =
+        Array.isArray(ev.forwardedPorts) && ev.forwardedPorts.length > 0
+          ? Array.from(new Set(ev.forwardedPorts))
+          : [port];
       this.tailscaleInfo = {
         tailscaleInstalled: true,
         tailscaleState: "running",
@@ -795,20 +997,23 @@ export class RemoteAccessManager {
     this.tunnelStatus = "starting";
     this.lastError = null;
 
-    const child = spawn(
-      embeddedBin,
-      [
-        "--state-dir",
-        stateDir,
-        "--hostname",
-        "3pace",
-        "--target",
-        `http://127.0.0.1:${port}`,
-        "--port",
-        String(port),
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const isDevCockpit = (process.env.THREE_PACE_MODE ?? "").trim().toLowerCase() === "dev";
+    const sidecarArgs = [
+      "--state-dir",
+      stateDir,
+      "--hostname",
+      isDevCockpit ? "3pace-dev" : "3pace",
+      "--target",
+      `http://127.0.0.1:${port}`,
+      "--port",
+      String(port),
+    ];
+    // Expose sibling 3pace Dev Cockpit (:19310) on the same Tailscale node so Dev mobile reuses production Tailscale
+    if (port === 19300 && !isDevCockpit) {
+      sidecarArgs.push("--extra-forward", "19310=http://127.0.0.1:19310");
+    }
+
+    const child = spawn(embeddedBin, sidecarArgs, { stdio: ["ignore", "pipe", "pipe"] });
 
     this.sidecarProc = child;
     this.sidecarPort = port;
@@ -1045,7 +1250,161 @@ export class RemoteAccessManager {
     this.lastError = null;
   }
 
+  private summarizePairedDevice(dev: PairedMobileDeviceRecord): PairedMobileDeviceSummary {
+    const tokenPreview =
+      dev.token.length >= 12 ? `${dev.token.slice(0, 6)}····${dev.token.slice(-4)}` : "••••••";
+    return {
+      id: dev.id,
+      name: dev.name,
+      platform: dev.platform,
+      createdAt: dev.createdAt,
+      lastSeenAt: dev.lastSeenAt,
+      online: Date.now() - dev.lastSeenAt < 5 * 60_000,
+      ...(dev.channel ? { channel: dev.channel } : {}),
+      tokenPreview,
+      credentialType: "device",
+    };
+  }
+
+  public listPairedDevices(): PairedMobileDeviceSummary[] {
+    return (this.config.pairedDevices ?? [])
+      .filter((d) => !d.revokedAt)
+      .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+      .map((d) => this.summarizePairedDevice(d));
+  }
+
+  public pairDevice(input: {
+    deviceId?: string;
+    deviceName?: string;
+    platform?: string;
+    channel?: string;
+    lastIp?: string;
+  }): { device: PairedMobileDeviceSummary; deviceToken: string } {
+    const now = Date.now();
+    const rawId = (input.deviceId ?? "").trim().replace(/[^a-zA-Z0-9._:-]/g, "").slice(0, 80);
+    const id = rawId || `dev_${crypto.randomBytes(8).toString("hex")}`;
+    const name = (input.deviceName ?? "").trim().slice(0, 64) || "iPhone";
+    const platform = normalizePairedPlatform(input.platform);
+    const channel = normalizePairedChannel(input.channel);
+    const deviceToken = generatePairToken();
+
+    const existing = (this.config.pairedDevices ?? []).filter((d) => d.id !== id);
+    const record: PairedMobileDeviceRecord = {
+      id,
+      name,
+      platform,
+      token: deviceToken,
+      createdAt: now,
+      lastSeenAt: now,
+      ...(input.lastIp ? { lastIp: input.lastIp } : {}),
+      ...(channel ? { channel } : {}),
+      revokedAt: null,
+    };
+
+    const nextDevices = [record, ...existing].slice(0, 48);
+    const nextRevokedIds = (this.config.revokedDeviceIds ?? []).filter((rid) => rid !== id);
+    this.config = saveRemoteAccessConfig(
+      {
+        ...this.config,
+        pairedDevices: nextDevices,
+        revokedDeviceIds: nextRevokedIds,
+      },
+      this.baseDir,
+    );
+    this.lastDeviceTouchAt.set(id, now);
+    return {
+      device: this.summarizePairedDevice(record),
+      deviceToken,
+    };
+  }
+
+  public revokeDevice(deviceId: string): { revoked: boolean; remainingCount: number } {
+    const cleanId = deviceId.trim();
+    if (!cleanId) {
+      return { revoked: false, remainingCount: this.listPairedDevices().length };
+    }
+    const now = Date.now();
+    let matched = false;
+    const nextDevices = (this.config.pairedDevices ?? []).map((d) => {
+      if (d.id !== cleanId) return d;
+      matched = true;
+      return { ...d, revokedAt: d.revokedAt ?? now };
+    });
+    const nextRevokedIds = Array.from(new Set([...(this.config.revokedDeviceIds ?? []), cleanId])).slice(-64);
+    this.config = saveRemoteAccessConfig(
+      {
+        ...this.config,
+        pairedDevices: nextDevices,
+        revokedDeviceIds: nextRevokedIds,
+      },
+      this.baseDir,
+    );
+    this.lastDeviceTouchAt.delete(cleanId);
+    return {
+      revoked: matched || nextRevokedIds.includes(cleanId),
+      remainingCount: this.listPairedDevices().length,
+    };
+  }
+
+  public touchAuthenticatedDevice(req: IncomingMessage, url: URL): void {
+    const token = extractRequestToken(req, url);
+    const deviceId = extractDeviceIdHeader(req);
+    let target: PairedMobileDeviceRecord | undefined;
+    if (token) {
+      const matched = findMatchingDeviceByToken(token, this.config);
+      if (matched && !matched.revokedAt) target = matched;
+    }
+    if (!target && deviceId) {
+      const matched = (this.config.pairedDevices ?? []).find((d) => d.id === deviceId && !d.revokedAt);
+      if (matched) target = matched;
+    }
+    if (!target) return;
+
+    const now = Date.now();
+    const prevTouch = this.lastDeviceTouchAt.get(target.id) ?? 0;
+    if (now - prevTouch < 30_000) return;
+    this.lastDeviceTouchAt.set(target.id, now);
+
+    const remoteIp = req.socket?.remoteAddress ?? "";
+    const viaProxy = hasProxyForwardHeaders(req);
+    const channel: "lan" | "tailscale" | "remote" = viaProxy
+      ? req.headers["tailscale-user-login"]
+        ? "tailscale"
+        : "remote"
+      : isPrivateLanIp(remoteIp)
+        ? "lan"
+        : "tailscale";
+
+    const nextDevices = (this.config.pairedDevices ?? []).map((d) =>
+      d.id === target!.id
+        ? { ...d, lastSeenAt: now, lastIp: remoteIp || d.lastIp, channel }
+        : d,
+    );
+    this.config = saveRemoteAccessConfig(
+      {
+        ...this.config,
+        pairedDevices: nextDevices,
+      },
+      this.baseDir,
+    );
+  }
+
   public updateConfig(patch: RemoteAccessConfigPatch): RemoteAccessConfig {
+    const now = Date.now();
+    const nextPairedDevices =
+      patch.revokeDevices === true
+        ? (this.config.pairedDevices ?? []).map((d) => (d.revokedAt ? d : { ...d, revokedAt: now }))
+        : (this.config.pairedDevices ?? []);
+    const nextRevokedIds =
+      patch.revokeDevices === true
+        ? Array.from(
+            new Set([
+              ...(this.config.revokedDeviceIds ?? []),
+              ...(this.config.pairedDevices ?? []).map((d) => d.id),
+            ]),
+          ).slice(-64)
+        : (this.config.revokedDeviceIds ?? []);
+
     const next: RemoteAccessConfig = {
       tunnelEnabled:
         typeof patch.tunnelEnabled === "boolean" ? patch.tunnelEnabled : this.config.tunnelEnabled,
@@ -1058,6 +1417,10 @@ export class RemoteAccessManager {
         typeof patch.remoteControlEnabled === "boolean"
           ? patch.remoteControlEnabled
           : this.config.remoteControlEnabled,
+      pairTokenCreatedAt: this.config.pairTokenCreatedAt ?? now,
+      pairTokenRotatedAt: patch.rotateToken ? now : (this.config.pairTokenRotatedAt ?? null),
+      pairedDevices: nextPairedDevices,
+      revokedDeviceIds: nextRevokedIds,
     };
 
     const domainChanged = next.customDomain !== this.config.customDomain;
@@ -1073,18 +1436,104 @@ export class RemoteAccessManager {
     return this.getConfig();
   }
 
+  private async probeProductionTailscaleInfo(): Promise<ProductionTailscaleProbeResult | null> {
+    if (this.probeProdFn) {
+      return this.probeProdFn();
+    }
+    if (isAutomatedTestMode()) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 800);
+    try {
+      const res = await fetch("http://127.0.0.1:19300/api/connect/mobile", {
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        tailscaleConnected?: boolean;
+        tailscaleIp?: string | null;
+        tailscaleDnsName?: string | null;
+        tailscaleMagicDns?: string | null;
+        forwardedPorts?: unknown;
+      };
+      if (!data.tailscaleConnected) return null;
+      const ip = typeof data.tailscaleIp === "string" && data.tailscaleIp.trim() ? data.tailscaleIp.trim() : null;
+      const dns =
+        typeof data.tailscaleDnsName === "string" && data.tailscaleDnsName.trim()
+          ? data.tailscaleDnsName.trim()
+          : typeof data.tailscaleMagicDns === "string" && data.tailscaleMagicDns.trim()
+            ? data.tailscaleMagicDns.trim()
+            : null;
+      if (!ip && !dns) return null;
+      const forwardedPorts = Array.isArray(data.forwardedPorts)
+        ? data.forwardedPorts.filter(
+            (p): p is number => typeof p === "number" && Number.isInteger(p) && p > 0 && p <= 65535,
+          )
+        : [];
+      return { tailscaleConnected: true, tailscaleIp: ip, tailscaleDnsName: dns, forwardedPorts };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   public async getMobileConnectStatus(deviceName: string): Promise<MobileConnectStatus> {
     await this.refreshTailscaleRuntimeState();
     const port = this.getPort();
+    const isDevCockpit = (process.env.THREE_PACE_MODE ?? "").trim().toLowerCase() === "dev";
     const lanIp = detectLanIp();
     const lanUrl = `http://${lanIp}:${port}`;
-    const tunnelUrl = this.getActiveTunnelUrl();
-    const tailscaleConnected = this.tailscaleInfo.tailscaleState === "running";
+    let tunnelUrl = this.getActiveTunnelUrl();
+    let tailscaleConnected = this.tailscaleInfo.tailscaleState === "running";
+    let tailscaleState: TailscaleState = this.tailscaleInfo.tailscaleState;
+    let tailscaleIp = this.tailscaleInfo.tailscaleIp;
+    let tailscaleDnsName = this.tailscaleInfo.tailscaleDnsName;
+    let tunnelStatus: TunnelStatus = this.tunnelStatus;
+    let tunnelEnabled = this.config.tunnelEnabled;
+    let tailscaleInheritedFromProd = false;
+    let tailscaleDevForwardReady: boolean | undefined;
+    let prodTailscaleIp: string | null = null;
+    let prodTailscaleDnsName: string | null = null;
+    const ownForwardedPorts =
+      this.sidecarForwardedPorts.length > 0
+        ? [...this.sidecarForwardedPorts]
+        : tailscaleConnected
+          ? [port]
+          : [];
+
+    // In 3pace Dev Cockpit mode, reuse production 3pace's live Tailscale node ONLY when :port is actively forwarded.
+    if (isDevCockpit && !tailscaleConnected && port !== 19300) {
+      const prod = await this.probeProductionTailscaleInfo();
+      if (prod?.tailscaleConnected) {
+        prodTailscaleIp = prod.tailscaleIp;
+        prodTailscaleDnsName = prod.tailscaleDnsName;
+        if (prod.forwardedPorts.includes(port)) {
+          tailscaleConnected = true;
+          tailscaleState = "running";
+          tailscaleIp = prod.tailscaleIp;
+          tailscaleDnsName = prod.tailscaleDnsName;
+          tunnelEnabled = true;
+          tunnelStatus = "connected";
+          tailscaleInheritedFromProd = true;
+          tailscaleDevForwardReady = true;
+          tunnelUrl = prod.tailscaleIp
+            ? `http://${prod.tailscaleIp}:${port}`
+            : prod.tailscaleDnsName
+              ? `http://${prod.tailscaleDnsName}:${port}`
+              : tunnelUrl;
+        } else {
+          tailscaleDevForwardReady = false;
+        }
+      }
+    } else if (isDevCockpit && tailscaleConnected) {
+      tailscaleDevForwardReady = true;
+    }
+
     const tailscaleIpUrl =
-      tailscaleConnected && this.tailscaleInfo.tailscaleIp
-        ? `http://${this.tailscaleInfo.tailscaleIp}:${port}`
+      tailscaleConnected && tailscaleIp
+        ? `http://${tailscaleIp}:${port}`
         : null;
-    const tailscaleMagicDns = this.tailscaleInfo.tailscaleDnsName;
+    const tailscaleMagicDns = tailscaleDnsName;
     const magicDnsUrl =
       tailscaleConnected && tailscaleMagicDns
         ? this.serveEnabledByUs && this.serveUrl
@@ -1101,7 +1550,8 @@ export class RemoteAccessManager {
       magicDnsUrl,
       remoteUrl: tunnelUrl,
       pairToken: this.config.pairToken,
-      deviceName,
+      deviceName: isDevCockpit ? "3pace Dev" : deviceName,
+      scheme: isDevCockpit ? "threepacedev" : "threepace",
     });
     const pairQrSvg = await QRCode.toString(pairUri, {
       type: "svg",
@@ -1112,26 +1562,35 @@ export class RemoteAccessManager {
 
     return {
       ok: true,
+      devCockpit: isDevCockpit,
       lanUrl,
-      tunnelEnabled: this.config.tunnelEnabled,
-      tunnelStatus: this.tunnelStatus,
+      tunnelEnabled,
+      tunnelStatus,
       tunnelUrl,
       customDomain: this.config.customDomain,
       pairToken: this.config.pairToken,
+      pairTokenCreatedAt: this.config.pairTokenCreatedAt ?? Date.now(),
+      pairTokenRotatedAt: this.config.pairTokenRotatedAt ?? null,
       pairUri,
       pairQrSvg,
       requireLanAuth: this.config.requireLanAuth,
       remoteControlEnabled: Boolean(this.config.remoteControlEnabled),
-      tailscaleInstalled: this.tailscaleInfo.tailscaleInstalled,
+      tailscaleInstalled: this.tailscaleInfo.tailscaleInstalled || tailscaleConnected,
       tailscaleConnected,
-      tailscaleState: this.tailscaleInfo.tailscaleState,
-      tailscaleIp: this.tailscaleInfo.tailscaleIp,
-      tailscaleDnsName: this.tailscaleInfo.tailscaleDnsName,
+      tailscaleState,
+      tailscaleIp,
+      tailscaleDnsName,
       tailscaleMagicDns,
       tailscaleUrl,
       tailscaleAuthUrl: this.tailscaleInfo.tailscaleAuthUrl,
-      deviceName,
-      ...(this.tunnelStatus === "tailscale_missing" || !this.tailscaleInfo.tailscaleInstalled
+      forwardedPorts: ownForwardedPorts,
+      ...(isDevCockpit ? { tailscaleInheritedFromProd } : {}),
+      ...(tailscaleDevForwardReady !== undefined ? { tailscaleDevForwardReady } : {}),
+      ...(prodTailscaleIp ? { prodTailscaleIp } : {}),
+      ...(prodTailscaleDnsName ? { prodTailscaleDnsName } : {}),
+      pairedDevices: this.listPairedDevices(),
+      deviceName: isDevCockpit ? "3pace Dev" : deviceName,
+      ...(tunnelStatus === "tailscale_missing" || (!this.tailscaleInfo.tailscaleInstalled && !tailscaleConnected)
         ? { installHint: TAILSCALE_INSTALL_HINT }
         : {}),
       ...(this.lastError ? { lastError: this.lastError } : {}),

@@ -238,6 +238,7 @@ export interface ChatDetailScreenProps {
   onConsumeComposerShare?: (seq: number) => void;
   onBack: () => void;
   inline?: boolean;
+  headerLeftAccessory?: React.ReactNode;
 }
 
 export function ChatDetailScreen({
@@ -265,6 +266,7 @@ export function ChatDetailScreen({
   onConsumeComposerShare,
   onBack,
   inline = false,
+  headerLeftAccessory,
 }: ChatDetailScreenProps) {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [composerPickerOpen, setComposerPickerOpen] = useState(false);
@@ -2255,8 +2257,8 @@ export function ChatDetailScreen({
                 flexShrink: 0,
               }}
             >
-              {/* LEFT: Back button + Group/Thread Name & Status */}
-              {!inline && (
+              {/* LEFT: Back button or optional inline accessory + Group/Thread Name & Status */}
+              {!inline ? (
                 <button
                   type="button"
                   onClick={onBack}
@@ -2276,6 +2278,8 @@ export function ChatDetailScreen({
                 >
                   <ArrowLeft size={19.5} strokeWidth={2.1} />
                 </button>
+              ) : (
+                headerLeftAccessory ?? null
               )}
 
               {targetGroup && headerBotsExpanded ? (

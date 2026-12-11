@@ -404,8 +404,10 @@ function detectLanIp(): string {
 export async function getPairingInfo(store: ThreePaceStore, port: number): Promise<PairingInfo> {
   const snap = store.getSnapshot();
   const lanIp = detectLanIp();
-  const mobileUrl = `http://${lanIp}:${port}/?view=mobile`;
-  const localUrl = `http://127.0.0.1:${port}/?view=mobile`;
+  const isDevCockpit = (process.env.THREE_PACE_MODE ?? "").trim().toLowerCase() === "dev";
+  const mobileQuery = isDevCockpit ? "?view=mobile&devCockpit=1" : "?view=mobile";
+  const mobileUrl = `http://${lanIp}:${port}/${mobileQuery}`;
+  const localUrl = `http://127.0.0.1:${port}/${mobileQuery}`;
   const qrSvg = await QRCode.toString(mobileUrl, {
     type: "svg",
     margin: 1,
@@ -421,7 +423,7 @@ export async function getPairingInfo(store: ThreePaceStore, port: number): Promi
     qrSvg,
     irohNodeId: snap.me.irohNodeId,
     p2pOnline: snap.me.p2pOnline,
-    deviceName: snap.me.deviceName,
+    deviceName: isDevCockpit ? "3pace Dev" : snap.me.deviceName,
     pairedDevices: snap.me.pairedDevices ?? [],
   };
 }

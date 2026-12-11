@@ -303,11 +303,18 @@ function AppShell() {
       if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
         e.preventDefault();
         setSidebarCollapsed(!sidebarCollapsed);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        if (isDevCockpit) {
+          window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "connect" } }));
+        } else {
+          setSettingsOpen(true);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [sidebarCollapsed, setSidebarCollapsed]);
+  }, [sidebarCollapsed, setSidebarCollapsed, isDevCockpit, setSettingsOpen]);
 
   useEffect(() => {
     const onOpenProfile = (e: Event) => {
@@ -439,6 +446,7 @@ function AppShell() {
             <MessagesView isActive={true} />
           </div>
         </main>
+        <SettingsModal defaultTab="connect" />
         <BotProfileModal
           open={Boolean(botProfileModal.botId)}
           botId={botProfileModal.botId}

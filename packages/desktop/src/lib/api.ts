@@ -2001,6 +2001,7 @@ export const desktopApi = {
     tunnelEnabled?: boolean;
     customDomain?: string;
     rotateToken?: boolean;
+    revokeDevices?: boolean;
     requireLanAuth?: boolean;
     remoteControlEnabled?: boolean;
   }): Promise<MobileConnectStatusClient | null> {
@@ -2009,6 +2010,25 @@ export const desktopApi = {
       body: JSON.stringify(patch),
     });
     return res.ok ? res.data : null;
+  },
+
+  async revokePairedMobileDevice(deviceId: string): Promise<{
+    ok: boolean;
+    revoked?: boolean;
+    status?: MobileConnectStatusClient;
+  }> {
+    const res = await reqJson<{
+      ok?: boolean;
+      revoked?: boolean;
+      status?: MobileConnectStatusClient;
+    }>(`/api/connect/mobile/devices/${encodeURIComponent(deviceId)}`, {
+      method: "DELETE",
+    });
+    return {
+      ok: Boolean(res.ok && res.data?.ok),
+      revoked: res.data?.revoked,
+      status: res.data?.status,
+    };
   },
 
   async fetchRemoteControlStatus(): Promise<RemoteControlStatusClient | null> {
@@ -4720,23 +4740,47 @@ export type TunnelStatusClient =
   | "needs_login"
   | "error";
 
+export interface PairedMobileDeviceClient {
+  id: string;
+  name: string;
+  platform: "ios" | "android" | "mac" | "web" | string;
+  createdAt?: number;
+  lastSeenAt: number;
+  online: boolean;
+  channel?: "lan" | "tailscale" | "remote";
+  tokenPreview?: string;
+  credentialType?: "device" | "shared";
+}
+
 export interface MobileConnectStatusClient {
   ok: boolean;
+  devCockpit?: boolean;
   lanUrl: string;
   tunnelEnabled: boolean;
   tunnelStatus: TunnelStatusClient;
   tunnelUrl: string | null;
   customDomain: string;
   pairToken: string;
+  pairTokenCreatedAt?: number;
+  pairTokenRotatedAt?: number | null;
   pairUri: string;
   pairQrSvg: string;
   requireLanAuth: boolean;
   remoteControlEnabled: boolean;
   tailscaleInstalled: boolean;
+  tailscaleConnected?: boolean;
   tailscaleState: TailscaleStateClient;
   tailscaleIp: string | null;
   tailscaleDnsName: string | null;
+  tailscaleMagicDns?: string | null;
+  tailscaleUrl?: string | null;
   tailscaleAuthUrl: string | null;
+  forwardedPorts?: number[];
+  tailscaleInheritedFromProd?: boolean;
+  tailscaleDevForwardReady?: boolean;
+  prodTailscaleIp?: string | null;
+  prodTailscaleDnsName?: string | null;
+  pairedDevices?: PairedMobileDeviceClient[];
   deviceName: string;
   installHint?: string;
   lastError?: string | null;

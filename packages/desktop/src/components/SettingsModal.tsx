@@ -93,10 +93,10 @@ function syncLocalStoragePrefs(settings: UserSettingsClient): void {
   window.localStorage.setItem("3pace-tts-autoread", String(settings.voice.ttsAutoRead));
 }
 
-export function SettingsModal() {
+export function SettingsModal({ defaultTab = "general" }: { defaultTab?: SettingsTab } = {}) {
   const { snapshot, settingsOpen, setSettingsOpen, setMobilePreviewOpen, theme, setTheme, refreshSnapshot } = useAppState();
   const { t } = useI18n();
-  const [tab, setTab] = useState<SettingsTab>("general");
+  const [tab, setTab] = useState<SettingsTab>(defaultTab);
 
   const [settings, setSettings] = useState<UserSettingsClient>({
     ...FALLBACK_SETTINGS,

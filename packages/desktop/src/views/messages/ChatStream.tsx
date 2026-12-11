@@ -54,6 +54,7 @@ import {
   Plus,
   Search,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Square,
   Terminal,
@@ -3577,6 +3578,21 @@ export function ChatStream({
               <Search size={15.5} strokeWidth={1.65} />
             </button>
           )}
+
+          {typeof window !== "undefined" &&
+          new URLSearchParams(window.location.search).get("devCockpit") === "1" ? (
+            <button
+              type="button"
+              aria-label="连接手机与设置"
+              title="连接手机与设置 (⌘,)"
+              onClick={() =>
+                window.dispatchEvent(new CustomEvent("3pace:open-settings", { detail: { tab: "connect" } }))
+              }
+              className="tp-icon-btn tp-icon-btn-md"
+            >
+              <Smartphone size={15.5} strokeWidth={1.65} />
+            </button>
+          ) : null}
 
           <button
             ref={menuTriggerRef}

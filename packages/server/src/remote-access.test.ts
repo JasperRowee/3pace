@@ -37,6 +37,9 @@ function makeTempDir(): string {
 
 describe("remote-access & dual-link pairing + Bearer auth guard", () => {
   it("persists remote-access.json, serves /api/connect/mobile, updates customDomain & rotates token", async () => {
+    const prevMode = process.env.THREE_PACE_MODE;
+    delete process.env.THREE_PACE_MODE;
+    try {
     const dataDir = makeTempDir();
     const srv = await startThreePaceServer({ port: 0, host: "127.0.0.1", dataDir });
     serversToClose.push(srv);
@@ -108,6 +111,10 @@ describe("remote-access & dual-link pairing + Bearer auth guard", () => {
     expect(persisted.pairToken).toBe(body3.pairToken);
     expect(persisted.tunnelEnabled).toBe(true);
     expect(persisted.customDomain).toBe("3pace.example.com/");
+    } finally {
+      if (prevMode === undefined) delete process.env.THREE_PACE_MODE;
+      else process.env.THREE_PACE_MODE = prevMode;
+    }
   });
 
   it("enforces Bearer token guard on proxied/external requests while keeping localhost and /api/health open", async () => {
@@ -533,5 +540,236 @@ describe("remote-access & dual-link pairing + Bearer auth guard", () => {
       const statusAfterReenable = (await (await fetch(`${srv.baseUrl}/api/remote-control/status`)).json()) as typeof statusBody;
       expect(statusAfterReenable.caffeinateActive).toBe(false);
     }
+  });
+
+  it("generates threepacedev:// pairing URI in Dev Cockpit mode and gates prod Tailscale inheritance on forwardedPorts", async () => {
+    const prevMode = process.env.THREE_PACE_MODE;
+    process.env.THREE_PACE_MODE = "dev";
+    try {
+      const dataDir = makeTempDir();
+      const srv = await startThreePaceServer({ port: 0, host: "127.0.0.1", dataDir });
+      serversToClose.push(srv);
+
+      const connectRes = await fetch(`${srv.baseUrl}/api/connect/mobile`);
+      expect(connectRes.status).toBe(200);
+      const connect = (await connectRes.json()) as {
+        ok: boolean;
+        devCockpit: boolean;
+        pairUri: string;
+        deviceName: string;
+        pairTokenCreatedAt: number;
+        pairTokenRotatedAt: number | null;
+        pairedDevices: unknown[];
+      };
+      expect(connect.ok).toBe(true);
+      expect(connect.devCockpit).toBe(true);
+      expect(connect.deviceName).toBe("3pace Dev");
+      expect(connect.pairUri).toMatch(/^threepacedev:\/\/pair\?lan=/);
+      expect(connect.pairUri).toContain("name=3pace%20Dev");
+      expect(connect.pairTokenCreatedAt).toBeGreaterThan(0);
+      expect(connect.pairTokenRotatedAt).toBeNull();
+      expect(Array.isArray(connect.pairedDevices)).toBe(true);
+
+      const pairingRes = await fetch(`${srv.baseUrl}/api/pairing/info`);
+      expect(pairingRes.status).toBe(200);
+      const pairing = (await pairingRes.json()) as { mobileUrl: string; deviceName: string };
+      expect(pairing.mobileUrl).toContain("?view=mobile&devCockpit=1");
+      expect(pairing.deviceName).toBe("3pace Dev");
+
+      // Parse forwardedPorts from embedded tailnet JSON event
+      const ev = parseEmbeddedTailnetEvent(
+        JSON.stringify({
+          event: "connected",
+          tailscaleIp: "100.93.99.95",
+          dnsName: "3pace.tailbb651c.ts.net.",
+          url: "http://100.93.99.95:19300",
+          forwardedPorts: [19300, 19310],
+        }),
+      );
+      expect(ev?.forwardedPorts).toEqual([19300, 19310]);
+
+      // Prod Tailscale running WITHOUT :19310 forwarded must NOT falsely report Dev connected
+      const mgrNoForward = new RemoteAccessManager(makeTempDir(), () => 19310, {
+        autoStart: false,
+        probeProdFn: async () => ({
+          tailscaleConnected: true,
+          tailscaleIp: "100.93.99.95",
+          tailscaleDnsName: "3pace.tailbb651c.ts.net",
+          forwardedPorts: [19300],
+        }),
+      });
+      const stNoForward = await mgrNoForward.getMobileConnectStatus("Mac");
+      expect(stNoForward.tailscaleConnected).toBe(false);
+      expect(stNoForward.tailscaleInheritedFromProd).toBe(false);
+      expect(stNoForward.tailscaleDevForwardReady).toBe(false);
+      expect(stNoForward.prodTailscaleIp).toBe("100.93.99.95");
+      expect(stNoForward.pairUri).not.toContain("tailscale=");
+
+      // Prod Tailscale running WITH :19310 forwarded cleanly inherits :19310 into threepacedev://pair
+      const mgrWithForward = new RemoteAccessManager(makeTempDir(), () => 19310, {
+        autoStart: false,
+        probeProdFn: async () => ({
+          tailscaleConnected: true,
+          tailscaleIp: "100.93.99.95",
+          tailscaleDnsName: "3pace.tailbb651c.ts.net",
+          forwardedPorts: [19300, 19310],
+        }),
+      });
+      const stWithForward = await mgrWithForward.getMobileConnectStatus("Mac");
+      expect(stWithForward.tailscaleConnected).toBe(true);
+      expect(stWithForward.tailscaleInheritedFromProd).toBe(true);
+      expect(stWithForward.tailscaleDevForwardReady).toBe(true);
+      expect(stWithForward.tailscaleUrl).toBe("http://100.93.99.95:19310");
+      expect(stWithForward.pairUri).toContain(
+        `tailscale=${encodeURIComponent("http://100.93.99.95:19310")}`,
+      );
+    } finally {
+      if (prevMode === undefined) delete process.env.THREE_PACE_MODE;
+      else process.env.THREE_PACE_MODE = prevMode;
+    }
+  });
+
+  it("issues per-device pairing tokens, supports single-device revocation without affecting siblings, and allows re-pairing", async () => {
+    const dataDir = makeTempDir();
+    const srv = await startThreePaceServer({ port: 0, host: "127.0.0.1", dataDir });
+    serversToClose.push(srv);
+
+    const cfgRes = await fetch(`${srv.baseUrl}/api/connect/mobile`);
+    const { pairToken } = (await cfgRes.json()) as { pairToken: string };
+
+    // Pair two independent iOS devices using the master pairToken
+    const pairA = await fetch(`${srv.baseUrl}/api/connect/mobile/pair`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "cf-connecting-ip": "100.93.99.10",
+        Authorization: `Bearer ${pairToken}`,
+      },
+      body: JSON.stringify({
+        deviceId: "ios-dev-iphone-a",
+        deviceName: "iPhone 16 Pro Max",
+        platform: "ios",
+        channel: "lan",
+      }),
+    });
+    expect(pairA.status).toBe(200);
+    const bodyA = (await pairA.json()) as { ok: boolean; deviceId: string; deviceToken: string };
+    expect(bodyA.ok).toBe(true);
+    expect(bodyA.deviceId).toBe("ios-dev-iphone-a");
+    expect(bodyA.deviceToken).toMatch(/^[a-f0-9]{64}$/);
+    expect(bodyA.deviceToken).not.toBe(pairToken);
+
+    const pairB = await fetch(`${srv.baseUrl}/api/connect/mobile/pair`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "cf-connecting-ip": "100.93.99.11",
+        Authorization: `Bearer ${pairToken}`,
+      },
+      body: JSON.stringify({
+        deviceId: "ios-dev-yaki",
+        deviceName: "yaki",
+        platform: "ios",
+        channel: "tailscale",
+      }),
+    });
+    expect(pairB.status).toBe(200);
+    const bodyB = (await pairB.json()) as { ok: boolean; deviceId: string; deviceToken: string };
+    expect(bodyB.deviceToken).not.toBe(bodyA.deviceToken);
+
+    // Both device tokens authenticate external/proxied requests
+    const authA1 = await fetch(`${srv.baseUrl}/api/bootstrap`, {
+      headers: {
+        "cf-connecting-ip": "100.93.99.10",
+        Authorization: `Bearer ${bodyA.deviceToken}`,
+        "X-ThreePace-Device-Id": "ios-dev-iphone-a",
+      },
+    });
+    expect(authA1.status).toBe(200);
+
+    const authB1 = await fetch(`${srv.baseUrl}/api/bootstrap`, {
+      headers: {
+        "cf-connecting-ip": "100.93.99.11",
+        Authorization: `Bearer ${bodyB.deviceToken}`,
+        "X-ThreePace-Device-Id": "ios-dev-yaki",
+      },
+    });
+    expect(authB1.status).toBe(200);
+
+    // Revoke ONLY device A
+    const revokeRes = await fetch(`${srv.baseUrl}/api/connect/mobile/devices/ios-dev-iphone-a`, {
+      method: "DELETE",
+    });
+    expect(revokeRes.status).toBe(200);
+    const revokeBody = (await revokeRes.json()) as {
+      ok: boolean;
+      revoked: boolean;
+      remainingCount: number;
+      status: { pairedDevices: Array<{ id: string }> };
+    };
+    expect(revokeBody.ok).toBe(true);
+    expect(revokeBody.revoked).toBe(true);
+    expect(revokeBody.remainingCount).toBe(1);
+    expect(revokeBody.status.pairedDevices.map((d) => d.id)).toEqual(["ios-dev-yaki"]);
+
+    // Device A is now immediately blocked (401 device_revoked) while Device B still works (200)
+    const authA2 = await fetch(`${srv.baseUrl}/api/bootstrap`, {
+      headers: {
+        "cf-connecting-ip": "100.93.99.10",
+        Authorization: `Bearer ${bodyA.deviceToken}`,
+        "X-ThreePace-Device-Id": "ios-dev-iphone-a",
+      },
+    });
+    expect(authA2.status).toBe(401);
+    const errA2 = (await authA2.json()) as { error: string };
+    expect(errA2.error).toBe("device_revoked");
+
+    // Even on private LAN (with requireLanAuth=false), a revoked X-ThreePace-Device-Id is blocked
+    const fakeLanReq = {
+      method: "GET",
+      headers: { "x-threepace-device-id": "ios-dev-iphone-a" },
+      socket: { remoteAddress: "192.168.1.42" },
+    } as unknown as IncomingMessage;
+    const diskCfg = loadRemoteAccessConfig(dataDir);
+    const lanCheck = checkApiBearerAuth(fakeLanReq, new URL("http://192.168.1.10:19310/api/bootstrap"), diskCfg);
+    expect(lanCheck.allowed).toBe(false);
+    expect(lanCheck.error).toBe("device_revoked");
+
+    const authB2 = await fetch(`${srv.baseUrl}/api/bootstrap`, {
+      headers: {
+        "cf-connecting-ip": "100.93.99.11",
+        Authorization: `Bearer ${bodyB.deviceToken}`,
+        "X-ThreePace-Device-Id": "ios-dev-yaki",
+      },
+    });
+    expect(authB2.status).toBe(200);
+
+    // Re-pairing device A with the master pairToken re-authorizes it with a fresh token
+    const rePairA = await fetch(`${srv.baseUrl}/api/connect/mobile/pair`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "cf-connecting-ip": "100.93.99.10",
+        Authorization: `Bearer ${pairToken}`,
+        "X-ThreePace-Device-Id": "ios-dev-iphone-a",
+      },
+      body: JSON.stringify({
+        deviceId: "ios-dev-iphone-a",
+        deviceName: "iPhone 16 Pro Max",
+        platform: "ios",
+      }),
+    });
+    expect(rePairA.status).toBe(200);
+    const rePairBodyA = (await rePairA.json()) as { deviceToken: string };
+    expect(rePairBodyA.deviceToken).not.toBe(bodyA.deviceToken);
+
+    const authA3 = await fetch(`${srv.baseUrl}/api/bootstrap`, {
+      headers: {
+        "cf-connecting-ip": "100.93.99.10",
+        Authorization: `Bearer ${rePairBodyA.deviceToken}`,
+        "X-ThreePace-Device-Id": "ios-dev-iphone-a",
+      },
+    });
+    expect(authA3.status).toBe(200);
   });
 });

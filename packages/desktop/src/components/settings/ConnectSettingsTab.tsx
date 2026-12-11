@@ -7,16 +7,19 @@ import {
   ExternalLink,
   KeyRound,
   Laptop,
+  Link2,
   Monitor,
   Power,
   RefreshCw,
   Smartphone,
+  Unlink,
   Users,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   type MobileConnectStatusClient,
   type P2pSyncStatusClient,
+  type PairedMobileDeviceClient,
   type PairingInfoClient,
   type RemoteControlStatusClient,
   type TunnelStatusClient,
@@ -81,6 +84,7 @@ export function ConnectSettingsTab({
   const [customDomainDraft, setCustomDomainDraft] = useState("");
   const [savingRemote, setSavingRemote] = useState(false);
   const [rotatingToken, setRotatingToken] = useState(false);
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
   const [tokenRotatedNotice, setTokenRotatedNotice] = useState(false);
   const [qrMode, setQrMode] = useState<"pair" | "lan">("pair");
 
@@ -165,26 +169,76 @@ export function ConnectSettingsTab({
     }
   };
 
+  const handleToggleRequireLanAuth = async (required: boolean) => {
+    setSavingRemote(true);
+    try {
+      const updated = await desktopApi.updateMobileConnectConfig({ requireLanAuth: required });
+      if (updated) {
+        setMobileConnect(updated);
+      }
+    } finally {
+      setSavingRemote(false);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setRevokingDeviceId(deviceId);
+    try {
+      const res = await desktopApi.revokePairedMobileDevice(deviceId);
+      if (res.status) {
+        setMobileConnect(res.status);
+      } else {
+        await loadMobileConnect(false);
+      }
+      onRefreshPairing();
+    } finally {
+      setRevokingDeviceId((curr) => (curr === deviceId ? null : curr));
+    }
+  };
+
   const handleRefreshAll = () => {
     onRefreshPairing();
     void loadMobileConnect(false);
   };
 
-  const pairedDevices = pairing?.pairedDevices ?? [];
+  const pairedDevices = useMemo<PairedMobileDeviceClient[]>(() => {
+    if (Array.isArray(mobileConnect?.pairedDevices)) {
+      return mobileConnect.pairedDevices;
+    }
+    return pairing?.pairedDevices ?? [];
+  }, [mobileConnect?.pairedDevices, pairing?.pairedDevices]);
   const syncSummary = p2pSync
     ? `已发 ${p2pSync.deliveredCount} · 已收 ${p2pSync.receivedCount} · 去重 ${p2pSync.deduplicatedCount}`
     : null;
+
+  const isDevMode = Boolean(
+    mobileConnect?.devCockpit ||
+      mobileConnect?.pairUri?.startsWith("threepacedev://") ||
+      (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("devCockpit") === "1"),
+  );
+  const fallbackOrigin =
+    typeof window !== "undefined" && window.location.protocol === "http:"
+      ? window.location.origin
+      : isDevMode
+        ? "http://127.0.0.1:19310"
+        : "http://127.0.0.1:19300";
 
   const tunnelStatus: TunnelStatusClient = mobileConnect?.tunnelStatus ?? "disabled";
   const statusMeta = getTunnelStatusMeta(tunnelStatus);
   const effectiveQrSvg =
     qrMode === "pair" && mobileConnect?.pairQrSvg ? mobileConnect.pairQrSvg : pairing?.qrSvg;
-  const lanLink = mobileConnect?.lanUrl || pairing?.mobileUrl || "http://127.0.0.1:19300";
-  const webMobileUrl = pairing?.mobileUrl || "http://127.0.0.1:19300/?view=mobile";
+  const lanLink = mobileConnect?.lanUrl || pairing?.mobileUrl || fallbackOrigin;
+  const webMobileUrl =
+    pairing?.mobileUrl || `${fallbackOrigin}/?view=mobile${isDevMode ? "&devCockpit=1" : ""}`;
   const remoteLink = mobileConnect?.tunnelUrl ?? null;
   const maskedToken = mobileConnect?.pairToken
     ? `${mobileConnect.pairToken.slice(0, 8)}····${mobileConnect.pairToken.slice(-6)}`
     : "加载中…";
+  const tokenLifecycleHint = mobileConnect?.pairTokenRotatedAt
+    ? `上次重置 ${formatLastSeen(mobileConnect.pairTokenRotatedAt)}`
+    : mobileConnect?.pairTokenCreatedAt
+      ? `签发于 ${formatLastSeen(mobileConnect.pairTokenCreatedAt)}`
+      : null;
 
   return (
     <div className="flex flex-col gap-6">
@@ -256,13 +310,23 @@ export function ConnectSettingsTab({
 
             <div className="flex min-w-0 flex-1 flex-col gap-2">
               <div style={{ fontSize: 13.5, fontWeight: 550 }}>
-                {qrMode === "pair" ? "用 3pace 手机 App 扫码配对" : "用手机浏览器扫码打开移动版"}
+                {qrMode === "pair"
+                  ? isDevMode
+                    ? "用 3pace Dev 手机 App 扫码配对"
+                    : "用 3pace 手机 App 扫码配对"
+                  : isDevMode
+                    ? "用手机浏览器扫码打开 Dev 移动版"
+                    : "用手机浏览器扫码打开移动版"}
               </div>
               <div style={{ fontSize: 12, color: "var(--ink-tertiary)", lineHeight: 1.5 }}>
                 {qrMode === "pair"
                   ? remoteLink
-                    ? "配对码包含局域网直连、外网隧道地址与配对令牌，Wi-Fi 与 5G 自动切换。"
-                    : "配对码包含局域网地址与配对令牌；开启下方外网远程访问后可自动升级为双链路。"
+                    ? isDevMode
+                      ? "配对码（threepacedev://）包含 :19310 局域网、Tailscale 远程地址与配对令牌，Wi-Fi 与 5G 自动切换。"
+                      : "配对码包含局域网直连、外网隧道地址与配对令牌，Wi-Fi 与 5G 自动切换。"
+                    : isDevMode
+                      ? "配对码（threepacedev://）包含 :19310 局域网地址与配对令牌；开启下方 Tailscale 远程访问后自动升级为双链路。"
+                      : "配对码包含局域网地址与配对令牌；开启下方外网远程访问后可自动升级为双链路。"
                   : "同一 Wi-Fi 下用手机相机或浏览器扫码，直接打开 3pace 网页移动版。"}
               </div>
 
@@ -317,10 +381,18 @@ export function ConnectSettingsTab({
                 </div>
               )}
 
-              <div className="flex items-center gap-2 pt-0.5">
-                <Button size="xs" variant="ghost" onClick={onOpenMobilePreview}>
-                  <ExternalLink size={12} /> 在桌面预览手机版
-                </Button>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                {qrMode === "pair" && mobileConnect?.pairUri ? (
+                  <Button size="xs" variant="secondary" onClick={() => void copyText("pairUri", mobileConnect.pairUri)}>
+                    {copiedKey === "pairUri" ? <Check size={12} /> : <Link2 size={12} />}
+                    {copiedKey === "pairUri" ? "已复制配对链接" : "复制配对链接"}
+                  </Button>
+                ) : null}
+                {!isDevMode ? (
+                  <Button size="xs" variant="ghost" onClick={onOpenMobilePreview}>
+                    <ExternalLink size={12} /> 在桌面预览手机版
+                  </Button>
+                ) : null}
                 <Button size="xs" variant="ghost" onClick={handleRefreshAll}>
                   <RefreshCw size={12} /> 刷新状态
                 </Button>
@@ -351,6 +423,20 @@ export function ConnectSettingsTab({
           }
         />
 
+        {isDevMode && mobileConnect?.tailscaleDevForwardReady === false && mobileConnect?.prodTailscaleIp ? (
+          <div
+            className="my-1.5 rounded-[10px] px-3 py-2.5"
+            style={{ background: "var(--bg-elevated)", border: "0.5px solid var(--edge-hairline)" }}
+          >
+            <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-primary)" }}>
+              正式版 Tailscale（{mobileConnect.prodTailscaleIp}）当前尚未开启 :19310 端口转发
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginTop: 2, lineHeight: 1.5 }}>
+              同 Wi-Fi 下可直接扫码配对使用。如需出门 5G 远程重连，可开启上方 Dev 独立内置 Tailscale 并完成账号授权（或在更新正式版后自动复用同一节点）；手机端首次走 5G 需登录同一个 Tailscale 账号（或开启系统 Tailscale VPN）。
+            </div>
+          </div>
+        ) : null}
+
         {mobileConnect?.tunnelEnabled ? (
           <div className="py-2.5">
             {remoteLink ? (
@@ -364,7 +450,11 @@ export function ConnectSettingsTab({
                   }}
                 >
                   <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--status-online)" }} />
-                  {tunnelStatus === "custom_domain" ? "自定义域名" : "已连接 Tailnet"}
+                  {tunnelStatus === "custom_domain"
+                    ? "自定义域名"
+                    : mobileConnect.tailscaleInheritedFromProd
+                      ? "复用正式版 Tailnet"
+                      : "已连接 Tailnet"}
                 </span>
                 <code
                   className="font-mono-code min-w-0 flex-1 truncate rounded-[8px] px-2.5 py-1"
@@ -507,8 +597,20 @@ export function ConnectSettingsTab({
         </div>
 
         <SettingsRow
-          title="配对令牌（外网鉴权）"
-          description={`当前令牌 ${maskedToken} · 外网及代理请求必须携带此 Bearer Token`}
+          title="局域网访问也要求配对令牌"
+          description="开启后同 Wi-Fi 请求也必须携带有效配对凭据，确保撤销或重置令牌后立即生效"
+          control={
+            <Switch
+              checked={mobileConnect?.requireLanAuth ?? false}
+              disabled={savingRemote}
+              onChange={(v) => void handleToggleRequireLanAuth(v)}
+            />
+          }
+        />
+
+        <SettingsRow
+          title="配对令牌（扫码与外网鉴权）"
+          description={`当前令牌 ${maskedToken}${tokenLifecycleHint ? ` · ${tokenLifecycleHint}` : ""} · 重置后旧二维码立即失效`}
           control={
             <Button size="xs" variant="secondary" disabled={rotatingToken} onClick={() => void handleRotateToken()}>
               <KeyRound size={12} />
@@ -559,11 +661,11 @@ export function ConnectSettingsTab({
       <SettingsGroup title="已连接设备" hint={pairedDevices.length > 0 ? `${pairedDevices.length} 台` : undefined}>
         {pairedDevices.length === 0 ? (
           <div className="py-3" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-            扫码后自动显示
+            手机扫码配对后自动显示，支持单设备独立撤销
           </div>
         ) : (
           pairedDevices.map((dev) => (
-            <div key={dev.id} className="flex items-center justify-between py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
+            <div key={dev.id} className="flex items-center justify-between gap-3 py-2.5" style={{ borderColor: "var(--edge-hairline)" }}>
               <div className="flex items-center gap-2.5 min-w-0">
                 <span
                   className="h-2 w-2 shrink-0 rounded-full"
@@ -574,14 +676,48 @@ export function ConnectSettingsTab({
                 ) : (
                   <Smartphone size={14} style={{ color: "var(--ink-secondary)" }} />
                 )}
-                <span className="truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
-                  {dev.name}
-                </span>
-                <span style={{ fontSize: 11.5, color: "var(--ink-muted)", textTransform: "uppercase" }}>{dev.platform}</span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate" style={{ fontSize: 13.5, fontWeight: 500 }}>
+                      {dev.name}
+                    </span>
+                    <span style={{ fontSize: 11, color: "var(--ink-muted)", textTransform: "uppercase" }}>
+                      {dev.platform}
+                    </span>
+                    {dev.channel ? (
+                      <span
+                        className="rounded-full px-1.5 py-0.5"
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--ink-tertiary)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        {dev.channel === "tailscale" ? "Tailscale" : dev.channel === "remote" ? "外网" : "局域网"}
+                      </span>
+                    ) : null}
+                  </div>
+                  {dev.tokenPreview ? (
+                    <div className="font-mono-code" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      独立凭据 {dev.tokenPreview}
+                    </div>
+                  ) : null}
+                </div>
               </div>
-              <span style={{ fontSize: 12, color: dev.online ? "var(--ink-secondary)" : "var(--ink-muted)" }}>
-                {dev.online ? "在线" : formatLastSeen(dev.lastSeenAt)}
-              </span>
+              <div className="flex shrink-0 items-center gap-2.5">
+                <span style={{ fontSize: 12, color: dev.online ? "var(--ink-secondary)" : "var(--ink-muted)" }}>
+                  {dev.online ? "在线" : formatLastSeen(dev.lastSeenAt)}
+                </span>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={revokingDeviceId === dev.id}
+                  onClick={() => void handleRevokeDevice(dev.id)}
+                >
+                  <Unlink size={11.5} />
+                  {revokingDeviceId === dev.id ? "撤销中…" : "撤销"}
+                </Button>
+              </div>
             </div>
           ))
         )}

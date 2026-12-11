@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,12 +24,13 @@ import (
 )
 
 type statusEvent struct {
-	Event       string `json:"event"`
-	AuthURL     string `json:"authUrl,omitempty"`
-	TailscaleIP string `json:"tailscaleIp,omitempty"`
-	DNSName     string `json:"dnsName,omitempty"`
-	URL         string `json:"url,omitempty"`
-	Message     string `json:"message,omitempty"`
+	Event          string `json:"event"`
+	AuthURL        string `json:"authUrl,omitempty"`
+	TailscaleIP    string `json:"tailscaleIp,omitempty"`
+	DNSName        string `json:"dnsName,omitempty"`
+	URL            string `json:"url,omitempty"`
+	Message        string `json:"message,omitempty"`
+	ForwardedPorts []int  `json:"forwardedPorts,omitempty"`
 }
 
 var emitMu sync.Mutex
@@ -67,7 +69,7 @@ func defaultStateDir() string {
 	return filepath.Join(home, ".3pace", "tailnet")
 }
 
-func pollStatus(ctx context.Context, lc *local.Client, port int) {
+func pollStatus(ctx context.Context, lc *local.Client, port int, getForwardedPorts func() []int) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
@@ -128,14 +130,20 @@ func pollStatus(ctx context.Context, lc *local.Client, port int) {
 					}
 					return
 				}
-				key := fmt.Sprintf("connected|%s|%s|%s", ipv4, dnsName, accessURL)
+				ports := getForwardedPorts()
+				portParts := make([]string, 0, len(ports))
+				for _, p := range ports {
+					portParts = append(portParts, strconv.Itoa(p))
+				}
+				key := fmt.Sprintf("connected|%s|%s|%s|%s", ipv4, dnsName, accessURL, strings.Join(portParts, ","))
 				if key != lastKey {
 					lastKey = key
 					emitEvent(statusEvent{
-						Event:       "connected",
-						TailscaleIP: ipv4,
-						DNSName:     dnsName,
-						URL:         accessURL,
+						Event:          "connected",
+						TailscaleIP:    ipv4,
+						DNSName:        dnsName,
+						URL:            accessURL,
+						ForwardedPorts: ports,
 					})
 				}
 			}
@@ -267,11 +275,59 @@ func buildReverseProxy(targetURL *url.URL, lc *local.Client) *httputil.ReversePr
 	}
 }
 
+type extraForwardSpec struct {
+	port      int
+	targetURL *url.URL
+}
+
+type extraForwardFlags []string
+
+func (f *extraForwardFlags) String() string {
+	return strings.Join(*f, ",")
+}
+
+func (f *extraForwardFlags) Set(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed != "" {
+		*f = append(*f, trimmed)
+	}
+	return nil
+}
+
+func parseExtraForwards(rawList []string, primaryPort int) ([]extraForwardSpec, error) {
+	seen := map[int]bool{primaryPort: true}
+	var specs []extraForwardSpec
+	for _, raw := range rawList {
+		idx := strings.Index(raw, "=")
+		if idx <= 0 || idx == len(raw)-1 {
+			return nil, fmt.Errorf("invalid extra-forward %q (expected port=http://host:port)", raw)
+		}
+		portStr := strings.TrimSpace(raw[:idx])
+		targetStr := strings.TrimSpace(raw[idx+1:])
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p <= 0 || p > 65535 {
+			return nil, fmt.Errorf("invalid extra-forward port %q", portStr)
+		}
+		if seen[p] {
+			continue
+		}
+		u, err := url.Parse(targetStr)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("invalid extra-forward target URL %q", targetStr)
+		}
+		seen[p] = true
+		specs = append(specs, extraForwardSpec{port: p, targetURL: u})
+	}
+	return specs, nil
+}
+
 func main() {
 	stateDirFlag := flag.String("state-dir", defaultStateDir(), "Directory to store embedded Tailscale state")
 	hostnameFlag := flag.String("hostname", "3pace", "Tailscale MagicDNS hostname")
 	targetFlag := flag.String("target", "http://127.0.0.1:19300", "Local 3pace HTTP target URL")
 	portFlag := flag.Int("port", 19300, "TCP port to listen on inside Tailnet")
+	var extraForwards extraForwardFlags
+	flag.Var(&extraForwards, "extra-forward", "Additional Tailnet TCP forward in port=http://127.0.0.1:port format (repeatable)")
 	flag.Parse()
 
 	stateDir := expandHome(strings.TrimSpace(*stateDirFlag))
@@ -288,6 +344,12 @@ func main() {
 	targetURL, err := url.Parse(strings.TrimSpace(*targetFlag))
 	if err != nil || targetURL.Scheme == "" || targetURL.Host == "" {
 		emitEvent(statusEvent{Event: "error", Message: fmt.Sprintf("invalid target URL: %q", *targetFlag)})
+		os.Exit(1)
+	}
+
+	parsedExtraForwards, err := parseExtraForwards(extraForwards, port)
+	if err != nil {
+		emitEvent(statusEvent{Event: "error", Message: err.Error()})
 		os.Exit(1)
 	}
 
@@ -318,7 +380,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	go pollStatus(ctx, lc, port)
+	var portsMu sync.Mutex
+	forwardedPorts := []int{port}
+	getForwardedPorts := func() []int {
+		portsMu.Lock()
+		defer portsMu.Unlock()
+		out := make([]int, len(forwardedPorts))
+		copy(out, forwardedPorts)
+		return out
+	}
+
+	go pollStatus(ctx, lc, port, getForwardedPorts)
 
 	ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
@@ -330,6 +402,30 @@ func main() {
 	httpServer := &http.Server{
 		Handler:           proxy,
 		ReadHeaderTimeout: 30 * time.Second,
+	}
+
+	type extraServerEntry struct {
+		ln  net.Listener
+		srv *http.Server
+	}
+	var extraEntries []extraServerEntry
+	for _, ef := range parsedExtraForwards {
+		extraLn, extraErr := srv.Listen("tcp", fmt.Sprintf(":%d", ef.port))
+		if extraErr != nil {
+			continue
+		}
+		portsMu.Lock()
+		forwardedPorts = append(forwardedPorts, ef.port)
+		portsMu.Unlock()
+		extraProxy := buildReverseProxy(ef.targetURL, lc)
+		extraHttpSrv := &http.Server{
+			Handler:           extraProxy,
+			ReadHeaderTimeout: 30 * time.Second,
+		}
+		extraEntries = append(extraEntries, extraServerEntry{ln: extraLn, srv: extraHttpSrv})
+		go func(l net.Listener, s *http.Server) {
+			_ = s.Serve(l)
+		}(extraLn, extraHttpSrv)
 	}
 
 	serveErrCh := make(chan error, 1)
@@ -344,10 +440,18 @@ func main() {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = httpServer.Shutdown(shutdownCtx)
+		for _, entry := range extraEntries {
+			_ = entry.srv.Shutdown(shutdownCtx)
+			_ = entry.ln.Close()
+		}
 		cancel()
 		_ = ln.Close()
 		_ = srv.Close()
 	case err := <-serveErrCh:
+		for _, entry := range extraEntries {
+			_ = entry.srv.Close()
+			_ = entry.ln.Close()
+		}
 		if err != nil {
 			emitEvent(statusEvent{Event: "error", Message: fmt.Sprintf("http serve failed: %v", err)})
 			_ = srv.Close()

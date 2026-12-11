@@ -278,7 +278,10 @@ export function applyCorsHeaders(
     res.setHeader("Access-Control-Allow-Origin", "http://127.0.0.1:15300");
   }
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, If-None-Match");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization, Accept, If-None-Match, X-ThreePace-Device-Id",
+  );
   res.setHeader("Access-Control-Expose-Headers", "ETag");
   res.setHeader("Access-Control-Allow-Credentials", "true");
 }
@@ -873,6 +876,7 @@ export function createRequestHandler(
       });
       return;
     }
+    remoteAccessMgr.touchAuthenticatedDevice(req, url);
 
     try {
       if (method === "GET" && pathname === "/api/health") {
@@ -1646,7 +1650,9 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           searchParams: url.searchParams,
         });
         if (voiceUpdGet.handled) return sendJson(res, voiceUpdGet.status ?? 200, voiceUpdGet.payload);
-        const settingsGet = await handleSettingsGetRoute(store, getPort, pathname);
+        const settingsGet = await handleSettingsGetRoute(store, getPort, pathname, {
+          pairedDevices: remoteAccessMgr.listPairedDevices(),
+        });
         if (settingsGet.handled) return sendJson(res, settingsGet.status ?? 200, settingsGet.payload);
         const composioGet = await handleComposioGetRoute(store, pathname);
         if (composioGet.handled) return sendJson(res, composioGet.status ?? 200, composioGet.payload);
@@ -2973,6 +2979,7 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
           tunnelEnabled: typeof body.tunnelEnabled === "boolean" ? body.tunnelEnabled : undefined,
           customDomain: typeof body.customDomain === "string" ? body.customDomain : undefined,
           rotateToken: body.rotateToken === true,
+          revokeDevices: body.revokeDevices === true,
           requireLanAuth: typeof body.requireLanAuth === "boolean" ? body.requireLanAuth : undefined,
           remoteControlEnabled:
             typeof body.remoteControlEnabled === "boolean" ? body.remoteControlEnabled : undefined,
@@ -2983,6 +2990,51 @@ const slimDocs = (rawSnap.docs ?? []).map(toSlimDoc);
         const snap = store.getSnapshot();
         const status = await remoteAccessMgr.getMobileConnectStatus(snap.me.deviceName || os.hostname());
         sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/connect/mobile/pair") {
+        const headerDevId = Array.isArray(req.headers["x-threepace-device-id"])
+          ? req.headers["x-threepace-device-id"][0]
+          : req.headers["x-threepace-device-id"];
+        const paired = remoteAccessMgr.pairDevice({
+          deviceId:
+            typeof body.deviceId === "string" && body.deviceId.trim()
+              ? body.deviceId.trim()
+              : typeof headerDevId === "string" && headerDevId.trim()
+                ? headerDevId.trim()
+                : undefined,
+          deviceName: typeof body.deviceName === "string" ? body.deviceName : undefined,
+          platform: typeof body.platform === "string" ? body.platform : "ios",
+          channel: typeof body.channel === "string" ? body.channel : undefined,
+          lastIp: req.socket?.remoteAddress ?? undefined,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          deviceId: paired.device.id,
+          deviceToken: paired.deviceToken,
+          device: paired.device,
+          devCockpit: (process.env.THREE_PACE_MODE ?? "").trim().toLowerCase() === "dev",
+        });
+        return;
+      }
+
+      if (method === "DELETE" && (params = matchPath(pathname, "/api/connect/mobile/devices/:deviceId"))) {
+        const targetDeviceId = decodeURIComponent(params.deviceId ?? "").trim();
+        if (!targetDeviceId) {
+          sendJson(res, 400, { ok: false, error: "missing_device_id", message: "缺少设备 ID" });
+          return;
+        }
+        const revoked = remoteAccessMgr.revokeDevice(targetDeviceId);
+        removeMobilePushDevice(targetDeviceId, store.dataDir);
+        const snap = store.getSnapshot();
+        const status = await remoteAccessMgr.getMobileConnectStatus(snap.me.deviceName || os.hostname());
+        sendJson(res, 200, {
+          ok: true,
+          revoked: revoked.revoked,
+          remainingCount: revoked.remainingCount,
+          status,
+        });
         return;
       }
 

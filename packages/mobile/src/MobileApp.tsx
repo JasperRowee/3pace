@@ -15,7 +15,7 @@ import type {
 } from "@3pace/shared";
 import { cn } from "@3pace/ui";
 import { Clock, Loader2, MessageCircle } from "lucide-react";
-import { createMobileApi } from "./api.ts";
+import { createMobileApi, getNativeConfig, type ThreePaceNativeConfig } from "./api.ts";
 import { MobileI18nProvider } from "./lib/i18n.tsx";
 import {
   clearPendingOfflineShares,
@@ -106,6 +106,47 @@ export function MobileApp({
   });
 
   const { isDuoWide, isSplitWide, railEdge } = useDuoLayout({ embeddedPreview });
+
+  const [isDevCockpit, setIsDevCockpit] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    if (getNativeConfig()?.devCockpit) return true;
+    try {
+      return new URLSearchParams(window.location.search).get("devCockpit") === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onNativeConfig = (e: Event) => {
+      const detail = (e as CustomEvent<ThreePaceNativeConfig | undefined>).detail;
+      if (detail?.devCockpit || getNativeConfig()?.devCockpit) {
+        setIsDevCockpit(true);
+      }
+    };
+    window.addEventListener("3pace:native-config", onNativeConfig);
+    return () => window.removeEventListener("3pace:native-config", onNativeConfig);
+  }, []);
+
+  const devCockpitThread = useMemo(() => {
+    if (!isDevCockpit) return null;
+    const threads = snapshot.threads ?? [];
+    return (
+      threads.find((t) => t.id === "thr_grp_dev_cockpit") ??
+      threads.find((t) => t.kind === "group") ??
+      threads[0] ??
+      null
+    );
+  }, [isDevCockpit, snapshot.threads]);
+
+  const openNativeHostSetup = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const wk = (window as unknown as {
+      webkit?: { messageHandlers?: { threePace?: { postMessage?: (payload: unknown) => void } } };
+    }).webkit;
+    wk?.messageHandlers?.threePace?.postMessage?.({ action: "openHostSetup" });
+  }, []);
 
   const [activeTab, setActiveTab] = useState<MobileTabId>("chats");
   const [stack, setStack] = useState<StackScreenState[]>([]);
@@ -794,6 +835,116 @@ export function MobileApp({
               ...(pendingOfflineShares.length > 0 ? { ["--tp-safe-top" as string]: "0px" } : {}),
             }}
           >
+          {isDevCockpit ? (
+            devCockpitThread ? (
+              <ChatDetailScreen
+                key={devCockpitThread.id}
+                inline
+                thread={devCockpitThread}
+                snapshot={snapshot}
+                api={api}
+                cachedEngines={engines}
+                isOffline={isOffline}
+                localMessages={localMessagesByThread[devCockpitThread.id] ?? []}
+                cardStatusOverrides={cardStatusOverrides}
+                installedSkillOverrides={installedSkillOverrides}
+                diffStatusOverrides={diffStatusOverrides}
+                pinnedOverride={pinnedOverrides[devCockpitThread.id]}
+                mutedOverride={mutedOverrides[devCockpitThread.id]}
+                onTogglePinnedLocal={(id, pin) => setPinnedOverrides((p) => ({ ...p, [id]: pin }))}
+                onToggleMutedLocal={(id, m) => setMutedOverrides((p) => ({ ...p, [id]: m }))}
+                onOpenThread={openThread}
+                onAppendLocalMessage={(msg) =>
+                  setLocalMessagesByThread((p) => ({
+                    ...p,
+                    [devCockpitThread.id]: [...(p[devCockpitThread.id] ?? []), msg],
+                  }))
+                }
+                onResolveCardLocal={(id, st) => setCardStatusOverrides((p) => ({ ...p, [id]: st }))}
+                onInstallSkillLocal={(skillId) => setInstalledSkillOverrides((p) => ({ ...p, [skillId]: true }))}
+                onUpdateDiffLocal={(id, st) => setDiffStatusOverrides((p) => ({ ...p, [id]: st }))}
+                onOpenDoc={(docId) => pushScreen({ kind: "doc", docId })}
+                onOpenLocalFile={(filePath, title) => pushScreen({ kind: "local_file", filePath, title })}
+                pendingComposerShare={pendingComposerShare}
+                onConsumeComposerShare={(seq) =>
+                  setPendingComposerShare((prev) => (prev && prev.seq === seq ? null : prev))
+                }
+                onBack={() => {}}
+                headerLeftAccessory={
+                  <button
+                    type="button"
+                    onClick={openNativeHostSetup}
+                    aria-label="连接与 Tailscale 设置"
+                    title="连接与 Tailscale 设置"
+                    className="tp-tap"
+                    style={{
+                      width: 32,
+                      minWidth: 32,
+                      height: 32,
+                      minHeight: 32,
+                      borderRadius: 10,
+                      border: "0.5px solid var(--m-hairline)",
+                      background: "var(--m-elevated, var(--m-canvas))",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: 999,
+                        background:
+                          connectionState === "connected"
+                            ? "#10B981"
+                            : connectionState === "reconnecting"
+                              ? "#F59E0B"
+                              : "#EF4444",
+                      }}
+                    />
+                  </button>
+                }
+              />
+            ) : (
+              <div
+                style={{
+                  flex: 1,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 12,
+                  padding: 24,
+                  color: "var(--m-ink-3)",
+                }}
+              >
+                <Loader2 size={22} className="animate-spin" />
+                <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--m-ink-2)" }}>
+                  正在同步 3pace Dev 群聊…
+                </span>
+                <button
+                  type="button"
+                  onClick={openNativeHostSetup}
+                  className="tp-tap"
+                  style={{
+                    height: 34,
+                    padding: "0 14px",
+                    borderRadius: 999,
+                    border: "0.5px solid var(--m-hairline)",
+                    background: "var(--m-elevated, var(--m-canvas))",
+                    color: "var(--m-ink)",
+                    fontSize: 12.5,
+                    fontWeight: 500,
+                  }}
+                >
+                  连接与 Tailscale 设置
+                </button>
+              </div>
+            )
+          ) : (
+            <>
           {activeTab === "chats" &&
             (isSplitWide ? (
               <div className="tp-duo-split-shell">
@@ -969,9 +1120,12 @@ export function MobileApp({
             onRefresh={onRefresh}
           />
         )}
+            </>
+          )}
           </div>
         </div>
 
+      {!isDevCockpit && (
       <MobileTabBar
         activeTab={activeTab}
         totalUnread={totalUnread}
@@ -992,6 +1146,7 @@ export function MobileApp({
         pinnedMiniApps={snapshot.miniApps.filter((a) => Boolean(a.pinnedToNav))}
         onOpenPinnedMiniApp={(appId) => pushScreen({ kind: "mini_app", appId })}
       />
+      )}
 
       {topScreen?.kind === "thread" && activeThread && (
         <ChatDetailScreen

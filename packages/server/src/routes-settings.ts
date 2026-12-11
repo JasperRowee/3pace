@@ -29,6 +29,15 @@ export async function handleSettingsGetRoute(
   store: ThreePaceStore,
   getPort: () => number,
   pathname: string,
+  opts?: {
+    pairedDevices?: Array<{
+      id: string;
+      name: string;
+      platform: string;
+      online: boolean;
+      lastSeenAt: number;
+    }>;
+  },
 ): Promise<ExtRouteResult> {
   if (pathname === "/api/settings") {
     return {
@@ -45,6 +54,14 @@ export async function handleSettingsGetRoute(
   }
   if (pathname === "/api/pairing/info") {
     const info = await getPairingInfo(store, getPort());
+    if (opts?.pairedDevices && opts.pairedDevices.length > 0) {
+      const seen = new Set(opts.pairedDevices.map((d) => d.id));
+      const merged = [
+        ...opts.pairedDevices,
+        ...(info.pairedDevices ?? []).filter((d) => !seen.has(d.id)),
+      ];
+      return { handled: true, status: 200, payload: { ...info, pairedDevices: merged } };
+    }
     return { handled: true, status: 200, payload: info };
   }
   if (pathname === "/api/vault/keys") {

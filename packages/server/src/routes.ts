@@ -876,7 +876,15 @@ export function createRequestHandler(
 
     try {
       if (method === "GET" && pathname === "/api/health") {
-        sendJson(res, 200, { ok: true, service: "@3pace/server", port: getPort(), dataDir: store.dataDir, journalMode: store.getJournalMode(), at: Date.now() });
+        sendJson(res, 200, {
+          ok: true,
+          service: "@3pace/server",
+          port: getPort(),
+          dataDir: store.dataDir,
+          journalMode: store.getJournalMode(),
+          devCockpit: (process.env.THREE_PACE_MODE ?? "").trim().toLowerCase() === "dev",
+          at: Date.now(),
+        });
         return;
       }
 

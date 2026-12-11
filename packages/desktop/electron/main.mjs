@@ -35,8 +35,25 @@ const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
-const SERVER_PORT = 19300;
+const IS_DEV_COCKPIT =
+  (process.env.THREE_PACE_MODE ?? "").trim().toLowerCase() === "dev" ||
+  fs.existsSync(path.join(process.resourcesPath ?? "", "dev-mode.flag")) ||
+  app.getName() === "3pace Dev";
+const SERVER_PORT = IS_DEV_COCKPIT ? Number(process.env.PORT || 19310) : 19300;
 const DEV_PORT = 15300;
+
+if (IS_DEV_COCKPIT) {
+  process.env.THREE_PACE_MODE = "dev";
+  if (!process.env.THREE_PACE_DATA_DIR) {
+    process.env.THREE_PACE_DATA_DIR = path.join(os.homedir(), ".3pace-dev");
+  }
+  try {
+    app.setName("3pace Dev");
+    app.setPath("userData", path.join(app.getPath("appData"), "3pace-dev"));
+  } catch {
+    // ignore early path override errors
+  }
+}
 
 let spawnedServer = null;
 let ipcRegistered = false;
@@ -2086,6 +2103,13 @@ async function ensureLocalServer() {
   const bundledServer = bundledServerCandidates.find((candidate) => fs.existsSync(candidate));
   const useProcessGroup = process.platform !== "win32";
 
+  const devCockpitEnv = IS_DEV_COCKPIT
+    ? {
+        THREE_PACE_MODE: "dev",
+        THREE_PACE_DATA_DIR: process.env.THREE_PACE_DATA_DIR || path.join(os.homedir(), ".3pace-dev"),
+      }
+    : {};
+
   if (bundledServer) {
     spawnedServer = spawn(process.execPath, [bundledServer], {
       cwd: REPO_ROOT,
@@ -2094,6 +2118,7 @@ async function ensureLocalServer() {
       env: {
         ...process.env,
         ...bridgeEnv,
+        ...devCockpitEnv,
         ELECTRON_RUN_AS_NODE: "1",
         PATH: FULL_PATH,
         PORT: String(SERVER_PORT),
@@ -2109,7 +2134,7 @@ async function ensureLocalServer() {
       cwd: REPO_ROOT,
       stdio: "inherit",
       detached: useProcessGroup,
-      env: { ...process.env, ...bridgeEnv, PATH: FULL_PATH, PORT: String(SERVER_PORT) },
+      env: { ...process.env, ...bridgeEnv, ...devCockpitEnv, PATH: FULL_PATH, PORT: String(SERVER_PORT) },
     });
   }
 
@@ -3084,7 +3109,12 @@ async function createMainWindowImpl() {
   const prodHtml = path.resolve(__dirname, "../dist/index.html");
   const forceProd = process.env.THREE_PACE_PROD === "1" || app.isPackaged;
   const devUrl = process.env.VITE_DEV_SERVER_URL || `http://127.0.0.1:${DEV_PORT}`;
-  const targetProdUrl = `http://127.0.0.1:${SERVER_PORT}/`;
+  const targetProdUrl = IS_DEV_COCKPIT
+    ? `http://127.0.0.1:${SERVER_PORT}/?devCockpit=1`
+    : `http://127.0.0.1:${SERVER_PORT}/`;
+  if (IS_DEV_COCKPIT) {
+    win.setTitle("3pace Dev");
+  }
 
   let failRetries = 0;
   win.webContents.on("did-fail-load", (_event, errorCode, _desc, validatedURL) => {
@@ -3852,17 +3882,19 @@ if (!gotSingleInstanceLock) {
     } catch {
       // ignore session pre-warm errors
     }
-    try {
-      app.setAsDefaultProtocolClient("threepace");
-    } catch (err) {
-      console.warn(
-        "[3pace] failed to register threepace:// protocol:",
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-    setupMenuBarTray();
-    if (process.platform === "darwin") {
-      void pinToFinderSidebar(getDefaultThreePaceFilesDir(), { silent: true }).catch(() => {});
+    if (!IS_DEV_COCKPIT) {
+      try {
+        app.setAsDefaultProtocolClient("threepace");
+      } catch (err) {
+        console.warn(
+          "[3pace] failed to register threepace:// protocol:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      setupMenuBarTray();
+      if (process.platform === "darwin") {
+        void pinToFinderSidebar(getDefaultThreePaceFilesDir(), { silent: true }).catch(() => {});
+      }
     }
     return createMainWindow();
   });

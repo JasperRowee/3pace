@@ -1,10 +1,16 @@
+import os from "node:os";
+import path from "node:path";
 import { SERVER_PORT } from "@3pace/shared";
+import { isDevCockpitMode } from "./dev-cockpit.ts";
 import { startThreePaceServer } from "./index.ts";
 
 async function main(): Promise<void> {
-  const port = Number(process.env.PORT || SERVER_PORT);
+  const devCockpit = isDevCockpitMode();
+  const port = Number(process.env.PORT || (devCockpit ? 19310 : SERVER_PORT));
   const host = process.env.HOST || "0.0.0.0";
-  const dataDir = process.env.THREE_PACE_DATA_DIR?.trim() || undefined;
+  const dataDir =
+    process.env.THREE_PACE_DATA_DIR?.trim() ||
+    (devCockpit ? path.join(os.homedir(), ".3pace-dev") : undefined);
   const running = await startThreePaceServer({ port, host, ...(dataDir ? { dataDir } : {}) });
   console.log(`[@3pace/server] listening on ${running.baseUrl} (SQLite WAL: ${running.store.dbPath})`);
 

@@ -17,6 +17,7 @@
     "dev:electron": "pnpm --filter @3pace/desktop dev:electron",
     "build": "pnpm --filter @3pace/desktop build",
     "build:dmg": "node scripts/build-dmg.mjs",
+    "build:dev-app": "node scripts/build-dev-app.mjs",
     "typecheck": "pnpm --filter './packages/*' typecheck",
     "test": "vitest run"
   },

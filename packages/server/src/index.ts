@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { SERVER_PORT } from "@3pace/shared";
 import { resolveThreadExecutionWorkspace, stopAllAiRuns } from "./ai/runner.ts";
 import { continueStoppedBotMessage, recoverInterruptedRunsOnStartup } from "./chat-engine.ts";
+import { ensureDevCockpitSeed, isDevCockpitMode } from "./dev-cockpit.ts";
 import { killAllChromeRenders } from "./runtime/chrome-bounded-exec.ts";
 import { pruneOrphanGroupBotIds } from "./crud-handlers.ts";
 import { ThreePaceStore, resolveDataDir } from "./db.ts";
@@ -142,8 +143,14 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
     });
   });
 
+  const devCockpit = isDevCockpitMode();
+  if (devCockpit) {
+    ensureDevCockpitSeed(store);
+  }
   scheduler.start();
-  heartbeatScheduler.start();
+  if (!devCockpit) {
+    heartbeatScheduler.start();
+  }
   setUpdaterEventBroadcaster((evt) => store.broadcast(evt));
   remoteAccess.syncRuntimeState();
   recoverInterruptedRunsOnStartup(store);
@@ -154,8 +161,10 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
     resolveExecutor: (dryRun) => buildRealWorkflowAgentExecutorForStore(store, dryRun),
   });
   hydrateWakeupWatchers(store);
-  startCloudSyncLoop(store);
-  void p2p.start();
+  if (!devCockpit) {
+    startCloudSyncLoop(store);
+    void p2p.start();
+  }
   if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
     ensureBundledToolingBackground(store.dataDir);
   }

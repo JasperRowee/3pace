@@ -88,6 +88,31 @@ function AppShell() {
     refreshSnapshot,
   } = useAppState();
 
+  const isDevCockpit = useMemo(
+    () =>
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("devCockpit") === "1",
+    [],
+  );
+
+  useEffect(() => {
+    if (!isDevCockpit) return;
+    document.title = "3pace Dev";
+    if (activeSection !== "messages") {
+      setActiveSection("messages");
+    }
+    const threads = snapshot.threads ?? [];
+    if (threads.length > 0) {
+      const devThread =
+        threads.find((t) => t.id === "thr_grp_dev_cockpit") ??
+        threads.find((t) => t.kind === "group") ??
+        threads[0];
+      if (devThread) {
+        openThread(devThread.id);
+      }
+    }
+  }, [isDevCockpit, activeSection, setActiveSection, snapshot.threads, openThread]);
+
   const [profileModal, setProfileModal] = useState<{
     open: boolean;
     mode: "me" | "friend";
@@ -397,8 +422,28 @@ function AppShell() {
     );
   }
 
-  if (!loading && serverConnected && !snapshot.me.onboardedAt) {
+  if (!isDevCockpit && !loading && serverConnected && !snapshot.me.onboardedAt) {
     return <Onboarding />;
+  }
+
+  if (isDevCockpit) {
+    return (
+      <div
+        className="flex h-full w-full overflow-hidden"
+        style={{ background: "var(--bg-canvas)", color: "var(--ink-primary)" }}
+      >
+        <main className="flex h-full min-w-0 flex-1 overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            <MessagesView isActive={true} />
+          </div>
+        </main>
+        <BotProfileModal
+          open={Boolean(botProfileModal.botId)}
+          botId={botProfileModal.botId}
+          onClose={() => setBotProfileModal({ open: false, botId: null })}
+        />
+      </div>
+    );
   }
 
   return (

@@ -17,6 +17,7 @@ import {
   Mail,
   Maximize2,
   MessageSquare,
+  MoreHorizontal,
   PanelLeft,
   PanelLeftOpen,
   PenLine,
@@ -1700,9 +1701,10 @@ export function ChatMailShell() {
   const [collabEntries, setCollabEntries] = useState<CollabEntry[]>([]);
   const [signatures, setSignatures] = useState<MailSignatureRecord[]>([]);
 
-  // Floating Top Pill hover-expansion & account dropdown state
+  // Floating Top Pill hover-expansion & overflow menu state
   const [pillHovered, setPillHovered] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const pillOpenTimerRef = useRef<number | null>(null);
   const pillCloseTimerRef = useRef<number | null>(null);
   const pillRef = useRef<HTMLDivElement | null>(null);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1714,21 +1716,32 @@ export function ChatMailShell() {
       window.clearTimeout(pillCloseTimerRef.current);
       pillCloseTimerRef.current = null;
     }
-    setPillHovered(true);
-  }, []);
+    if (pillHovered || pillOpenTimerRef.current !== null) return;
+    pillOpenTimerRef.current = window.setTimeout(() => {
+      pillOpenTimerRef.current = null;
+      setPillHovered(true);
+    }, 280);
+  }, [pillHovered]);
 
   const handlePillMouseLeave = useCallback(() => {
+    if (pillOpenTimerRef.current !== null) {
+      window.clearTimeout(pillOpenTimerRef.current);
+      pillOpenTimerRef.current = null;
+    }
     if (pillCloseTimerRef.current !== null) {
       window.clearTimeout(pillCloseTimerRef.current);
     }
     pillCloseTimerRef.current = window.setTimeout(() => {
       pillCloseTimerRef.current = null;
       setPillHovered(false);
-    }, 180);
+    }, 220);
   }, []);
 
   useEffect(() => {
     return () => {
+      if (pillOpenTimerRef.current !== null) {
+        window.clearTimeout(pillOpenTimerRef.current);
+      }
       if (pillCloseTimerRef.current !== null) {
         window.clearTimeout(pillCloseTimerRef.current);
       }
@@ -3315,13 +3328,13 @@ export function ChatMailShell() {
               </span>
             )}
 
-            {/* Hover-Expanded Action Controls (smoothly reveals rightward) */}
+            {/* Hover-Expanded Action Controls (compact & calm rightward reveal) */}
             <div
-              className={`flex items-center gap-1 transition-[max-width,opacity,margin] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              className={`flex items-center gap-0.5 transition-[max-width,opacity,margin] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
                 pillExpanded
                   ? accountMenuOpen
-                    ? "ml-2 max-w-[720px] overflow-visible opacity-100"
-                    : "ml-2 max-w-[720px] overflow-hidden opacity-100"
+                    ? "ml-1.5 max-w-[168px] overflow-visible opacity-100"
+                    : "ml-1.5 max-w-[168px] overflow-hidden opacity-100"
                   : "pointer-events-none ml-0 max-w-0 overflow-hidden opacity-0"
               }`}
             >
@@ -3330,30 +3343,75 @@ export function ChatMailShell() {
                 aria-hidden="true"
               />
 
-              {/* Custom Account Filter Dropdown (keeps pill expanded while open) */}
+              {/* Manual Sync */}
+              <button
+                type="button"
+                onClick={() => void handleManualSync()}
+                disabled={scanning}
+                title="同步邮箱"
+                className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <RefreshCw size={13} strokeWidth={1.8} className={scanning ? "animate-spin" : ""} />
+              </button>
+
+              {/* Toggle Mail-Only Filter */}
+              {activeConversation && (
+                <button
+                  type="button"
+                  onClick={() => setStreamFilter((f) => (f === "all" ? "mail_only" : "all"))}
+                  title={streamFilter === "mail_only" ? "当前：仅邮件（点击查看全部）" : "切换仅看邮件"}
+                  className={`tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 transition-colors ${
+                    streamFilter === "mail_only"
+                      ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                      : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  <Filter size={12.5} strokeWidth={1.85} />
+                </button>
+              )}
+
+              {/* Delete Conversation */}
+              {activeConversation && (
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteConversation()}
+                  title="删除此发件人会话"
+                  className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] transition-colors hover:bg-red-50 hover:text-red-600"
+                >
+                  <Trash2 size={13} strokeWidth={1.8} />
+                </button>
+              )}
+
+              {/* Compact Overflow Menu (Accounts, Import History, + Mailbox, Signature) */}
               <div ref={accountMenuRef} className="relative shrink-0">
                 <button
                   type="button"
                   onClick={() => setAccountMenuOpen((v) => !v)}
-                  title="按邮箱账号筛选"
-                  className="tp-press inline-flex h-[26px] max-w-[132px] cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  title="更多邮箱操作"
+                  className={`tp-press relative inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-full border-0 transition-colors ${
+                    accountMenuOpen
+                      ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                      : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  }`}
                 >
-                  <span className="truncate">
-                    {accountFilter === "all"
-                      ? "全部账号"
-                      : accountFilter === "gmail"
-                        ? "Gmail"
-                        : boundAccounts.find((a) => a.id === accountFilter)?.email ?? "全部账号"}
-                  </span>
-                  <ChevronDown size={11.5} className="shrink-0 text-[var(--ink-tertiary)]" />
+                  <MoreHorizontal size={14} strokeWidth={1.9} />
+                  {accountFilter !== "all" && (
+                    <span
+                      className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-[var(--ink-primary)]"
+                      aria-hidden="true"
+                    />
+                  )}
                 </button>
 
                 {accountMenuOpen && (
                   <div
                     onMouseEnter={handlePillMouseEnter}
                     onMouseLeave={handlePillMouseLeave}
-                    className="absolute top-full left-0 z-50 mt-2 min-w-[172px] rounded-xl border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-popover)]"
+                    className="absolute top-full right-0 z-50 mt-2 w-[196px] rounded-xl border-[0.5px] border-[var(--edge-hairline)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-popover)]"
                   >
+                    <div className="px-2.5 pt-1 pb-1 text-[10.5px] font-medium text-[var(--ink-muted)]">
+                      筛选账号
+                    </div>
                     {[
                       { key: "all", label: "全部账号" },
                       { key: "gmail", label: "Gmail" },
@@ -3379,118 +3437,59 @@ export function ChatMailShell() {
                         </button>
                       );
                     })}
+
+                    <div className="my-1 h-px bg-[var(--edge-hairline)]" />
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        setBindError(null);
+                        setBindAdvancedOpen(false);
+                        setBindModalOpen(true);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                    >
+                      <Plus size={13} strokeWidth={2} />
+                      <span>连接新邮箱</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        openSignatureModal();
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <PenLine size={12.5} strokeWidth={1.9} />
+                        <span>邮件签名</span>
+                      </span>
+                      {hasActiveSignature && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={importingHistory}
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        void handleImportHistory();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+                    >
+                      {importingHistory ? (
+                        <Loader2 size={12.5} strokeWidth={1.8} className="animate-spin" />
+                      ) : (
+                        <Download size={12.5} strokeWidth={1.8} />
+                      )}
+                      <span>导入历史邮件</span>
+                    </button>
                   </div>
                 )}
               </div>
-
-              {/* Content Filter Segmented Control (when in email conversation) */}
-              {activeConversation && (
-                <div
-                  className="inline-flex h-[26px] shrink-0 items-center rounded-full bg-[#F4F4F5] p-0.5"
-                  style={{ border: "0.5px solid var(--edge-hairline)" }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setStreamFilter("all")}
-                    className="h-[22px] cursor-pointer rounded-full border-0 px-2 text-[11px] font-medium whitespace-nowrap transition-colors"
-                    style={{
-                      background: streamFilter === "all" ? "#FFFFFF" : "transparent",
-                      color: streamFilter === "all" ? "#18181B" : "#71717A",
-                      boxShadow:
-                        streamFilter === "all" ? "0 1px 2px rgba(15, 23, 42, 0.06)" : "none",
-                    }}
-                  >
-                    全部
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStreamFilter("mail_only")}
-                    className="inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full border-0 px-2 text-[11px] font-medium whitespace-nowrap transition-colors"
-                    style={{
-                      background: streamFilter === "mail_only" ? "#FFFFFF" : "transparent",
-                      color: streamFilter === "mail_only" ? "#18181B" : "#71717A",
-                      boxShadow:
-                        streamFilter === "mail_only" ? "0 1px 2px rgba(15, 23, 42, 0.06)" : "none",
-                    }}
-                  >
-                    <Filter size={10} />
-                    仅邮件
-                  </button>
-                </div>
-              )}
-
-              {/* Import All History Emails via Composio */}
-              <button
-                type="button"
-                onClick={() => void handleImportHistory()}
-                disabled={importingHistory}
-                title="通过 Composio 导入全部历史邮件"
-                className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50"
-              >
-                {importingHistory ? (
-                  <Loader2 size={12.5} strokeWidth={1.8} className="animate-spin" />
-                ) : (
-                  <Download size={12.5} strokeWidth={1.8} />
-                )}
-                <span>导入历史</span>
-              </button>
-
-              {/* Manual Sync */}
-              <button
-                type="button"
-                onClick={() => void handleManualSync()}
-                disabled={scanning}
-                title="立即同步全部邮箱"
-                className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-              >
-                <RefreshCw size={13} strokeWidth={1.8} className={scanning ? "animate-spin" : ""} />
-              </button>
-
-              {/* Bind New Mailbox (+ 邮箱) */}
-              <button
-                type="button"
-                onClick={() => {
-                  setBindError(null);
-                  setBindAdvancedOpen(false);
-                  setBindModalOpen(true);
-                }}
-                title="连接新邮箱"
-                className="tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[#18181B] transition-colors hover:bg-[#E4E4E7]"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <Plus size={11.5} strokeWidth={2.2} />
-                <span>邮箱</span>
-              </button>
-
-              {/* Email Signature Settings (签名) */}
-              <button
-                type="button"
-                onClick={openSignatureModal}
-                title="邮件签名设置（支持富文本与图片 Logo）"
-                className="tp-press relative inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[#F4F4F5] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[#18181B] transition-colors hover:bg-[#E4E4E7]"
-                style={{ border: "0.5px solid var(--edge-hairline)" }}
-              >
-                <PenLine size={11.5} strokeWidth={2} />
-                <span>签名</span>
-                {hasActiveSignature && (
-                  <span
-                    className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-                    title="已启用邮件签名"
-                  />
-                )}
-              </button>
-
-              {/* Delete Conversation */}
-              {activeConversation && (
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteConversation()}
-                  title="删除此发件人会话"
-                  className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-muted)] transition-colors hover:bg-red-50 hover:text-red-600"
-                >
-                  <Trash2 size={13} strokeWidth={1.8} />
-                </button>
-              )}
             </div>
           </div>
         </header>

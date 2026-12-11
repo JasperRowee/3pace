@@ -317,7 +317,72 @@ function ThreePaceMark({ size = 44 }: { size?: number }) {
   );
 }
 
-/** Auto-height sandboxed HTML email frame matching desktop ChatMailShell precision */
+type CleanMailBlock =
+  | { kind: "heading"; text: string }
+  | { kind: "bullet"; text: string }
+  | { kind: "para"; text: string };
+
+/**
+ * Strips all HTML, CSS, scripts, tracking links, and code noise from an email body
+ * and returns comfortable, structured reader blocks (headings, bullets, paragraphs).
+ */
+function parseCleanEmailBlocks(raw: string, subject: string): CleanMailBlock[] {
+  if (!raw || !raw.trim()) return [];
+  const text = raw
+    .replace(/<style[\s\S]*?<\/style>/gi, "\n")
+    .replace(/<script[\s\S]*?<\/script>/gi, "\n")
+    .replace(/<head[\s\S]*?<\/head>/gi, "\n")
+    .replace(/<!--[\s\S]*?-->/g, "\n")
+    .replace(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi, "\n## $1\n")
+    .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "\n• $1\n")
+    .replace(/<(?:br|\/p|\/div|\/tr|\/section|\/article|\/table)\b[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n) || 32))
+    .replace(/[a-z0-9.#@_-]+\s*\{[^{}]{10,400}\}/gi, " ")
+    .replace(/https?:\/\/\S{45,}/gi, "")
+    .replace(/\r/g, "");
+
+  const subjectNorm = (subject || "").trim().toLowerCase();
+  const rawLines = text
+    .split("\n")
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter((l) => {
+      if (!l || l.length < 2) return false;
+      if (/^[-_=*~·•]{3,}$/.test(l)) return false;
+      if (/^(unsubscribe|view in browser|view this email|manage preferences|privacy policy|copyright\s*©|©\s*20\d\d)/i.test(l)) return false;
+      if (subjectNorm && l.toLowerCase() === subjectNorm) return false;
+      return true;
+    });
+
+  const blocks: CleanMailBlock[] = [];
+  const seen = new Set<string>();
+  for (const line of rawLines) {
+    const key = line.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    if (line.startsWith("## ")) {
+      const h = line.slice(3).trim();
+      if (h) blocks.push({ kind: "heading", text: h });
+    } else if (/^[•\-*]\s+/.test(line) || /^\d+\.\s+/.test(line)) {
+      blocks.push({ kind: "bullet", text: line.replace(/^[•\-*]\s+/, "") });
+    } else if (line.length <= 36 && /[:：]$/.test(line)) {
+      blocks.push({ kind: "heading", text: line.replace(/[:：]$/, "") });
+    } else {
+      blocks.push({ kind: "para", text: line });
+    }
+    if (blocks.length >= 24) break;
+  }
+  return blocks;
+}
+
+/** Auto-height & auto-scale sandboxed HTML email frame (lazy-mounted + zero clipping on 600px tables!) */
 function HtmlMailFrame({
   html,
   id,
@@ -327,15 +392,38 @@ function HtmlMailFrame({
   id: string;
   onHeightChange?: () => void;
 }) {
-  const [height, setHeight] = useState(110);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [mounted, setMounted] = useState(false);
+  const [height, setHeight] = useState(140);
   const onChangeRef = useRef(onHeightChange);
   onChangeRef.current = onHeightChange;
 
   useEffect(() => {
+    if (mounted) return;
+    const el = hostRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setMounted(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setMounted(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "220px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [mounted]);
+
+  useEffect(() => {
+    if (!mounted) return;
     const onMsg = (e: MessageEvent) => {
       const d = e.data as { __mMailFrame?: string; h?: number } | null;
       if (d?.__mMailFrame === id && typeof d.h === "number" && d.h > 20) {
-        const nextH = Math.min(2400, Math.max(72, Math.ceil(d.h) + 6));
+        const nextH = Math.min(3200, Math.max(80, Math.ceil(d.h) + 8));
         setHeight((prev) => {
           if (Math.abs(prev - nextH) > 2) {
             requestAnimationFrame(() => onChangeRef.current?.());
@@ -347,21 +435,29 @@ function HtmlMailFrame({
     };
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
-  }, [id]);
+  }, [id, mounted]);
 
   const wrapped = useMemo(() => {
-    const inject = `<style>html,body{margin:0!important;padding:0!important;background:#fff!important;overflow-x:hidden!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}table{max-width:100%!important;}</style><script>(function(){function s(){var b=document.body,d=document.documentElement;var h=Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,d?d.scrollHeight:0);parent.postMessage({__mMailFrame:${JSON.stringify(id)},h:h},"*");}window.addEventListener("load",s);setTimeout(s,60);setTimeout(s,220);setTimeout(s,600);if(typeof ResizeObserver!=="undefined"&&document.body){new ResizeObserver(s).observe(document.body);}})();</script>`;
+    const inject = `<style>html,body{margin:0!important;padding:0!important;background:#fff!important;overflow:hidden!important;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif!important;}img{max-width:100%!important;height:auto!important;}</style><script>(function(){function fit(){var b=document.body;if(!b)return;b.style.transform="";b.style.transformOrigin="top left";b.style.width="";var vw=window.innerWidth||300;var sw=Math.max(b.scrollWidth,document.documentElement.scrollWidth);var scale=sw>vw+2?(vw/sw):1;if(scale<0.99){b.style.width=sw+"px";b.style.transform="scale("+scale+")";}var sh=Math.max(b.scrollHeight,b.offsetHeight);parent.postMessage({__mMailFrame:${JSON.stringify(id)},h:Math.ceil(sh*scale)},"*");}window.addEventListener("load",fit);setTimeout(fit,80);setTimeout(fit,300);setTimeout(fit,800);if(typeof ResizeObserver!=="undefined"&&document.body){new ResizeObserver(fit).observe(document.body);}})();</script>`;
     return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${inject}</head>`) : `${inject}${html}`;
   }, [html, id]);
 
   return (
-    <iframe
-      title={`m-html-${id}`}
-      sandbox="allow-scripts"
-      srcDoc={wrapped}
-      scrolling="no"
-      style={{ width: "100%", height, border: "none", display: "block", background: "#ffffff", overflow: "hidden" }}
-    />
+    <div ref={hostRef} style={{ width: "100%", minHeight: 80 }}>
+      {mounted ? (
+        <iframe
+          title={`m-html-${id}`}
+          sandbox="allow-scripts"
+          srcDoc={wrapped}
+          scrolling="no"
+          style={{ width: "100%", height, border: "none", display: "block", background: "#ffffff", overflow: "hidden" }}
+        />
+      ) : (
+        <div style={{ height: 96, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11.5, color: "#A1A1AA" }}>
+          加载邮件样式中…
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -413,6 +509,8 @@ export function InboxSheet({
 
   const [threadsByItem, setThreadsByItem] = useState<Record<string, MobileInboxEmailThreadMessage[]>>({});
   const fetchedRef = useRef<Set<string>>(new Set());
+  const [mailRenderMode, setMailRenderMode] = useState<"reader" | "html">("reader");
+  const [expandedMailIds, setExpandedMailIds] = useState<Record<string, boolean>>({});
   const [forcePlain, setForcePlain] = useState<Record<string, boolean>>({});
 
   // Internal @Bot collab & AI drafts (persisted locally)
@@ -759,28 +857,60 @@ export function InboxSheet({
             </div>
 
             {!isSystem && (
-              <button
-                type="button"
-                onClick={() => setStreamFilter((f) => (f === "all" ? "mail_only" : "all"))}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  height: 28,
-                  padding: "0 10px",
-                  borderRadius: 999,
-                  border: "none",
-                  background: streamFilter === "mail_only" ? "#18181b" : "var(--m-subtle, #f4f4f5)",
-                  color: streamFilter === "mail_only" ? "#ffffff" : "var(--m-ink-2)",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  flexShrink: 0,
-                  cursor: "pointer",
-                }}
-              >
-                <Filter size={10.5} />
-                <span>{streamFilter === "mail_only" ? "仅邮件" : "全部"}</span>
-              </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "var(--m-subtle, #f4f4f5)" }}>
+                  {(
+                    [
+                      { id: "reader" as const, label: "正文" },
+                      { id: "html" as const, label: "HTML" },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        setMailRenderMode(m.id);
+                        setForcePlain({});
+                      }}
+                      style={{
+                        height: 24,
+                        padding: "0 9px",
+                        borderRadius: 999,
+                        border: "none",
+                        background: mailRenderMode === m.id ? "#FFFFFF" : "transparent",
+                        color: mailRenderMode === m.id ? "#18181B" : "#71717A",
+                        fontSize: 11,
+                        fontWeight: mailRenderMode === m.id ? 650 : 500,
+                        boxShadow: mailRenderMode === m.id ? "0 1px 2px rgba(15,23,42,0.08)" : "none",
+                        cursor: "pointer",
+                      }}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStreamFilter((f) => (f === "all" ? "mail_only" : "all"))}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 3,
+                    height: 28,
+                    padding: "0 9px",
+                    borderRadius: 999,
+                    border: "none",
+                    background: streamFilter === "mail_only" ? "#18181b" : "var(--m-subtle, #f4f4f5)",
+                    color: streamFilter === "mail_only" ? "#ffffff" : "var(--m-ink-2)",
+                    fontSize: 11,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  <Filter size={10} />
+                  <span>{streamFilter === "mail_only" ? "仅邮件" : "全部"}</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -842,11 +972,16 @@ export function InboxSheet({
                 const threadMsgs = threadsByItem[item.id];
                 const bodyText = threadMsgs?.[0]?.body || info.rawBody;
                 const htmlDoc = extractRenderableHtml(bodyText, info.senderEmail, info.subject);
-                const showHtml = Boolean(htmlDoc) && !forcePlain[item.id];
+                const toggledOverride = forcePlain[item.id];
+                const showHtml = Boolean(htmlDoc) && (toggledOverride !== undefined ? toggledOverride : mailRenderMode === "html");
+                const cleanBlocks = !showHtml ? parseCleanEmailBlocks(bodyText, info.subject) : [];
+                const isExpanded = Boolean(expandedMailIds[item.id]);
+                const visibleBlocks = isExpanded ? cleanBlocks : cleanBlocks.slice(0, 5);
+                const hasMoreBlocks = cleanBlocks.length > 5;
                 return (
                   <div key={item.id} style={{ display: "flex", alignItems: "flex-end", gap: 8 }}>
                     <SenderAvatar email={info.senderEmail} name={info.senderName} size={28} />
-                    <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div style={{ flex: 1, minWidth: 0, maxWidth: "88%", display: "flex", flexDirection: "column", gap: 4 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 4px" }}>
                         <span style={{ fontSize: 11, color: "var(--m-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {info.senderName} · {formatShortTime(item.createdAt)}
@@ -854,7 +989,7 @@ export function InboxSheet({
                         {htmlDoc && (
                           <button
                             type="button"
-                            onClick={() => setForcePlain((p) => ({ ...p, [item.id]: !p[item.id] }))}
+                            onClick={() => setForcePlain((p) => ({ ...p, [item.id]: !showHtml }))}
                             style={{
                               border: "none",
                               background: "transparent",
@@ -868,7 +1003,7 @@ export function InboxSheet({
                             }}
                           >
                             <Code2 size={10.5} />
-                            {showHtml ? "纯文本" : "HTML"}
+                            {showHtml ? "切回正文" : "原 HTML"}
                           </button>
                         )}
                       </div>
@@ -877,8 +1012,8 @@ export function InboxSheet({
                           borderRadius: "16px 16px 16px 5px",
                           background: "var(--bg-elevated, #ffffff)",
                           border: "0.5px solid var(--edge-hairline, rgba(15,23,42,0.08))",
+                          boxShadow: "0 1px 4px rgba(15,23,42,0.03)",
                           overflow: "hidden",
-                          contain: "paint",
                         }}
                       >
                         {showHtml && htmlDoc ? (
@@ -886,11 +1021,59 @@ export function InboxSheet({
                             <HtmlMailFrame html={htmlDoc} id={item.id} onHeightChange={pinToBottom} />
                           </div>
                         ) : (
-                          <div style={{ padding: "11px 13px" }}>
-                            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>{info.subject}</div>
-                            <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--m-ink-2)", whiteSpace: "pre-wrap" }}>
-                              {bodyText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 600)}
+                          <div style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 7 }}>
+                            <div style={{ fontSize: 14, fontWeight: 650, color: "#18181B", lineHeight: 1.4, letterSpacing: "-0.01em" }}>
+                              {info.subject}
                             </div>
+
+                            {visibleBlocks.length > 0 ? (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                {visibleBlocks.map((blk, bIdx) => {
+                                  if (blk.kind === "heading") {
+                                    return (
+                                      <div key={bIdx} style={{ fontSize: 12.5, fontWeight: 650, color: "#18181B", marginTop: bIdx > 0 ? 4 : 0 }}>
+                                        {blk.text}
+                                      </div>
+                                    );
+                                  }
+                                  if (blk.kind === "bullet") {
+                                    return (
+                                      <div key={bIdx} style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 13, lineHeight: 1.6, color: "#3F3F46" }}>
+                                        <span style={{ color: "#A1A1AA", marginTop: 1 }}>•</span>
+                                        <span style={{ flex: 1, wordBreak: "break-word" }}>{blk.text}</span>
+                                      </div>
+                                    );
+                                  }
+                                  return (
+                                    <div key={bIdx} style={{ fontSize: 13, lineHeight: 1.62, color: "#3F3F46", wordBreak: "break-word" }}>
+                                      {blk.text}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div style={{ fontSize: 12.5, color: "#A1A1AA" }}>（此邮件无纯文本正文，可点右上角「原 HTML」查看）</div>
+                            )}
+
+                            {hasMoreBlocks && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedMailIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                                style={{
+                                  alignSelf: "flex-start",
+                                  marginTop: 2,
+                                  padding: "2px 0",
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "#71717A",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                {isExpanded ? "收起内容" : `展开全文（共 ${cleanBlocks.length} 段）`}
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>

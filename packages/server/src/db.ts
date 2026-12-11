@@ -910,6 +910,9 @@ export class ThreePaceStore {
   public readonly vault: DocVault | null = null;
   private schemaVersion = 0;
   private vaultTimers: Array<ReturnType<typeof setTimeout>> = [];
+  private snapshotBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingSnapshotEvent: ServerEvent | null = null;
+  private static readonly SNAPSHOT_COALESCE_MS = 250;
   private pendingVaultEvents: ServerEvent[] = [];
   private persistenceStats: StorePersistenceStats = {
     lastEntitiesWritten: 0,
@@ -1175,12 +1178,32 @@ export class ThreePaceStore {
     return () => { this.listeners.delete(listener); };
   }
 
-  public broadcast(
+  private emitEventNow(
     event: ServerEvent | { type: "message_deleted"; threadId: string; messageId: string; at: number },
   ): void {
     for (const listener of this.listeners) {
       try { listener(event as ServerEvent); } catch { /* ignore broken SSE listener */ }
     }
+  }
+
+  public broadcast(
+    event: ServerEvent | { type: "message_deleted"; threadId: string; messageId: string; at: number },
+  ): void {
+    if (event.type === "snapshot_updated") {
+      if (this.closed) return;
+      this.pendingSnapshotEvent = event as ServerEvent;
+      if (this.snapshotBroadcastTimer) return;
+      this.snapshotBroadcastTimer = setTimeout(() => {
+        this.snapshotBroadcastTimer = null;
+        const pending = this.pendingSnapshotEvent;
+        this.pendingSnapshotEvent = null;
+        if (!pending || this.closed) return;
+        this.emitEventNow(pending);
+      }, ThreePaceStore.SNAPSHOT_COALESCE_MS);
+      this.snapshotBroadcastTimer.unref?.();
+      return;
+    }
+    this.emitEventNow(event);
   }
 
   public mutate<T>(reason: string, fn: (snap: AppBootstrapSnapshot, helpers: StoreHelpers) => T): T {
@@ -1931,6 +1954,11 @@ export class ThreePaceStore {
       }
     }
     this.closeListeners.clear();
+    if (this.snapshotBroadcastTimer) {
+      clearTimeout(this.snapshotBroadcastTimer);
+      this.snapshotBroadcastTimer = null;
+    }
+    this.pendingSnapshotEvent = null;
     for (const t of this.vaultTimers) clearTimeout(t);
     this.vaultTimers = [];
     this.db.close();

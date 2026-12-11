@@ -2180,9 +2180,17 @@ export function ChatStream({
       if (m.role === "system" && typeof m.text === "string" && m.text.includes("已压缩上下文以保持响应速度")) {
         continue;
       }
-      // Hide internal remote workflow dispatch messages (structured flag or legacy text prefix)
-      const isHiddenDispatch = (m as Message & { hiddenDispatch?: boolean }).hiddenDispatch === true;
-      if (isHiddenDispatch || (typeof m.text === "string" && /^@\S+\s+\[工作流「/.test(m.text.trim()))) {
+      // Hide internal bot-to-bot / workflow dispatch & completion relay messages
+      const mFlags = m as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean };
+      const isHiddenDispatch = mFlags.hiddenDispatch === true || mFlags.internalBotComm === true;
+      const trimmedText = typeof m.text === "string" ? m.text.trim() : "";
+      const isLegacyAssignmentRelay =
+        m.role === "system" && /^-\s+\S+（已完成）[:：]/.test(trimmedText);
+      if (
+        isHiddenDispatch ||
+        isLegacyAssignmentRelay ||
+        (trimmedText.length > 0 && /^@\S+\s+\[工作流「/.test(trimmedText))
+      ) {
         continue;
       }
       const diffsCount = reviewDiffsByMessageId.get(m.id)?.length ?? 0;

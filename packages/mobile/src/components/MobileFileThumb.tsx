@@ -13,7 +13,6 @@ export type ExtendedThumbDoc = DocItem & {
 };
 
 type CachedPreview =
-  | { kind: "image"; src: string }
   | { kind: "text"; snippet: string }
   | { kind: "sheet"; rows: string[][] }
   | { kind: "canvas"; shapes: Array<{ x: number; y: number; w: number; h: number; fill: string }> }
@@ -22,84 +21,24 @@ type CachedPreview =
 const previewCache = new Map<string, CachedPreview>();
 const inflightMap = new Map<string, Promise<CachedPreview>>();
 
-// Concurrency limiter for PDF Page-1 rendering so scrolling stays silky 60fps
-let activePdfJobs = 0;
-const pdfQueue: Array<() => void> = [];
-
-function enqueuePdfJob<T>(fn: () => Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const run = () => {
-      activePdfJobs += 1;
-      fn()
-        .then(resolve, reject)
-        .finally(() => {
-          activePdfJobs -= 1;
-          const next = pdfQueue.shift();
-          if (next) next();
-        });
-    };
-    if (activePdfJobs < 2) run();
-    else pdfQueue.push(run);
-  });
+function extractAttachmentThumbUrl(rawUrl: string | undefined, apiBase: string): string | null {
+  if (!rawUrl) return null;
+  const m = rawUrl.match(/\/api\/attachments\/([^/?#]+)(?:\/[^?#]*)?/);
+  if (!m?.[1]) return null;
+  // Exclude avatar filenames which are plain /api/attachments/avatar-xxx.jpg
+  if (/\.(png|jpe?g|webp|gif|svg)$/i.test(m[1])) return null;
+  return resolveAuthedMediaUrl(`/api/attachments/${m[1]}/thumb`, apiBase);
 }
 
-let pdfjsReady: Promise<typeof import("pdfjs-dist/legacy/build/pdf.mjs")> | null = null;
-function loadPdfJs() {
-  if (!pdfjsReady) {
-    pdfjsReady = Promise.all([
-      import("pdfjs-dist/legacy/build/pdf.mjs"),
-      // @ts-expect-error Vite ?url asset import for PDF.js worker
-      import("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url") as Promise<{ default: string }>,
-    ]).then(([pdfjs, workerMod]) => {
-      if (pdfjs.GlobalWorkerOptions && workerMod?.default) {
-        pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
-      }
-      return pdfjs;
-    });
-  }
-  return pdfjsReady;
-}
-
-async function renderPdfFirstPageThumb(authedUrl: string): Promise<CachedPreview> {
-  return enqueuePdfJob(async () => {
-    try {
-      const pdfjs = await loadPdfJs();
-      const loadingTask = pdfjs.getDocument({
-        url: authedUrl,
-        httpHeaders: getAuthHeaders(),
-        disableAutoFetch: true,
-        disableStream: true,
-      });
-      const pdf = await loadingTask.promise;
-      const page = await pdf.getPage(1);
-      const vp0 = page.getViewport({ scale: 1 });
-      const scale = Math.min(0.6, 180 / Math.max(1, vp0.width));
-      const viewport = page.getViewport({ scale });
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(viewport.width));
-      canvas.height = Math.max(1, Math.round(viewport.height));
-      const ctx = canvas.getContext("2d");
-      const destroyPdf = (pdf as unknown as { destroy?: () => Promise<void> }).destroy;
-      if (!ctx) {
-        await destroyPdf?.call(pdf);
-        return { kind: "empty" };
-      }
-      ctx.fillStyle = "#FFFFFF";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvasContext: ctx, viewport, canvas }).promise;
-      const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
-      await destroyPdf?.call(pdf);
-      return { kind: "image", src: dataUrl };
-    } catch {
-      return { kind: "empty" };
-    }
-  });
+function isImageDoc(doc: ExtendedThumbDoc): boolean {
+  const mime = (doc.fileMime || "").toLowerCase();
+  const name = (doc.fileName || doc.title || "").toLowerCase();
+  return mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|svg|heic)$/i.test(name);
 }
 
 function parseCanvasShapes(rawContent: string): Array<{ x: number; y: number; w: number; h: number; fill: string }> {
   const rawShapes: Array<{ x: number; y: number; w: number; h: number; fill: string }> = [];
-  const lines = rawContent.split("\n");
-  for (const line of lines) {
+  for (const line of rawContent.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) continue;
     try {
@@ -145,7 +84,7 @@ function parseCanvasShapes(rawContent: string): Array<{ x: number; y: number; w:
 }
 
 function parseSheetRows(docObj: Record<string, unknown>): string[][] {
-  const tabs = docObj.sheetTabs as Array<{ rows?: unknown[][]; cells?: Record<string, { v?: unknown }> }> | undefined;
+  const tabs = docObj.sheetTabs as Array<{ rows?: unknown[][] }> | undefined;
   if (Array.isArray(tabs) && tabs[0]?.rows && Array.isArray(tabs[0].rows)) {
     return tabs[0].rows.slice(0, 4).map((r) =>
       (Array.isArray(r) ? r.slice(0, 3) : []).map((c) => String(c ?? "").slice(0, 10)),
@@ -154,13 +93,7 @@ function parseSheetRows(docObj: Record<string, unknown>): string[][] {
   return [];
 }
 
-function isImageDoc(doc: ExtendedThumbDoc): boolean {
-  const mime = (doc.fileMime || "").toLowerCase();
-  const name = (doc.fileName || doc.title || "").toLowerCase();
-  return mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|svg|heic)$/i.test(name);
-}
-
-async function resolveDocPreview(doc: ExtendedThumbDoc, apiBase: string): Promise<CachedPreview> {
+async function resolveDocContentPreview(doc: ExtendedThumbDoc, apiBase: string): Promise<CachedPreview> {
   const key = `${doc.id}:${doc.updatedAt ?? 0}`;
   const hit = previewCache.get(key);
   if (hit) return hit;
@@ -169,20 +102,12 @@ async function resolveDocPreview(doc: ExtendedThumbDoc, apiBase: string): Promis
 
   const task = (async (): Promise<CachedPreview> => {
     const cleanBase = apiBase.replace(/\/+$/, "");
-    // 1. PDF Page 1 real render
-    if (doc.kind === "pdf" || /\.pdf$/i.test(doc.fileName || doc.title || "")) {
-      const rawUrl = doc.pdfUrl || doc.fileUrl;
-      if (rawUrl) {
-        const authed = resolveAuthedMediaUrl(rawUrl, cleanBase) || rawUrl;
-        return await renderPdfFirstPageThumb(authed);
-      }
-      return { kind: "empty" };
-    }
-
-    // 2. Design / Board / Doc / Sheet: fetch full doc content if slim bootstrap omitted it
     let content = doc.content || "";
     let fullObj: Record<string, unknown> = doc as unknown as Record<string, unknown>;
-    if (!content.trim() && (doc.kind === "doc" || doc.kind === "design" || doc.kind === "board" || doc.kind === "sheet" || doc.kind === "code" || doc.kind === "slide")) {
+    if (
+      !content.trim() &&
+      (doc.kind === "doc" || doc.kind === "design" || doc.kind === "board" || doc.kind === "sheet" || doc.kind === "code" || doc.kind === "slide")
+    ) {
       try {
         const res = await fetch(`${cleanBase}/api/docs/${encodeURIComponent(doc.id)}`, {
           headers: getAuthHeaders(),
@@ -244,12 +169,21 @@ export function MobileFileThumb({
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState(false);
-  const [imgErr, setImgErr] = useState(false);
+  const [thumbFailed, setThumbFailed] = useState(false);
   const cacheKey = `${item.id}:${item.updatedAt ?? 0}`;
   const [preview, setPreview] = useState<CachedPreview | null>(() => previewCache.get(cacheKey) ?? null);
 
+  const isImg = isImageDoc(item);
+  const isPdf = item.kind === "pdf" || /\.pdf$/i.test(item.fileName || item.title || "");
+  const serverThumbUrl = !isImg
+    ? extractAttachmentThumbUrl(item.pdfUrl || item.fileUrl, apiBase)
+    : null;
+  const directImgUrl = isImg && item.fileUrl
+    ? resolveAuthedMediaUrl(item.fileUrl, apiBase) || item.fileUrl
+    : null;
+
   useEffect(() => {
-    if (visible || preview) return;
+    if (visible || preview || directImgUrl || serverThumbUrl) return;
     const el = hostRef.current;
     if (!el || typeof IntersectionObserver === "undefined") {
       setVisible(true);
@@ -266,37 +200,36 @@ export function MobileFileThumb({
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [visible, preview]);
+  }, [visible, preview, directImgUrl, serverThumbUrl]);
 
   useEffect(() => {
-    if (!visible || preview || isImageDoc(item)) return;
+    if (!visible || preview || directImgUrl || serverThumbUrl) return;
     let cancelled = false;
-    void resolveDocPreview(item, apiBase).then((res) => {
+    void resolveDocContentPreview(item, apiBase).then((res) => {
       if (!cancelled) setPreview(res);
     });
     return () => {
       cancelled = true;
     };
-  }, [visible, preview, item, apiBase]);
+  }, [visible, preview, item, apiBase, directImgUrl, serverThumbUrl]);
 
-  // Real authed image thumbnail
-  if (isImageDoc(item) && item.fileUrl && !imgErr) {
-    const authed = resolveAuthedMediaUrl(item.fileUrl, apiBase) || item.fileUrl;
+  // 1. Direct Image Thumbnail (authed)
+  if (directImgUrl && !thumbFailed) {
     return (
       <div ref={hostRef} style={{ height, borderRadius: 10, overflow: "hidden", background: "#F4F4F5" }}>
         <img
-          src={authed}
+          src={directImgUrl}
           alt={item.title}
           loading="lazy"
-          onError={() => setImgErr(true)}
+          onError={() => setThumbFailed(true)}
           style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
         />
       </div>
     );
   }
 
-  // Real rendered PDF Page-1 thumbnail!
-  if (preview?.kind === "image") {
+  // 2. Mac Host Native Fast QuickLook Thumbnail (/api/attachments/:attId/thumb — ~15KB, instant!)
+  if (serverThumbUrl && !thumbFailed) {
     return (
       <div
         ref={hostRef}
@@ -310,30 +243,34 @@ export function MobileFileThumb({
         }}
       >
         <img
-          src={preview.src}
+          src={serverThumbUrl}
           alt={item.title}
+          loading="lazy"
+          onError={() => setThumbFailed(true)}
           style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "top", display: "block" }}
         />
-        <span
-          style={{
-            position: "absolute",
-            right: 4,
-            bottom: 4,
-            fontSize: 8,
-            fontWeight: 700,
-            padding: "1px 4px",
-            borderRadius: 4,
-            background: "rgba(24,24,27,0.72)",
-            color: "#FFFFFF",
-          }}
-        >
-          PDF
-        </span>
+        {isPdf && (
+          <span
+            style={{
+              position: "absolute",
+              right: 4,
+              bottom: 4,
+              fontSize: 8,
+              fontWeight: 700,
+              padding: "1px 4px",
+              borderRadius: 4,
+              background: "rgba(24,24,27,0.72)",
+              color: "#FFFFFF",
+            }}
+          >
+            PDF
+          </span>
+        )}
       </div>
     );
   }
 
-  // Real parsed JSONL Canvas SVG wireframe
+  // 3. Real parsed JSONL Canvas SVG wireframe
   if (preview?.kind === "canvas") {
     return (
       <div
@@ -344,7 +281,6 @@ export function MobileFileThumb({
           background: "#FAFAFB",
           border: "0.5px solid #EAEAEF",
           overflow: "hidden",
-          position: "relative",
         }}
       >
         <svg viewBox="0 0 100 70" width="100%" height="100%" preserveAspectRatio="xMidYMid meet">
@@ -356,7 +292,7 @@ export function MobileFileThumb({
     );
   }
 
-  // Real Sheet miniature table
+  // 4. Real Sheet miniature table
   if (preview?.kind === "sheet") {
     return (
       <div
@@ -399,8 +335,7 @@ export function MobileFileThumb({
     );
   }
 
-  // Real Document text excerpt OR clean minimal fallback while loading
-  const isPdf = item.kind === "pdf" || /\.pdf$/i.test(item.fileName || item.title || "");
+  // 5. Real Document text excerpt OR crisp minimal paper fallback
   return (
     <div
       ref={hostRef}

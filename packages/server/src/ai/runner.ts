@@ -910,17 +910,20 @@ export function prepareCollabMcpBridge(
   threadId: string | undefined,
   botId: string,
   nodeBinaryOverride?: ResolvedChildNodeBinary,
+  options?: { dispatchScope?: string },
 ): CollabMcpBridgeConfig {
   const serverUrl = (
     process.env.THREEPACE_SERVER_URL || `http://127.0.0.1:${process.env.PORT || SERVER_PORT}`
   ).replace(/\/+$/, "");
   const resolvedNode = nodeBinaryOverride ?? resolveNodeBinaryForChild();
+  const dispatchScope = options?.dispatchScope?.trim() || "";
   const env: Record<string, string> = {
     THREEPACE_SERVER_URL: serverUrl,
     THREEPACE_THREAD_ID: threadId || "",
     THREEPACE_BOT_ID: botId,
     // Server-signed identity binding verified by POST /api/tools/invoke (see runtime/mcp-session.ts).
     THREEPACE_MCP_SESSION_TOKEN: issueMcpSessionToken(botId, threadId),
+    ...(dispatchScope ? { THREEPACE_DISPATCH_SCOPE: dispatchScope } : {}),
     ...(resolvedNode.usesElectronFallback ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
   };
 
@@ -956,6 +959,9 @@ export function prepareCollabMcpBridge(
     `mcp_servers.threepace_collab.env.THREEPACE_THREAD_ID=${JSON.stringify(env.THREEPACE_THREAD_ID)}`,
     `mcp_servers.threepace_collab.env.THREEPACE_BOT_ID=${JSON.stringify(env.THREEPACE_BOT_ID)}`,
     `mcp_servers.threepace_collab.env.THREEPACE_MCP_SESSION_TOKEN=${JSON.stringify(env.THREEPACE_MCP_SESSION_TOKEN)}`,
+    ...(dispatchScope
+      ? [`mcp_servers.threepace_collab.env.THREEPACE_DISPATCH_SCOPE=${JSON.stringify(dispatchScope)}`]
+      : []),
     ...(resolvedNode.usesElectronFallback
       ? [`mcp_servers.threepace_collab.env.ELECTRON_RUN_AS_NODE="1"`]
       : []),
@@ -1008,6 +1014,7 @@ export function ensureGeminiCollabMcpRegistered(
         THREEPACE_THREAD_ID: "$THREEPACE_THREAD_ID",
         THREEPACE_BOT_ID: "$THREEPACE_BOT_ID",
         THREEPACE_MCP_SESSION_TOKEN: "$THREEPACE_MCP_SESSION_TOKEN",
+        THREEPACE_DISPATCH_SCOPE: "$THREEPACE_DISPATCH_SCOPE",
         ...(resolvedNode.usesElectronFallback ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
       },
       trust: true,
@@ -3412,7 +3419,7 @@ export function buildDynamicTurnContext(
   }
 
   // 5. Turn-level Mandatory Workflow Engine enforcement (only for parallel/multi-model/TDD+review/workflow prompts)
-  if (!isReadOnlyDiscussion && options?.userPrompt) {
+  if (!isReadOnlyDiscussion && !isRealMembersOnlyAssistant && options?.userPrompt) {
     const mandatoryWfDirective = buildMandatoryWorkflowDirective(options.userPrompt);
     if (mandatoryWfDirective) {
       parts.push(mandatoryWfDirective);
@@ -3503,6 +3510,17 @@ const AUTO_MATCH_STOPWORDS = new Set([
   "can", "should", "must", "have", "has", "not", "but", "you", "our", "out", "new", "run",
 ]);
 
+const AUTO_MATCH_CJK_STOPWORDS = new Set([
+  "讨论", "邮件", "会议", "消息", "聊天", "对话", "工作", "任务", "处理", "管理",
+  "工具", "技能", "助手", "系统", "内容", "信息", "文档", "文件", "数据", "使用",
+  "支持", "功能", "服务", "自动", "快速", "帮助", "进行", "通过", "可以", "需要",
+  "查看", "获取", "创建", "更新", "删除", "编辑", "发送", "读取", "写入", "列表",
+  "查询", "搜索", "分析", "生成", "整理", "总结", "检查", "问题", "方案", "建议",
+]);
+
+const LARK_SKILL_PLATFORM_RE = /(?:^|[-_])(?:lark|feishu)(?:[-_]|$)|飞书|多维表格/i;
+const LARK_PROMPT_PLATFORM_RE = /(?:飞书|lark|feishu|bitable|多维表格)/i;
+
 const BUILTIN_SKILL_SEMANTIC_HINTS: Array<{ ids: string[]; pattern: RegExp; weight: number }> = [
   {
     ids: ["sk_sp_debugging", "systematic-debugging"],
@@ -3551,7 +3569,7 @@ function extractSkillKeywords(raw: string): { enTokens: string[]; cjkTerms: stri
   const seenCjk = new Set<string>();
   for (const seg of cjkRaw) {
     if (seg.length <= 4) {
-      if (!seenCjk.has(seg)) {
+      if (!AUTO_MATCH_CJK_STOPWORDS.has(seg) && !seenCjk.has(seg)) {
         seenCjk.add(seg);
         cjkTerms.push(seg);
       }
@@ -3559,7 +3577,7 @@ function extractSkillKeywords(raw: string): { enTokens: string[]; cjkTerms: stri
       // Split longer Chinese phrases into overlapping 2-char bigrams for lightweight recall
       for (let i = 0; i <= seg.length - 2; i += 2) {
         const sub = seg.slice(i, i + 2);
-        if (!seenCjk.has(sub)) {
+        if (!AUTO_MATCH_CJK_STOPWORDS.has(sub) && !seenCjk.has(sub)) {
           seenCjk.add(sub);
           cjkTerms.push(sub);
         }
@@ -3586,11 +3604,13 @@ export function autoMatchRelevantSkills(
     return [];
   }
   const promptLower = promptTrimmed.toLowerCase();
+  const promptMentionsLark = LARK_PROMPT_PLATFORM_RE.test(promptTrimmed);
   const scored: Array<{ skill: SkillItem; score: number }> = [];
 
   for (const skill of allInstalledSkills) {
     if (!skill || !skill.installed) continue;
     let score = 0;
+    let hasStrongMatch = false;
 
     const slugLower = (skill.slug ?? "").trim().toLowerCase();
     const idLower = (skill.id ?? "").trim().toLowerCase();
@@ -3600,21 +3620,40 @@ export function autoMatchRelevantSkills(
     const categoryLower = categoryTrimmed.toLowerCase();
     const descTrimmed = (skill.description ?? "").trim();
 
+    // Platform gate: Lark/Feishu skills require explicit platform keywords in the prompt
+    const isLarkSkill =
+      LARK_SKILL_PLATFORM_RE.test(slugLower) ||
+      LARK_SKILL_PLATFORM_RE.test(idLower) ||
+      LARK_SKILL_PLATFORM_RE.test(nameTrimmed) ||
+      LARK_SKILL_PLATFORM_RE.test(categoryTrimmed);
+    if (isLarkSkill && !promptMentionsLark) {
+      continue;
+    }
+
     // 1. Direct slug or skill name match
     if (slugLower && slugLower.length >= 2) {
       const escapedSlug = slugLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       if (new RegExp(`(?:^|[\\s/.,:;()\\[\\]])${escapedSlug}(?:$|[\\s/.,:;()\\[\\]])`, "i").test(promptLower)) {
         score += 12;
+        hasStrongMatch = true;
       }
     }
-    if (nameLower && nameLower.length >= 2 && promptLower.includes(nameLower)) {
+    if (
+      nameLower &&
+      nameLower.length >= 2 &&
+      !AUTO_MATCH_STOPWORDS.has(nameLower) &&
+      !AUTO_MATCH_CJK_STOPWORDS.has(nameTrimmed) &&
+      promptLower.includes(nameLower)
+    ) {
       score += 9;
+      hasStrongMatch = true;
     }
 
     // 2. Built-in semantic bilingual hints
     for (const hint of BUILTIN_SKILL_SEMANTIC_HINTS) {
       if ((hint.ids.includes(idLower) || hint.ids.includes(slugLower)) && hint.pattern.test(promptTrimmed)) {
         score += hint.weight;
+        hasStrongMatch = true;
       }
     }
 
@@ -3635,9 +3674,16 @@ export function autoMatchRelevantSkills(
     }
     score += titleHits * 4;
 
+    let categoryHits = 0;
     if (categoryTrimmed) {
-      if (categoryLower.length >= 2 && promptLower.includes(categoryLower)) {
+      if (
+        categoryLower.length >= 2 &&
+        !AUTO_MATCH_STOPWORDS.has(categoryLower) &&
+        !AUTO_MATCH_CJK_STOPWORDS.has(categoryTrimmed) &&
+        promptLower.includes(categoryLower)
+      ) {
         score += 4;
+        categoryHits = 1;
       } else {
         const catKw = extractSkillKeywords(categoryTrimmed);
         if (
@@ -3645,13 +3691,14 @@ export function autoMatchRelevantSkills(
           catKw.cjkTerms.some((t) => promptTrimmed.includes(t))
         ) {
           score += 3;
+          categoryHits = 1;
         }
       }
     }
 
+    let descHits = 0;
     if (descTrimmed) {
       const descKw = extractSkillKeywords(descTrimmed);
-      let descHits = 0;
       for (const tok of descKw.enTokens) {
         if (promptLower.includes(tok)) {
           descHits += 1;
@@ -3667,7 +3714,8 @@ export function autoMatchRelevantSkills(
       score += descHits * 2;
     }
 
-    if (score >= 4) {
+    const totalKeywordHits = titleHits + categoryHits + descHits;
+    if (hasStrongMatch || (totalKeywordHits >= 2 && score >= 4)) {
       scored.push({ skill, score });
     }
   }
@@ -3828,11 +3876,13 @@ export function buildSplitPromptContext(
     parts.push(
       [
         "[Personal Assistant Dispatch Scope — Real Human Members Only (仅派发真实成员)]",
-        "The user has configured you to「仅派发真实成员」mode.",
-        "STRICT RULES:",
-        "- NEVER spawn AI workers or run AI delegation workflows: do NOT call `spawn_workers`, `run_ephemeral_workflow`, `run_workflow_net`, `dispatch_parallel_tasks`, `start_blind_review`, or `coordinate_bots` targeting any AI bot.",
-        "- NEVER delegate tasks to AI teammates or output `[[dispatch: ...]]` to trigger AI bots.",
-        "- Your role is strictly to communicate with the user and coordinate / hand off / dispatch tasks ONLY to real human members (friends and human teammates, e.g. via `contact_member`, `post_to_room` addressed to real people, or drafting clear handoff messages for the user).",
+        "The user has configured you to「仅派发真实成员」mode with physical enforcement active.",
+        "HARD RUNTIME CONSTRAINTS:",
+        "- Your background execution threads are set to 0 (`maxWorkerThreads = 0`, completely disabled).",
+        "- All file-writing, code-editing, and shell/command execution tools are physically disabled (read-only foreground mode).",
+        "- All AI worker and workflow execution MCP tools (`spawn_workers`, `run_ephemeral_workflow`, `create_workflow_net`, `run_workflow_net`, `dispatch_parallel_tasks`, `start_task_loop`, `propose_workflow`, `compile_and_dispatch_workflow`, `coordinate_bots`, `start_blind_review`) are physically blocked.",
+        "- NEVER attempt to spawn AI workers, run AI workflows, delegate to AI teammates, or output `[[dispatch: ...]]` targeting AI bots.",
+        "- You MUST ONLY read/inspect context and coordinate/dispatch with real human members (friends and human teammates in groups or DMs via `list_rooms`, `post_to_room`, `contact_member`, or drafting clear handoff messages for the user).",
         "Available real human members:",
         humanSummary,
       ].join("\n"),
@@ -3894,6 +3944,11 @@ export function buildSplitPromptContext(
       `- Whenever the user asks to「列为设计规范 / 记住这个规范 / 写入团队记忆」, ALWAYS create or update a synced 3pace project doc (\`doc_create\` / \`doc_update\`) in addition to any local repo file, so teammates and their AIs across machines immediately share it.`,
       `- To wait passively with zero token cost for another teammate, a background process exit, a file change, or a timer, call \`schedule_wakeup({ triggerKind: "on_bot_complete" | "on_process_exit" | "on_file_change" | "after_delay", instruction, ... })\` (or \`POST ${collabServerUrl}/api/internal/wakeups\`) and finish your turn.`,
       "【屏幕与小程序操控优先级】预览网页、检查 UI 布局或调试前端代码时，优先调用 3pace 内置的 browser_navigate / browser_screenshot / browser_action（支持 eval / console 读取控制台与执行检查）或 miniapp_read_page / miniapp_action（直接读取或操控当前小程序 DOM，不抢占用户鼠标），让用户在右侧共享屏幕中实时观看，不要擅自打开外部浏览器。修改前端界面、样式或网页交互后，建议主动用 browser_navigate 打开本地预览页面，通过 browser_screenshot 直接目视检查渲染效果，并用 browser_action 测试关键交互状态，及时发现布局或交互问题后再汇报完成。运行命令优先使用终端/Shell；仅当用户明确要求操作外部 macOS 桌面软件时才使用 Computer Use（本机屏幕接管）。",
+      "【视觉检查直达】When asked to visually inspect a live web page or check UI layout, jump directly to `browser_navigate` + `browser_screenshot` first instead of `web_search` or `curl`.",
+      "【高频 MCP 工具直调签名（可直接调用，无需先读 schema 文件）】",
+      "- Browser: `browser_navigate({ roomId?, url })`, `browser_screenshot({ roomId? })`, `browser_action({ roomId?, action: \"click\"|\"type\"|\"scroll\"|\"press\"|\"reload\", selector?, text?, x?, y? })`",
+      "- MiniApp: `miniapp_read_page({ appId })`, `miniapp_action({ appId, action: \"click\"|\"type\"|\"scroll\", selector?, text? })`",
+      "- Docs: `create_doc({ title, content, kind? })`, `read_doc({ docId })`, `update_doc({ docId, content })`",
       "【安全登录卡片】当网站或服务需要账号/密码/OTP 验证码登录时，主动调用 `request_login_card` 向用户发送安全登录卡片（严禁让用户在聊天框明文输入密码）。",
     ].join("\n"),
   );
@@ -3922,6 +3977,7 @@ export function buildSplitPromptContext(
     : [];
   if (
     !isReadOnlyDiscussion &&
+    !isRealMembersOnlyAssistant &&
     !isWorkflowNone &&
     (roomWorkflowMode ||
       roomSpecEnabled ||
@@ -4054,6 +4110,7 @@ export function buildSplitPromptContext(
 
   if (
     !isReadOnlyDiscussion &&
+    !isRealMembersOnlyAssistant &&
     !isWorkflowNone &&
     (effectiveWf.verification === "basic_check" ||
       effectiveWf.verification === "full_test" ||
@@ -4084,7 +4141,7 @@ export function buildSplitPromptContext(
     parts.push(verifyLines.join("\n"));
   }
 
-  if (!isReadOnlyDiscussion && isPrimaryAssistant) {
+  if (!isReadOnlyDiscussion && isPrimaryAssistant && !isRealMembersOnlyAssistant) {
     parts.push(
       [
         "[Personal Assistant Front-Desk & Orchestrator Mandate]",
@@ -4792,6 +4849,7 @@ export function createBuiltinAgenticToolExecutor(
     threadId?: string;
     bot?: Bot;
     addDirs?: string[];
+    readOnly?: boolean;
   },
 ): OpenAiToolExecutor {
   const canonicalCwd = resolveCanonicalPathForBoundary(cwd);
@@ -4859,8 +4917,8 @@ export function createBuiltinAgenticToolExecutor(
     }
 
     if (name === "write_file") {
-      if (!autoApprove) {
-        return JSON.stringify({ ok: false, error: "Write operations are disabled by this bot's call policy." });
+      if (opts?.readOnly || !autoApprove) {
+        return JSON.stringify({ ok: false, error: "Write operations are disabled in read-only mode or by this bot's call policy." });
       }
       const checked = resolveAndValidatePath(args.path);
       if (!checked.ok) return JSON.stringify(checked);
@@ -5011,8 +5069,8 @@ export function createBuiltinAgenticToolExecutor(
     }
 
     if (name === "run_command") {
-      if (!autoApprove) {
-        return JSON.stringify({ ok: false, error: "Shell command execution is disabled by this bot's call policy." });
+      if (opts?.readOnly || !autoApprove) {
+        return JSON.stringify({ ok: false, error: "Shell command execution is disabled in read-only mode or by this bot's call policy." });
       }
       const command = typeof args.command === "string" ? args.command.trim() : "";
       if (!command) return JSON.stringify({ ok: false, error: "Empty command." });
@@ -5186,8 +5244,14 @@ export async function runSinglePrompt(
     cwd: opts.cwd,
     addDirs: opts.addDirs,
   });
-  const effectiveAutoApprove =
-    typeof opts.autoApprove === "boolean"
+  const isRealMembersOnlyAssistant = Boolean(
+    snapNow.me.assistantBotId &&
+      opts.bot.id === snapNow.me.assistantBotId &&
+      opts.bot.dispatchScope === "real_members_only",
+  );
+  const effectiveAutoApprove = isRealMembersOnlyAssistant
+    ? false
+    : typeof opts.autoApprove === "boolean"
       ? opts.autoApprove
       : resolveBotAutoApprove(opts.bot, snapNow, opts.threadId);
   const threadForRo = opts.threadId ? snapNow.threads.find((t) => t.id === opts.threadId) : undefined;
@@ -5206,6 +5270,7 @@ export async function runSinglePrompt(
       ? discState.unlockedBotIds.includes(opts.bot.id)
       : discState?.oneShotWriteUnlocked === true);
   const effectiveReadOnly =
+    isRealMembersOnlyAssistant ||
     opts.sessionRole === "front" ||
     (typeof opts.readOnly === "boolean"
       ? opts.readOnly
@@ -5492,7 +5557,9 @@ export async function runSinglePrompt(
   );
   const collabBridge = opts.disableCollabMcp
     ? null
-    : prepareCollabMcpBridge(store.dataDir, opts.threadId, effectiveBot.id);
+    : prepareCollabMcpBridge(store.dataDir, opts.threadId, effectiveBot.id, undefined, {
+        ...(isRealMembersOnlyAssistant ? { dispatchScope: "real_members_only" } : {}),
+      });
 
   const errors: string[] = [];
   if (isOpenAiCompatibleEngine(effectiveBot.engine)) {
@@ -5518,7 +5585,7 @@ export async function runSinglePrompt(
       );
       try {
         // 1) OpenCode Harness for API-only engines when opencode CLI is installed & working directory is active
-        if (agenticCwdActive && isApiOnlyHarnessEngine(compatEngine)) {
+        if (agenticCwdActive && !effectiveReadOnly && isApiOnlyHarnessEngine(compatEngine)) {
           const openCodeBin = resolveOpenCodeBinary();
           if (openCodeBin && !run.controller.signal.aborted) {
             try {
@@ -5564,12 +5631,17 @@ export async function runSinglePrompt(
         if (!hitRateLimit && !run.controller.signal.aborted) {
           const toolOptions = agenticCwdActive
             ? {
-                tools: BUILTIN_AGENTIC_TOOLS,
+                tools: effectiveReadOnly
+                  ? BUILTIN_AGENTIC_TOOLS.filter(
+                      (t) => t.function.name !== "write_file" && t.function.name !== "run_command",
+                    )
+                  : BUILTIN_AGENTIC_TOOLS,
                 toolExecutor: createBuiltinAgenticToolExecutor(store, effectiveCwd, effectiveAutoApprove, {
                   signal: run.controller.signal,
                   threadId: opts.threadId,
                   bot: effectiveBot,
                   addDirs: effectiveAddDirs,
+                  readOnly: effectiveReadOnly,
                 }),
                 maxToolIterations: 12,
                 onStatus: opts.onStatus,
@@ -7094,24 +7166,32 @@ export function startThreadAiRun(
     params.bot.id,
     `[turn:start] role=${sessionRole} engine=${params.bot.engine} model=${params.bot.model} thread=${params.threadId}`,
   );
-  const turnReadOnly = isFrontSession
+  const snapForCtx = store.getSnapshot();
+  const isRealMembersOnlyAssistant = Boolean(
+    snapForCtx.me.assistantBotId &&
+      params.bot.id === snapForCtx.me.assistantBotId &&
+      params.bot.dispatchScope === "real_members_only",
+  );
+  const turnReadOnly = isRealMembersOnlyAssistant
     ? true
-    : params.permissionMode === "discuss"
+    : isFrontSession
       ? true
-      : isNonDiscussPermissionMode(params.permissionMode)
-        ? false
-        : typeof params.readOnly === "boolean"
-          ? params.readOnly
-          : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
-  const turnAutoApprove: boolean | undefined =
-    typeof params.autoApprove === "boolean"
+      : params.permissionMode === "discuss"
+        ? true
+        : isNonDiscussPermissionMode(params.permissionMode)
+          ? false
+          : typeof params.readOnly === "boolean"
+            ? params.readOnly
+            : effectiveWorkflowSnapshot.workflowTopMode === "discuss";
+  const turnAutoApprove: boolean | undefined = isRealMembersOnlyAssistant
+    ? false
+    : typeof params.autoApprove === "boolean"
       ? params.autoApprove
       : params.permissionMode === "full_auto"
         ? true
         : params.permissionMode === "discuss" || isApprovalTierPermissionMode(params.permissionMode)
           ? false
           : undefined;
-  const snapForCtx = store.getSnapshot();
   const emailConnectedSync = hasConnectedComposioEmailSync(store);
   const splitCtx = buildSplitPromptContext(
     snapForCtx,
@@ -7903,7 +7983,7 @@ export function startThreadAiRun(
             resumeDynamicContext: splitCtx.resumeDynamicContext,
             userPrompt: CODEX_AUTO_CONTINUE_PROMPT,
             threadId: params.threadId,
-            readOnly: false,
+            readOnly: isRealMembersOnlyAssistant ? true : false,
             ...(turnAutoApprove !== undefined ? { autoApprove: turnAutoApprove } : {}),
             sessionRole,
             userMessageId: params.userMsg.id,

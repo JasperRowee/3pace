@@ -31,6 +31,7 @@ import {
 } from "../ai/model-lab-arena.ts";
 import {
   getActiveTurnWorkflowSnapshot,
+  isThreadAiRunActive,
   resolveThreadExecutionWorkspace,
   runSinglePrompt,
   settleLinkedLiveTaskCardMessagesInDraft,
@@ -442,6 +443,8 @@ export function createAssignments(
         text: handoffText,
         createdAt: now + i,
       };
+      (handoffMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).internalBotComm = true;
+      (handoffMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).hiddenDispatch = true;
       (draft.messagesByThread[targetThreadId] ??= []).push(handoffMsg);
       const targetThread = draft.threads.find((t) => t.id === targetThreadId);
       if (targetThread) {
@@ -469,6 +472,8 @@ export function createAssignments(
         text: noteText,
         createdAt: now + resolvedTargets.length + 1,
       };
+      (noteMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).internalBotComm = true;
+      (noteMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).hiddenDispatch = true;
       (draft.messagesByThread[parentThreadId] ??= []).push(noteMsg);
       const parentThread = draft.threads.find((t) => t.id === parentThreadId);
       if (parentThread) {
@@ -660,12 +665,66 @@ export function notifyAssignmentOutcome(
         text: summaryLines.join("\n"),
         createdAt: now,
       };
+      (callbackMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).internalBotComm = true;
+      (callbackMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).hiddenDispatch = true;
       store.mutate("assignment_callback_recorded", (draft, helpers) => {
         (draft.messagesByThread[sample.parentThreadId] ??= []).push(callbackMsg);
         helpers.emitMessage(callbackMsg);
       });
       resumedLead = true;
       setImmediate(() => {
+        const settleLeadSummaryCallback = (botMessageId?: string) => {
+          let deletedGhostId: string | null = null;
+          const snapNow = store.getSnapshotReadOnly();
+          const curBot = snapNow.bots.find((b) => b.id === leadBot.id);
+          const hasOtherActiveRun = isThreadAiRunActive(undefined, leadBot.id);
+          const needsBotReset = Boolean(
+            !hasOtherActiveRun && curBot && (curBot.busy || (curBot.turnPhase && curBot.turnPhase !== "idle")),
+          );
+          const threadMsgs = snapNow.messagesByThread[sample.parentThreadId] ?? [];
+          const candidateMsg = botMessageId ? threadMsgs.find((m) => m.id === botMessageId) : undefined;
+          const isEmptyGhost = Boolean(
+            candidateMsg &&
+              candidateMsg.role === "bot" &&
+              !(candidateMsg.text || "").trim() &&
+              !candidateMsg.liveTaskCard &&
+              !(candidateMsg.attachments && candidateMsg.attachments.length > 0) &&
+              !candidateMsg.actionCard &&
+              !candidateMsg.blindResult &&
+              !candidateMsg.skillShare &&
+              !candidateMsg.interviewSession,
+          );
+          if (!needsBotReset && !isEmptyGhost) return;
+          store.mutate("assignment_summary_callback_settled", (draft) => {
+            if (isEmptyGhost && botMessageId) {
+              const list = draft.messagesByThread[sample.parentThreadId];
+              if (list) {
+                const idx = list.findIndex((m) => m.id === botMessageId);
+                if (idx >= 0) {
+                  list.splice(idx, 1);
+                  deletedGhostId = botMessageId;
+                }
+              }
+            }
+            if (needsBotReset) {
+              const bot = draft.bots.find((b) => b.id === leadBot.id);
+              if (bot) {
+                bot.busy = false;
+                bot.turnPhase = "idle";
+                bot.activeThreadId = null;
+                bot.currentActivity = null;
+              }
+            }
+          });
+          if (deletedGhostId) {
+            store.broadcast({
+              type: "message_deleted",
+              threadId: sample.parentThreadId,
+              messageId: deletedGhostId,
+              at: Date.now(),
+            });
+          }
+        };
         try {
           dispatchTurn(store, {
             threadId: sample.parentThreadId,
@@ -673,9 +732,12 @@ export function notifyAssignmentOutcome(
             userMsg: callbackMsg,
             promptText: resumePrompt,
             isGroup,
+            onTurnComplete: (info) => {
+              settleLeadSummaryCallback(info.botMessageId);
+            },
           });
         } catch {
-          // ignore lead resume failure
+          settleLeadSummaryCallback();
         }
       });
     }
@@ -973,7 +1035,12 @@ function setLeadOccupiedInDraft(
 function releaseLeadInDraft(draft: AppBootstrapSnapshot, leadBotId: string): void {
   const bot = draft.bots.find((b) => b.id === leadBotId);
   if (!bot) return;
-  if (!bot.busy || bot.currentActivity?.startsWith("统筹执行中")) {
+  if (!isThreadAiRunActive(undefined, leadBotId)) {
+    bot.busy = false;
+    bot.turnPhase = "idle";
+    bot.activeThreadId = null;
+    bot.currentActivity = null;
+  } else if (bot.currentActivity?.startsWith("统筹执行中")) {
     bot.currentActivity = null;
   }
 }
@@ -1049,6 +1116,7 @@ function finalizeLiveTaskCardOnLeadComplete(
   },
 ): void {
   const completedAt = Date.now();
+  let removedGhostMessageId: string | null = null;
   const p2pToPush = store.mutate("live_task_card_completed", (draft, helpers) => {
     const out: Message[] = [];
     // Always clear any stale approval/task needsYou for this taskLine before adding blind_pick (if any)
@@ -1134,6 +1202,27 @@ function finalizeLiveTaskCardOnLeadComplete(
         });
       }
     }
+    if (params.botMessageId) {
+      const threadMsgs = draft.messagesByThread[params.parentThreadId];
+      if (threadMsgs) {
+        const ghostIdx = threadMsgs.findIndex((m) => m.id === params.botMessageId);
+        const ghostMsg = ghostIdx >= 0 ? threadMsgs[ghostIdx] : undefined;
+        if (
+          ghostMsg &&
+          ghostMsg.role === "bot" &&
+          !(ghostMsg.text || "").trim() &&
+          !ghostMsg.liveTaskCard &&
+          !(ghostMsg.attachments && ghostMsg.attachments.length > 0) &&
+          !ghostMsg.actionCard &&
+          !ghostMsg.blindResult &&
+          !ghostMsg.skillShare &&
+          !ghostMsg.interviewSession
+        ) {
+          threadMsgs.splice(ghostIdx, 1);
+          removedGhostMessageId = params.botMessageId;
+        }
+      }
+    }
     const leadHasOtherActiveTask = (draft.taskLines ?? []).some(
       (other) =>
         other.id !== params.taskLineId &&
@@ -1145,6 +1234,15 @@ function finalizeLiveTaskCardOnLeadComplete(
     }
     return out;
   });
+
+  if (removedGhostMessageId) {
+    store.broadcast({
+      type: "message_deleted",
+      threadId: params.parentThreadId,
+      messageId: removedGhostMessageId,
+      at: completedAt,
+    });
+  }
 
   for (const msg of p2pToPush) {
     pushMessageToP2pIfRegistered(store, params.parentThreadId, msg);

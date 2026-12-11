@@ -659,8 +659,14 @@ export function PlansTab({
             <div style={{ display: "inline-flex", padding: 2, borderRadius: 999, background: "#F4F4F5" }}>
               {(
                 [
-                  { id: "week" as const, label: "周" },
-                  { id: "month" as const, label: "月" },
+                {
+                  id: "week" as const,
+                  label: "计划",
+                },
+                {
+                  id: "month" as const,
+                  label: "任务",
+                },
                 ] as const
               ).map((opt) => {
                 const active = viewMode === opt.id;
@@ -967,11 +973,11 @@ export function PlansTab({
               </div>
             </div>
 
-            {/* 2. Recurring & Scheduled Plans Below Calendar (Mirrors Rhythm "我的计划") */}
+            {/* 2. AI Scheduled Tasks & Automated Routines ONLY (User's personal todos stay in 计划!) */}
             <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 2px" }}>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                  <span style={{ fontSize: 15, fontWeight: 650, color: "#18181B" }}>我的定时与巡检</span>
+                  <span style={{ fontSize: 15, fontWeight: 650, color: "#18181B" }}>AI 定时与自动化巡检</span>
                   <span className="tp-tabular" style={{ fontSize: 11, fontWeight: 600, padding: "1px 7px", borderRadius: 999, background: "#F4F4F5", color: "#71717A" }}>
                     {scheduledEvents.length + routines.length}
                   </span>
@@ -987,14 +993,6 @@ export function PlansTab({
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {scheduledEvents.map((p) => renderPlanRow(p))}
                 {routines.map((r) => renderRoutineRow(r))}
-                {activeTodos.length > 0 && (
-                  <>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: "#A1A1AA", paddingTop: 6 }}>
-                      进行中的待办 · {activeTodos.length}
-                    </div>
-                    {activeTodos.slice(0, 6).map((p) => renderPlanRow(p))}
-                  </>
-                )}
               </div>
             </div>
           </>
@@ -1074,7 +1072,7 @@ export function PlansTab({
                   </div>
                 </div>
               ) : (
-                /* Back Face: Uniformly scaled target detail layout */
+                /* Back Face: Pure Rhythm Paper Aesthetic (Large Numeral + Hairline Rows + Generous Whitespace) */
                 <div
                   style={{
                     width: flipSession.targetW,
@@ -1083,55 +1081,167 @@ export function PlansTab({
                     display: "flex",
                     flexDirection: "column",
                     flexShrink: 0,
+                    background: "#FFFFFF",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "16px 18px 12px" }}>
-                    <div>
-                      <div style={{ fontSize: 17, fontWeight: 650, color: "#18181B" }}>
-                        {formatDayHeadline(flipSession.date)}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "#A1A1AA", marginTop: 2 }}>
-                        当日待办、日程与巡检
+                  {/* Rhythm Paper Header */}
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", padding: "22px 22px 16px" }}>
+                    <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
+                      <span className="tp-tabular" style={{ fontSize: 34, fontWeight: 300, letterSpacing: "-0.04em", lineHeight: 1, color: "#18181B" }}>
+                        {flipSession.date.getDate()}
+                      </span>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <span style={{ fontSize: 13, fontWeight: 600, color: "#18181B" }}>
+                          {flipSession.date.getMonth() + 1}月 · 周{WEEKDAYS[flipSession.date.getDay() === 0 ? 6 : flipSession.date.getDay() - 1]}
+                        </span>
+                        <span style={{ fontSize: 11, color: "#A1A1AA" }}>
+                          {dayRoutines.length + dayPlans.length} 项安排
+                        </span>
                       </div>
                     </div>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const d = flipSession.date;
-                          closeFlipCard();
-                          setTimeout(() => openCreateModal("scheduled", d), 280);
-                        }}
-                        style={{ height: 28, padding: "0 9px", borderRadius: 999, border: "none", background: "#18181B", color: "#FFFFFF", fontSize: 11, fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3, cursor: "pointer" }}
-                      >
-                        <Plus size={12} /> 添加
-                      </button>
-                      <button
-                        type="button"
-                        onClick={closeFlipCard}
-                        style={{ width: 28, height: 28, borderRadius: 999, border: "none", background: "#F4F4F5", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
-                      >
-                        <X size={14} />
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={closeFlipCard}
+                      aria-label="关闭"
+                      style={{ width: 32, height: 32, borderRadius: 999, border: "none", background: "#F5F5F7", color: "#52525B", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
+                    >
+                      <X size={15} />
+                    </button>
                   </div>
-                  <div style={{ flex: 1, overflowY: "auto", padding: "4px 16px 18px", display: "flex", flexDirection: "column", gap: 8 }}>
-                    {dayPlans.map((p) => renderPlanRow(p, true))}
-                    {dayRoutines.length > 0 && (
-                      <>
-                        {dayPlans.length > 0 && (
-                          <div style={{ fontSize: 11, fontWeight: 600, color: "#A1A1AA", paddingTop: 6 }}>
-                            自动化巡检 · {dayRoutines.length}
+
+                  {/* Hairline Divider */}
+                  <div style={{ height: 0.5, background: "#EFEFF2", margin: "0 22px" }} />
+
+                  {/* Clean Hairline List (Zero Nested Cards!) */}
+                  <div style={{ flex: 1, overflowY: "auto", padding: "6px 22px 16px", display: "flex", flexDirection: "column" }}>
+                    {dayPlans.map((p, idx) => {
+                      const done = p.status === "done";
+                      const timeBadge = parseTimeBadge(p);
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => void handleTogglePlan(p)}
+                          style={{
+                            width: "100%",
+                            padding: "13px 0",
+                            border: "none",
+                            borderTop: idx > 0 ? "0.5px solid #F2F2F5" : "none",
+                            background: "transparent",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 12,
+                            textAlign: "left",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 19,
+                              height: 19,
+                              borderRadius: 999,
+                              border: done ? "none" : "1.5px solid #D4D4D8",
+                              background: done ? "#18181B" : "transparent",
+                              color: "#FFFFFF",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {done && <Check size={11} strokeWidth={2.5} />}
+                          </span>
+                          <span style={{ flex: 1, fontSize: 14, fontWeight: 500, color: done ? "#A1A1AA" : "#18181B", textDecoration: done ? "line-through" : "none" }}>
+                            {p.title}
+                          </span>
+                          {timeBadge && (
+                            <span className="tp-tabular" style={{ fontSize: 11.5, fontWeight: 550, color: "#71717A" }}>
+                              {timeBadge}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+
+                    {dayRoutines.map((r, idx) => (
+                      <div
+                        key={r.id}
+                        style={{
+                          padding: "13px 0",
+                          borderTop: dayPlans.length > 0 || idx > 0 ? "0.5px solid #F2F2F5" : "none",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          opacity: r.effectiveEnabled ? 1 : 0.45,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+                          <span style={{ width: 6, height: 6, borderRadius: 999, background: r.effectiveEnabled ? "#18181B" : "#D4D4D8", flexShrink: 0 }} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 14, fontWeight: 500, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {r.name}
+                            </div>
+                            <div style={{ fontSize: 11, color: "#A1A1AA", marginTop: 2 }}>
+                              {formatRoutineScheduleShort(r.schedule)}
+                            </div>
                           </div>
-                        )}
-                        {dayRoutines.map((r) => renderRoutineRow(r, true))}
-                      </>
-                    )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleRoutine(r.id, r.effectiveEnabled)}
+                          style={{
+                            width: 34,
+                            height: 19,
+                            borderRadius: 999,
+                            border: "none",
+                            padding: 2,
+                            background: r.effectiveEnabled ? "#18181B" : "#E4E4E7",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: r.effectiveEnabled ? "flex-end" : "flex-start",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <span style={{ width: 15, height: 15, borderRadius: 999, background: "#FFFFFF" }} />
+                        </button>
+                      </div>
+                    ))}
+
                     {dayPlans.length === 0 && dayRoutines.length === 0 && (
-                      <div style={{ padding: "36px 0", textAlign: "center", fontSize: 12.5, color: "#A1A1AA" }}>
-                        这一天还没有安排，点右上角「+ 添加」
+                      <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, color: "#A1A1AA" }}>
+                        这一天还没有安排
                       </div>
                     )}
+                  </div>
+
+                  {/* Minimal Footer Action */}
+                  <div style={{ padding: "12px 22px 20px", borderTop: "0.5px solid #F2F2F5" }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const d = flipSession.date;
+                        closeFlipCard();
+                        setTimeout(() => openCreateModal("scheduled", d), 280);
+                      }}
+                      style={{
+                        width: "100%",
+                        height: 40,
+                        borderRadius: 12,
+                        border: "none",
+                        background: "#F5F5F7",
+                        color: "#18181B",
+                        fontSize: 13,
+                        fontWeight: 600,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 5,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <Plus size={14} /> 添加当日定时任务
+                    </button>
                   </div>
                 </div>
               )}

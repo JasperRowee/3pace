@@ -16,6 +16,30 @@ const DEFAULT_THREAD_ID = readEnvOrFallback("THREEPACE_THREAD_ID", "");
 const DEFAULT_BOT_ID = readEnvOrFallback("THREEPACE_BOT_ID", "");
 const DEFAULT_BOT_NAME = readEnvOrFallback("THREEPACE_BOT_NAME", "");
 const MCP_SESSION_TOKEN = readEnvOrFallback("THREEPACE_MCP_SESSION_TOKEN", "");
+const DISPATCH_SCOPE = readEnvOrFallback("THREEPACE_DISPATCH_SCOPE", "");
+
+const REAL_MEMBERS_ONLY_BLOCKED_TOOLS = new Set([
+  "spawn_workers",
+  "run_ephemeral_workflow",
+  "create_workflow_net",
+  "run_workflow_net",
+  "dispatch_parallel_tasks",
+  "start_task_loop",
+  "propose_workflow",
+  "compile_and_dispatch_workflow",
+  "coordinate_bots",
+  "start_blind_review",
+]);
+
+const REAL_MEMBERS_ONLY_ERROR =
+  "当前个人助理已开启「仅派发真实成员」模式，后台执行线程已关闭（0），禁止拉起 AI Worker 或执行工作流，请直接通过 list_rooms / post_to_room / contact_member 派单给真实成员。";
+
+function isRealMembersOnlyActive() {
+  return (
+    DISPATCH_SCOPE === "real_members_only" ||
+    readEnvOrFallback("THREEPACE_DISPATCH_SCOPE", "") === "real_members_only"
+  );
+}
 
 const SAFE_COLLAB_ANNOTATIONS = {
   readOnlyHint: true,
@@ -2394,6 +2418,10 @@ async function callServer(method, endpoint, body) {
 async function handleToolCall(name, args = {}) {
   const safeArgs = args && typeof args === "object" ? args : {};
 
+  if (isRealMembersOnlyActive() && REAL_MEMBERS_ONLY_BLOCKED_TOOLS.has(name)) {
+    return { ok: false, error: REAL_MEMBERS_ONLY_ERROR };
+  }
+
   if (name === "list_bots") {
     return await callServer("GET", "/api/internal/collab/bots");
   }
@@ -3061,7 +3089,10 @@ rl.on("line", async (line) => {
     }
 
     if (method === "tools/list") {
-      sendResult(id, { tools: TOOLS });
+      const exposedTools = isRealMembersOnlyActive()
+        ? TOOLS.filter((t) => !REAL_MEMBERS_ONLY_BLOCKED_TOOLS.has(t.name))
+        : TOOLS;
+      sendResult(id, { tools: exposedTools });
       return;
     }
 

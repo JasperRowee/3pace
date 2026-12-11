@@ -688,19 +688,41 @@ function MobilePdfPages({
   }, [annotations]);
 
   return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden" style={{ background: "var(--m-subtle)" }}>
+    <div
+      className="relative flex h-full w-full flex-col overflow-hidden"
+      style={{
+        position: "relative",
+        display: "flex",
+        flexDirection: "column",
+        width: "100%",
+        height: "100%",
+        overflow: "hidden",
+        background: "var(--m-subtle)",
+      }}
+    >
       <div
         ref={scrollerRef}
         data-mobile-pdf-scroller=""
         aria-label={title ? `${title} PDF` : "PDF"}
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         className="relative min-h-0 flex-1 overflow-auto"
-        style={{ overscrollBehavior: "contain", WebkitOverflowScrolling: "touch", touchAction: "pan-x pan-y" }}
+        style={{
+          position: "relative",
+          minHeight: 0,
+          flex: 1,
+          overflow: "auto",
+          overscrollBehavior: "contain",
+          WebkitOverflowScrolling: "touch",
+          touchAction: "pan-x pan-y",
+        }}
       >
         <div
           data-mobile-pdf-content=""
           className="relative mx-auto"
           style={{
+            position: "relative",
+            marginLeft: "auto",
+            marginRight: "auto",
             width: Math.max(viewW, pageW + SIDE_PAD * 2),
             height: total,
             transform: pinchPreview ? `scale(${Math.round(pinchPreview * 1000) / 1000})` : "",
@@ -716,6 +738,8 @@ function MobilePdfPages({
                 data-mobile-pdf-page={n}
                 className="absolute overflow-hidden"
                 style={{
+                  position: "absolute",
+                  overflow: "hidden",
                   top: PAGE_GAP + i * stride,
                   left: "50%",
                   width: pageW,

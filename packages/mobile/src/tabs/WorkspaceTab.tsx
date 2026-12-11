@@ -571,53 +571,42 @@ export function WorkspaceTab({
           gap: 18,
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
-          {/* ROW 1: Compact Asymmetric Duo (Model Lab + Workflows) */}
-          <div style={{ display: "grid", gridTemplateColumns: "1.24fr 1fr", gap: 11 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+          {/* DESIGN 1 — ROW 1: Compact Monochrome Duo (Obsidian Model Lab + Mist Workflows, 92px tall) */}
+          <div style={{ display: "grid", gridTemplateColumns: "1.18fr 1fr", gap: 10 }}>
             <button
               type="button"
               onClick={() => setSubView("model_lab")}
               className="tp-tap"
               style={{
                 border: "none",
-                borderRadius: 20,
-                padding: "14px 15px",
-                background: "#F5F6F8",
+                borderRadius: 18,
+                padding: "13px 14px",
+                background: "linear-gradient(145deg, #1E1F24 0%, #111216 100%)",
+                color: "#FFFFFF",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
                 justifyContent: "space-between",
-                gap: 12,
                 textAlign: "left",
-                minHeight: 128,
+                height: 94,
+                boxShadow: "0 8px 22px -10px rgba(15,23,42,0.34)",
               }}
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
+                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#FFFFFF", letterSpacing: "-0.02em" }}>
                   模型实验室
                 </span>
-                <ChevronRight size={14} style={{ color: "#A1A1AA" }} />
+                <ChevronRight size={14} style={{ color: "rgba(255,255,255,0.45)" }} />
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
-                {(topThreeModels.length > 0
-                  ? topThreeModels
-                  : [
-                      { rank: "1", name: "Claude Fable 5.2", tier: "T1" },
-                      { rank: "2", name: "GPT-6.2 Astra", tier: "T1" },
-                      { rank: "3", name: "Gemini 4 Neon", tier: "T2" },
-                    ]
-                ).map((m) => (
-                  <div key={`${m.rank}_${m.name}`} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#3F3F46", fontWeight: 550, minWidth: 0 }}>
-                      <span style={{ color: "#A1A1AA", fontWeight: 700, flexShrink: 0 }}>{m.rank}</span>
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.name}</span>
-                    </span>
-                    <span style={{ fontSize: 9.5, fontWeight: 700, padding: "1px 5px", borderRadius: 5, background: "#E4E4E7", color: "#3F3F46", flexShrink: 0 }}>
-                      {m.tier}
-                    </span>
-                  </div>
-                ))}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 550, color: "rgba(255,255,255,0.82)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  #1 {(topThreeModels[0]?.name) || "Claude Fable 5.2"}
+                </span>
+                <span style={{ fontSize: 9.5, fontWeight: 700, padding: "2px 6px", borderRadius: 6, background: "rgba(255,255,255,0.14)", color: "#FFFFFF", flexShrink: 0 }}>
+                  T1–T4
+                </span>
               </div>
             </button>
 
@@ -627,78 +616,75 @@ export function WorkspaceTab({
               className="tp-tap"
               style={{
                 border: "none",
-                borderRadius: 20,
-                padding: "14px 14px",
-                background: "linear-gradient(155deg, #EEF2FF 0%, #E0E7FF 100%)",
+                borderRadius: 18,
+                padding: "13px 14px",
+                background: "#F5F6F8",
+                boxShadow: "inset 0 0 0 0.5px rgba(15,23,42,0.06)",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "stretch",
                 justifyContent: "space-between",
                 textAlign: "left",
-                minHeight: 128,
+                height: 94,
               }}
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#1E1B4B", letterSpacing: "-0.02em" }}>
+                <span style={{ fontSize: 14.5, fontWeight: 650, color: "#18181B", letterSpacing: "-0.02em" }}>
                   工作流
                 </span>
-                <ChevronRight size={14} style={{ color: "rgba(30,27,75,0.4)" }} />
+                <ChevronRight size={14} style={{ color: "#A1A1AA" }} />
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#4F46E5" }} />
-                  <span style={{ fontSize: 10.5, fontWeight: 550, color: "#312E81" }}>多 Bot 编排网络</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#18181B" }} />
+                  <span style={{ width: 14, height: 1, background: "#D4D4D8" }} />
+                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#FFFFFF", border: "1.5px solid #18181B" }} />
+                  <span style={{ width: 14, height: 1, background: "#D4D4D8" }} />
+                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#71717A" }} />
                 </div>
-                <div style={{ marginLeft: 2.5, width: 1, height: 10, background: "rgba(79,70,229,0.35)" }} />
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ width: 6, height: 6, borderRadius: 99, background: "#FFFFFF", border: "1.5px solid #4F46E5" }} />
-                  <span style={{ fontSize: 10.5, color: "rgba(30,27,75,0.72)", fontWeight: 600 }}>
-                    {workflowNets.length} 条工作流
-                  </span>
-                </div>
+                <span className="tp-tabular" style={{ fontSize: 11, color: "#71717A", fontWeight: 550 }}>
+                  {workflowNets.length} 条自动链路
+                </span>
               </div>
             </button>
           </div>
 
-          {/* ROW 3: Unified 3-Column Architectural Dock Strip (思考与技能 | MCP | 小程序) */}
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "1fr 1fr 1fr",
-              borderRadius: 18,
-              background: "#FFFFFF",
-              boxShadow: "0 2px 12px rgba(15,23,42,0.045), inset 0 0 0 0.5px rgba(15,23,42,0.06)",
-              overflow: "hidden",
-            }}
-          >
+          {/* DESIGN 1 — ROW 2: Sleek Single-Line 3-Pill Bar (46px tall — Files immediately visible above the fold!) */}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
             {[
-              { id: "skills" as const, title: "思考模块", meta: `${allSkills.length} 技能`, dot: "#059669" },
-              { id: "mcp" as const, title: "MCP", meta: `${mcpServers.length || 2} 连接`, dot: "#D97706" },
-              { id: "miniapps" as const, title: "小程序", meta: `${miniApps.length} 应用`, dot: "#BE185D" },
-            ].map((cell, idx) => (
+              { id: "skills" as const, title: "思考模块", meta: `${allSkills.length}`, dot: "#059669" },
+              { id: "mcp" as const, title: "MCP", meta: `${mcpServers.length || 2}`, dot: "#D97706" },
+              { id: "miniapps" as const, title: "小程序", meta: `${miniApps.length}`, dot: "#18181B" },
+            ].map((cell) => (
               <button
                 key={cell.id}
                 type="button"
                 onClick={() => setSubView(cell.id)}
                 className="tp-tap"
                 style={{
+                  height: 44,
+                  padding: "0 10px",
+                  borderRadius: 13,
                   border: "none",
-                  borderLeft: idx > 0 ? "0.5px solid rgba(15,23,42,0.06)" : "none",
-                  background: "transparent",
-                  padding: "13px 8px",
+                  background: "#FFFFFF",
+                  boxShadow: "0 1px 4px rgba(15,23,42,0.04), inset 0 0 0 0.5px rgba(15,23,42,0.07)",
                   display: "flex",
-                  flexDirection: "column",
                   alignItems: "center",
+                  justifyContent: "space-between",
                   gap: 4,
                   cursor: "pointer",
                 }}
               >
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                  <span style={{ width: 6, height: 6, borderRadius: 99, background: cell.dot }} />
-                  <span style={{ fontSize: 13, fontWeight: 600, color: "#18181B" }}>{cell.title}</span>
-                </div>
-                <span style={{ fontSize: 11, color: "#A1A1AA" }}>{cell.meta}</span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                  <span style={{ width: 5.5, height: 5.5, borderRadius: 99, background: cell.dot, flexShrink: 0 }} />
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {cell.title}
+                  </span>
+                </span>
+                <span className="tp-tabular" style={{ fontSize: 10.5, fontWeight: 600, color: "#A1A1AA", flexShrink: 0 }}>
+                  {cell.meta}
+                </span>
               </button>
             ))}
           </div>

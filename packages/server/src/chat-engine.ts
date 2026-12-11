@@ -714,9 +714,18 @@ export function pickRespondingBot(
 }
 
 // Per-Bot FIFO Turn Queue (respects per-bot maxConcurrency; primary assistant is unlimited)
+interface QueuedFollowupCoalesceState {
+  threadId: string;
+  botId: string;
+  prompts: string[];
+  hasExplicitPrompt: boolean;
+  latestUserMsg: Message;
+  runFactory: (mergedPrompt: string | undefined, latestUserMsg: Message) => Promise<void>;
+}
 const botTurnQueues = new Map<string, Array<() => Promise<void>>>();
 const activeBotTurnCounts = new Map<string, number>();
 const queuedTurnThreadMap = new WeakMap<() => Promise<void>, string>();
+const queuedCoalesceMap = new WeakMap<() => Promise<void>, QueuedFollowupCoalesceState>();
 const externalBusyWatchers = new Map<string, () => void>();
 const QUEUE_ACTIVITY_SUFFIX_RE = /\s*（排队\s*\+\d+）$/;
 
@@ -852,7 +861,15 @@ export function enqueueBotTurn(
   botId: string,
   threadId: string,
   task: () => Promise<void>,
-  options?: { bypassStoreBusyCheck?: boolean; queueKey?: string },
+  options?: {
+    bypassStoreBusyCheck?: boolean;
+    queueKey?: string;
+    coalesceFollowup?: {
+      promptText?: string;
+      userMsg: Message;
+      run: (mergedPrompt: string | undefined, latestUserMsg: Message) => Promise<void>;
+    };
+  },
 ): { queued: boolean; queueLength: number } {
   // Personal Assistant (Celine) runs with unlimited concurrency across all threads and follow-ups
   if (!options?.queueKey && isPrimaryAssistantBot(store, botId)) {
@@ -873,6 +890,64 @@ export function enqueueBotTurn(
     queue = [];
     botTurnQueues.set(effectiveQueueKey, queue);
   }
+
+  if (isBusy && options?.coalesceFollowup) {
+    const cf = options.coalesceFollowup;
+    const rawPrompt = (cf.promptText ?? cf.userMsg.text ?? "").trim();
+    // Coalesce multiple queued follow-up messages for the same (threadId, botId) into 1 single merged turn
+    for (const existingTask of queue) {
+      const state = queuedCoalesceMap.get(existingTask);
+      if (state && state.threadId === threadId && state.botId === botId) {
+        if (rawPrompt && state.prompts[state.prompts.length - 1] !== rawPrompt) {
+          state.prompts.push(rawPrompt);
+        }
+        state.latestUserMsg = cf.userMsg;
+        state.runFactory = cf.run;
+        if (cf.promptText !== undefined) {
+          state.hasExplicitPrompt = true;
+        }
+        if (effectiveQueueKey === botId) {
+          updateBotQueueActivity(store, botId);
+          if (!isLocallyActive) {
+            ensureExternalBusyWatcher(store, botId);
+          }
+        }
+        return { queued: true, queueLength: queue.length };
+      }
+    }
+
+    const state: QueuedFollowupCoalesceState = {
+      threadId,
+      botId,
+      prompts: rawPrompt ? [rawPrompt] : [],
+      hasExplicitPrompt: cf.promptText !== undefined,
+      latestUserMsg: cf.userMsg,
+      runFactory: cf.run,
+    };
+    const coalescedTask = async () => {
+      const mergedPrompt =
+        state.prompts.length > 1
+          ? `[合并多条连续追问 · 共 ${state.prompts.length} 条]\n${state.prompts
+              .map((p, idx) => `(${idx + 1}) ${p}`)
+              .join("\n\n")}`
+          : state.hasExplicitPrompt
+            ? state.prompts[0]
+            : undefined;
+      await state.runFactory(mergedPrompt, state.latestUserMsg);
+    };
+    queuedCoalesceMap.set(coalescedTask, state);
+    queuedTurnThreadMap.set(coalescedTask, threadId);
+    queue.push(coalescedTask);
+
+    if (effectiveQueueKey === botId) {
+      updateBotQueueActivity(store, botId);
+      if (!isLocallyActive) {
+        ensureExternalBusyWatcher(store, botId);
+      }
+    }
+    return { queued: true, queueLength: queue.length };
+  }
+
   queuedTurnThreadMap.set(task, threadId);
   queue.push(task);
 
@@ -1050,6 +1125,128 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
   return { resetBots, requeued: toRewake };
 }
 
+function isEmptyGhostBotMessage(msg: Message): boolean {
+  return (
+    msg.role === "bot" &&
+    !(msg.text || "").trim() &&
+    !msg.liveTaskCard &&
+    !(msg.attachments && msg.attachments.length > 0) &&
+    !msg.actionCard &&
+    !msg.blindResult &&
+    !msg.skillShare &&
+    !msg.interviewSession
+  );
+}
+
+function isPlainTextBotMessage(msg: Message): boolean {
+  return (
+    msg.role === "bot" &&
+    Boolean((msg.text || "").trim()) &&
+    !msg.liveTaskCard &&
+    !(msg.attachments && msg.attachments.length > 0) &&
+    !msg.actionCard &&
+    !msg.blindResult &&
+    !msg.skillShare &&
+    !msg.interviewSession
+  );
+}
+
+function isDuplicateOfPrecedingBotMessage(msgs: readonly Message[], idx: number): boolean {
+  if (idx <= 0) return false;
+  const cur = msgs[idx];
+  if (!cur || !cur.senderBotId || !isPlainTextBotMessage(cur)) return false;
+  const normText = (cur.text || "").trim();
+  const curAt = cur.createdAt ?? Date.now();
+  // Find immediately preceding visible message (skip internal bot comms / hidden dispatches)
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const prev = msgs[i];
+    if (!prev) continue;
+    const flags = prev as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean };
+    if (flags.hiddenDispatch === true || flags.internalBotComm === true) continue;
+    if (prev.role !== "bot" || prev.senderBotId !== cur.senderBotId) return false;
+    const prevAt = prev.createdAt ?? 0;
+    if (Math.abs(curAt - prevAt) > 15_000) return false;
+    return (prev.text || "").trim() === normText;
+  }
+  return false;
+}
+
+function finalizeCompletedBotTurn(
+  store: ThreePaceStore,
+  opts: {
+    threadId: string;
+    botId: string;
+    botMessageId?: string | null;
+    checkDuplicate?: boolean;
+  },
+): { removed: boolean } {
+  const snapNow = store.getSnapshotReadOnly();
+  const msgs = snapNow.messagesByThread[opts.threadId] ?? [];
+  const msgIdx = opts.botMessageId ? msgs.findIndex((m) => m.id === opts.botMessageId) : -1;
+  const targetMsg = msgIdx >= 0 ? msgs[msgIdx] : undefined;
+
+  const shouldRemoveGhost = Boolean(targetMsg && isEmptyGhostBotMessage(targetMsg));
+  const shouldRemoveDup = Boolean(
+    !shouldRemoveGhost &&
+      opts.checkDuplicate !== false &&
+      targetMsg &&
+      isDuplicateOfPrecedingBotMessage(msgs, msgIdx),
+  );
+
+  const botNow = snapNow.bots.find((b) => b.id === opts.botId);
+  const hasQueued = (botTurnQueues.get(opts.botId)?.length ?? 0) > 0;
+  const hasOtherActiveRun = isThreadAiRunActive(undefined, opts.botId);
+  const shouldResetBot = Boolean(
+    !hasOtherActiveRun &&
+      !hasQueued &&
+      botNow &&
+      (botNow.busy || (botNow.turnPhase && botNow.turnPhase !== "idle")),
+  );
+
+  if (!shouldRemoveGhost && !shouldRemoveDup && !shouldResetBot) {
+    return { removed: false };
+  }
+
+  let removedMessageId: string | null = null;
+  store.mutate("bot_turn_post_cleanup", (draft) => {
+    if ((shouldRemoveGhost || shouldRemoveDup) && opts.botMessageId) {
+      const list = draft.messagesByThread[opts.threadId];
+      if (list) {
+        const idx = list.findIndex((m) => m.id === opts.botMessageId);
+        const msg = idx >= 0 ? list[idx] : undefined;
+        if (
+          msg &&
+          (isEmptyGhostBotMessage(msg) ||
+            (opts.checkDuplicate !== false && isDuplicateOfPrecedingBotMessage(list, idx)))
+        ) {
+          list.splice(idx, 1);
+          removedMessageId = opts.botMessageId;
+        }
+      }
+    }
+    if (shouldResetBot && !isThreadAiRunActive(undefined, opts.botId)) {
+      const bot = draft.bots.find((b) => b.id === opts.botId);
+      if (bot) {
+        bot.busy = false;
+        bot.turnPhase = "idle";
+        bot.activeThreadId = null;
+        bot.activeSurface = null;
+        bot.currentActivity = null;
+      }
+    }
+  });
+
+  if (removedMessageId) {
+    store.broadcast({
+      type: "message_deleted",
+      threadId: opts.threadId,
+      messageId: removedMessageId,
+      at: Date.now(),
+    });
+  }
+  return { removed: Boolean(removedMessageId) };
+}
+
 function runQueuedBotAiTurn(
   store: ThreePaceStore,
   params: Parameters<typeof startThreadAiRun>[1],
@@ -1071,6 +1268,16 @@ function runQueuedBotAiTurn(
       }
       unsubscribe?.();
       unsubscribe = null;
+      try {
+        finalizeCompletedBotTurn(store, {
+          threadId: params.threadId,
+          botId: params.bot.id,
+          botMessageId: placeholderId,
+          checkDuplicate: true,
+        });
+      } catch {
+        // non-fatal post-turn cleanup
+      }
       resolve();
     };
 
@@ -1099,7 +1306,15 @@ function runQueuedBotAiTurn(
             streamDoneFallbackTimer = null;
           }
           try {
-            pushCompletedBotMessageToP2p(store, info);
+            const cleanup = finalizeCompletedBotTurn(store, {
+              threadId: info.threadId,
+              botId: info.bot.id,
+              botMessageId: info.botMessageId ?? placeholderId,
+              checkDuplicate: true,
+            });
+            if (!cleanup.removed) {
+              pushCompletedBotMessageToP2p(store, info);
+            }
             origOnTurnComplete?.(info);
           } finally {
             finish();
@@ -2438,6 +2653,10 @@ export function dispatchBotToThread(
       text: cleanText,
       createdAt: now,
     };
+    if (workMode === "dispatch") {
+      (dispatchedMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).internalBotComm = true;
+      (dispatchedMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).hiddenDispatch = true;
+    }
     (snap.messagesByThread[targetThread.id] ??= []).push(dispatchedMsg);
     targetThread.hidden = false;
     targetThread.lastMessagePreview = cleanText.slice(0, 120);
@@ -2699,15 +2918,15 @@ function scheduleBotTurnWithHandoff(
     isPrimaryAssistantBot(store, bot.id) ||
     getBotMaxConcurrency(store, bot.id) > 1;
 
-  enqueueBotTurn(store, bot.id, threadId, async () => {
+  const executeTurn = async (effectivePrompt: string | undefined, effectiveUserMsg: Message) => {
     try {
       await runQueuedBotAiTurn(
         store,
         {
           threadId,
           bot,
-          userMsg,
-          promptText: runOpts.promptText,
+          userMsg: effectiveUserMsg,
+          promptText: effectivePrompt,
           isGroup: runOpts.isGroup,
           contextCapsule: chain.contextCapsule ?? null,
           allowConcurrentInThread: allowConcurrent,
@@ -2734,7 +2953,21 @@ function scheduleBotTurnWithHandoff(
         relockThreadOneShotGreenlight(store, threadId);
       }
     }
-  });
+  };
+
+  enqueueBotTurn(
+    store,
+    bot.id,
+    threadId,
+    () => executeTurn(runOpts.promptText, userMsg),
+    {
+      coalesceFollowup: {
+        promptText: runOpts.promptText,
+        userMsg,
+        run: executeTurn,
+      },
+    },
+  );
   return immediatePlaceholder;
 }
 
@@ -2914,6 +3147,10 @@ function handleBotTurnCompleteHandoff(
           text: noteText,
           createdAt: Date.now(),
         };
+        if (dir.kind === "dispatch") {
+          (sysMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).internalBotComm = true;
+          (sysMsg as Message & { hiddenDispatch?: boolean; internalBotComm?: boolean }).hiddenDispatch = true;
+        }
         (draft.messagesByThread[info.threadId] ??= []).push(sysMsg);
         const srcThread = draft.threads.find((t) => t.id === info.threadId);
         if (srcThread) {
@@ -4684,7 +4921,15 @@ export function postThreadMessage(
       workflowSnapshot: front.workflowSnapshot,
       customRunner: boundFrontRunner,
       onTurnComplete: (info) => {
-        pushCompletedBotMessageToP2p(store, info);
+        const cleanup = finalizeCompletedBotTurn(store, {
+          threadId: info.threadId,
+          botId: info.bot.id,
+          botMessageId: info.botMessageId,
+          checkDuplicate: true,
+        });
+        if (!cleanup.removed) {
+          pushCompletedBotMessageToP2p(store, info);
+        }
       },
     });
     tx.response.botMessages.push(frontPlaceholder);

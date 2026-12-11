@@ -1,7 +1,7 @@
 import { MobileApp } from "@3pace/mobile";
 import { CommandPalette, type CommandPaletteItem } from "@3pace/ui";
 import { Monitor, PanelLeft, ShieldAlert } from "lucide-react";
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppSidebar } from "./components/AppSidebar.tsx";
 import { IncomingShareModal } from "./components/IncomingShareModal.tsx";
 import { LeftNavRail } from "./components/LeftNavRail.tsx";
@@ -94,6 +94,7 @@ function AppShell() {
       new URLSearchParams(window.location.search).get("devCockpit") === "1",
     [],
   );
+  const devOpenedThreadRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!isDevCockpit) return;
@@ -107,7 +108,8 @@ function AppShell() {
         threads.find((t) => t.id === "thr_grp_dev_cockpit") ??
         threads.find((t) => t.kind === "group") ??
         threads[0];
-      if (devThread) {
+      if (devThread && devOpenedThreadRef.current !== devThread.id) {
+        devOpenedThreadRef.current = devThread.id;
         openThread(devThread.id);
       }
     }

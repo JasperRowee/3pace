@@ -93,7 +93,7 @@ import { FilePreviewModal, type FilePreviewTarget } from "./FilePreviewModal.tsx
 import { ForwardMessageModal, type ForwardMessageTarget } from "./ForwardMessageModal.tsx";
 import { EmailSendConfirmCard, LoginChallengeCard } from "./InteractiveActionCards.tsx";
 import { BlindResultFooter, isUnifiedWorkflowCard, LiveTaskCard } from "./LiveTaskCard.tsx";
-import { isOfficeOrPdfAttachment } from "./UnifiedWorkflowBubbleCard.tsx";
+import { isDeliveredInWorkflowCard } from "./UnifiedWorkflowBubbleCard.tsx";
 import type { QuickModelOption } from "./modelHelpers.ts";
 import {
   StreamingMarkdown,
@@ -4521,15 +4521,15 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   // Keep LiveTaskCard rendered directly below prose in the same bubble across all phases
   // (proposed -> running -> awaiting_approval -> completed); LiveTaskCard natively collapses on completion.
   const shouldFoldLiveTaskCard = false;
-  const officeAttachmentsRenderedInCard = Boolean(
+  const artifactsRenderedInWorkflowCard = Boolean(
     !isRemoteHuman &&
       renderableLiveTaskCard &&
       !shouldFoldLiveTaskCard &&
       isUnifiedWorkflowCard(renderableLiveTaskCard) &&
       renderableLiveTaskCard.phase === "completed",
   );
-  const topAttachments = officeAttachmentsRenderedInCard
-    ? attachments.filter((att) => !isOfficeOrPdfAttachment(att))
+  const topAttachments = artifactsRenderedInWorkflowCard
+    ? attachments.filter((att) => !isDeliveredInWorkflowCard(att))
     : attachments;
   const shouldFoldWorkflowSteps = Boolean(
     isTerminalFinishedWithBody && msg.workflowSteps && msg.workflowSteps.length > 0,

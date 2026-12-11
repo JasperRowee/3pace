@@ -1772,6 +1772,7 @@ function PureWhiteBubbleWorkflow({
 /* -------------------------------------------------------------------------- */
 
 const OFFICE_EXT_RE = /\.(pdf|docx?|xlsx?|pptx?)$/i;
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|avif|bmp|ico)$/i;
 
 export function isOfficeOrPdfAttachment(att: ChatAttachment): boolean {
   if (OFFICE_EXT_RE.test(att.name ?? "")) return true;
@@ -1783,6 +1784,17 @@ export function isOfficeOrPdfAttachment(att: ChatAttachment): boolean {
     mime.includes("ms-excel") ||
     mime.includes("ms-powerpoint")
   );
+}
+
+export function isImageArtifactAttachment(att: ChatAttachment): boolean {
+  if (att.kind === "image") return true;
+  const mime = (att.mimeType ?? "").toLowerCase();
+  if (mime.startsWith("image/")) return true;
+  return IMAGE_EXT_RE.test(att.name ?? "");
+}
+
+export function isDeliveredInWorkflowCard(att: ChatAttachment): boolean {
+  return isOfficeOrPdfAttachment(att) || isImageArtifactAttachment(att);
 }
 
 function formatAttachmentBytes(bytes: number): string {
@@ -2077,6 +2089,71 @@ function OfficeArtifactDeliveryCard({
                 ) : null}
               </div>
             </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function ImageArtifactDeliveryStrip({
+  attachments,
+  onOpenAttachment,
+}: {
+  attachments: ChatAttachment[];
+  onOpenAttachment?: (att: ChatAttachment) => void;
+}) {
+  if (attachments.length === 0) return null;
+
+  return (
+    <div className="flex flex-wrap gap-2">
+      {attachments.map((att) => {
+        const resolvedUrl = att.url ? resolveAttachmentUrl(att.url) : "";
+        return (
+          <div
+            key={att.id}
+            className="group relative overflow-hidden rounded-[10px] bg-[var(--bg-card)]"
+            style={{ border: "0.5px solid var(--edge-hairline)", width: attachments.length === 1 ? 220 : 168 }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (onOpenAttachment) {
+                  onOpenAttachment(att);
+                } else if (resolvedUrl) {
+                  window.open(resolvedUrl, "_blank", "noopener,noreferrer");
+                }
+              }}
+              className="block w-full cursor-pointer border-0 bg-transparent p-0 text-left"
+              title={`预览 ${att.name}`}
+            >
+              <div className="relative aspect-[4/3] w-full overflow-hidden bg-[var(--bg-subtle)]">
+                {resolvedUrl ? (
+                  <img
+                    src={resolvedUrl}
+                    alt={att.name}
+                    loading="lazy"
+                    className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                  />
+                ) : null}
+              </div>
+              <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5">
+                <span className="truncate text-[11px] font-medium text-[var(--ink-primary)]">
+                  {att.name}
+                </span>
+              </div>
+            </button>
+            {resolvedUrl ? (
+              <a
+                href={resolvedUrl}
+                download={att.name}
+                title="下载到本地"
+                onClick={(e) => e.stopPropagation()}
+                className="tp-press absolute right-1.5 top-1.5 inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[7px] bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity hover:bg-black/75 group-hover:opacity-100"
+              >
+                <Download size={11.5} />
+              </a>
+            ) : null}
           </div>
         );
       })}
@@ -2471,6 +2548,10 @@ export const UnifiedWorkflowBubbleCard = memo(function UnifiedWorkflowBubbleCard
     () => (attachments ?? []).filter(isOfficeOrPdfAttachment),
     [attachments],
   );
+  const imageAttachments = useMemo(
+    () => (attachments ?? []).filter((att) => !isOfficeOrPdfAttachment(att) && isImageArtifactAttachment(att)),
+    [attachments],
+  );
   const hasReviewDiffs = Boolean(reviewDiffs && reviewDiffs.length > 0);
 
   if (isCold) {
@@ -2479,6 +2560,13 @@ export const UnifiedWorkflowBubbleCard = memo(function UnifiedWorkflowBubbleCard
         {derivedSpec.phase === "completed" && officeAttachments.length > 0 ? (
           <OfficeArtifactDeliveryCard
             attachments={officeAttachments}
+            onOpenAttachment={onOpenAttachment}
+          />
+        ) : null}
+
+        {derivedSpec.phase === "completed" && imageAttachments.length > 0 ? (
+          <ImageArtifactDeliveryStrip
+            attachments={imageAttachments}
             onOpenAttachment={onOpenAttachment}
           />
         ) : null}

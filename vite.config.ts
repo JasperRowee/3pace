@@ -15,6 +15,7 @@ export default defineConfig({
         terms: resolve(__dirname, "terms.html"),
         support: resolve(__dirname, "support.html"),
         mobilePreview: resolve(__dirname, "mobile-preview.html"),
+        dualPreview: resolve(__dirname, "dual-preview.html"),
       },
     },
   },

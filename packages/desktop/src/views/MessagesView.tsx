@@ -1,7 +1,7 @@
 import type { Bot, GroupSharedScreenState, SharedScreenKind } from "@3pace/shared";
 import { SplitPane, cn } from "@3pace/ui";
 import { MessageSquare, Minimize2, Minus } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import {
@@ -39,8 +39,20 @@ export interface FocusLiveSurfaceOpts {
 export type RightSidebarMode = "none" | "stage";
 
 const SIDEBAR_MIN_W = 360;
-const SIDEBAR_MAX_W = 820;
 const SIDEBAR_DEFAULT_W = 480;
+const CHAT_MIN_READABLE_W = 500;
+const SIDEBAR_MAX_VW_RATIO = 0.5;
+
+function computeSidebarMaxW(vw: number, leftChrome: number): number {
+  return Math.max(
+    SIDEBAR_MIN_W,
+    Math.min(Math.floor(vw * SIDEBAR_MAX_VW_RATIO), vw - leftChrome - CHAT_MIN_READABLE_W),
+  );
+}
+
+function clampSidebarW(w: number, max: number): number {
+  return Math.round(Math.min(max, Math.max(SIDEBAR_MIN_W, w)));
+}
 
 const DESTRUCTIVE_SHELL_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: "rm -rf /", regex: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\/(?:\s|$|\*)/i },
@@ -94,12 +106,21 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     Record<string, GroupSharedScreenState | null>
   >({});
 
+  const readSidebarMaxW = useCallback(() => {
+    if (typeof window === "undefined") return SIDEBAR_MIN_W;
+    const left = splitContainerRef.current?.getBoundingClientRect().left ?? 0;
+    return computeSidebarMaxW(window.innerWidth, Math.max(0, left));
+  }, []);
+
+  const [sidebarMaxW, setSidebarMaxW] = useState(() =>
+    typeof window === "undefined" ? SIDEBAR_MIN_W : computeSidebarMaxW(window.innerWidth, 0),
+  );
+
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     if (typeof window === "undefined") return SIDEBAR_DEFAULT_W;
     const saved = Number(window.localStorage.getItem("3pace-detail-width"));
-    return Number.isFinite(saved) && saved >= SIDEBAR_MIN_W && saved <= SIDEBAR_MAX_W
-      ? saved
-      : SIDEBAR_DEFAULT_W;
+    const base = Number.isFinite(saved) && saved >= SIDEBAR_MIN_W ? saved : SIDEBAR_DEFAULT_W;
+    return clampSidebarW(base, sidebarMaxW);
   });
 
   const [focusedDocId, setFocusedDocId] = useState<string | null>(null);
@@ -299,6 +320,26 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
         : null;
 
   const standaloneSidebarOpen = standaloneSidebarKind !== null;
+
+  useLayoutEffect(() => {
+    const sync = () => {
+      const max = readSidebarMaxW();
+      setSidebarMaxW(max);
+      setSidebarWidth((w) => (w > max ? max : w));
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    const container = splitContainerRef.current;
+    const observer =
+      typeof ResizeObserver !== "undefined" && container ? new ResizeObserver(sync) : null;
+    if (observer && container) {
+      observer.observe(container);
+    }
+    return () => {
+      window.removeEventListener("resize", sync);
+      observer?.disconnect();
+    };
+  }, [readSidebarMaxW, standaloneSidebarOpen]);
 
   // Close standalone sidebar on Escape
   useEffect(() => {
@@ -534,15 +575,18 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     setPendingTerminalCommand(null);
   }, []);
 
-  const handleSidebarWidthChange = useCallback((w: number) => {
-    const clamped = Math.min(SIDEBAR_MAX_W, Math.max(SIDEBAR_MIN_W, w));
-    setSidebarWidth(clamped);
-    try {
-      window.localStorage.setItem("3pace-detail-width", String(clamped));
-    } catch {
-      // ignore
-    }
-  }, []);
+  const handleSidebarWidthChange = useCallback(
+    (w: number) => {
+      const clamped = clampSidebarW(w, readSidebarMaxW());
+      setSidebarWidth(clamped);
+      try {
+        window.localStorage.setItem("3pace-detail-width", String(clamped));
+      } catch {
+        // ignore
+      }
+    },
+    [readSidebarMaxW],
+  );
 
   const handleMentionBot = useCallback((botName: string) => {
     const cleanName = botName.trim().replace(/^@+/, "");
@@ -906,7 +950,7 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
               side="right"
               width={sidebarWidth}
               minWidth={SIDEBAR_MIN_W}
-              maxWidth={SIDEBAR_MAX_W}
+              maxWidth={sidebarMaxW}
               onWidthChange={handleSidebarWidthChange}
               onDraggingChange={setIsResizingSidebar}
             >

@@ -5,6 +5,7 @@ import type {
 } from "@3pace/shared";
 import { cn } from "@3pace/ui";
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -14,14 +15,15 @@ import {
   Globe,
   KeyRound,
   Loader2,
-  LogIn,
   Maximize2,
   Minimize2,
+  Monitor,
+  MoreHorizontal,
   PictureInPicture2,
   Play,
   Plus,
   RotateCw,
-  ShieldAlert,
+  Smartphone,
   UserRound,
   X,
 } from "lucide-react";
@@ -125,6 +127,20 @@ export const BROWSER_SPLIT_WIDTH_STORAGE_KEY = "3pace:browser-split-width";
 export const BROWSER_PICK_ELEMENT_EVENT = "3pace:browser-pick-element";
 export const BROWSER_AI_NAVIGATE_EVENT = "3pace:browser-ai-navigate";
 
+const BROWSER_VIEWPORT_MODE_STORAGE_KEY = "3pace:browser-viewport-mode";
+type BrowserViewportMode = "desktop" | "mobile";
+
+function readSavedViewportMode(): BrowserViewportMode {
+  if (typeof window === "undefined") return "desktop";
+  try {
+    const saved = window.localStorage.getItem(BROWSER_VIEWPORT_MODE_STORAGE_KEY);
+    if (saved === "mobile" || saved === "desktop") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return "desktop";
+}
+
 export interface PickedBrowserElement {
   selector: string;
   tag: string;
@@ -138,6 +154,8 @@ export interface PickedBrowserElement {
     padding: string;
   };
   url: string;
+  viewport?: { width: number; height: number; scrollX: number; scrollY: number; dpr: number };
+  pageTitle?: string;
 }
 
 export interface LiveBrowserContextSnapshot {
@@ -178,14 +196,23 @@ function readSavedBrowserSplitWidth(): number {
   return clampBrowserSplitWidth(Math.min(Math.round(window.innerWidth * 0.46), 680));
 }
 
-function formatPickedElementReference(el: PickedBrowserElement): string {
+function formatPickedElementReference(
+  el: PickedBrowserElement,
+  viewportMode: BrowserViewportMode = "desktop",
+): string {
   const textSnippet = el.text ? ` "${el.text.slice(0, 80)}${el.text.length > 80 ? "…" : ""}"` : "";
-  return [
+  const lines = [
     `[指给 AI 的页面元素] <${el.tag}> \`${el.selector}\`${textSnippet}`,
     `页面: ${el.url}`,
     `尺寸位置: ${el.rect.width}×${el.rect.height} @ (${el.rect.x}, ${el.rect.y}) | 样式: fontSize=${el.styles.fontSize}, color=${el.styles.color}, bg=${el.styles.backgroundColor}, radius=${el.styles.borderRadius}, padding=${el.styles.padding}`,
-    "",
-  ].join("\n");
+  ];
+  if (el.viewport) {
+    lines.push(
+      `视口: ${el.viewport.width}×${el.viewport.height} @scroll(${el.viewport.scrollX},${el.viewport.scrollY}) · ${viewportMode}`,
+    );
+  }
+  lines.push("");
+  return lines.join("\n");
 }
 
 const ELEMENT_PICKER_INJECT_SCRIPT = `(() => {
@@ -306,6 +333,14 @@ const ELEMENT_PICKER_INJECT_SCRIPT = `(() => {
           padding: cs.padding || "",
         },
         url: location.href,
+        viewport: {
+          width: Math.round(window.innerWidth),
+          height: Math.round(window.innerHeight),
+          scrollX: Math.round(window.scrollX),
+          scrollY: Math.round(window.scrollY),
+          dpr: window.devicePixelRatio || 1,
+        },
+        pageTitle: document.title || "",
       });
     };
 
@@ -555,6 +590,10 @@ export function BrowserSplitPane({
   const [paneWidth, setPaneWidth] = useState<number>(() => readSavedBrowserSplitWidth());
   const [isResizing, setIsResizing] = useState(false);
   const [pickMode, setPickMode] = useState(false);
+  const [viewportMode, setViewportMode] = useState<BrowserViewportMode>(() =>
+    readSavedViewportMode(),
+  );
+  const [overflowOpen, setOverflowOpen] = useState(false);
 
   const webviewRefs = useRef<Map<string, ExtendedWebviewElement>>(new Map());
   const readyTabIdsRef = useRef<Set<string>>(new Set());
@@ -562,6 +601,7 @@ export function BrowserSplitPane({
   const paneRootRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const profileAreaRef = useRef<HTMLDivElement | null>(null);
+  const overflowAreaRef = useRef<HTMLDivElement | null>(null);
   const urlFocusedRef = useRef(false);
   const pollingInFlightRef = useRef(false);
   const lastWheelAtRef = useRef(0);
@@ -614,6 +654,18 @@ export function BrowserSplitPane({
     headedLoginActive ||
     ((requiresHeadedLogin || loadErrorOccurred) &&
       dismissedOAuthUrl !== (currentUrl || "__oauth__"));
+
+  const loadError = isElectronWebview && loadErrorOccurred ? error : null;
+  const actionError = loadError ? null : error;
+
+  const handleChangeViewportMode = useCallback((mode: BrowserViewportMode) => {
+    setViewportMode(mode);
+    try {
+      window.localStorage.setItem(BROWSER_VIEWPORT_MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const isLoadingActive = isElectronWebview ? Boolean(activeWebviewTab?.loading) : launching;
   const canGoBack = isElectronWebview ? Boolean(activeWebviewTab?.canGoBack) : running;
@@ -701,7 +753,7 @@ export function BrowserSplitPane({
     if (!fullscreen || !onExitFullscreen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (pickMode || profileMenuOpen) return;
+      if (pickMode || profileMenuOpen || overflowOpen) return;
       if (document.querySelector(".tp-modal-backdrop")) return;
       const target = e.target as HTMLElement | null;
       if (
@@ -717,7 +769,7 @@ export function BrowserSplitPane({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fullscreen, onExitFullscreen, pickMode, profileMenuOpen]);
+  }, [fullscreen, onExitFullscreen, pickMode, profileMenuOpen, overflowOpen]);
 
   // Keep paneWidth within [380px, clamped max] on window resize
   useEffect(() => {
@@ -818,7 +870,7 @@ export function BrowserSplitPane({
       );
       setPickMode(false);
       if (!picked || !picked.selector) return;
-      const formattedRef = formatPickedElementReference(picked);
+      const formattedRef = formatPickedElementReference(picked, viewportMode);
       if (onPickElement) {
         onPickElement(picked, formattedRef);
       } else {
@@ -832,7 +884,7 @@ export function BrowserSplitPane({
       setPickMode(false);
       setError(err instanceof Error ? err.message : "元素拾取失败，请等待页面加载完成");
     }
-  }, [isElectronWebview, pickMode, stopElementPicker, onPickElement, roomId]);
+  }, [isElectronWebview, pickMode, stopElementPicker, onPickElement, roomId, viewportMode]);
 
   useEffect(() => {
     return () => {
@@ -963,17 +1015,26 @@ export function BrowserSplitPane({
     if (!urlFocusedRef.current) setUrlInput(freshTab.url);
   }, [isElectronWebview, roomId, initialUrl]);
 
-  // Close profile menu on outside click / Escape
+  // Close overflow / profile menu on outside click / Escape
   useEffect(() => {
-    if (!profileMenuOpen) return;
+    if (!overflowOpen && !profileMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (profileAreaRef.current?.contains(e.target as Node | null)) return;
+      const target = e.target as Node | null;
+      if (
+        overflowAreaRef.current?.contains(target) ||
+        profileAreaRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOverflowOpen(false);
       setProfileMenuOpen(false);
       setCreatingProfileOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
+        setOverflowOpen(false);
         setProfileMenuOpen(false);
         setCreatingProfileOpen(false);
       }
@@ -984,13 +1045,14 @@ export function BrowserSplitPane({
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [profileMenuOpen]);
+  }, [overflowOpen, profileMenuOpen]);
 
   // Sync profiles & room browser status (and launch remote browser only in non-Electron web mode)
   useEffect(() => {
     let cancelled = false;
     setError(null);
     setScreenshot(null);
+    setOverflowOpen(false);
     setProfileMenuOpen(false);
     setCreatingProfileOpen(false);
     setHeadedLoginActive(false);
@@ -1047,9 +1109,18 @@ export function BrowserSplitPane({
     if (!oauthStatusNotice) return;
     const timer = window.setTimeout(() => {
       setOauthStatusNotice(null);
-    }, 6000);
+    }, 3000);
     return () => window.clearTimeout(timer);
   }, [oauthStatusNotice]);
+
+  // Auto-dismiss transient action error toast
+  useEffect(() => {
+    if (!actionError) return;
+    const timer = window.setTimeout(() => {
+      setError(null);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [actionError]);
 
   // Fallback interactive JPEG preview polling ONLY in non-Electron web mode
   useEffect(() => {
@@ -1122,6 +1193,7 @@ export function BrowserSplitPane({
     const url = normalizeNavUrl(raw ?? urlInput);
     setUrlInput(url);
     setError(null);
+    setLoadErrorOccurred(false);
 
     if (isElectronWebview) {
       const wv = getActiveWebview();
@@ -1161,6 +1233,7 @@ export function BrowserSplitPane({
     extra?: { tabId?: string; url?: string },
   ) => {
     setError(null);
+    setLoadErrorOccurred(false);
     if (isElectronWebview) {
       if (action === "new_tab") {
         handleOpenNewWebviewTab(extra?.url || "https://www.google.com");
@@ -1200,6 +1273,7 @@ export function BrowserSplitPane({
 
   const handleCloseTab = async (tabId: string) => {
     setError(null);
+    setLoadErrorOccurred(false);
     if (isElectronWebview) {
       const idx = webviewTabs.findIndex((t) => t.id === tabId);
       if (idx === -1) return;
@@ -1256,6 +1330,7 @@ export function BrowserSplitPane({
 
   const handleSelectProfile = async (profileId: string) => {
     setActiveProfileId(profileId);
+    setOverflowOpen(false);
     setProfileMenuOpen(false);
     setCreatingProfileOpen(false);
     setError(null);
@@ -1501,6 +1576,8 @@ export function BrowserSplitPane({
   const handleViewportKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (isElectronWebview || !running) return;
     if (e.metaKey || e.ctrlKey) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest?.('button, input, textarea, [role="button"]')) return;
     if (SPECIAL_KEYS.has(e.key)) {
       e.preventDefault();
       if (e.key === " ") {
@@ -1515,6 +1592,30 @@ export function BrowserSplitPane({
       void desktopApi.browserAction({ roomId, tabId: activeRemoteTabId, action: "type", text: e.key });
     }
   };
+
+  const handleRetryLoad = () => {
+    setError(null);
+    setLoadErrorOccurred(false);
+    const wv = getActiveWebview();
+    if (wv) {
+      try {
+        wv.reload();
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    void handleNavAction("reload");
+  };
+
+  const closeOverflowMenu = () => {
+    setOverflowOpen(false);
+    setProfileMenuOpen(false);
+    setCreatingProfileOpen(false);
+  };
+
+  const isMobileViewport = viewportMode === "mobile";
+  const showViewportLabels = fullscreen || paneWidth >= 460;
 
   return (
     <div
@@ -1551,9 +1652,9 @@ export function BrowserSplitPane({
           )}
         />
       ) : null}
-      {/* Row 1: Compact Tab Strip + Close */}
+      {/* Row 1: Compact Tab Strip + Viewport Switcher + Fullscreen + Close */}
       <div
-        className="flex h-[36px] shrink-0 items-center gap-1 px-2"
+        className="flex h-[34px] shrink-0 items-center gap-1 px-2"
         style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -1634,6 +1735,58 @@ export function BrowserSplitPane({
           </button>
         </div>
 
+        {/* Segmented Desktop | Mobile viewport switcher */}
+        <div
+          role="group"
+          aria-label="视口模式"
+          className="inline-flex h-[22px] shrink-0 items-center rounded-full bg-[var(--bg-subtle)] p-[2px]"
+        >
+          <button
+            type="button"
+            aria-pressed={viewportMode === "desktop"}
+            aria-label="桌面"
+            title="桌面视口"
+            onClick={() => handleChangeViewportMode("desktop")}
+            className={cn(
+              "inline-flex h-[18px] cursor-pointer items-center gap-1 rounded-full px-1.5 text-[10.5px] font-medium transition-colors",
+              viewportMode === "desktop"
+                ? "bg-[var(--bg-canvas)] text-[var(--ink-primary)]"
+                : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+            )}
+            style={{
+              border:
+                viewportMode === "desktop"
+                  ? "0.5px solid var(--edge-hairline)"
+                  : "0.5px solid transparent",
+            }}
+          >
+            <Monitor size={11} strokeWidth={1.8} />
+            {showViewportLabels ? <span>桌面</span> : null}
+          </button>
+          <button
+            type="button"
+            aria-pressed={viewportMode === "mobile"}
+            aria-label="手机"
+            title="手机视口 (390px)"
+            onClick={() => handleChangeViewportMode("mobile")}
+            className={cn(
+              "inline-flex h-[18px] cursor-pointer items-center gap-1 rounded-full px-1.5 text-[10.5px] font-medium transition-colors",
+              viewportMode === "mobile"
+                ? "bg-[var(--bg-canvas)] text-[var(--ink-primary)]"
+                : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+            )}
+            style={{
+              border:
+                viewportMode === "mobile"
+                  ? "0.5px solid var(--edge-hairline)"
+                  : "0.5px solid transparent",
+            }}
+          >
+            <Smartphone size={11} strokeWidth={1.8} />
+            {showViewportLabels ? <span>手机</span> : null}
+          </button>
+        </div>
+
         {onToggleFullscreen ? (
           <button
             type="button"
@@ -1668,9 +1821,9 @@ export function BrowserSplitPane({
         </button>
       </div>
 
-      {/* Row 2: Nav Row (← → ↻ URL input | Profile | Chrome | Popout) */}
+      {/* Row 2: Nav Row (← → ↻ URL input | 指给 AI | ⋯) */}
       <div
-        className="relative flex h-[38px] shrink-0 items-center gap-1.5 px-2"
+        className="relative flex h-[36px] shrink-0 items-center gap-1.5 px-2"
         style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
         <div className="flex shrink-0 items-center gap-0.5">
@@ -1741,281 +1894,253 @@ export function BrowserSplitPane({
           className={cn(
             "tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[7px] px-2 text-[11px] font-medium transition-colors",
             pickMode
-              ? "bg-[#2563eb] text-white"
+              ? "bg-[var(--ink-primary)] text-[var(--bg-canvas)]"
               : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
           )}
           style={{
-            border: pickMode ? "0.5px solid #2563eb" : "0.5px solid var(--edge-hairline)",
+            border: pickMode
+              ? "0.5px solid var(--ink-primary)"
+              : "0.5px solid var(--edge-hairline)",
           }}
         >
           <Crosshair size={11.5} strokeWidth={1.9} className={pickMode ? "animate-pulse" : undefined} />
-          <span>{pickMode ? "点选元素…" : "指给 AI"}</span>
+          <span>{pickMode ? "点选中…" : "指给 AI"}</span>
         </button>
 
-        {/* Shared Profile Switcher */}
-        <div ref={profileAreaRef} className="relative shrink-0">
+        {/* Overflow Menu (⋯) */}
+        <div ref={overflowAreaRef} className="relative shrink-0">
           <button
             type="button"
-            title={`当前账号身份：${activeProfile.name}（跨房共享登录态）`}
-            onClick={() => setProfileMenuOpen((v) => !v)}
-            className="tp-press inline-flex h-[26px] max-w-[110px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-            style={{ border: "0.5px solid var(--edge-hairline)" }}
+            aria-label="更多操作"
+            aria-expanded={overflowOpen}
+            aria-haspopup="menu"
+            title="更多操作"
+            onClick={() => {
+              if (overflowOpen) {
+                closeOverflowMenu();
+              } else {
+                setOverflowOpen(true);
+              }
+            }}
+            className={cn(
+              "tp-press relative inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[7px] transition-colors",
+              overflowOpen
+                ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+            )}
+            style={{
+              border: overflowOpen
+                ? "0.5px solid var(--edge-strong)"
+                : "0.5px solid var(--edge-hairline)",
+            }}
           >
-            <UserRound size={11.5} strokeWidth={1.85} className="shrink-0 text-[var(--ink-tertiary)]" />
-            <span className="truncate">{activeProfile.name}</span>
-            <ChevronDown size={10.5} className="shrink-0 opacity-60" />
+            <MoreHorizontal size={14} strokeWidth={1.8} />
+            {showOAuthBanner ? (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute top-[3px] right-[3px] h-[6px] w-[6px] rounded-full"
+                style={{ background: "var(--ink-secondary)" }}
+              />
+            ) : null}
           </button>
 
-          {profileMenuOpen ? (
+          {overflowOpen ? (
             <div
-              role="dialog"
-              aria-label="切换浏览器账号身份"
-              className="absolute top-[32px] right-0 z-50 flex w-[224px] flex-col gap-1 rounded-[12px] p-1.5 select-none"
+              ref={profileAreaRef}
+              role="menu"
+              aria-label="浏览器更多操作"
+              className="absolute top-[32px] right-0 z-50 flex w-[232px] flex-col gap-0.5 rounded-[12px] p-1.5 select-none"
               style={{
                 background: "var(--bg-elevated)",
                 border: "0.5px solid var(--edge-strong)",
                 boxShadow: "var(--shadow-popover)",
               }}
             >
-              <div className="flex items-center justify-between px-2 pt-0.5 pb-1">
-                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">账号身份</span>
-                <span className="text-[10px] text-[var(--ink-muted)]">跨房共享登录态</span>
-              </div>
+              {/* 1. Profile submenu trigger */}
+              <button
+                type="button"
+                aria-expanded={profileMenuOpen}
+                onClick={() => setProfileMenuOpen((v) => !v)}
+                className={cn(
+                  "tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[12px]",
+                  profileMenuOpen
+                    ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
+                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                )}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <UserRound size={12} strokeWidth={1.85} className="shrink-0 text-[var(--ink-tertiary)]" />
+                  <span className="truncate">身份 Profile · {activeProfile.name}</span>
+                </span>
+                <ChevronDown
+                  size={11}
+                  className={cn(
+                    "shrink-0 opacity-65 transition-transform",
+                    profileMenuOpen ? "rotate-180" : undefined,
+                  )}
+                />
+              </button>
 
-              <div className="flex max-h-[160px] flex-col gap-0.5 overflow-y-auto">
-                {profiles.map((prof) => {
-                  const selected = prof.id === activeProfile.id;
-                  return (
+              {profileMenuOpen ? (
+                <div className="my-0.5 flex flex-col gap-0.5 rounded-[8px] bg-[var(--bg-subtle)] p-1">
+                  <div className="flex max-h-[148px] flex-col gap-0.5 overflow-y-auto">
+                    {profiles.map((prof) => {
+                      const selected = prof.id === activeProfile.id;
+                      return (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          onClick={() => void handleSelectProfile(prof.id)}
+                          className={cn(
+                            "tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] border-0 px-2 py-1 text-left text-[11.5px]",
+                            selected
+                              ? "bg-[var(--bg-canvas)] font-medium text-[var(--ink-primary)]"
+                              : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                          )}
+                        >
+                          <span className="truncate">{prof.name}</span>
+                          {selected ? <Check size={11.5} strokeWidth={2.2} className="shrink-0" /> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="my-0.5 h-[0.5px] w-full" style={{ background: "var(--edge-hairline)" }} />
+
+                  {creatingProfileOpen ? (
+                    <div className="flex items-center gap-1 px-0.5 py-0.5">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={newProfileName}
+                        onChange={(e) => setNewProfileName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            void handleCreateProfile();
+                          } else if (e.key === "Escape") {
+                            e.stopPropagation();
+                            setCreatingProfileOpen(false);
+                            setNewProfileName("");
+                          }
+                        }}
+                        placeholder="如：工作号"
+                        className="h-[24px] min-w-0 flex-1 rounded-[6px] bg-[var(--bg-canvas)] px-2 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
+                        style={{ border: "0.5px solid var(--edge-hairline)" }}
+                      />
+                      <button
+                        type="button"
+                        disabled={savingProfile || !newProfileName.trim()}
+                        onClick={() => void handleCreateProfile()}
+                        className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center rounded-[6px] border-0 bg-[var(--ink-primary)] px-2 text-[11px] font-medium text-[var(--bg-canvas)] disabled:opacity-45"
+                      >
+                        {savingProfile ? <Loader2 size={10.5} className="animate-spin" /> : "创建"}
+                      </button>
+                    </div>
+                  ) : (
                     <button
-                      key={prof.id}
                       type="button"
-                      onClick={() => void handleSelectProfile(prof.id)}
-                      className={cn(
-                        "tp-press flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[12px]",
-                        selected
-                          ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)]"
-                          : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                      )}
+                      onClick={() => setCreatingProfileOpen(true)}
+                      className="tp-press flex w-full cursor-pointer items-center gap-1.5 rounded-[6px] border-0 bg-transparent px-2 py-1 text-left text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                     >
-                      <span className="truncate">{prof.name}</span>
-                      {selected ? <Check size={12} strokeWidth={2.2} className="shrink-0" /> : null}
+                      <Plus size={11.5} />
+                      <span>新建身份</span>
                     </button>
-                  );
-                })}
-              </div>
-
-              <div className="my-0.5 h-[0.5px] w-full" style={{ background: "var(--edge-hairline)" }} />
-
-              {creatingProfileOpen ? (
-                <div className="flex items-center gap-1 px-1 py-0.5">
-                  <input
-                    type="text"
-                    autoFocus
-                    value={newProfileName}
-                    onChange={(e) => setNewProfileName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                        e.preventDefault();
-                        void handleCreateProfile();
-                      } else if (e.key === "Escape") {
-                        setCreatingProfileOpen(false);
-                        setNewProfileName("");
-                      }
-                    }}
-                    placeholder="如：工作号"
-                    className="h-[24px] min-w-0 flex-1 rounded-[6px] bg-transparent px-2 text-[11.5px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
-                    style={{ border: "0.5px solid var(--edge-hairline)" }}
-                  />
-                  <button
-                    type="button"
-                    disabled={savingProfile || !newProfileName.trim()}
-                    onClick={() => void handleCreateProfile()}
-                    className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center rounded-[6px] border-0 bg-[var(--ink-primary)] px-2 text-[11px] font-medium text-[var(--bg-canvas)] disabled:opacity-45"
-                  >
-                    {savingProfile ? <Loader2 size={10.5} className="animate-spin" /> : "创建"}
-                  </button>
+                  )}
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setCreatingProfileOpen(true)}
-                  className="tp-press flex w-full cursor-pointer items-center gap-1.5 rounded-[8px] border-0 bg-transparent px-2 py-1.5 text-left text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                >
-                  <Plus size={12} />
-                  <span>新建身份</span>
-                </button>
-              )}
+              ) : null}
+
+              {/* 2. Divider */}
+              <div className="my-1 h-[0.5px] w-full" style={{ background: "var(--edge-hairline)" }} />
+
+              {/* 3. 真实 Chrome 登录 */}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={openingHeadedChrome}
+                onClick={() => {
+                  closeOverflowMenu();
+                  void handleOpenHeadedChrome();
+                }}
+                className="tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+              >
+                {openingHeadedChrome ? (
+                  <Loader2 size={12} className="shrink-0 animate-spin" />
+                ) : (
+                  <KeyRound size={12} strokeWidth={1.85} className="shrink-0 text-[var(--ink-tertiary)]" />
+                )}
+                <span>真实 Chrome 登录</span>
+              </button>
+
+              {/* 4. 同步登录态 */}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={syncingCookies}
+                onClick={() => {
+                  closeOverflowMenu();
+                  void handleSyncCookiesFromChrome();
+                }}
+                className="tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+              >
+                {syncingCookies ? (
+                  <Loader2 size={12} className="shrink-0 animate-spin" />
+                ) : (
+                  <RotateCw size={12} strokeWidth={1.8} className="shrink-0 text-[var(--ink-tertiary)]" />
+                )}
+                <span>同步登录态</span>
+              </button>
+
+              {/* 5. 外部浏览器打开 */}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={openingSystemChrome}
+                onClick={() => {
+                  closeOverflowMenu();
+                  void handleOpenSystemChrome();
+                }}
+                className="tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+              >
+                {openingSystemChrome ? (
+                  <Loader2 size={12} className="shrink-0 animate-spin" />
+                ) : (
+                  <ExternalLink size={12} strokeWidth={1.8} className="shrink-0 text-[var(--ink-tertiary)]" />
+                )}
+                <span>外部浏览器打开</span>
+              </button>
+
+              {/* 6. 分屏/侧栏 */}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={poppingOut}
+                onClick={() => {
+                  closeOverflowMenu();
+                  void handlePopoutWindow();
+                }}
+                className="tp-press flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2 py-1.5 text-left text-[12px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45"
+              >
+                {poppingOut ? (
+                  <Loader2 size={12} className="shrink-0 animate-spin" />
+                ) : (
+                  <PictureInPicture2 size={12} strokeWidth={1.8} className="shrink-0 text-[var(--ink-tertiary)]" />
+                )}
+                <span>分屏/侧栏</span>
+              </button>
+
+              {headedLoginTip ? (
+                <>
+                  <div className="my-1 h-[0.5px] w-full" style={{ background: "var(--edge-hairline)" }} />
+                  <div className="px-2 py-1 text-[11px] leading-[1.4] text-[var(--ink-muted)]">
+                    {headedLoginTip}
+                  </div>
+                </>
+              ) : null}
             </div>
           ) : null}
         </div>
-
-        {/* 在 Chrome 中登录（真实 Chrome OAuth + Cookie 同步） */}
-        <button
-          type="button"
-          disabled={openingHeadedChrome}
-          onClick={() => void handleOpenHeadedChrome()}
-          title="用真实 Chrome 登录并同步登录态"
-          aria-label="在 Chrome 中登录"
-          className={cn(
-            "tp-press inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[7px] px-2 text-[11px] font-medium transition-colors disabled:opacity-45",
-            showOAuthBanner
-              ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
-              : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-          )}
-          style={{
-            border: showOAuthBanner
-              ? "0.5px solid var(--edge-strong)"
-              : "0.5px solid var(--edge-hairline)",
-          }}
-        >
-          {openingHeadedChrome ? (
-            <Loader2 size={11.5} className="animate-spin" />
-          ) : (
-            <KeyRound size={11.5} strokeWidth={1.85} />
-          )}
-          <span className="hidden sm:inline">Chrome 登录</span>
-        </button>
-
-        {/* 系统 Chrome 打开 */}
-        <button
-          type="button"
-          disabled={openingSystemChrome}
-          onClick={() => void handleOpenSystemChrome()}
-          title="用真实 Chrome 打开"
-          aria-label="用真实 Chrome 打开"
-          className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45"
-          style={{ border: "0.5px solid var(--edge-hairline)" }}
-        >
-          {openingSystemChrome ? (
-            <Loader2 size={12} className="animate-spin" />
-          ) : (
-            <ExternalLink size={12} strokeWidth={1.8} />
-          )}
-        </button>
-
-        {/* 弹出独立窗 */}
-        <button
-          type="button"
-          disabled={poppingOut}
-          onClick={() => void handlePopoutWindow()}
-          title="弹出独立窗口"
-          aria-label="弹出独立窗"
-          className="tp-press inline-flex h-[26px] w-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-45"
-          style={{ border: "0.5px solid var(--edge-hairline)" }}
-        >
-          {poppingOut ? (
-            <Loader2 size={12} className="animate-spin" />
-          ) : (
-            <PictureInPicture2 size={12.5} strokeWidth={1.8} />
-          )}
-        </button>
       </div>
-
-      {/* Inline Real-Chrome OAuth Login & Cookie Sync Banner */}
-      {showOAuthBanner ? (
-        <div
-          className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[11.5px]"
-          style={{
-            borderBottom: "0.5px solid var(--edge-hairline)",
-            background: "color-mix(in srgb, var(--bg-subtle) 88%, transparent)",
-            color: "var(--ink-primary)",
-          }}
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <ShieldAlert size={13} className="shrink-0 text-[var(--ink-secondary)]" />
-            <span className="truncate text-[11.5px] text-[var(--ink-secondary)]">
-              {headedLoginTip ||
-                "如遇严格 OAuth 校验拦截，可一键用真实 Chrome 登录后同步登录态"}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              disabled={openingHeadedChrome}
-              onClick={() => void handleOpenHeadedChrome()}
-              className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-[var(--ink-primary)] px-2.5 text-[11px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
-            >
-              {openingHeadedChrome ? (
-                <Loader2 size={11} className="animate-spin" />
-              ) : (
-                <LogIn size={11} />
-              )}
-              <span>真实 Chrome 登录</span>
-            </button>
-            <button
-              type="button"
-              disabled={syncingCookies}
-              onClick={() => void handleSyncCookiesFromChrome()}
-              className="tp-press inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] bg-transparent px-2.5 text-[11px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              style={{ border: "0.5px solid var(--edge-strong)" }}
-            >
-              {syncingCookies ? (
-                <Loader2 size={11} className="animate-spin" />
-              ) : (
-                <RotateCw size={10.5} />
-              )}
-              <span>同步登录态</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDismissedOAuthUrl(currentUrl || "__oauth__");
-                setHeadedLoginActive(false);
-                setLoadErrorOccurred(false);
-                setHeadedLoginTip(null);
-              }}
-              aria-label="关闭登录提示"
-              title="关闭提示"
-              className="shrink-0 cursor-pointer border-0 bg-transparent p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-            >
-              <X size={12} />
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      {oauthStatusNotice ? (
-        <div
-          className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[11.5px]"
-          style={{
-            borderBottom: "0.5px solid var(--edge-hairline)",
-            background: "color-mix(in srgb, var(--status-online) 10%, transparent)",
-            color: "var(--ink-primary)",
-          }}
-        >
-          <div className="flex min-w-0 items-center gap-1.5">
-            <Check size={12.5} strokeWidth={2.2} className="shrink-0 text-[var(--status-online)]" />
-            <span className="truncate">{oauthStatusNotice}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setOauthStatusNotice(null)}
-            aria-label="关闭同步提示"
-            className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-          >
-            <X size={12} />
-          </button>
-        </div>
-      ) : null}
-
-      {error ? (
-        <div
-          className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[11.5px]"
-          style={{
-            borderBottom: "0.5px solid var(--edge-hairline)",
-            color: "var(--status-danger)",
-          }}
-        >
-          <span className="truncate">{error}</span>
-          <button
-            type="button"
-            onClick={() => setError(null)}
-            className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-          >
-            <X size={12} />
-          </button>
-        </div>
-      ) : null}
 
       {/* Viewport Container: DOM-embedded Electron <webview> (one per open tab); JPEG preview in web mode */}
       <div
@@ -2025,9 +2150,49 @@ export function BrowserSplitPane({
         className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden outline-none"
         style={{ background: "var(--bg-subtle)" }}
       >
+        {actionError || oauthStatusNotice ? (
+          <div
+            role={actionError ? "alert" : "status"}
+            className="absolute top-2 left-1/2 z-30 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1.5 rounded-[10px] px-2.5 py-1.5 text-[11.5px]"
+            style={{
+              background: "var(--bg-elevated)",
+              border: "0.5px solid var(--edge-strong)",
+              boxShadow: "var(--shadow-popover)",
+              color: actionError ? "var(--status-danger)" : "var(--ink-primary)",
+            }}
+          >
+            {actionError ? (
+              <AlertCircle size={12.5} className="shrink-0" />
+            ) : (
+              <Check size={12.5} strokeWidth={2.2} className="shrink-0 text-[var(--status-online)]" />
+            )}
+            <span className="truncate">{actionError || oauthStatusNotice}</span>
+            <button
+              type="button"
+              onClick={() => (actionError ? setError(null) : setOauthStatusNotice(null))}
+              aria-label="关闭提示"
+              className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        ) : null}
+
         {isElectronWebview ? (
           webviewTabs.length > 0 ? (
-            <div className="relative h-full w-full overflow-hidden bg-white">
+            <div
+              className={cn(
+                "relative overflow-hidden bg-white",
+                isMobileViewport
+                  ? "my-2 h-full min-h-0 w-[390px] max-w-full mx-auto rounded-[12px]"
+                  : "h-full w-full",
+              )}
+              style={
+                isMobileViewport
+                  ? { border: "0.5px solid var(--edge-strong)" }
+                  : undefined
+              }
+            >
               {webviewTabs.map((tab) => (
                 <WebviewTabFrame
                   key={`${tab.id}:${browserPartition}`}
@@ -2042,6 +2207,44 @@ export function BrowserSplitPane({
                   onOpenNewTab={handleOpenNewWebviewTab}
                 />
               ))}
+              {loadError ? (
+                <div className="absolute inset-0 z-20 flex items-center justify-center bg-[var(--bg-subtle)] p-4">
+                  <div
+                    className="flex w-[280px] max-w-full flex-col items-center gap-2.5 rounded-[12px] p-4 text-center"
+                    style={{
+                      background: "var(--bg-canvas)",
+                      border: "0.5px solid var(--edge-hairline)",
+                    }}
+                  >
+                    <AlertCircle size={18} strokeWidth={1.75} className="text-[var(--ink-muted)]" />
+                    <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+                      页面无法打开
+                    </div>
+                    <p className="m-0 line-clamp-2 break-words text-[11.5px] leading-[1.45] text-[var(--ink-tertiary)]">
+                      {loadError.replace(/^net::/, "")}
+                    </p>
+                    <div className="mt-1 flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleRetryLoad}
+                        className="tp-press inline-flex h-[28px] cursor-pointer items-center justify-center rounded-[8px] border-0 bg-[var(--ink-primary)] px-3.5 text-[12px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
+                      >
+                        重试
+                      </button>
+                      {requiresHeadedLogin ? (
+                        <button
+                          type="button"
+                          disabled={openingHeadedChrome}
+                          onClick={() => void handleOpenHeadedChrome()}
+                          className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-secondary)] underline underline-offset-2 hover:text-[var(--ink-primary)] disabled:opacity-45"
+                        >
+                          用真实 Chrome 登录
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
               {isResizing ? (
                 <div className="pointer-events-auto absolute inset-0 z-30 cursor-col-resize bg-transparent" />
               ) : null}
@@ -2063,14 +2266,28 @@ export function BrowserSplitPane({
             </div>
           )
         ) : running && screenshot?.dataUrl ? (
-          <img
-            ref={imgRef}
-            src={screenshot.dataUrl}
-            alt={currentTitle || currentUrl || "3pace 实时浏览器"}
-            draggable={false}
-            onClick={handleViewportClick}
-            className="h-full w-full cursor-pointer object-contain select-none"
-          />
+          <div
+            className={cn(
+              "relative overflow-hidden",
+              isMobileViewport
+                ? "my-2 h-full min-h-0 w-[390px] max-w-full mx-auto rounded-[12px]"
+                : "h-full w-full",
+            )}
+            style={
+              isMobileViewport
+                ? { border: "0.5px solid var(--edge-strong)" }
+                : undefined
+            }
+          >
+            <img
+              ref={imgRef}
+              src={screenshot.dataUrl}
+              alt={currentTitle || currentUrl || "3pace 实时浏览器"}
+              draggable={false}
+              onClick={handleViewportClick}
+              className="h-full w-full cursor-pointer object-contain select-none"
+            />
+          </div>
         ) : launching ? (
           <div className="flex flex-col items-center gap-2 text-[12px] text-[var(--ink-tertiary)]">
             <Loader2 size={18} className="animate-spin text-[var(--ink-muted)]" />

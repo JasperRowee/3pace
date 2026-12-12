@@ -5,16 +5,21 @@ import {
   createKernel,
   DEFAULT_TURN_POLICY,
   isTerminalState,
+  LearningLoop,
   LOCAL_USER_ID,
   MAX_PAGE_LIMIT,
   pageMessages,
+  SessionRecallIndex,
   toErrorHint,
   toLiteSnapshot,
   type ErrorHint,
+  type FtsSearchAdapter,
   type Kernel,
   type KernelDeps,
   type KernelEvent,
   type KernelEventOf,
+  type LearningLoopOptions,
+  type RecallHit,
   type ReconcileReport,
   type RoomClaimResult,
   type TerminalTurnState,
@@ -44,6 +49,8 @@ export type KernelBridgeDeps = Partial<
     req: IncomingMessage,
     url: URL,
   ) => T;
+  readonly learningLoop?: LearningLoop | LearningLoopOptions;
+  readonly recallAdapter?: FtsSearchAdapter;
 };
 
 export interface BridgeTurnStartInput {
@@ -71,6 +78,8 @@ export interface BridgeTurnEndOptions {
 
 export interface KernelBridge {
   readonly kernel: Kernel;
+  readonly learningLoop: LearningLoop;
+  readonly sessionRecall: SessionRecallIndex;
   readonly ready: Promise<ReconcileReport | null>;
   handleKernelRoute(req: IncomingMessage, res: ServerResponse, url: URL): boolean;
   attachSse(req: IncomingMessage, res: ServerResponse, onBroken?: () => void): () => void;
@@ -98,11 +107,13 @@ export function getActiveKernelBridge(store: ThreePaceStore): KernelBridge | nul
 }
 
 const CURSOR_RE = /^([0-9A-Za-z_.-]{1,64}):(\d{1,15})$/;
+const KERNEL_RECALL_PATH = "/api/kernel/recall";
+const MAX_RECALL_MESSAGES_PER_THREAD = 50;
 const THREAD_MESSAGES_RE = /^\/api\/threads\/([^/]+)\/messages$/;
 const INBOX_ITEM_RE = /^\/api\/inbox\/([^/]+)$/;
 
 function writeJson(res: ServerResponse, status: number, payload: unknown): void {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -228,6 +239,66 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
     newId,
     onPersistError: (err, turn) => log(`persist failed ${turn?.id ?? "-"}`, err),
   });
+
+  const learningLoop =
+    deps.learningLoop instanceof LearningLoop
+      ? deps.learningLoop
+      : new LearningLoop({ now, ...deps.learningLoop });
+  const sessionRecall = new SessionRecallIndex({ adapter: deps.recallAdapter });
+  const syncedRecallIds = new Set<string>();
+
+  const syncSessionRecallFromSnapshot = (): void => {
+    const snap = store.getSnapshotReadOnly();
+    const nextIds = new Set<string>();
+
+    for (const project of snap.projects ?? []) {
+      for (const doc of project.normDocs ?? []) {
+        const content = doc.content?.trim() ?? "";
+        const title = doc.title?.trim() || doc.slot?.trim() || project.name;
+        if (!content && !title) continue;
+        const id = `norm:${project.id}:${doc.id}`;
+        nextIds.add(id);
+        sessionRecall.upsert({
+          id,
+          threadId: "",
+          projectId: project.id,
+          scope: "project",
+          title,
+          content: doc.content ?? "",
+          updatedAt: doc.updatedAt || project.updatedAt || 0,
+        });
+      }
+    }
+
+    const threadById = new Map((snap.threads ?? []).map((t) => [t.id, t]));
+    for (const [threadId, msgs] of Object.entries(snap.messagesByThread ?? {})) {
+      if (!Array.isArray(msgs) || msgs.length === 0) continue;
+      const thread = threadById.get(threadId);
+      const scope = thread?.kind === "group" ? "group" : "private";
+      const projectId = thread?.projectId ?? "";
+      const recent = msgs.slice(-MAX_RECALL_MESSAGES_PER_THREAD);
+      for (const msg of recent) {
+        if (!msg.text?.trim()) continue;
+        const id = `msg:${threadId}:${msg.id}`;
+        nextIds.add(id);
+        sessionRecall.upsert({
+          id,
+          threadId,
+          projectId,
+          scope,
+          title: thread?.title || msg.senderName || threadId,
+          content: msg.text,
+          updatedAt: msg.editedAt ?? msg.createdAt ?? 0,
+        });
+      }
+    }
+
+    for (const prevId of syncedRecallIds) {
+      if (!nextIds.has(prevId)) sessionRecall.remove(prevId);
+    }
+    syncedRecallIds.clear();
+    for (const id of nextIds) syncedRecallIds.add(id);
+  };
 
   // Same-boot PID reuse after crash is accepted as low-probability residual risk.
   const bootAt = Date.now() - os.uptime() * 1000;
@@ -400,6 +471,34 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
             activeTurns: kernel.turnStore.listActive(),
           },
         });
+        return true;
+      }
+
+      if (pathname === KERNEL_RECALL_PATH) {
+        const q = (searchParams.get("q") ?? "").trim();
+        if (!q || q.length > 512) {
+          writeJson(res, 400, { ok: false, error: "bad_query" });
+          return true;
+        }
+        const projectId = searchParams.get("projectId")?.trim() || undefined;
+        const threadId = searchParams.get("threadId")?.trim() || undefined;
+        const rawLimit = Number(searchParams.get("limit"));
+        syncSessionRecallFromSnapshot();
+        sessionRecall
+          .search({
+            query: q,
+            projectId,
+            threadId,
+            allowPrivate: false,
+            limit: Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : undefined,
+          })
+          .then(
+            (hits: RecallHit[]) => writeJson(res, 200, { ok: true, hits }),
+            (err) => {
+              log("recall failed", err);
+              writeJson(res, 500, { ok: false, error: "kernel_recall_failed" });
+            },
+          );
         return true;
       }
 
@@ -590,11 +689,15 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
     pendingBeforeReady.clear();
     for (const d of [...sseDetachers]) d();
     sseDetachers.clear();
+    syncedRecallIds.clear();
+    sessionRecall.clear();
     persistence.close();
   };
 
   const bridge: KernelBridge = {
     kernel,
+    learningLoop,
+    sessionRecall,
     ready,
     handleKernelRoute,
     attachSse,

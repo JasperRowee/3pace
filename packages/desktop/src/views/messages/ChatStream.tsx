@@ -4737,12 +4737,12 @@ export function ChatStream({
                 }}
                 placeholder={
                   singleTurnExecuteOverride || (activeDiscussion.enabled && activeDiscussion.oneShotWriteUnlocked)
-                    ? "已放行本次执行：输入指令后发送，完成后自动恢复「讨论模式」…"
+                    ? "已放行本次执行，发消息…"
                     : activePermissionMode === "discuss"
-                      ? "讨论模式：只读聊方案不改文件，聊清后点最新回复下方「开工」放行执行…"
-                      : group
-                        ? `给 ${thread.title} 发消息——用 @ 点名成员，输入 / 调用技能，或粘贴截图`
-                        : `给 ${thread.title} 发消息（支持拖入文件或 ⌘V 粘贴图片）`
+                      ? "讨论中，发消息…"
+                      : thread.title?.trim()
+                        ? `给 ${thread.title.trim()} 发消息`
+                        : "发消息…"
                 }
                 className="block w-full resize-none border-0 bg-transparent px-1.5 outline-none"
                 style={{ fontSize: 14.5, lineHeight: "24px" }}

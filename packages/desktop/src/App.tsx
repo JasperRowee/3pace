@@ -1,7 +1,7 @@
-import { MobileApp } from "@3pace/mobile";
 import { CommandPalette, type CommandPaletteItem } from "@3pace/ui";
 import { Monitor, PanelLeft, ShieldAlert } from "lucide-react";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+const MobileApp = lazy(() => import("@3pace/mobile").then((m) => ({ default: m.MobileApp })));
 import { AppSidebar } from "./components/AppSidebar.tsx";
 import { IncomingShareModal } from "./components/IncomingShareModal.tsx";
 import { LeftNavRail } from "./components/LeftNavRail.tsx";
@@ -46,6 +46,39 @@ const tabSuspenseFallback = (
     />
   </div>
 );
+
+// Prepare only the bounded first viewport during idle time. The hidden Activity
+// runs no hub effects, preview requests, or editors until the Files tab is active.
+function FilesTab({ active }: { active: boolean }) {
+  const [mounted, setMounted] = useState(active);
+  useEffect(() => {
+    if (mounted) return;
+    if (active) {
+      setMounted(true);
+      return;
+    }
+    if (!window.requestIdleCallback) return;
+    let idle: number | undefined;
+    const timer = window.setTimeout(() => {
+      idle = window.requestIdleCallback(() => {
+        void loadFilesWorkspace().then(() => setMounted(true)).catch(() => {});
+      });
+    }, 1500);
+    return () => {
+      window.clearTimeout(timer);
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+    };
+  }, [active, mounted]);
+
+  if (!active && !mounted) return null;
+  return (
+    <div className="min-h-0 min-w-0 flex-1 overflow-hidden" style={{ display: active ? "flex" : "none" }}>
+      <Suspense fallback={tabSuspenseFallback}>
+        <LazyFilesWorkspace active={active} />
+      </Suspense>
+    </div>
+  );
+}
 
 export function App() {
   const isMenuBarSurface = useMemo(() => {
@@ -414,7 +447,9 @@ function AppShell() {
   if (isStandaloneMobile) {
     return (
       <div className="h-full w-full overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
-        <MobileApp apiBase="" theme={theme} onToggleTheme={toggleTheme} />
+        <Suspense fallback={null}>
+          <MobileApp apiBase="" theme={theme} onToggleTheme={toggleTheme} />
+        </Suspense>
       </div>
     );
   }
@@ -505,13 +540,7 @@ function AppShell() {
           </div>
         ) : null}
 
-        {activeSection === "docs" ? (
-          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-            <Suspense fallback={tabSuspenseFallback}>
-              <LazyFilesWorkspace />
-            </Suspense>
-          </div>
-        ) : null}
+        <FilesTab active={activeSection === "docs"} />
 
         {activeSection === "apps" ? (
           <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">

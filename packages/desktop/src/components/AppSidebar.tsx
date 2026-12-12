@@ -1,12 +1,13 @@
 import type { AppBootstrapSnapshot, Group, Message, ThreadSummary } from "@3pace/shared";
 import { BotAvatar, Button, ContextMenu, Modal, cn, type ContextMenuItem } from "@3pace/ui";
-import { BellOff, Eye, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
+import { BellOff, PanelLeft, Pin, Plus, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../lib/api.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
 import { QuickCreateModal, type QuickCreateMode } from "./QuickCreateModal.tsx";
 import { ThreadFace } from "./ThreadFace.tsx";
+import { BrandLogo } from "../views/studio/BrandLogo.tsx";
 
 type DeleteTarget =
   | { kind: "bot"; id: string; name: string }
@@ -74,6 +75,60 @@ function computeThreadLatestPreview(t: ThreadSummary, snapshot: AppBootstrapSnap
   return t.lastMessagePreview || "还没有消息";
 }
 
+function formatSidebarTimestamp(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const date = new Date(ts);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const dayDiff = Math.round((startOfToday - startOfDate) / 86_400_000);
+  if (dayDiff === 0) {
+    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  }
+  if (dayDiff === 1) return "昨天";
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.getMonth() + 1}/${date.getDate()}`;
+  }
+  return `${String(date.getFullYear()).slice(-2)}/${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+function resolveNativeEngineAvatarMeta(
+  t: ThreadSummary,
+  snapshot: AppBootstrapSnapshot,
+): { brandSlug: string; label: string; isEphemeral: boolean } {
+  const matchedBot = snapshot.bots.find((b) => b.id === t.targetId || b.dmThreadId === t.id);
+  const engine = t.nativeEngine ?? matchedBot?.nativeEngine ?? matchedBot?.engine ?? "claude";
+  const model = (matchedBot?.model ?? "").toLowerCase();
+  const isEphemeral = Boolean(t.nativeEphemeral);
+  if (engine === "codex" || model.includes("gpt") || model.includes("codex") || model.includes("astra") || model.includes("sol") || model.includes("terra")) {
+    return { brandSlug: "openai", label: "ChatGPT", isEphemeral };
+  }
+  if (engine === "antigravity-acp" || engine === "antigravity" || model.includes("gemini") || model.includes("neon") || model.includes("hydrogen")) {
+    return { brandSlug: "gemini", label: "Gemini", isEphemeral };
+  }
+  if (model.includes("grok")) {
+    return { brandSlug: "grok", label: "Grok", isEphemeral };
+  }
+  return { brandSlug: "claude", label: "Claude", isEphemeral };
+}
+
+function resolveNativeSessionDisplayTitle(
+  t: ThreadSummary,
+  snapshot: AppBootstrapSnapshot,
+): string {
+  const rawTitle = (t.title ?? "").trim();
+  if (rawTitle && !rawTitle.startsWith("原生会话")) {
+    return rawTitle;
+  }
+  const msgs = snapshot.messagesByThread[t.id] ?? [];
+  const firstUserMsg = msgs.find((m) => m.role === "user" && (m.text ?? "").trim().length > 0);
+  if (firstUserMsg?.text) {
+    const cleaned = stripMarkdownPreview(firstUserMsg.text).slice(0, 24);
+    if (cleaned) return cleaned;
+  }
+  return "新对话";
+}
+
 function TopIcon({ label, onClick, children }: { label: string; onClick: (e: React.MouseEvent<HTMLButtonElement>) => void; children: ReactNode }) {
   return (
     <button type="button" aria-label={label} title={label} onClick={onClick} className="tp-icon-btn app-no-drag" style={{ width: 30, height: 30, borderRadius: 9 }}>
@@ -125,7 +180,7 @@ export function AppSidebar() {
 
   const [plusMenu, setPlusMenu] = useState<{ x: number; y: number } | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
-  const [creatingEphemeral, setCreatingEphemeral] = useState(false);
+  const [creatingNative, setCreatingNative] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; thread: ThreadSummary } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -154,7 +209,7 @@ export function AppSidebar() {
           const preview = computeThreadLatestPreview(t, snapshot).toLowerCase();
           return t.title.toLowerCase().includes(q) || preview.includes(q);
         }
-        if ((t as ThreadSummary & { ephemeral?: boolean }).ephemeral) {
+        if (t.nativeRawSession || (t as ThreadSummary & { ephemeral?: boolean }).ephemeral) {
           return true;
         }
         if (t.kind === "bot_dm" && groupMemberBotIds.has(t.targetId)) {
@@ -198,18 +253,26 @@ export function AppSidebar() {
     };
   }, [plusMenu]);
 
-  const handleCreateEphemeralThread = async () => {
-    if (creatingEphemeral) return;
-    setCreatingEphemeral(true);
-    setPlusMenu(null);
+  const handleCreateNativeSession = async () => {
+    if (creatingNative) return;
+    setCreatingNative(true);
     try {
-      const res = await desktopApi.createEphemeralThread(assistant?.id);
-      if (res.ok && res.threadId) {
+      const apiOrigin =
+        typeof window !== "undefined" && window.location.protocol === "file:"
+          ? "http://127.0.0.1:19300"
+          : "";
+      const res = await fetch(`${apiOrigin}/api/threads/native`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ engine: "claude", attachMcp: true, ephemeral: false }),
+      });
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; threadId?: string } | null;
+      if (res.ok && data?.ok && data.threadId) {
         await refreshSnapshot();
-        openThread(res.threadId);
+        openThread(data.threadId);
       }
     } finally {
-      setCreatingEphemeral(false);
+      setCreatingNative(false);
     }
   };
 
@@ -293,6 +356,80 @@ export function AppSidebar() {
   const renderRow = (t: ThreadSummary) => {
     const active = inChat && t.id === activeThreadId;
     const unread = t.unreadCount > 0;
+    if (t.nativeRawSession === true) {
+      const engineMeta = resolveNativeEngineAvatarMeta(t, snapshot);
+      const displayTitle = resolveNativeSessionDisplayTitle(t, snapshot);
+      const timeLabel = formatSidebarTimestamp(t.lastMessageAt);
+      return (
+        <Row
+          key={t.id}
+          active={active}
+          onClick={() => openThread(t.id)}
+          onContextMenu={(e) => openCtx(e, t)}
+          className="gap-3 px-2.5 py-2"
+        >
+          <span
+            title={engineMeta.isEphemeral ? `临时无痕 · ${engineMeta.label}` : engineMeta.label}
+            aria-hidden="true"
+            className="flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full"
+            style={
+              engineMeta.isEphemeral
+                ? {
+                    background: "color-mix(in srgb, var(--ink-primary) 10%, var(--bg-elevated))",
+                    border: "1.5px dashed var(--ink-secondary)",
+                  }
+                : {
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }
+            }
+          >
+            <BrandLogo slug={engineMeta.brandSlug} name={engineMeta.label} iconSize={20} bare />
+          </span>
+          <span className="flex min-h-[40px] min-w-0 flex-1 flex-col justify-center">
+            <span className="flex items-center gap-1.5">
+              <span
+                className="min-w-0 flex-1 truncate"
+                style={{
+                  fontSize: 14,
+                  fontWeight: 600,
+                  letterSpacing: "-0.01em",
+                  color: "var(--ink-primary)",
+                }}
+              >
+                {displayTitle}
+              </span>
+              {t.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
+              {timeLabel ? (
+                <span
+                  className="tp-tabular shrink-0"
+                  style={{ fontSize: 11, color: "var(--ink-muted)" }}
+                >
+                  {timeLabel}
+                </span>
+              ) : null}
+            </span>
+            <span className="mt-0.5 flex items-center gap-1.5">
+              <span
+                className="min-w-0 flex-1 truncate"
+                style={{ fontSize: 12.5, color: "var(--ink-tertiary)" }}
+              >
+                {computeThreadLatestPreview(t, snapshot)}
+              </span>
+              {unread ? (
+                <span
+                  className="tp-tabular flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1"
+                  style={{ background: "var(--accent)", color: "var(--accent-ink)", fontSize: 10.5, fontWeight: 600 }}
+                >
+                  {t.unreadCount > 99 ? "99+" : t.unreadCount}
+                </span>
+              ) : null}
+            </span>
+          </span>
+        </Row>
+      );
+    }
+
     const matchedGroup =
       t.kind === "group" ? snapshot.groups.find((g) => g.id === t.targetId) : undefined;
     const isGroupMuted = Boolean(
@@ -457,12 +594,19 @@ export function AppSidebar() {
                 { id: "new-group", label: "新建群聊", onSelect: () => setCreateMode("group") },
                 { id: "new-project", label: "新建项目", onSelect: () => setCreateMode("project") },
                 { id: "new-bot", label: "新建机器人", onSelect: () => setCreateMode("bot") },
+                {
+                  id: "new-native",
+                  label: creatingNative ? "创建中…" : "原生会话",
+                  disabled: creatingNative,
+                  onSelect: () => void handleCreateNativeSession(),
+                },
                 { id: "add-friend", label: "添加好友", onSelect: () => setCreateMode("friend") },
               ].map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   role="menuitem"
+                  disabled={item.disabled}
                   onClick={() => {
                     item.onSelect();
                     setPlusMenu(null);
@@ -472,23 +616,6 @@ export function AppSidebar() {
                   <span>{item.label}</span>
                 </button>
               ))}
-              <div style={{ height: 0.5, background: "var(--edge-hairline)", margin: "4px 4px" }} />
-              <button
-                type="button"
-                role="menuitem"
-                disabled={creatingEphemeral}
-                onClick={() => void handleCreateEphemeralThread()}
-                className="tp-menu-item flex-col items-start gap-0.5 py-1.5"
-                style={{ height: "auto" }}
-              >
-                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
-                  <Eye size={13} strokeWidth={1.85} className="shrink-0 opacity-75" />
-                  <span>{creatingEphemeral ? "创建中…" : "临时只读会话"}</span>
-                </span>
-                <span style={{ fontSize: 11, color: "var(--ink-muted)", lineHeight: 1.35 }}>
-                  只读权限 · 不留记忆 · 用完销毁
-                </span>
-              </button>
             </div>,
             document.body,
           )

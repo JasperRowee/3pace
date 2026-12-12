@@ -1175,6 +1175,30 @@ const TOOLS = [
     },
   },
   {
+    name: "browser_fill_credential",
+    description:
+      "Fill a site's login form in the room's shared Live Browser using an opaque credential reference ID (credRefId) issued by the encrypted credential vault. Strictly verifies the live browser's current page origin matches the stored credential origin and NEVER returns plaintext passwords to the AI.",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        roomId: {
+          type: "string",
+          description: "Optional room/thread ID (defaults to THREEPACE_THREAD_ID).",
+        },
+        credRefId: {
+          type: "string",
+          description: "Opaque credential reference ID issued by login_challenge / credential vault.",
+        },
+        submit: {
+          type: "boolean",
+          description: "Optional (default false). If true, submits the login form after filling credentials.",
+        },
+      },
+      required: ["credRefId"],
+    },
+  },
+  {
     name: "miniapp_read_page",
     description:
       "Read the active room's open MiniApp (or a specified appId) page text, DOM structure, and shared state cleanly without taking over the host OS mouse/keyboard.",
@@ -2622,6 +2646,14 @@ const TOOLS = [
           type: "string",
           description: "Optional login page URL.",
         },
+        siteUrl: {
+          type: "string",
+          description: "Alias for url (optional login page URL; auto-bound from live browser if omitted).",
+        },
+        origin: {
+          type: "string",
+          description: "Optional exact https://origin for credential binding (auto-bound from live browser if omitted).",
+        },
         appId: {
           type: "string",
           description: "Optional MiniApp ID if the login challenge is for a MiniApp.",
@@ -3103,6 +3135,31 @@ async function handleToolCall(name, args = {}) {
     });
   }
 
+  if (name === "browser_fill_credential") {
+    const roomId =
+      (typeof safeArgs.roomId === "string" && safeArgs.roomId.trim()) ||
+      (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) ||
+      DEFAULT_THREAD_ID;
+    const botId =
+      (typeof safeArgs.botId === "string" && safeArgs.botId.trim()) ||
+      DEFAULT_BOT_ID ||
+      "bot_assistant";
+    const botName =
+      (typeof safeArgs.botName === "string" && safeArgs.botName.trim()) ||
+      DEFAULT_BOT_NAME;
+    return await callServer("POST", "/api/tools/invoke", {
+      tool: "browser_fill_credential",
+      botId,
+      ...(roomId ? { threadId: roomId } : {}),
+      args: {
+        ...(roomId ? { roomId } : {}),
+        ...(botName ? { botName } : {}),
+        credRefId: typeof safeArgs.credRefId === "string" ? safeArgs.credRefId.trim() : "",
+        ...(typeof safeArgs.submit === "boolean" ? { submit: safeArgs.submit } : {}),
+      },
+    });
+  }
+
   if (name === "miniapp_read_page") {
     const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
     return await callServer("POST", "/api/internal/collab/miniapp-dom", {
@@ -3417,7 +3474,11 @@ async function handleToolCall(name, args = {}) {
       DEFAULT_BOT_NAME;
     const rawSite = typeof safeArgs.site === "string" ? safeArgs.site.trim() : "";
     const rawSiteName = typeof safeArgs.siteName === "string" ? safeArgs.siteName.trim() : "";
-    const rawUrl = typeof safeArgs.url === "string" ? safeArgs.url.trim() : "";
+    const rawUrl =
+      (typeof safeArgs.url === "string" && safeArgs.url.trim()) ||
+      (typeof safeArgs.siteUrl === "string" && safeArgs.siteUrl.trim()) ||
+      (typeof safeArgs.origin === "string" && safeArgs.origin.trim()) ||
+      "";
     const rawTitle = typeof safeArgs.title === "string" ? safeArgs.title.trim() : "";
     const rawReason = typeof safeArgs.reason === "string" ? safeArgs.reason.trim() : "";
     const rawActionSummary = typeof safeArgs.actionSummary === "string" ? safeArgs.actionSummary.trim() : "";

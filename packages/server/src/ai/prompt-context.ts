@@ -335,6 +335,16 @@ export function releaseLeadAfterTurnInDraft(
   } else b.currentActivity = null;
 }
 
+export function isNativeRawSessionContext(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  bot?: Pick<Bot, "nativeRawSession"> | null,
+): boolean {
+  if (bot?.nativeRawSession === true) return true;
+  const thread = (snap.threads ?? []).find((t) => t.id === threadId);
+  return thread?.nativeRawSession === true;
+}
+
 export function buildDynamicTurnContext(
   snap: AppBootstrapSnapshot,
   threadId: string,
@@ -361,6 +371,9 @@ export function buildDynamicTurnContext(
     pendingLedgerItems?: PendingItem[];
   },
 ): string {
+  if (isNativeRawSessionContext(snap, threadId, bot)) {
+    return "";
+  }
   const includeHistory = options?.includeHistory !== false;
   const parts: string[] = [];
 
@@ -1056,6 +1069,9 @@ export function buildStaticPromptPrefix(
     serverPort?: number | string | null;
   },
 ): string {
+  if (isNativeRawSessionContext(snap, threadId, bot)) {
+    return "";
+  }
   const settings = store ? loadUserSettings(store) : null;
   const activePack = store ? getActiveLanguagePack(store.dataDir) : null;
   const activeLocale = options?.locale ?? activePack?.locale ?? snap.locale ?? "en-US";
@@ -1806,6 +1822,14 @@ export function buildSplitPromptContext(
     requesterUserId?: string | null;
   },
 ): SplitPromptContext {
+  if (isNativeRawSessionContext(snap, threadId, bot)) {
+    return {
+      systemPrompt: "",
+      dynamicContext: "",
+      resumeDynamicContext: "",
+      autoMatchedSkillIds: [],
+    };
+  }
   const systemPrompt = buildStaticPromptPrefix(
     snap,
     threadId,
@@ -1909,6 +1933,8 @@ export function buildSplitPromptContext(
     autoMatchedSkillIds: autoMatchedSkills.map((s) => s.id),
   };
 }
+
+export const buildSystemContextSplit = buildSplitPromptContext;
 
 export function buildSystemContext(
   snap: AppBootstrapSnapshot,

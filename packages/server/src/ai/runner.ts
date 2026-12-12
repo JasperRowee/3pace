@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { type AiEngineId, type AppBootstrapSnapshot, type Bot, type BotTurnPhase, type FileContextCapsule, type LiveTaskBlindResult, type LiveTaskCardPayload, type Message, type TaskLineItem, type WorkflowExecutionMode, mapWorkflowEffortToNative } from "@3pace/shared";
+import { type AiEngineId, type AppBootstrapSnapshot, type Bot, type BotTurnPhase, type FileContextCapsule, type LiveTaskBlindResult, type LiveTaskCardPayload, type Message, type TaskLineItem, type ThreadSummary, type WorkflowExecutionMode, mapWorkflowEffortToNative } from "@3pace/shared";
 import { saveUploadedAttachment } from "../attachments.ts";
 import { clearOrCompactThread, pushBotTurnStatusToP2pIfRegistered, pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
@@ -158,6 +158,86 @@ const execFileAsync = promisify(execFile);
 
 export const CODEX_AUTO_CONTINUE_PROMPT =
   "检测到仍有未完成步骤或未完成验收，请不要停下询问，直接继续完成所有剩余工作并验证通过后给出最终结果。";
+
+export type NativeRelayMessageInput = {
+  readonly id?: string;
+  readonly role: "user" | "bot" | "assistant" | "system";
+  readonly kind?: string;
+  readonly text?: string | null;
+};
+
+type NativeThreadWithEngineState = ThreadSummary & {
+  lastNativeEngine?: string | null;
+};
+
+const NATIVE_CROSS_MODEL_RELAY_MAX_MESSAGES = 40;
+const NATIVE_CROSS_MODEL_RELAY_MAX_CHARS = 32_000;
+const lastNativeEngineByThread = new Map<string, string>();
+
+/**
+ * Pure cross-model context relay for nativeRawSession threads.
+ * Builds a clean `User / Assistant` conversation history prefix with ZERO 3pace system prompt,
+ * persona, or rules so switching CLI engines mid-conversation (e.g. Claude -> Codex -> Antigravity)
+ * never loses context and never passes an incompatible `--resume` session ID.
+ */
+export function buildNativeCrossModelRelayPrompt(
+  messages: readonly NativeRelayMessageInput[] | undefined | null,
+  currentUserPrompt: string,
+  opts?: {
+    excludeMessageIds?: readonly (string | undefined | null)[];
+    maxMessages?: number;
+    maxChars?: number;
+  },
+): string {
+  const cleanCurrent = currentUserPrompt.trim();
+  if (!messages || messages.length === 0) {
+    return currentUserPrompt;
+  }
+  const excluded = new Set(
+    (opts?.excludeMessageIds ?? []).filter(
+      (id): id is string => typeof id === "string" && id.length > 0,
+    ),
+  );
+  const maxMessages = opts?.maxMessages ?? NATIVE_CROSS_MODEL_RELAY_MAX_MESSAGES;
+  const maxChars = opts?.maxChars ?? NATIVE_CROSS_MODEL_RELAY_MAX_CHARS;
+
+  const eligible: Array<{ speaker: "User" | "Assistant"; text: string }> = [];
+  for (const m of messages) {
+    if (!m) continue;
+    if (m.id && excluded.has(m.id)) continue;
+    if (m.role === "system" || m.kind === "system") continue;
+    const text = typeof m.text === "string" ? m.text.trim() : "";
+    if (!text) continue;
+    const speaker: "User" | "Assistant" = m.role === "user" ? "User" : "Assistant";
+    eligible.push({ speaker, text });
+  }
+
+  if (eligible.length === 0) {
+    return currentUserPrompt;
+  }
+
+  const recentSlice = eligible.slice(-maxMessages);
+  const selectedLines: string[] = [];
+  let charBudget = maxChars;
+  for (let i = recentSlice.length - 1; i >= 0; i -= 1) {
+    const entry = recentSlice[i]!;
+    const formatted = `${entry.speaker}: ${entry.text}`;
+    if (selectedLines.length > 0 && formatted.length + 2 > charBudget) {
+      break;
+    }
+    selectedLines.unshift(formatted);
+    charBudget -= formatted.length + 2;
+  }
+
+  if (selectedLines.length === 0) {
+    return currentUserPrompt;
+  }
+
+  if (!cleanCurrent) {
+    return selectedLines.join("\n\n");
+  }
+  return `${selectedLines.join("\n\n")}\n\nUser: ${cleanCurrent}`;
+}
 
 
 export const MAX_CODEX_AUTO_CONTINUE = 2;
@@ -762,7 +842,10 @@ export function startThreadAiRun(
         : rawWfSnap;
     const wfMode = wfSnap.mode;
     const isApprovalOn = wfSnap.approvalMode === "on";
+    const threadForStart = snap.threads.find((t) => t.id === params.threadId);
+    const isNativeRawStart = Boolean(threadForStart?.nativeRawSession || params.bot.nativeRawSession);
     const wfTurn =
+      !isNativeRawStart &&
       !isFrontSession &&
       !isDeliveryTurn &&
       !isRealMembersOnlyAssistantStart &&
@@ -1281,6 +1364,11 @@ export function startThreadAiRun(
   );
   const snapForCtx = store.getSnapshot();
   const activeThreadForTurn = snapForCtx.threads.find((t) => t.id === params.threadId);
+  const isNativeRawSession = Boolean(activeThreadForTurn?.nativeRawSession || params.bot.nativeRawSession);
+  const nativeAttachMcp =
+    activeThreadForTurn?.nativeAttachMcp !== undefined
+      ? activeThreadForTurn.nativeAttachMcp !== false
+      : params.bot.nativeAttachMcp !== false;
   const groupForTurn = snapForCtx.groups.find(
     (g) => g.threadId === params.threadId || (activeThreadForTurn?.kind === "group" && g.id === activeThreadForTurn.targetId),
   );
@@ -2037,13 +2125,72 @@ export function startThreadAiRun(
     let runErr: unknown = null;
     try {
       let emailReady = emailConnectedSync;
-      if (!emailReady) {
+      if (!isNativeRawSession && !emailReady) {
         emailReady = await resolveComposioEmailConnected(store).catch(() => false);
         if (emailReady && !systemContext.includes("[3pace 实时邮箱读取已就绪]")) {
           systemContext = `${systemContext}\n\n${buildLiveEmailCapabilityDirective()}`;
         }
       }
-      let effectiveRunPromptForModel = runPromptForModel;
+      let effectiveRunPromptForModel = isNativeRawSession ? effectivePrompt : runPromptForModel;
+      const currentNativeEngine =
+        activeThreadForTurn?.nativeEngine ?? params.bot.nativeEngine ?? params.bot.engine;
+      if (isNativeRawSession) {
+        const persistedLastNativeEngine =
+          (activeThreadForTurn as NativeThreadWithEngineState | undefined)?.lastNativeEngine ?? null;
+        const prevNativeEngine =
+          persistedLastNativeEngine ?? lastNativeEngineByThread.get(params.threadId) ?? null;
+        const nativeEngineSwitched = Boolean(
+          prevNativeEngine && prevNativeEngine !== currentNativeEngine,
+        );
+        const cliSessionBotIdForNative =
+          sessionRole === "front" ? `${params.bot.id}::front` : params.bot.id;
+        const isCliNativeEngine =
+          currentNativeEngine === "claude" ||
+          currentNativeEngine === "codex" ||
+          currentNativeEngine === "gemini" ||
+          currentNativeEngine === "antigravity" ||
+          currentNativeEngine === "antigravity-acp";
+        const existingNativeSlot =
+          !nativeEngineSwitched &&
+          isCliNativeEngine &&
+          supportsCliSessionResume(currentNativeEngine)
+            ? (getCliSessionSlot(
+                store.dataDir,
+                params.threadId,
+                cliSessionBotIdForNative,
+                currentNativeEngine,
+                params.bot.accountProfileId ??
+                  (currentNativeEngine === "antigravity-acp"
+                    ? "default_antigravity"
+                    : `default_${currentNativeEngine}`),
+              ) ??
+                getCliSessionSlot(
+                  store.dataDir,
+                  params.threadId,
+                  cliSessionBotIdForNative,
+                  currentNativeEngine,
+                ))
+            : undefined;
+
+        if (nativeEngineSwitched) {
+          clearBotCliSessionsForThread(params.threadId, store.dataDir);
+          effectiveRunPromptForModel = buildNativeCrossModelRelayPrompt(
+            snapForCtx.messagesByThread[params.threadId],
+            effectivePrompt,
+            { excludeMessageIds: [params.userMsg.id, placeholder.id] },
+          );
+          appendBotDebugLog(
+            params.bot.id,
+            `[native:cross-model-relay] engine switched ${prevNativeEngine} -> ${currentNativeEngine}; cleared prior CLI resume slots and relayed pure User/Assistant history`,
+          );
+        } else if (!existingNativeSlot?.sessionId) {
+          effectiveRunPromptForModel = buildNativeCrossModelRelayPrompt(
+            snapForCtx.messagesByThread[params.threadId],
+            effectivePrompt,
+            { excludeMessageIds: [params.userMsg.id, placeholder.id] },
+          );
+        }
+      }
       const isAssistantBot = Boolean(
         snapForCtx.me.assistantBotId && params.bot.id === snapForCtx.me.assistantBotId,
       );
@@ -2059,6 +2206,7 @@ export function startThreadAiRun(
         botEngine === "antigravity" ||
         botEngine === "antigravity-acp";
       if (
+        !isNativeRawSession &&
         emailReady &&
         isEmailResumeEligibleBot &&
         isCliEngineForResume &&
@@ -2178,12 +2326,18 @@ export function startThreadAiRun(
                       ) ?? effectiveEffort,
                   }
                 : params.bot,
-              systemContext,
-              dynamicContext: splitCtx.dynamicContext,
-              resumeDynamicContext: splitCtx.resumeDynamicContext,
+              systemContext: isNativeRawSession ? "" : systemContext,
+              dynamicContext: isNativeRawSession ? "" : splitCtx.dynamicContext,
+              resumeDynamicContext: isNativeRawSession ? "" : splitCtx.resumeDynamicContext,
               userPrompt: effectiveRunPromptForModel,
               threadId: params.threadId,
               readOnly: turnReadOnly,
+              ...(isNativeRawSession
+                ? {
+                    rawPromptMode: true,
+                    disableCollabMcp: !nativeAttachMcp,
+                  }
+                : {}),
               ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
               ...(turnAutoApprove !== undefined ? { autoApprove: turnAutoApprove } : {}),
               sessionRole,
@@ -2214,6 +2368,21 @@ export function startThreadAiRun(
       workPromise.catch(() => { /* handled via Promise.race */ });
       const finalText = await Promise.race([workPromise, timeoutBarrier]);
       finalOutput = deduplicateRepeatedBotReply((finalText || streamed).trim());
+      if (isNativeRawSession && !run.aborted && !run.controller.signal.aborted && !store.isClosed) {
+        lastNativeEngineByThread.set(params.threadId, currentNativeEngine);
+        try {
+          store.mutate("native_last_engine", (snap) => {
+            const t = snap.threads.find((item) => item.id === params.threadId) as
+              | NativeThreadWithEngineState
+              | undefined;
+            if (t) {
+              t.lastNativeEngine = currentNativeEngine;
+            }
+          });
+        } catch {
+          // ignore if store closing
+        }
+      }
 
       // Deterministic Auto-Continue Watchdog for Codex worker turns (reuses same Codex session & KV-Cache)
       const snapForWatchdog = store.getSnapshot();
@@ -2232,6 +2401,7 @@ export function startThreadAiRun(
       }).readOnly;
 
       if (
+        !isNativeRawSession &&
         process.env.THREE_PACE_FORCE_CODEX_AUTO_CONTINUE === "1" &&
         params.bot.engine === "codex" &&
         !run.aborted &&

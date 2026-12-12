@@ -99,6 +99,7 @@ import {
   getSiteCredential,
   listSiteCredentials,
   normalizeCredentialOrigin,
+  redeemCredentialRef,
 } from "./runtime/credential-vault.ts";
 import { hasConnectedComposioEmailSync } from "./runtime/composio.ts";
 import {
@@ -306,6 +307,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "browser_navigate", category: "browser", description: "在房间共享 Live Browser 中导航到指定 http(s) URL（默认后台静默执行不弹窗，仅在需要用户接管或明确要求观看时传 revealScreen: true）", surface: "browser" },
   { name: "browser_screenshot", category: "browser", description: "截取当前房间 Live Browser 页面快照（默认静默，可选 revealScreen: true 展开画面）", surface: "read" },
   { name: "browser_action", category: "browser", description: "在房间共享 Live Browser 中执行交互/标签页/Profile 操作（默认后台静默，可选 revealScreen: true；涉及支付/转账/删除/发布/对外发送/关键设置时会自动暂停并弹出一次性确认卡）", surface: "browser" },
+  { name: "browser_fill_credential", category: "browser", description: "使用不透明凭据引用 ID (credRefId) 在房间共享 Live Browser 当前页面中直接填入账号密码（严格校验当前页面精确 origin，绝不向 AI 返回明文密码）", surface: "browser" },
   { name: "browser_click", category: "browser", description: "在真实 Chrome Live Browser 指定坐标 (x, y) 模拟真实鼠标点击", surface: "browser" },
   { name: "browser_type", category: "browser", description: "在真实 Chrome Live Browser 当前焦点输入框中输入文本", surface: "browser" },
   { name: "create_workflow_net", category: "automation", description: "根据自然语言描述生成并保存可视化 Workflow Net 工作流网（支持常驻触发与临时编排 DAG）", surface: "doc_write" },
@@ -914,6 +916,7 @@ const EARLY_MUTATING_TOOLS = new Set([
   "start_task_loop",
   "contact_member",
   "commit_design_spec",
+  "browser_fill_credential",
 ]);
 
 function evaluateEarlyMutatingToolGate(
@@ -1589,8 +1592,12 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
 
   if (input.tool === "request_login_card") {
     const args = input.args ?? {};
-    const rawSiteName = typeof args.siteName === "string" ? args.siteName : "";
-    const rawUrl = typeof args.url === "string" ? args.url : "";
+    const rawSiteName = typeof args.siteName === "string" ? args.siteName.trim() : "";
+    const explicitUrl =
+      (typeof args.url === "string" && args.url.trim()) ||
+      (typeof args.siteUrl === "string" && args.siteUrl.trim()) ||
+      (typeof args.origin === "string" && args.origin.trim()) ||
+      "";
     const rawEmailHint = typeof args.emailHint === "string" ? args.emailHint : undefined;
     const rawFields = Array.isArray(args.fields) ? (args.fields as LoginChallengeField[]) : undefined;
     const rawOtpMode =
@@ -1598,12 +1605,18 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         ? args.otpMode
         : undefined;
     const roomId =
+      (typeof args.roomId === "string" && args.roomId.trim()) ||
       (typeof args.threadId === "string" && args.threadId.trim()) ||
       input.threadId ||
       "default";
     const autoReuse = args.autoReuse === true;
-    const targetOrigin = normalizeCredentialOrigin(rawUrl || rawSiteName);
-    const liveBrowserOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(roomId));
+    const liveBrowserUrl = getLiveBrowserRoomUrl(roomId);
+    const liveBrowserOrigin = normalizeCredentialOrigin(liveBrowserUrl);
+    // Auto-bind exact https://origin from live browser when AI omitted siteUrl / url / origin
+    const rawUrl = explicitUrl || liveBrowserOrigin || liveBrowserUrl || "";
+    const targetOrigin =
+      normalizeCredentialOrigin(rawUrl) ||
+      normalizeCredentialOrigin(rawSiteName);
 
     // P1-3: 3-tier OTP resolution at challenge detection time (with 4-tuple bound OTP ledger when challenge metadata is present)
     const hasOtpField = Boolean(rawFields?.some((f) => f && f.kind === "otp"));
@@ -1770,7 +1783,104 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         cardId: res.card.id,
         messageId: res.message.id,
         threadId: res.threadId,
+        ...(targetOrigin ? { origin: targetOrigin } : {}),
         ...(ambiguousOtpStatus ? { status: ambiguousOtpStatus, otpStatus: ambiguousOtpStatus } : {}),
+      },
+    };
+  }
+
+  if (input.tool === "browser_fill_credential") {
+    const args = input.args ?? {};
+    const credRefId = typeof args.credRefId === "string" ? args.credRefId.trim() : "";
+    const roomId =
+      (typeof args.roomId === "string" && args.roomId.trim()) ||
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      "default";
+    const submit = args.submit === true;
+    if (!credRefId) {
+      return {
+        ok: false,
+        status: "executed",
+        code: "INVALID_ARGS",
+        reason: "browser_fill_credential requires credRefId",
+        data: {
+          ok: false,
+          loggedIn: false,
+          currentUrl: "",
+          reason: "browser_fill_credential requires credRefId",
+        },
+      };
+    }
+    const currentUrl = getLiveBrowserRoomUrl(roomId);
+    const redeemed = redeemCredentialRef(store.dataDir, credRefId, currentUrl);
+    if (!redeemed.ok) {
+      return {
+        ok: false,
+        status: "executed",
+        code: redeemed.reason,
+        reason: redeemed.error,
+        data: {
+          ok: false,
+          loggedIn: false,
+          currentUrl,
+          reason: redeemed.error,
+        },
+      };
+    }
+    if (!input._skipAsyncDispatch) {
+      const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : undefined;
+      if (redeemed.username) {
+        void dispatchLiveBrowserAction(
+          {
+            action: "type",
+            selector: 'input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]',
+            text: redeemed.username,
+            roomId,
+            botName,
+            expectedOrigin: redeemed.origin,
+            revealScreen: false,
+          },
+          store.dataDir,
+        ).catch(() => {});
+      }
+      if (redeemed.password) {
+        void dispatchLiveBrowserAction(
+          {
+            action: "type",
+            selector: 'input[type="password"], input[name="password"], input[autocomplete="current-password"]',
+            text: redeemed.password,
+            roomId,
+            botName,
+            expectedOrigin: redeemed.origin,
+            revealScreen: false,
+          },
+          store.dataDir,
+        ).catch(() => {});
+      }
+      if (submit) {
+        void dispatchLiveBrowserAction(
+          {
+            action: "key",
+            key: "Enter",
+            roomId,
+            botName,
+            expectedOrigin: redeemed.origin,
+            revealScreen: false,
+          },
+          store.dataDir,
+        ).catch(() => {});
+      }
+    }
+    // NEVER return plaintext password to AI!
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: {
+        ok: true,
+        loggedIn: true,
+        currentUrl,
       },
     };
   }
@@ -4365,6 +4475,107 @@ export async function invokeBrowserToolAsync(
         code: res.ok ? "OK" : "BROWSER_ERROR",
         ...(res.error ? { reason: res.error } : {}),
         data: { ...res },
+      };
+    }
+    case "browser_fill_credential": {
+      const credRefId = typeof args.credRefId === "string" ? args.credRefId.trim() : "";
+      const submit = args.submit === true;
+      let currentUrl = getLiveBrowserRoomUrl(roomId);
+      if (!currentUrl) {
+        try {
+          const st = await getLiveBrowserStatus(store.dataDir, { roomId });
+          if (st.url) currentUrl = st.url;
+        } catch {
+          // keep empty currentUrl
+        }
+      }
+      const redeemed = redeemCredentialRef(store.dataDir, credRefId, currentUrl);
+      if (!redeemed.ok) {
+        return {
+          ok: false,
+          status: "executed",
+          code: redeemed.reason,
+          reason: redeemed.error,
+          data: {
+            ok: false,
+            loggedIn: false,
+            currentUrl,
+            reason: redeemed.error,
+          },
+        };
+      }
+      let filledCount = 0;
+      let lastError = "";
+      let postUrl = currentUrl;
+      if (redeemed.username) {
+        const uRes = await dispatchLiveBrowserAction(
+          {
+            action: "type",
+            selector: 'input[type="email"], input[name="email"], input[name="username"], input[autocomplete="username"]',
+            text: redeemed.username,
+            roomId,
+            botName,
+            expectedOrigin: redeemed.origin,
+            revealScreen: false,
+          },
+          store.dataDir,
+        );
+        if (uRes.ok) {
+          filledCount += 1;
+          if (uRes.url) postUrl = uRes.url;
+        } else if (uRes.error) {
+          lastError = uRes.error;
+        }
+      }
+      if (redeemed.password) {
+        const pRes = await dispatchLiveBrowserAction(
+          {
+            action: "type",
+            selector: 'input[type="password"], input[name="password"], input[autocomplete="current-password"]',
+            text: redeemed.password,
+            roomId,
+            botName,
+            expectedOrigin: redeemed.origin,
+            revealScreen: false,
+          },
+          store.dataDir,
+        );
+        if (pRes.ok) {
+          filledCount += 1;
+          if (pRes.url) postUrl = pRes.url;
+        } else if (pRes.error) {
+          lastError = pRes.error;
+        }
+      }
+      if (submit && filledCount > 0) {
+        const sRes = await dispatchLiveBrowserAction(
+          {
+            action: "key",
+            key: "Enter",
+            roomId,
+            botName,
+            expectedOrigin: redeemed.origin,
+            revealScreen: false,
+          },
+          store.dataDir,
+        );
+        if (sRes.url) postUrl = sRes.url;
+        if (!sRes.ok && sRes.error) {
+          lastError = sRes.error;
+        }
+      }
+      const ok = filledCount > 0;
+      return {
+        ok,
+        status: "executed",
+        code: ok ? "OK" : "BROWSER_FILL_FAILED",
+        ...(!ok && lastError ? { reason: lastError } : {}),
+        data: {
+          ok,
+          loggedIn: ok,
+          currentUrl: getLiveBrowserRoomUrl(roomId) || postUrl,
+          ...(!ok && lastError ? { reason: lastError } : {}),
+        },
       };
     }
     case "browser_click": {

@@ -1,4 +1,5 @@
 export type RemoteRtcViewerState = "connecting" | "connected" | "fallback" | "closed";
+export type RemoteRtcQualityPreset = "2k" | "1080p" | "eco";
 
 export interface RemoteRtcStats {
   fps: number;
@@ -11,6 +12,7 @@ export interface RemoteRtcViewerOptions {
   sessionId: string;
   friendId?: string;
   display?: number;
+  quality?: RemoteRtcQualityPreset;
   connectTimeoutMs?: number;
   onStream: (stream: MediaStream) => void;
   onStateChange: (state: RemoteRtcViewerState) => void;
@@ -48,6 +50,7 @@ export class RemoteRtcViewerClient {
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private state: RemoteRtcViewerState = "connecting";
+  private quality: RemoteRtcQualityPreset;
   private stopped = false;
   private videoFrameReady = false;
   private connectTimer: number | null = null;
@@ -58,6 +61,7 @@ export class RemoteRtcViewerClient {
 
   constructor(opts: RemoteRtcViewerOptions) {
     this.opts = opts;
+    this.quality = opts.quality ?? "2k";
   }
 
   private setState(next: RemoteRtcViewerState): void {
@@ -194,6 +198,10 @@ export class RemoteRtcViewerClient {
 
       const dc = pc.createDataChannel("remote-input", { ordered: true });
       this.dc = dc;
+      dc.onopen = () => {
+        if (this.stopped) return;
+        this.sendInput({ action: "set_quality", preset: this.quality });
+      };
 
       const transceiver = pc.addTransceiver("video", { direction: "recvonly" });
       preferH264RecvTransceiver(transceiver);
@@ -260,6 +268,7 @@ export class RemoteRtcViewerClient {
       const offerOk = await this.postSignal({
         kind: "offer",
         sdp: offer.sdp,
+        quality: this.quality,
         ...(typeof this.opts.display === "number" ? { display: this.opts.display } : {}),
       });
       if (!offerOk) {
@@ -367,6 +376,11 @@ export class RemoteRtcViewerClient {
 
   public fallbackToJpeg(): void {
     this.triggerFallback();
+  }
+
+  public setQuality(preset: RemoteRtcQualityPreset): boolean {
+    this.quality = preset;
+    return this.sendInput({ action: "set_quality", preset });
   }
 
   public sendInput(action: Record<string, unknown>): boolean {

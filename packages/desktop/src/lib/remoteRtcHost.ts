@@ -9,9 +9,32 @@ interface RemoteScreenSourceResult {
   error?: string;
 }
 
+export type RemoteRtcQualityPreset = "2k" | "1080p" | "eco";
+
+export interface RemoteRtcQualityConfig {
+  maxWidth: number;
+  maxHeight: number;
+  maxFrameRate: number;
+  maxBitrate: number;
+}
+
+export const REMOTE_RTC_QUALITY_PRESETS: Record<RemoteRtcQualityPreset, RemoteRtcQualityConfig> = {
+  "2k": { maxWidth: 2560, maxHeight: 1600, maxFrameRate: 30, maxBitrate: 7_000_000 },
+  "1080p": { maxWidth: 1920, maxHeight: 1200, maxFrameRate: 30, maxBitrate: 3_500_000 },
+  eco: { maxWidth: 1280, maxHeight: 800, maxFrameRate: 20, maxBitrate: 1_500_000 },
+};
+
+export const DEFAULT_REMOTE_RTC_QUALITY: RemoteRtcQualityPreset = "2k";
+
+function resolveQualityPreset(raw: unknown): RemoteRtcQualityPreset {
+  if (raw === "2k" || raw === "1080p" || raw === "eco") return raw;
+  return DEFAULT_REMOTE_RTC_QUALITY;
+}
+
 interface PendingRtcOffer {
   sessionId: string;
   display?: number;
+  quality?: RemoteRtcQualityPreset;
   offer: { sdp: string; type: "offer"; at: number };
   createdAt: number;
   updatedAt: number;
@@ -39,7 +62,6 @@ const ICE_SERVERS: RTCIceServer[] = [
 ];
 
 const PENDING_POLL_INTERVAL_MS = 1500;
-const HOST_VIDEO_MAX_BITRATE = 2_500_000;
 const MAX_CONSECUTIVE_SIGNAL_FAILURES = 5;
 const ALLOWED_DC_ACTIONS = new Set([
   "click",
@@ -111,6 +133,56 @@ function normalizeDataChannelAction(raw: Record<string, unknown>): Record<string
     return { ...raw, action: "click", button: "right" };
   }
   return raw;
+}
+
+async function applyVideoQualityPreset(
+  sender: RTCRtpSender,
+  track: MediaStreamTrack | null,
+  preset: RemoteRtcQualityPreset,
+): Promise<void> {
+  const cfg = REMOTE_RTC_QUALITY_PRESETS[preset];
+  let scaleResolutionDownBy = 1;
+  try {
+    const settings = track?.getSettings?.();
+    const trackW = typeof settings?.width === "number" && settings.width > 0 ? settings.width : 0;
+    const trackH = typeof settings?.height === "number" && settings.height > 0 ? settings.height : 0;
+    if (trackW > 0 && trackH > 0) {
+      scaleResolutionDownBy = Math.max(1, trackW / cfg.maxWidth, trackH / cfg.maxHeight);
+    }
+  } catch {
+    scaleResolutionDownBy = 1;
+  }
+
+  try {
+    const params = sender.getParameters();
+    params.degradationPreference = "maintain-resolution";
+    if (!params.encodings || params.encodings.length === 0) {
+      params.encodings = [{}];
+    }
+    params.encodings[0] = {
+      ...params.encodings[0],
+      maxBitrate: cfg.maxBitrate,
+      maxFramerate: cfg.maxFrameRate,
+      scaleResolutionDownBy,
+    };
+    await sender.setParameters(params);
+  } catch {
+    // Fallback if scaleResolutionDownBy / maxFramerate isn't accepted by runtime
+    try {
+      const params = sender.getParameters();
+      params.degradationPreference = "maintain-resolution";
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0] = {
+        ...params.encodings[0],
+        maxBitrate: cfg.maxBitrate,
+      };
+      await sender.setParameters(params);
+    } catch {
+      // ignore bitrate parameter errors
+    }
+  }
 }
 
 async function startHostSession(
@@ -190,15 +262,18 @@ async function startHostSession(
       return;
     }
 
+    const initialPreset = resolveQualityPreset(offer.quality);
+    const initialQuality = REMOTE_RTC_QUALITY_PRESETS[initialPreset];
+
     const constraints = {
       audio: false,
       video: {
         mandatory: {
           chromeMediaSource: "desktop",
           chromeMediaSourceId: srcRes.sourceId,
-          maxWidth: 1920,
-          maxHeight: 1200,
-          maxFrameRate: 30,
+          maxWidth: initialQuality.maxWidth,
+          maxHeight: initialQuality.maxHeight,
+          maxFrameRate: initialQuality.maxFrameRate,
         },
       },
     } as unknown as MediaStreamConstraints;
@@ -226,24 +301,16 @@ async function startHostSession(
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     session.pc = pc;
 
+    let videoSender: RTCRtpSender | null = null;
     for (const track of stream.getTracks()) {
       const sender = pc.addTrack(track, stream);
       const transceiver = pc.getTransceivers().find((tr) => tr.sender === sender);
       if (transceiver) {
         preferH264OnTransceiver(transceiver);
       }
-      try {
-        const params = sender.getParameters();
-        if (!params.encodings || params.encodings.length === 0) {
-          params.encodings = [{}];
-        }
-        params.encodings[0] = {
-          ...params.encodings[0],
-          maxBitrate: HOST_VIDEO_MAX_BITRATE,
-        };
-        await sender.setParameters(params);
-      } catch {
-        // ignore bitrate parameter errors
+      if (track.kind === "video") {
+        videoSender = sender;
+        await applyVideoQualityPreset(sender, track, initialPreset);
       }
     }
 
@@ -293,6 +360,14 @@ async function startHostSession(
           if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
           parsed = obj as Record<string, unknown>;
         } catch {
+          return;
+        }
+
+        if (parsed.action === "set_quality") {
+          const nextPreset = resolveQualityPreset(parsed.preset ?? parsed.quality);
+          if (videoSender) {
+            void applyVideoQualityPreset(videoSender, videoTrack ?? null, nextPreset);
+          }
           return;
         }
 

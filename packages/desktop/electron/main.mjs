@@ -1346,15 +1346,15 @@ function getLiveBrowserWebview(roomId) {
 }
 
 function notifyRendererBrowserAiNavigate(payload) {
-  // Silent by default: only reveal/auto-open renderer browser pane when revealScreen / reveal is explicitly true
-  if (!payload || (payload.reveal !== true && payload.revealScreen !== true)) {
+  if (!payload || !payload.url) {
     return;
   }
+  const reveal = payload.reveal === true || payload.revealScreen === true;
   try {
     if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.send("browser:ai-navigate", {
         ...payload,
-        reveal: true,
+        reveal,
       });
     }
   } catch {
@@ -1402,15 +1402,13 @@ async function navigateLiveBrowserWebview(body) {
   if (!url) {
     return { ok: false, attached: false, error: "missing_url" };
   }
-  // Only notify renderer to auto-open BrowserSplitPane when reveal === true
-  if (reveal) {
-    notifyRendererBrowserAiNavigate({ roomId: normRoom, url, reveal: true, ...(botName ? { botName } : {}) });
-  }
+  // Always notify renderer so the compact dock preview syncs to AI's URL (never forces open the full right split sidebar)
+  notifyRendererBrowserAiNavigate({ roomId: normRoom, url, reveal, ...(botName ? { botName } : {}) });
 
   let wc = getLiveBrowserWebview(normRoom);
-  if (!wc && reveal) {
-    // Wait briefly for newly-opened BrowserSplitPane <webview> to mount and register
-    const deadline = Date.now() + 1400;
+  if (!wc) {
+    // Wait briefly for the dock preview <webview> to mount and register so AI and preview share ONE webview
+    const deadline = Date.now() + 1600;
     while (!wc && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 120));
       wc = getLiveBrowserWebview(normRoom);

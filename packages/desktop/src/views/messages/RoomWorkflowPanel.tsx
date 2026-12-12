@@ -4,7 +4,9 @@ import type {
   Group,
   Project,
   WorkflowNetDefinition,
+  WorkflowNetEdge,
   WorkflowNetKind,
+  WorkflowNetNode,
   WorkflowNetRun,
 } from "@3pace/shared";
 import {
@@ -14,13 +16,11 @@ import {
   GitBranch,
   Layers,
   Loader2,
-  Lock,
-  Paperclip,
   Pencil,
+  Play,
   Plus,
   Sparkles,
   Trash2,
-  Waves,
   X,
   Zap,
 } from "lucide-react";
@@ -28,11 +28,7 @@ import { useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import type { UnifiedWorkflowDraft } from "./UnifiedWorkflowEditor.tsx";
-import {
-  WorkflowBlockStudioModal,
-  inferWorkflowKindFromNet,
-  type WorkflowKind,
-} from "./WorkflowBlockStudioModal.tsx";
+import { WorkflowBlockStudioModal } from "./WorkflowBlockStudioModal.tsx";
 
 export const THREAD_DISCUSSION_SYNC_EVENT = "3pace:thread-discussion-sync";
 export const ATTACH_WORKFLOW_EVENT = "3pace:attach-workflow";
@@ -72,49 +68,14 @@ function runStatusMeta(status: WorkflowNetRun["status"]): {
 interface PresetWorkflowTemplate {
   key: string;
   name: string;
-  workflowKind: WorkflowKind;
   description: string;
   buildDraft: () => UnifiedWorkflowDraft;
-}
-
-function WorkflowKindBadge({ kind }: { kind: WorkflowKind }) {
-  if (kind === "fluid") {
-    return (
-      <span
-        className="inline-flex h-[18px] shrink-0 items-center gap-0.5 rounded-full border px-1.5 text-[10px] font-medium"
-        style={{
-          background: "rgba(16, 185, 129, 0.1)",
-          borderColor: "rgba(16, 185, 129, 0.28)",
-          color: "#047857",
-        }}
-        title="流动工作流：未锁定参数由 AI 动态决定"
-      >
-        <Waves size={9.5} strokeWidth={2.1} />
-        <span>流动</span>
-      </span>
-    );
-  }
-  return (
-    <span
-      className="inline-flex h-[18px] shrink-0 items-center gap-0.5 rounded-full border px-1.5 text-[10px] font-medium"
-      style={{
-        background: "rgba(99, 102, 241, 0.09)",
-        borderColor: "rgba(99, 102, 241, 0.24)",
-        color: "#4338CA",
-      }}
-      title="固定工作流：预配置步骤、策略与模型"
-    >
-      <Lock size={8.5} strokeWidth={2.1} />
-      <span>固定</span>
-    </span>
-  );
 }
 
 const FALLBACK_RUN_PRESETS: ReadonlyArray<PresetWorkflowTemplate> = [
   {
     key: "preset-design-tdd-parallel-review",
     name: "先设计 → TDD 并行派单 → 统一终审",
-    workflowKind: "fixed",
     description: "架构先行，多路 TDD 并行实现后统一审查交付",
     buildDraft: () => ({
       title: "先设计 → TDD 并行派单 → 统一终审",
@@ -145,7 +106,6 @@ const FALLBACK_RUN_PRESETS: ReadonlyArray<PresetWorkflowTemplate> = [
   {
     key: "preset-interview-direct",
     name: "采访对齐 → 直接执行",
-    workflowKind: "fluid",
     description: "先澄清关键边界与决策点，确认后高效直出",
     buildDraft: () => ({
       title: "采访对齐 → 直接执行",
@@ -169,7 +129,6 @@ const FALLBACK_RUN_PRESETS: ReadonlyArray<PresetWorkflowTemplate> = [
   {
     key: "preset-blind-arena",
     name: "多模型盲选",
-    workflowKind: "fixed",
     description: "多模型独立作答匿名对比，择优采纳最佳方案",
     buildDraft: () => ({
       title: "多模型盲选",
@@ -200,7 +159,6 @@ const FALLBACK_RUN_PRESETS: ReadonlyArray<PresetWorkflowTemplate> = [
   {
     key: "preset-loop-grind",
     name: "循环攻坚",
-    workflowKind: "fluid",
     description: "自动多轮迭代修复与命令验收，直至全部通过",
     buildDraft: () => ({
       title: "循环攻坚",
@@ -400,6 +358,94 @@ export function RoomWorkflowPanel({
       }),
     );
     setNetFeedback({ kind: "ok", text: `已挂载到输入框：「${net.name}」` });
+  };
+
+  const handleToggleMountPreset = (preset: PresetWorkflowTemplate) => {
+    const presetMountKey = `preset:${preset.key}`;
+    const isCurrentlyMounted = mountedNetId === presetMountKey;
+    if (isCurrentlyMounted) {
+      setMountedNetByThread((prev) => ({ ...prev, [threadId]: null }));
+      window.dispatchEvent(
+        new CustomEvent(ATTACH_WORKFLOW_EVENT, {
+          detail: { threadId, netId: null, netName: "", detach: true },
+        }),
+      );
+      setNetFeedback({ kind: "ok", text: `已取消挂载「${preset.name}」` });
+      return;
+    }
+    const draft = preset.buildDraft();
+    const ephemeralNodes: WorkflowNetNode[] = [
+      {
+        id: "n_trigger",
+        type: "trigger",
+        label: "任务起点",
+        x: 0,
+        y: 0,
+        config: { triggerKind: "manual" },
+      },
+    ];
+    const ephemeralEdges: WorkflowNetEdge[] = [];
+    let prevId = "n_trigger";
+    let rowY = 120;
+    if (draft.planMode === "design_first") {
+      ephemeralNodes.push({
+        id: "n_design",
+        type: "agent",
+        label: "方案设计",
+        x: 0,
+        y: rowY,
+        config: { access: "read", instruction: "先做只读方案设计与边界对齐。" },
+      });
+      ephemeralEdges.push({ id: "e_start_design", from: prevId, to: "n_design" });
+      prevId = "n_design";
+      rowY += 120;
+    }
+    const branches = Array.isArray(draft.branches) && draft.branches.length > 0 ? draft.branches : [];
+    const execIds: string[] = [];
+    branches.forEach((br, idx) => {
+      const nid = `n_exec_${idx + 1}`;
+      ephemeralNodes.push({
+        id: nid,
+        type: "agent",
+        label: br.title || `执行分支 ${idx + 1}`,
+        x: idx * 240,
+        y: rowY,
+        config: {
+          access: "write",
+          instruction: br.instruction || preset.description,
+          ...(br.effort ? { reasoningEffort: br.effort } : {}),
+        },
+      });
+      ephemeralEdges.push({ id: `e_${prevId}_${nid}`, from: prevId, to: nid });
+      execIds.push(nid);
+    });
+    if (draft.verifyMode && execIds.length > 0) {
+      ephemeralNodes.push({
+        id: "n_review",
+        type: "agent",
+        label: draft.dispatchMode === "blind" ? "盲选终审" : "统一验收",
+        x: 0,
+        y: rowY + 120,
+        config: { access: "read", instruction: "独立核查交付质量、测试与边界问题，不通过则退回返工。" },
+      });
+      execIds.forEach((eid, idx) => {
+        ephemeralEdges.push({ id: `e_${eid}_review_${idx}`, from: eid, to: "n_review" });
+      });
+    }
+    setMountedNetByThread((prev) => ({ ...prev, [threadId]: presetMountKey }));
+    window.dispatchEvent(
+      new CustomEvent(ATTACH_WORKFLOW_EVENT, {
+        detail: {
+          threadId,
+          netId: presetMountKey,
+          netName: preset.name,
+          ephemeral: true,
+          nodes: ephemeralNodes,
+          edges: ephemeralEdges,
+        },
+      }),
+    );
+    setNetFeedback({ kind: "ok", text: `已挂载到输入框：「${preset.name}」` });
   };
 
   const handleOpenPresetInEditor = (preset: PresetWorkflowTemplate) => {
@@ -622,11 +668,10 @@ export function RoomWorkflowPanel({
           </div>
         ) : null}
 
-        {/* Clean flat workflow cards: distinct Fixed/Fluid badge + prominent one-click 挂载/已挂载 toggle */}
+        {/* Clean flat workflow rows: uncluttered title + right-side play/mount + edit/delete */}
         <div className="flex flex-col">
           {runPresets.length > 0
             ? runPresets.map((tpl, idx) => {
-                const wfKind = inferWorkflowKindFromNet(tpl);
                 const isMounted = mountedNetId === tpl.id;
                 return (
                   <div
@@ -651,7 +696,6 @@ export function RoomWorkflowPanel({
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
                       title={`点击打开编辑「${tpl.name}」`}
                     >
-                      <WorkflowKindBadge kind={wfKind} />
                       <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--ink-primary)]">
                         {tpl.name}
                       </span>
@@ -660,35 +704,19 @@ export function RoomWorkflowPanel({
                       <button
                         type="button"
                         onClick={() => handleToggleMountNet(tpl)}
-                        title={isMounted ? "点击取消挂载" : "一键挂载到输入框"}
-                        aria-label={isMounted ? `取消挂载 ${tpl.name}` : `挂载 ${tpl.name} 到输入框`}
+                        title={isMounted ? "已挂载到输入框（点击取消）" : "挂载到输入框并准备运行"}
+                        aria-label={isMounted ? `取消挂载 ${tpl.name}` : `运行工作流 ${tpl.name}`}
                         aria-pressed={isMounted}
-                        className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium transition-colors"
-                        style={
-                          isMounted
-                            ? {
-                                background: "rgba(16, 185, 129, 0.12)",
-                                borderColor: "rgba(16, 185, 129, 0.35)",
-                                color: "#047857",
-                              }
-                            : {
-                                background: "var(--bg-elevated)",
-                                borderColor: "var(--edge-strong)",
-                                color: "var(--ink-secondary)",
-                              }
-                        }
+                        className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                        style={{
+                          color: isMounted ? "var(--status-online)" : "var(--ink-tertiary)",
+                        }}
                       >
-                        {isMounted ? (
-                          <>
-                            <Check size={10.5} strokeWidth={2.2} />
-                            <span>已挂载</span>
-                          </>
-                        ) : (
-                          <>
-                            <Paperclip size={10} strokeWidth={2} />
-                            <span>挂载</span>
-                          </>
-                        )}
+                        <Play
+                          size={11.5}
+                          strokeWidth={1.9}
+                          fill={isMounted ? "currentColor" : "none"}
+                        />
                       </button>
                       <button
                         type="button"
@@ -727,38 +755,58 @@ export function RoomWorkflowPanel({
                 );
               })
             : standingPresets.length === 0
-              ? FALLBACK_RUN_PRESETS.map((preset, idx) => (
-                  <div
-                    key={preset.key}
-                    className="group flex min-h-[38px] items-center justify-between gap-2 py-1"
-                    style={{
-                      borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleOpenPresetInEditor(preset)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
-                      title={preset.description}
+              ? FALLBACK_RUN_PRESETS.map((preset, idx) => {
+                  const presetMountKey = `preset:${preset.key}`;
+                  const isMounted = mountedNetId === presetMountKey;
+                  return (
+                    <div
+                      key={preset.key}
+                      className="group flex min-h-[38px] items-center justify-between gap-2 py-1"
+                      style={{
+                        borderTop: idx > 0 ? "0.5px solid var(--edge-hairline)" : undefined,
+                      }}
                     >
-                      <WorkflowKindBadge kind={preset.workflowKind} />
-                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--ink-primary)]">
-                        {preset.name}
-                      </span>
-                    </button>
-                    <div className="flex shrink-0 items-center gap-0.5">
                       <button
                         type="button"
                         onClick={() => handleOpenPresetInEditor(preset)}
-                        title="编辑并运行"
-                        aria-label={`编辑 ${preset.name}`}
-                        className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left"
+                        title={preset.description}
                       >
-                        <Pencil size={11.5} strokeWidth={1.8} />
+                        <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                          {preset.name}
+                        </span>
                       </button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleMountPreset(preset)}
+                          title={isMounted ? "已挂载到输入框（点击取消）" : "挂载到输入框并准备运行"}
+                          aria-label={isMounted ? `取消挂载 ${preset.name}` : `运行工作流 ${preset.name}`}
+                          aria-pressed={isMounted}
+                          className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                          style={{
+                            color: isMounted ? "var(--status-online)" : "var(--ink-tertiary)",
+                          }}
+                        >
+                          <Play
+                            size={11.5}
+                            strokeWidth={1.9}
+                            fill={isMounted ? "currentColor" : "none"}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenPresetInEditor(preset)}
+                          title="编辑工作流"
+                          aria-label={`编辑 ${preset.name}`}
+                          className="tp-press inline-flex h-[24px] w-[24px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                        >
+                          <Pencil size={11.5} strokeWidth={1.8} />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               : null}
         </div>
 
@@ -780,7 +828,6 @@ export function RoomWorkflowPanel({
             {standingOpen ? (
               <div className="flex flex-col pt-0.5">
                 {standingPresets.map((tpl, idx) => {
-                  const wfKind = inferWorkflowKindFromNet(tpl);
                   const isMounted = mountedNetId === tpl.id;
                   return (
                     <div
@@ -813,7 +860,6 @@ export function RoomWorkflowPanel({
                               : "var(--ink-muted)",
                           }}
                         />
-                        <WorkflowKindBadge kind={wfKind} />
                         <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--ink-secondary)] group-hover:text-[var(--ink-primary)]">
                           {tpl.name}
                         </span>
@@ -822,35 +868,19 @@ export function RoomWorkflowPanel({
                         <button
                           type="button"
                           onClick={() => handleToggleMountNet(tpl)}
-                          title={isMounted ? "点击取消挂载" : "一键挂载到输入框"}
-                          aria-label={isMounted ? `取消挂载 ${tpl.name}` : `挂载 ${tpl.name} 到输入框`}
+                          title={isMounted ? "已挂载到输入框（点击取消）" : "挂载到输入框并准备运行"}
+                          aria-label={isMounted ? `取消挂载 ${tpl.name}` : `运行工作流 ${tpl.name}`}
                           aria-pressed={isMounted}
-                          className="tp-press inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors"
-                          style={
-                            isMounted
-                              ? {
-                                  background: "rgba(16, 185, 129, 0.12)",
-                                  borderColor: "rgba(16, 185, 129, 0.35)",
-                                  color: "#047857",
-                                }
-                              : {
-                                  background: "var(--bg-elevated)",
-                                  borderColor: "var(--edge-strong)",
-                                  color: "var(--ink-secondary)",
-                                }
-                          }
+                          className="tp-press inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                          style={{
+                            color: isMounted ? "var(--status-online)" : "var(--ink-tertiary)",
+                          }}
                         >
-                          {isMounted ? (
-                            <>
-                              <Check size={10} strokeWidth={2.2} />
-                              <span>已挂载</span>
-                            </>
-                          ) : (
-                            <>
-                              <Paperclip size={9.5} strokeWidth={2} />
-                              <span>挂载</span>
-                            </>
-                          )}
+                          <Play
+                            size={11}
+                            strokeWidth={1.9}
+                            fill={isMounted ? "currentColor" : "none"}
+                          />
                         </button>
                         <button
                           type="button"

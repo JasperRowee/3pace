@@ -6,15 +6,19 @@ import type {
   LiveBrowserStatusResponse,
 } from "@3pace/shared";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Bot,
   Check,
+  CheckCircle2,
   ChevronDown,
   CornerDownLeft,
   Delete,
   Globe,
+  Hand,
   Loader2,
   Maximize2,
   Minimize2,
@@ -25,7 +29,101 @@ import {
   Send,
   X,
 } from "lucide-react";
-import type { MobileApiClient, MobileBrowserActionPayload } from "../api.ts";
+import { getAuthHeaders, type MobileApiClient, type MobileBrowserActionPayload } from "../api.ts";
+
+export type LiveBrowserDriver = "ai" | "human" | "idle";
+
+export interface PublicHandoffSnapshotDto {
+  sessionId: string;
+  roomId: string;
+  stepIndex: number;
+  nextAction: {
+    tool: string;
+    summary: string;
+  };
+  reason: string;
+  takenAt: number;
+}
+
+export interface PublicHandoffStatusDto {
+  sessionId: string;
+  roomId: string;
+  driver: LiveBrowserDriver;
+  since: number;
+  snapshot: PublicHandoffSnapshotDto | null;
+}
+
+export interface LiveFrameResponseDto {
+  ok: boolean;
+  running?: boolean;
+  dataUrl?: string | null;
+  url?: string;
+  title?: string;
+  width?: number;
+  height?: number;
+  driver?: LiveBrowserDriver;
+  sessionId?: string | null;
+  activeBotName?: string | null;
+  handoff?: PublicHandoffStatusDto | null;
+  updatedAt?: number;
+  error?: string;
+}
+
+interface HandbackResponseDto {
+  ok: boolean;
+  error?: string;
+  code?: string;
+  result?: {
+    ok: boolean;
+    verificationPassed: boolean;
+    actionAuthorized: boolean;
+    requiresApproval: boolean;
+    failures: string[];
+    precondition?: {
+      state: string;
+      signal: string;
+    };
+    driver: LiveBrowserDriver;
+  };
+}
+
+function formatHandbackFeedback(res: HandbackResponseDto): string {
+  if (!res.ok) {
+    return res.error || "交还给 AI 失败，请重试";
+  }
+  const r = res.result;
+  if (!r) return "交还给 AI 失败";
+  if (r.ok) {
+    if (r.requiresApproval) {
+      return "已交还给 AI，下一步涉及敏感操作，需在聊天中确认";
+    }
+    return "已验证通过，控制权已交还给 AI";
+  }
+  const preState = r.precondition?.state;
+  if (preState === "captcha_required") {
+    return "页面仍存在人机验证/验证码，请完成后再交还给 AI";
+  }
+  if (preState === "session_expired") {
+    return "页面仍处于登录或会话失效状态，请完成登录后再交还";
+  }
+  if (preState === "load_failed") {
+    return "当前页面加载异常，请刷新或恢复页面后再交还";
+  }
+  const failures = Array.isArray(r.failures) ? r.failures : [];
+  if (failures.includes("dom_inspection_unavailable")) {
+    return "页面尚未满足目标元素条件，请确认操作完成后重试";
+  }
+  if (failures.some((f) => f === "urlPattern" || f === "expectedUrlPattern")) {
+    return "当前页面网址尚未到达预期目标页，请继续操作后再交还";
+  }
+  if (failures.includes("titleIncludes")) {
+    return "当前页面标题未满足预期条件，请确认后再交还";
+  }
+  if (failures.length > 0) {
+    return `校验未通过：${failures.join("、")}`;
+  }
+  return "尚未满足交还条件，请完成当前页面操作后再试";
+}
 
 export interface MobileBrowserScreenSheetProps {
   open: boolean;
@@ -33,6 +131,7 @@ export interface MobileBrowserScreenSheetProps {
   roomTitle?: string;
   api: MobileApiClient;
   onClose: () => void;
+  onDriverChange?: (driver: LiveBrowserDriver) => void;
 }
 
 interface TapRipple {
@@ -94,11 +193,23 @@ export function MobileBrowserScreenSheet({
   roomTitle,
   api,
   onClose,
+  onDriverChange,
 }: MobileBrowserScreenSheetProps) {
   const [status, setStatus] = useState<LiveBrowserStatusResponse | null>(null);
   const [screenshot, setScreenshot] = useState<LiveBrowserScreenshotResponse | null>(null);
   const [profiles, setProfiles] = useState<BrowserProfileInfo[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string>("default");
+
+  const [driver, setDriver] = useState<LiveBrowserDriver>("idle");
+  const [handoffSessionId, setHandoffSessionId] = useState<string | null>(null);
+  const [handoffStatus, setHandoffStatus] = useState<PublicHandoffStatusDto | null>(null);
+  const [liveTitle, setLiveTitle] = useState<string>("");
+  const [liveUrl, setLiveUrl] = useState<string>("");
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [handoffFeedback, setHandoffFeedback] = useState<{
+    kind: "info" | "warn" | "success";
+    text: string;
+  } | null>(null);
 
   const [loadingInitial, setLoadingInitial] = useState(false);
   const [launching, setLaunching] = useState(false);
@@ -123,6 +234,7 @@ export function MobileBrowserScreenSheet({
   const composingRef = useRef(false);
   const lastLandscapeRef = useRef(false);
   const lastTouchEndTimeRef = useRef(0);
+  const driverRef = useRef<LiveBrowserDriver>("idle");
   const touchStateRef = useRef<StageTouchState>({
     mode: "idle",
     startX: 0,
@@ -138,6 +250,17 @@ export function MobileBrowserScreenSheet({
   const mountedRef = useRef(false);
   const rippleTimerRef = useRef<number | null>(null);
   const followUpTimerRef = useRef<number | null>(null);
+
+  const updateDriver = useCallback(
+    (next: LiveBrowserDriver) => {
+      if (driverRef.current !== next) {
+        driverRef.current = next;
+        setDriver(next);
+        onDriverChange?.(next);
+      }
+    },
+    [onDriverChange],
+  );
 
   const activeTab = useMemo(() => {
     const tabs = status?.tabs ?? [];
@@ -291,16 +414,94 @@ export function MobileBrowserScreenSheet({
     }
   }, [api]);
 
+  const refreshHandoffStatus = useCallback(async (): Promise<PublicHandoffStatusDto | null> => {
+    try {
+      const url = api.buildAuthedUrl(`/api/browser/handoff/status?roomId=${encodeURIComponent(roomId)}`);
+      const res = await fetch(url, { headers: getAuthHeaders() });
+      if (!res.ok) return null;
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        status?: PublicHandoffStatusDto | null;
+      } | null;
+      if (!mountedRef.current) return null;
+      const st = json?.status ?? null;
+      setHandoffStatus(st);
+      if (st?.sessionId) setHandoffSessionId(st.sessionId);
+      if (st?.driver) updateDriver(st.driver);
+      return st;
+    } catch {
+      return null;
+    }
+  }, [api, roomId, updateDriver]);
+
   const refreshScreenshot = useCallback(
-    async (tabIdOverride?: string) => {
+    async (_tabIdOverride?: string) => {
       if (shotInFlightRef.current) return;
       shotInFlightRef.current = true;
       try {
-        const res = await api.browserScreenshot(roomId, tabIdOverride ?? activeTabId);
+        const frameUrl = api.buildAuthedUrl(
+          `/api/browser/live-frame?roomId=${encodeURIComponent(roomId)}&quality=68`,
+        );
+        const httpRes = await fetch(frameUrl, { headers: getAuthHeaders() });
+        if (!mountedRef.current) return;
+        if (httpRes.ok) {
+          const data = (await httpRes.json().catch(() => null)) as LiveFrameResponseDto | null;
+          if (data) {
+            if (data.driver) updateDriver(data.driver);
+            if (data.sessionId) setHandoffSessionId(data.sessionId);
+            if ("handoff" in data) setHandoffStatus(data.handoff ?? null);
+            if (typeof data.url === "string" && data.url.trim()) {
+              setLiveUrl(data.url);
+              syncUrlFromRemote(data.url);
+            }
+            if (typeof data.title === "string") {
+              setLiveTitle(data.title);
+            }
+            if (data.ok && data.dataUrl) {
+              setScreenshot({
+                ok: true,
+                dataUrl: data.dataUrl,
+                url: data.url ?? "",
+                title: data.title ?? "",
+                width: data.width,
+                height: data.height,
+                activeBotName: data.activeBotName ?? null,
+              });
+              setStatus((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      running: true,
+                      url: data.url || prev.url,
+                      title: data.title || prev.title,
+                      activeBotName: data.activeBotName ?? prev.activeBotName,
+                    }
+                  : {
+                      ok: true,
+                      running: true,
+                      url: data.url ?? "",
+                      title: data.title ?? "",
+                      tabs: [],
+                      activeBotName: data.activeBotName ?? null,
+                    },
+              );
+              setErrorText(null);
+            } else if (data.error && !screenshot?.dataUrl) {
+              setErrorText(data.error);
+            }
+            return;
+          }
+        }
+        // Fallback to legacy screenshot endpoint if live-frame is unavailable on an older server
+        const res = await api.browserScreenshot(roomId, _tabIdOverride ?? activeTabId);
         if (!mountedRef.current) return;
         if (res.ok && res.dataUrl) {
           setScreenshot(res);
-          if (res.url) syncUrlFromRemote(res.url);
+          if (res.url) {
+            setLiveUrl(res.url);
+            syncUrlFromRemote(res.url);
+          }
+          if (res.title) setLiveTitle(res.title);
           setErrorText(null);
         } else if (res.error && !screenshot?.dataUrl) {
           setErrorText(res.error);
@@ -311,7 +512,7 @@ export function MobileBrowserScreenSheet({
         shotInFlightRef.current = false;
       }
     },
-    [api, roomId, activeTabId, screenshot?.dataUrl, syncUrlFromRemote],
+    [api, roomId, activeTabId, screenshot?.dataUrl, syncUrlFromRemote, updateDriver],
   );
 
   const scheduleFreshCapture = useCallback(
@@ -323,7 +524,7 @@ export function MobileBrowserScreenSheet({
         if (mountedRef.current) {
           void refreshScreenshot(tabIdOverride);
         }
-      }, 320);
+      }, 280);
     },
     [refreshScreenshot],
   );
@@ -332,6 +533,7 @@ export function MobileBrowserScreenSheet({
   useEffect(() => {
     if (!open) {
       setProfileMenuOpen(false);
+      setHandoffFeedback(null);
       if (followUpTimerRef.current !== null) {
         window.clearTimeout(followUpTimerRef.current);
         followUpTimerRef.current = null;
@@ -341,10 +543,13 @@ export function MobileBrowserScreenSheet({
     let cancelled = false;
     setLoadingInitial(true);
     setErrorText(null);
-    void Promise.all([refreshStatus(), refreshProfiles()]).then(([st]) => {
+    setHandoffFeedback(null);
+    void Promise.all([refreshStatus(), refreshProfiles(), refreshHandoffStatus()]).then(([st]) => {
       if (cancelled || !mountedRef.current) return;
       setLoadingInitial(false);
       if (st?.running) {
+        if (st.url) setLiveUrl(st.url);
+        if (st.title) setLiveTitle(st.title);
         const initialTabId = st.tabs.find((t) => t.active)?.id ?? st.tabs[0]?.id;
         void refreshScreenshot(initialTabId);
       } else {
@@ -357,26 +562,37 @@ export function MobileBrowserScreenSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, roomId]);
 
-  // Gentle ~1000ms screenshot polling while open & running (stops immediately when closed)
+  // Adaptive 350-600ms live-frame polling while open & running (pauses immediately on close)
   useEffect(() => {
     if (!open || !status?.running) return;
     let cancelled = false;
     let timer: number | null = null;
 
+    const getAdaptiveIntervalMs = () => {
+      const current = driverRef.current;
+      return current === "human" || current === "ai" ? 380 : 580;
+    };
+
     const tick = async () => {
+      const startedAt = Date.now();
       await refreshScreenshot();
       if (cancelled) return;
+      const elapsed = Date.now() - startedAt;
+      const base = getAdaptiveIntervalMs();
+      const nextDelay = Math.max(350, Math.min(600, base + (elapsed > 350 ? 120 : 0)));
       timer = window.setTimeout(() => {
         void tick();
-      }, 1000);
+      }, nextDelay);
     };
 
     timer = window.setTimeout(() => {
       void tick();
-    }, 1000);
+    }, 350);
 
     const statusTimer = window.setInterval(() => {
-      if (!cancelled) void refreshStatus();
+      if (!cancelled) {
+        void refreshStatus();
+      }
     }, 4000);
 
     return () => {
@@ -386,11 +602,244 @@ export function MobileBrowserScreenSheet({
     };
   }, [open, status?.running, refreshScreenshot, refreshStatus]);
 
+  const sendLiveHumanInput = useCallback(
+    async (payload: {
+      kind: "tap" | "type_text" | "scroll" | "key";
+      nx?: number;
+      ny?: number;
+      button?: "left" | "right" | "middle";
+      text?: string;
+      deltaX?: number;
+      deltaY?: number;
+      key?: string;
+    }): Promise<{ ok: boolean; focusedEditable?: boolean; error?: string }> => {
+      setActionBusy(true);
+      try {
+        const res = await fetch(api.buildAuthedUrl("/api/browser/live-input"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify({
+            roomId,
+            ...(handoffSessionId ? { sessionId: handoffSessionId } : {}),
+            ...(activeTabId ? { tabId: activeTabId } : {}),
+            viewportWidth: shotWidth,
+            viewportHeight: shotHeight,
+            ...payload,
+          }),
+        });
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          url?: string;
+          title?: string;
+          focusedEditable?: boolean;
+          error?: string;
+        } | null;
+        if (!mountedRef.current) return { ok: false };
+        if (res.ok && json?.ok) {
+          if (json.url) {
+            setLiveUrl(json.url);
+            syncUrlFromRemote(json.url);
+          }
+          if (typeof json.title === "string") setLiveTitle(json.title);
+          setErrorText(null);
+          if (payload.kind === "tap" && json.focusedEditable === true) {
+            focusRemoteKeyboard();
+          }
+          scheduleFreshCapture();
+          return { ok: true, focusedEditable: json.focusedEditable };
+        }
+        const errMsg = json?.error || `操作失败 (HTTP ${res.status})`;
+        setErrorText(errMsg);
+        return { ok: false, error: errMsg };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (mountedRef.current) setErrorText(errMsg);
+        return { ok: false, error: errMsg };
+      } finally {
+        if (mountedRef.current) setActionBusy(false);
+      }
+    },
+    [
+      api,
+      roomId,
+      handoffSessionId,
+      activeTabId,
+      shotWidth,
+      shotHeight,
+      syncUrlFromRemote,
+      focusRemoteKeyboard,
+      scheduleFreshCapture,
+    ],
+  );
+
+  const handleTakeover = useCallback(async () => {
+    if (handoffBusy) return;
+    setHandoffBusy(true);
+    setErrorText(null);
+    setHandoffFeedback(null);
+    const targetSessionId = handoffSessionId || `mobile_${roomId}`;
+    try {
+      const res = await fetch(api.buildAuthedUrl("/api/browser/handoff/takeover"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          sessionId: targetSessionId,
+          roomId,
+          reason: "user_takeover",
+          nextAction: {
+            tool: "browser_action",
+            summary: "手机端人工接管操作",
+          },
+          successCriteria: {},
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        code?: string;
+        status?: PublicHandoffStatusDto;
+        error?: string;
+      } | null;
+      if (!mountedRef.current) return;
+      if (res.ok && json?.ok) {
+        setHandoffSessionId(json.status?.sessionId ?? targetSessionId);
+        if (json.status) setHandoffStatus(json.status);
+        updateDriver("human");
+        setHandoffFeedback({
+          kind: "info",
+          text: "已接管浏览器，AI 自动化已暂停。轻点画面即可直接操作。",
+        });
+        scheduleFreshCapture();
+      } else if (res.status === 409 && json?.code === "wrong_driver") {
+        updateDriver("human");
+        void refreshHandoffStatus();
+      } else {
+        setErrorText(json?.error || "接管操作失败，请重试");
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setErrorText(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) setHandoffBusy(false);
+    }
+  }, [api, handoffBusy, handoffSessionId, roomId, updateDriver, scheduleFreshCapture, refreshHandoffStatus]);
+
+  const handleHandback = useCallback(async () => {
+    if (handoffBusy) return;
+    setHandoffBusy(true);
+    setErrorText(null);
+    const targetSessionId = handoffSessionId || handoffStatus?.sessionId || `mobile_${roomId}`;
+    const currentUrl = (liveUrl || screenshot?.url || status?.url || urlDraft || "about:blank").trim();
+    const currentTitle = (liveTitle || screenshot?.title || status?.title || "").trim();
+    try {
+      const res = await fetch(api.buildAuthedUrl("/api/browser/handoff/handback"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          sessionId: targetSessionId,
+          currentPageState: {
+            url: currentUrl,
+            ...(currentTitle ? { title: currentTitle } : {}),
+          },
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as HandbackResponseDto | null;
+      if (!mountedRef.current) return;
+      if (json && json.ok && json.result) {
+        updateDriver(json.result.driver);
+        const msg = formatHandbackFeedback(json);
+        setHandoffFeedback({
+          kind: json.result.ok ? "success" : "warn",
+          text: msg,
+        });
+        void refreshHandoffStatus();
+        scheduleFreshCapture();
+      } else {
+        setHandoffFeedback({
+          kind: "warn",
+          text: json ? formatHandbackFeedback(json) : "交还给 AI 失败，请重试",
+        });
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setHandoffFeedback({
+          kind: "warn",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      if (mountedRef.current) setHandoffBusy(false);
+    }
+  }, [
+    api,
+    handoffBusy,
+    handoffSessionId,
+    handoffStatus?.sessionId,
+    roomId,
+    liveUrl,
+    liveTitle,
+    screenshot?.url,
+    screenshot?.title,
+    status?.url,
+    status?.title,
+    urlDraft,
+    updateDriver,
+    refreshHandoffStatus,
+    scheduleFreshCapture,
+  ]);
+
   const dispatchAction = useCallback(
     async (
       partial: Omit<MobileBrowserActionPayload, "roomId">,
       opts?: { refreshAfter?: boolean; syncStatus?: boolean },
     ) => {
+      if (driverRef.current === "human") {
+        if (partial.action === "type" && typeof partial.text === "string") {
+          const res = await sendLiveHumanInput({ kind: "type_text", text: partial.text });
+          return {
+            ok: res.ok,
+            running: true,
+            url: liveUrl,
+            title: liveTitle,
+            tabs: status?.tabs ?? [],
+            ...(res.error ? { error: res.error } : {}),
+          };
+        }
+        if (partial.action === "key" && typeof partial.key === "string") {
+          const res = await sendLiveHumanInput({ kind: "key", key: partial.key });
+          return {
+            ok: res.ok,
+            running: true,
+            url: liveUrl,
+            title: liveTitle,
+            tabs: status?.tabs ?? [],
+            ...(res.error ? { error: res.error } : {}),
+          };
+        }
+        if (partial.action === "wheel") {
+          const res = await sendLiveHumanInput({
+            kind: "scroll",
+            deltaY: typeof partial.deltaY === "number" ? partial.deltaY : 0,
+          });
+          return {
+            ok: res.ok,
+            running: true,
+            url: liveUrl,
+            title: liveTitle,
+            tabs: status?.tabs ?? [],
+            ...(res.error ? { error: res.error } : {}),
+          };
+        }
+      }
       setActionBusy(true);
       try {
         const res = await api.browserAction({
@@ -406,7 +855,11 @@ export function MobileBrowserScreenSheet({
             running: res.running ?? prev?.running ?? true,
             tabs: res.tabs.length > 0 ? res.tabs : prev?.tabs ?? [],
           }));
-          if (res.url) syncUrlFromRemote(res.url);
+          if (res.url) {
+            setLiveUrl(res.url);
+            syncUrlFromRemote(res.url);
+          }
+          if (res.title) setLiveTitle(res.title);
           setErrorText(null);
           if (partial.action === "click" && res.focusedEditable === true) {
             focusRemoteKeyboard();
@@ -429,7 +882,19 @@ export function MobileBrowserScreenSheet({
         if (mountedRef.current) setActionBusy(false);
       }
     },
-    [api, roomId, activeTabId, scheduleFreshCapture, refreshStatus, syncUrlFromRemote, focusRemoteKeyboard],
+    [
+      api,
+      roomId,
+      activeTabId,
+      liveUrl,
+      liveTitle,
+      status?.tabs,
+      sendLiveHumanInput,
+      scheduleFreshCapture,
+      refreshStatus,
+      syncUrlFromRemote,
+      focusRemoteKeyboard,
+    ],
   );
 
   const handleLaunch = async () => {
@@ -503,6 +968,24 @@ export function MobileBrowserScreenSheet({
         rippleTimerRef.current = null;
       }, button === "right" ? 560 : 420);
 
+      if (driverRef.current === "human") {
+        void sendLiveHumanInput({
+          kind: "tap",
+          nx: normX,
+          ny: normY,
+          button,
+        });
+        return;
+      }
+
+      if (driverRef.current === "ai") {
+        setHandoffFeedback({
+          kind: "info",
+          text: "当前由 AI 自动执行中，请先点击下方「接管操作」后再操作页面",
+        });
+        return;
+      }
+
       void dispatchAction({
         action: "click",
         x,
@@ -510,7 +993,7 @@ export function MobileBrowserScreenSheet({
         ...(button === "right" ? { button: "right" as const } : {}),
       });
     },
-    [status?.running, shotWidth, shotHeight, dispatchAction],
+    [status?.running, shotWidth, shotHeight, sendLiveHumanInput, dispatchAction],
   );
 
   const handleStageTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -641,8 +1124,13 @@ export function MobileBrowserScreenSheet({
   const handleSendText = async (withEnter = false) => {
     const text = typeDraft;
     if (!text) return;
-    setTypeDraft("");
-    await dispatchAction({ action: "type", text }, { refreshAfter: !withEnter });
+    const typeRes = await dispatchAction({ action: "type", text }, { refreshAfter: !withEnter });
+    if (!typeRes?.ok) {
+      return;
+    }
+    if (mountedRef.current) {
+      setTypeDraft((prev) => (prev === text ? "" : prev));
+    }
     if (withEnter) {
       await dispatchAction({ action: "key", key: "Enter" }, { refreshAfter: true });
     }
@@ -743,10 +1231,14 @@ export function MobileBrowserScreenSheet({
           e.preventDefault();
           const val = e.currentTarget.value;
           if (val) {
-            e.currentTarget.value = "";
-            void dispatchAction({ action: "type", text: val }, { refreshAfter: false }).then(() =>
-              dispatchAction({ action: "key", key: "Enter" }),
-            );
+            const inputEl = e.currentTarget;
+            void dispatchAction({ action: "type", text: val }, { refreshAfter: false }).then((res) => {
+              if (!res?.ok) return;
+              if (inputEl.value === val) {
+                inputEl.value = "";
+              }
+              return dispatchAction({ action: "key", key: "Enter" });
+            });
           } else {
             void dispatchAction({ action: "key", key: "Enter" });
           }
@@ -778,7 +1270,7 @@ export function MobileBrowserScreenSheet({
               height: `min(100dvh, calc(100vw * ${shotHeight} / ${shotWidth}))`,
               maxWidth: "100%",
               maxHeight: "100%",
-              background: "#000000",
+              background: "#121212",
               overflow: "hidden",
               touchAction: "none",
               WebkitTouchCallout: "none",
@@ -889,14 +1381,14 @@ export function MobileBrowserScreenSheet({
       <>
         {hiddenKeyboardInput}
         <div
-          className="fixed inset-0 bg-black flex items-center justify-center"
+          className="fixed inset-0 flex items-center justify-center"
           style={{
             position: "fixed",
             inset: 0,
             width: "100vw",
             height: "100dvh",
             zIndex: 9999,
-            background: "#000000",
+            background: "#121212",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
@@ -954,16 +1446,67 @@ export function MobileBrowserScreenSheet({
               zIndex: 10001,
               display: "inline-flex",
               alignItems: "center",
-              gap: 2,
+              gap: 4,
               padding: "4px",
               borderRadius: 999,
-              background: "rgba(20, 20, 24, 0.72)",
+              background: "rgba(20, 20, 24, 0.76)",
               backdropFilter: "blur(12px)",
               WebkitBackdropFilter: "blur(12px)",
               border: "0.5px solid rgba(255, 255, 255, 0.16)",
               boxShadow: "0 6px 20px rgba(0, 0, 0, 0.38)",
             }}
           >
+            {driver === "human" ? (
+              <button
+                type="button"
+                disabled={handoffBusy}
+                onClick={() => void handleHandback()}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "#1F9D55",
+                  color: "#ffffff",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {handoffBusy ? <Loader2 size={12} className="tp-spin" /> : <CheckCircle2 size={12} />}
+                <span>交还给 AI</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={handoffBusy}
+                onClick={() => void handleTakeover()}
+                className="tp-tap"
+                style={{
+                  height: 30,
+                  minHeight: 30,
+                  padding: "0 10px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "rgba(255, 255, 255, 0.18)",
+                  color: "#ffffff",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {handoffBusy ? <Loader2 size={12} className="tp-spin" /> : <Hand size={12} />}
+                <span>接管操作</span>
+              </button>
+            )}
             <button
               type="button"
               aria-label="唤起或收起键盘"
@@ -1088,30 +1631,58 @@ export function MobileBrowserScreenSheet({
             >
               电脑浏览器
             </span>
-            {activeBotName && (
+            {isRunning && (
               <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4.5,
-                  height: 22,
-                  padding: "0 8px",
-                  borderRadius: 999,
-                  background: "rgba(22, 163, 74, 0.1)",
-                  border: "0.5px solid rgba(22, 163, 74, 0.24)",
-                  color: "#15803D",
-                  fontSize: 11,
-                  fontWeight: 550,
-                  maxWidth: 120,
-                  overflow: "hidden",
-                  whiteSpace: "nowrap",
-                  flexShrink: 1,
-                }}
+                style={
+                  driver === "human"
+                    ? {
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        height: 22,
+                        padding: "0 8px",
+                        borderRadius: 999,
+                        background: "rgba(194, 122, 18, 0.12)",
+                        border: "0.5px solid rgba(194, 122, 18, 0.32)",
+                        color: "var(--status-warning, #c27a12)",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        whiteSpace: "nowrap",
+                        flexShrink: 0,
+                      }
+                    : {
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4.5,
+                        height: 22,
+                        padding: "0 8px",
+                        borderRadius: 999,
+                        background: "rgba(31, 157, 85, 0.11)",
+                        border: "0.5px solid rgba(31, 157, 85, 0.26)",
+                        color: "var(--status-online, #1f9d55)",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        maxWidth: 132,
+                        overflow: "hidden",
+                        whiteSpace: "nowrap",
+                        flexShrink: 1,
+                      }
+                }
               >
-                <span className="tp-m-live-dot" style={{ width: 5.5, height: 5.5 }} />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {activeBotName}
-                </span>
+                {driver === "human" ? (
+                  <>
+                    <Hand size={11} strokeWidth={2.1} />
+                    <span>人工接管中</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="tp-m-live-dot" style={{ width: 5.5, height: 5.5 }} />
+                    <Bot size={11} strokeWidth={2.1} style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {activeBotName ? `AI 执行中 · ${activeBotName}` : "AI 执行中"}
+                    </span>
+                  </>
+                )}
               </span>
             )}
           </div>
@@ -1713,16 +2284,82 @@ export function MobileBrowserScreenSheet({
               <div
                 style={{
                   marginTop: 6,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 6,
+                  maxWidth: "100%",
                   fontSize: 11,
                   color: "var(--m-ink-3)",
                   textAlign: "center",
                 }}
               >
-                轻点左键 · 长按右键 · 双指上下滚动 · {shotWidth}×{shotHeight}
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {(liveTitle || status?.title) ? `${liveTitle || status?.title} · ` : ""}
+                  {driver === "human"
+                    ? `人工接管中 · 轻点页面直接操作 · ${shotWidth}×${shotHeight}`
+                    : `AI 实时画面 · 点击下方「接管操作」可接管 · ${shotWidth}×${shotHeight}`}
+                </span>
               </div>
             </div>
 
-            {/* Bottom Controls: Text Input + Send + Scroll & Quick Keys */}
+            {/* Handoff Verification Feedback Banner */}
+            {handoffFeedback && (
+              <div
+                className="tp-hairline-t"
+                style={{
+                  padding: "8px 12px",
+                  background:
+                    handoffFeedback.kind === "warn"
+                      ? "rgba(194, 122, 18, 0.10)"
+                      : handoffFeedback.kind === "success"
+                        ? "rgba(31, 157, 85, 0.10)"
+                        : "var(--m-card-soft)",
+                  color:
+                    handoffFeedback.kind === "warn"
+                      ? "var(--status-warning, #c27a12)"
+                      : handoffFeedback.kind === "success"
+                        ? "var(--status-online, #1f9d55)"
+                        : "var(--m-ink-2)",
+                  fontSize: 12,
+                  lineHeight: 1.4,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexShrink: 0,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  {handoffFeedback.kind === "warn" ? (
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  ) : handoffFeedback.kind === "success" ? (
+                    <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <Hand size={13} style={{ flexShrink: 0 }} />
+                  )}
+                  <span style={{ wordBreak: "break-word" }}>{handoffFeedback.text}</span>
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭提示"
+                  onClick={() => setHandoffFeedback(null)}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    color: "inherit",
+                    padding: 0,
+                    display: "inline-flex",
+                    cursor: "pointer",
+                    flexShrink: 0,
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            )}
+
+            {/* Bottom Controls: 1-Tap Takeover / Handback + Text Input + Scroll & Quick Keys */}
             <div
               className="tp-hairline-t"
               style={{
@@ -1734,19 +2371,90 @@ export function MobileBrowserScreenSheet({
                 flexShrink: 0,
               }}
             >
-              {/* Text Input + Send */}
+              {/* Primary Handoff CTA Row */}
+              {driver === "human" ? (
+                <button
+                  type="button"
+                  disabled={handoffBusy}
+                  onClick={() => void handleHandback()}
+                  className="tp-tap"
+                  style={{
+                    width: "100%",
+                    height: 38,
+                    minHeight: 38,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--status-online, #1f9d55)",
+                    color: "#ffffff",
+                    fontSize: 13.5,
+                    fontWeight: 650,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 6,
+                    opacity: handoffBusy ? 0.72 : 1,
+                  }}
+                >
+                  {handoffBusy ? (
+                    <Loader2 size={14} className="tp-spin" />
+                  ) : (
+                    <CheckCircle2 size={15} strokeWidth={2.2} />
+                  )}
+                  <span>{handoffBusy ? "正在校验页面并交还…" : "操作完成，交还给 AI"}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={handoffBusy}
+                  onClick={() => void handleTakeover()}
+                  className="tp-tap"
+                  style={{
+                    width: "100%",
+                    height: 38,
+                    minHeight: 38,
+                    borderRadius: 999,
+                    border: "none",
+                    background: "var(--m-capsule-bg)",
+                    color: "var(--m-capsule-ink)",
+                    fontSize: 13.5,
+                    fontWeight: 650,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 6,
+                    opacity: handoffBusy ? 0.72 : 1,
+                  }}
+                >
+                  {handoffBusy ? (
+                    <Loader2 size={14} className="tp-spin" />
+                  ) : (
+                    <Hand size={14.5} strokeWidth={2.1} />
+                  )}
+                  <span>{handoffBusy ? "正在接管浏览器…" : "接管操作"}</span>
+                </button>
+              )}
+
+              {/* Compact Bottom Text Input + Send/Enter (active while in human mode or idle) */}
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void handleSendText(false);
+                  void handleSendText(true);
                 }}
                 style={{ display: "flex", alignItems: "center", gap: 6 }}
               >
                 <input
                   type="text"
+                  enterKeyHint="send"
                   value={typeDraft}
                   onChange={(e) => setTypeDraft(e.target.value)}
-                  placeholder="输入文本、账号或验证码发送到焦点框…"
+                  disabled={driver === "ai"}
+                  placeholder={
+                    driver === "human"
+                      ? "输入文字或验证码，回车直接发送…"
+                      : driver === "ai"
+                        ? "点击上方「接管操作」后可输入文字…"
+                        : "输入文本、账号或验证码发送到焦点框…"
+                  }
                   style={{
                     flex: 1,
                     minWidth: 0,
@@ -1758,11 +2466,12 @@ export function MobileBrowserScreenSheet({
                     padding: "0 10px",
                     fontSize: 13,
                     outline: "none",
+                    opacity: driver === "ai" ? 0.6 : 1,
                   }}
                 />
                 <button
                   type="submit"
-                  disabled={!typeDraft || actionBusy}
+                  disabled={!typeDraft || actionBusy || driver === "ai"}
                   className="tp-tap"
                   style={{
                     height: 34,
@@ -1771,8 +2480,8 @@ export function MobileBrowserScreenSheet({
                     padding: "0 12px",
                     borderRadius: 10,
                     border: "none",
-                    background: typeDraft ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                    color: typeDraft ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                    background: typeDraft && driver !== "ai" ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                    color: typeDraft && driver !== "ai" ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
                     fontSize: 12.5,
                     fontWeight: 600,
                     gap: 4.5,

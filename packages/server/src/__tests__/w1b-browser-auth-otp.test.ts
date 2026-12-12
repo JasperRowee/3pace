@@ -16,8 +16,10 @@ import {
   getSiteCredential,
   listSiteCredentials,
   normalizeCredentialOrigin,
+  redeemCredentialRef,
   removeSiteCredential,
   saveSiteCredential,
+  storeCredentialAndIssueRef,
 } from "../runtime/credential-vault.ts";
 import {
   AUTO_OTP_PERMISSION_KV_KEY,
@@ -914,5 +916,177 @@ describe("Track 1B — Remember-Password Login Card, autoReuse, SSE Safety, Auth
     const status = await getLiveBrowserStatus(dataDir, { roomId });
     expect(status.lastAiAction?.label).toBe("输入文本");
     expect(JSON.stringify(status)).not.toContain("SuperSecretPassword");
+  });
+});
+
+describe("Wave 10 Track 3 — Muse-Grade Browser Login Architecture (credRefId Separation + Auto-Bind Origin)", () => {
+  it("storeCredentialAndIssueRef persists across fresh vault load (restart) and redeemCredentialRef succeeds for exact origin", () => {
+    const dataDir = makeTempDir("3pace-muse-vault-");
+    const issued = storeCredentialAndIssueRef({
+      dataDir,
+      origin: "https://app.linear.app:443/login?next=/inbox",
+      username: "alice@example.com",
+      password: "MuseSecretPassword#2026",
+      siteName: "Linear",
+      remember: true,
+    });
+
+    expect(issued.credRefId).toMatch(/^cred_[0-9a-f]{32}$/);
+    expect(issued.origin).toBe("https://app.linear.app");
+    expect(issued.maskedUsername).toBe("al***@example.com");
+    expect(JSON.stringify(issued)).not.toContain("MuseSecretPassword#2026");
+
+    // Verify encrypted files on disk NEVER contain plaintext password
+    const refEncRaw = fs.readFileSync(path.join(dataDir, "vault", "cred-refs.enc"), "utf8");
+    expect(refEncRaw).toContain("aes-256-gcm");
+    expect(refEncRaw).not.toContain("MuseSecretPassword#2026");
+
+    // Simulate server restart via fresh vault instance reading from disk
+    const freshVault = createCredentialVault(dataDir);
+    const redeemed = freshVault.redeemRef(issued.credRefId, "https://app.linear.app/settings/security");
+    expect(redeemed.ok).toBe(true);
+    if (redeemed.ok) {
+      expect(redeemed.username).toBe("alice@example.com");
+      expect(redeemed.password).toBe("MuseSecretPassword#2026");
+      expect(redeemed.origin).toBe("https://app.linear.app");
+    }
+    // Also persisted in site-creds for autoReuse across restarts
+    const saved = freshVault.get("https://app.linear.app");
+    expect(saved?.username).toBe("alice@example.com");
+    expect(saved?.password).toBe("MuseSecretPassword#2026");
+  });
+
+  it("redeemCredentialRef REJECTS mismatched origin (e.g. https://evil.com, subdomain, port, http)", () => {
+    const dataDir = makeTempDir("3pace-muse-mismatch-");
+    const issued = storeCredentialAndIssueRef({
+      dataDir,
+      origin: "https://app.github.com/login",
+      username: "bob@example.com",
+      password: "NeverLeakPassword!88",
+    });
+
+    const evilRes = redeemCredentialRef(dataDir, issued.credRefId, "https://evil.com/login");
+    expect(evilRes.ok).toBe(false);
+    if (!evilRes.ok) {
+      expect(evilRes.reason).toBe("ORIGIN_MISMATCH");
+    }
+
+    const subRes = redeemCredentialRef(dataDir, issued.credRefId, "https://gist.github.com/login");
+    expect(subRes.ok).toBe(false);
+    if (!subRes.ok) {
+      expect(subRes.reason).toBe("ORIGIN_MISMATCH");
+    }
+
+    const portRes = redeemCredentialRef(dataDir, issued.credRefId, "https://app.github.com:8443/login");
+    expect(portRes.ok).toBe(false);
+    if (!portRes.ok) {
+      expect(portRes.reason).toBe("ORIGIN_MISMATCH");
+    }
+
+    const httpRes = redeemCredentialRef(dataDir, issued.credRefId, "http://app.github.com/login");
+    expect(httpRes.ok).toBe(false);
+    if (!httpRes.ok) {
+      expect(httpRes.reason).toBe("INVALID_PAGE_ORIGIN");
+    }
+  });
+
+  it("request_login_card auto-binds live browser origin when url/origin omitted, submit-login issues credRefId, and browser_fill_credential NEVER returns plaintext password", async () => {
+    const dataDir = makeTempDir("3pace-muse-fill-");
+    const store = new ThreePaceStore(dataDir);
+    const { botId, threadId } = seedTestBotAndThread(store);
+    const secretPassword = "UltraSecretMusePassword!999";
+
+    setLiveBrowserRoomUrl(threadId, "https://portal.example.com/auth/signin");
+    try {
+      // 1. AI omits url/siteUrl/origin -> request_login_card auto-binds live browser's exact https://origin
+      const cardRes = invokeRegisteredTool(store, {
+        tool: "request_login_card",
+        botId,
+        threadId,
+        _skipAsyncDispatch: true,
+        args: {
+          siteName: "Example Portal",
+        },
+      });
+      expect(cardRes.ok).toBe(true);
+      expect(cardRes.status).toBe("login_required");
+      const card = cardRes.actionCard as ActionCardPayload | undefined;
+      expect(card?.loginChallenge?.url).toBe("https://portal.example.com");
+      expect(cardRes.data?.origin).toBe("https://portal.example.com");
+
+      // 2. Submit login card with waiter -> stores encrypted credential & issues credRefId without leaking password
+      const waiterPromise = waitForLoginChallenge(card!.id, 5_000);
+      const submitRes = await handleExtendedMutationRoute(
+        store,
+        undefined,
+        "POST",
+        `/api/cards/${encodeURIComponent(card!.id)}/submit-login`,
+        {
+          action: "submit",
+          remember: true,
+          credentials: { email: "ops@example.com", password: secretPassword },
+        },
+        testMatchPath,
+      );
+      expect(submitRes.handled).toBe(true);
+      expect(submitRes.status).toBe(200);
+      const submitPayload = submitRes.payload as {
+        ok?: boolean;
+        status?: string;
+        credRefId?: string;
+        origin?: string;
+        maskedUsername?: string;
+      };
+      expect(submitPayload.ok).toBe(true);
+      expect(submitPayload.status).toBe("signed_in");
+      expect(submitPayload.credRefId).toMatch(/^cred_[0-9a-f]{32}$/);
+      expect(submitPayload.origin).toBe("https://portal.example.com");
+      expect(JSON.stringify(submitPayload)).not.toContain(secretPassword);
+
+      const delivered = await waiterPromise;
+      expect(delivered?.ok).toBe(true);
+      expect(delivered?.credRefId).toBe(submitPayload.credRefId);
+
+      // 3. browser_fill_credential rejects mismatched live browser origin
+      setLiveBrowserRoomUrl(threadId, "https://evil.com/phish");
+      const wrongOriginFill = invokeRegisteredTool(store, {
+        tool: "browser_fill_credential",
+        botId,
+        threadId,
+        _skipAsyncDispatch: true,
+        args: {
+          roomId: threadId,
+          credRefId: submitPayload.credRefId,
+          submit: true,
+        },
+      });
+      expect(wrongOriginFill.ok).toBe(false);
+      expect(wrongOriginFill.code).toBe("ORIGIN_MISMATCH");
+      expect(JSON.stringify(wrongOriginFill)).not.toContain(secretPassword);
+
+      // 4. browser_fill_credential succeeds on exact origin and NEVER returns plaintext password
+      setLiveBrowserRoomUrl(threadId, "https://portal.example.com/login");
+      const fillRes = invokeRegisteredTool(store, {
+        tool: "browser_fill_credential",
+        botId,
+        threadId,
+        _skipAsyncDispatch: true,
+        args: {
+          roomId: threadId,
+          credRefId: submitPayload.credRefId,
+          submit: true,
+        },
+      });
+      expect(fillRes.ok).toBe(true);
+      expect(fillRes.status).toBe("executed");
+      expect(fillRes.data).toEqual({
+        ok: true,
+        loggedIn: true,
+        currentUrl: "https://portal.example.com/login",
+      });
+      expect(JSON.stringify(fillRes)).not.toContain(secretPassword);
+    } finally {
+      setLiveBrowserRoomUrl(threadId, "");
+    }
   });
 });

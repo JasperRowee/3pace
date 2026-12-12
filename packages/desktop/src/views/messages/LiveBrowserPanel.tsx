@@ -162,6 +162,8 @@ export function LiveBrowserPanel({
   const imgRef = useRef<HTMLImageElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
+  const webviewContainerRef = useRef<HTMLDivElement | null>(null);
+  const [webviewContainerWidth, setWebviewContainerWidth] = useState(0);
   const profileBtnRef = useRef<HTMLButtonElement | null>(null);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const urlFocusedRef = useRef(false);
@@ -292,6 +294,9 @@ export function LiveBrowserPanel({
         if (!urlFocusedRef.current) {
           setUrlInput(res.url);
         }
+        if (/^https?:\/\//i.test(res.url)) {
+          setWebviewSrc((prev) => (!prev || prev === "about:blank" ? res.url! : prev));
+        }
       }
       if (res.title) {
         setCurrentTitle(res.title);
@@ -356,6 +361,34 @@ export function LiveBrowserPanel({
     };
   }, [profileMenuAnchor]);
 
+  // Sync webviewSrc immediately whenever AI navigates this room's browser
+  useEffect(() => {
+    const onAiNav = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ roomId?: string; url?: string }>).detail;
+      if (!detail?.url || !/^https?:\/\//i.test(detail.url)) return;
+      const targetRoom = (detail.roomId || "").trim();
+      if (targetRoom && targetRoom !== "default" && roomId && targetRoom !== roomId) return;
+      setRunning(true);
+      setWebviewSrc(detail.url);
+      setCurrentUrl(detail.url);
+      if (!urlFocusedRef.current) {
+        setUrlInput(detail.url);
+      }
+      const el = webviewRef.current;
+      if (el) {
+        try {
+          if (el.getURL?.() !== detail.url) {
+            void el.loadURL?.(detail.url);
+          }
+        } catch {
+          // webview may still be mounting; src prop handles initial load
+        }
+      }
+    };
+    window.addEventListener("3pace:browser-ai-navigate", onAiNav);
+    return () => window.removeEventListener("3pace:browser-ai-navigate", onAiNav);
+  }, [roomId]);
+
   // Reset headed-login banner dismissal when URL changes
   useEffect(() => {
     setHeadedBannerDismissed(false);
@@ -373,7 +406,20 @@ export function LiveBrowserPanel({
     const unregisterFn =
       window.threePace?.unregisterBrowserWebview ?? window.threePaceDesktop?.unregisterBrowserWebview;
 
+    const applyProportionalZoom = () => {
+      if (!compact) return;
+      const w = webviewContainerRef.current?.getBoundingClientRect().width || webviewContainerWidth;
+      if (!w || w <= 0) return;
+      const zoom = w < 1024 ? Math.max(0.22, Math.min(1, Number((w / 1280).toFixed(3)))) : 1;
+      try {
+        el.setZoomFactor?.(zoom);
+      } catch {
+        // ignore webview readiness race
+      }
+    };
+
     const registerLiveWc = () => {
+      applyProportionalZoom();
       if (!active || splitBrowserOpen || typeof registerFn !== "function") return;
       try {
         const wcId = el.getWebContentsId?.();
@@ -387,6 +433,7 @@ export function LiveBrowserPanel({
     };
 
     const syncNav = () => {
+      applyProportionalZoom();
       try {
         const nextUrl = el.getURL();
         if (nextUrl && nextUrl !== "about:blank") {
@@ -406,13 +453,15 @@ export function LiveBrowserPanel({
       }
     };
     el.addEventListener("dom-ready", registerLiveWc);
+    el.addEventListener("did-finish-load", applyProportionalZoom);
     el.addEventListener("did-navigate", syncNav);
     el.addEventListener("did-navigate-in-page", syncNav);
     el.addEventListener("page-title-updated", onTitle);
-    // Attempt immediate registration if already ready
+    // Attempt immediate registration & proportional zoom if already ready
     registerLiveWc();
     return () => {
       el.removeEventListener("dom-ready", registerLiveWc);
+      el.removeEventListener("did-finish-load", applyProportionalZoom);
       el.removeEventListener("did-navigate", syncNav);
       el.removeEventListener("did-navigate-in-page", syncNav);
       el.removeEventListener("page-title-updated", onTitle);
@@ -420,7 +469,26 @@ export function LiveBrowserPanel({
         void unregisterFn(boundRoom, registeredWcId);
       }
     };
-  }, [useNativeWebview, isSurfaceActive, webviewSrc, active, splitBrowserOpen, roomId]);
+  }, [useNativeWebview, isSurfaceActive, webviewSrc, active, splitBrowserOpen, roomId, compact, webviewContainerWidth]);
+
+  // Observe compact preview container width so <webview> stays proportionally scaled on resize
+  useEffect(() => {
+    if (!compact || !useNativeWebview || !isSurfaceActive || splitBrowserOpen) return;
+    const container = webviewContainerRef.current;
+    if (!container) return;
+    const syncWidth = () => {
+      const w = Math.round(container.getBoundingClientRect().width);
+      if (w > 0) setWebviewContainerWidth(w);
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const obs = new ResizeObserver((entries) => {
+      const w = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (w > 0) setWebviewContainerWidth(w);
+    });
+    obs.observe(container);
+    return () => obs.disconnect();
+  }, [compact, useNativeWebview, isSurfaceActive, splitBrowserOpen]);
 
   // Smart screenshot polling:
   // - Paused completely when !running, !active, splitBrowserOpen, document is hidden, or rendering native Electron <webview>
@@ -1082,7 +1150,10 @@ export function LiveBrowserPanel({
           </div>
         ) : isSurfaceActive ? (
         useNativeWebview ? (
-          <div className="relative min-h-[260px] flex-1 overflow-hidden bg-white">
+          <div
+            ref={webviewContainerRef}
+            className="group/preview relative min-h-[260px] flex-1 overflow-hidden bg-white"
+          >
             <webview
               ref={webviewRef}
               src={webviewSrc || currentUrl || "https://www.google.com"}
@@ -1095,8 +1166,26 @@ export function LiveBrowserPanel({
                 height: "100%",
                 display: "inline-flex",
                 background: "#ffffff",
+                pointerEvents: compact && onExpandSplitBrowser ? "none" : "auto",
               }}
             />
+            {compact && onExpandSplitBrowser ? (
+              <button
+                type="button"
+                onClick={onExpandSplitBrowser}
+                title="点击拉起右侧浏览器进行操作"
+                className="absolute inset-0 z-10 flex cursor-pointer items-end justify-center bg-transparent p-2.5 opacity-0 transition-opacity duration-150 group-hover/preview:opacity-100"
+                style={{ border: "none" }}
+              >
+                <span
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium text-white shadow-sm backdrop-blur-md"
+                  style={{ background: "rgba(18, 18, 20, 0.78)" }}
+                >
+                  <PanelRightOpen size={11.5} strokeWidth={1.85} />
+                  <span>点击展开右侧浏览器</span>
+                </span>
+              </button>
+            ) : null}
           </div>
         ) : (
         <div

@@ -194,3 +194,100 @@ export function classifySensitiveBrowserAction(
 
   return null;
 }
+
+export interface PaymentRetryGuardInput {
+  orderId?: string;
+  confirmationEvidence?: string | boolean | null;
+  confirmedFailureEvidence?: string | boolean | null;
+  previousSubmitUncertain?: boolean;
+}
+
+export interface PaymentRetryGuardResult {
+  allowRetry: boolean;
+  requireOrderCheck: boolean;
+  reason: string;
+}
+
+function hasEvidence(value: string | boolean | null | undefined): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") return value.trim().length > 0;
+  return false;
+}
+
+/**
+ * Payment idempotency guard: blocks blind payment retries whenever a previous
+ * payment submission had an uncertain outcome and there is no confirmed failure
+ * evidence, or when confirmation evidence already exists.
+ */
+export function evaluatePaymentRetryGuard(
+  input: PaymentRetryGuardInput,
+): PaymentRetryGuardResult {
+  const hasConfirmation = hasEvidence(input.confirmationEvidence);
+  if (hasConfirmation) {
+    return {
+      allowRetry: false,
+      requireOrderCheck: false,
+      reason: "已存在支付确认证据，严禁重复提交扣款",
+    };
+  }
+
+  const hasConfirmedFailure = hasEvidence(input.confirmedFailureEvidence);
+  if (input.previousSubmitUncertain === true && !hasConfirmedFailure) {
+    return {
+      allowRetry: false,
+      requireOrderCheck: true,
+      reason: "支付状态不明，必须先核查商家订单确认页/邮件确认证据，严禁重复扣款",
+    };
+  }
+
+  if (input.previousSubmitUncertain === true && hasConfirmedFailure) {
+    return {
+      allowRetry: true,
+      requireOrderCheck: false,
+      reason: "已确认前次支付失败且未扣款，允许重新提交支付",
+    };
+  }
+
+  return {
+    allowRetry: true,
+    requireOrderCheck: false,
+    reason: "无未决支付提交，允许继续",
+  };
+}
+
+export interface MuseAskUserRedline {
+  readonly id: "missing_secret" | "unspecified_variant" | "money_payment" | "automation_exhausted";
+  readonly title: string;
+  readonly description: string;
+}
+
+/**
+ * The 4 strict redline conditions under which Muse MUST pause and ask the user
+ * rather than guessing, retrying blindly, or proceeding autonomously.
+ */
+export const MUSE_ASK_USER_REDLINES: readonly MuseAskUserRedline[] = [
+  {
+    id: "missing_secret",
+    title: "缺少凭据 / 验证码 / 密钥",
+    description:
+      "任务需要用户独有的敏感信息（密码、2FA/OTP、API Key、支付 CVV 等），且本地凭据库或授权邮箱中无法自动获取时，必须向用户索取。",
+  },
+  {
+    id: "unspecified_variant",
+    title: "未指定的规格 / 方案选择",
+    description:
+      "存在多个实质不同的选项（商品尺码/颜色/套餐、收货地址、发布目标账号等）且用户未明确指定、无法无歧义推断时，必须先请用户确认。",
+  },
+  {
+    id: "money_payment",
+    title: "涉及资金 / 支付 / 不可逆扣款",
+    description:
+      "任何涉及付款、下单结账、转账、订阅扣费或支付状态不明需核查订单的场景，严禁擅自提交或盲目重试，必须由用户确认。",
+  },
+  {
+    id: "automation_exhausted",
+    title: "自动化手段已穷尽（验证码 / 人工接管）",
+    description:
+      "遇到无法自动通过的反爬/人机验证（CAPTCHA）、强交互风控或连续重试仍失败时，必须请求用户接管浏览器完成。",
+  },
+] as const;

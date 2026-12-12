@@ -1,4 +1,4 @@
-import { ChevronRight, ExternalLink, FileText, GitBranch, Play } from "lucide-react";
+import { AlertCircle, Check, ChevronDown, ChevronRight, ExternalLink, FileCode2, FileText, GitBranch, Loader2, Play, Terminal, Wrench } from "lucide-react";
 import { memo, useId, useMemo, useState, type CSSProperties, type ReactElement } from "react";
 import { botInk, cn } from "@3pace/ui";
 import type { Bot, Message } from "@3pace/shared";
@@ -13,12 +13,17 @@ import {
   isHardTerminalWorkflowStatus,
 } from "./frontDeskStatus.ts";
 
-/** One pre-tool intermediate item; always folded, never shown inline. */
+/** One pre-tool intermediate item (thinking/narration or tool call). */
 export interface PureBotSegment {
   readonly id: string;
   readonly kind: "narration" | "tool";
-  /** narration: markdown prose; tool: one-line human label (e.g. "读取 report.pdf"). */
+  /** narration: thinking/reasoning prose; tool: tool name or human label. */
   readonly text: string;
+  readonly toolName?: string;
+  readonly status?: "running" | "done" | "error";
+  readonly input?: unknown;
+  readonly output?: unknown;
+  readonly result?: unknown;
 }
 
 export interface PureBotWorkflow {
@@ -56,6 +61,8 @@ export interface PureBotBubbleProps<T extends PureDeliveryItem = PureDeliveryIte
   readonly message: Pick<Message, "id" | "threadId" | "text"> & {
     readonly createdAt?: number;
     readonly streaming?: boolean;
+    readonly thinkingTrace?: string | null;
+    readonly elapsedMs?: number | null;
   };
   readonly bot: Pick<Bot, "id" | "name" | "avatarColor" | "avatarShape"> & {
     readonly turnPhase?: Bot["turnPhase"];
@@ -75,6 +82,8 @@ export interface PureBotBubbleProps<T extends PureDeliveryItem = PureDeliveryIte
   readonly onFocusTask?: (runIdOrMsgId: string) => void;
   readonly delivery?: PureBotDelivery<T>;
   readonly markdown?: PureBotMarkdownHandlers;
+  /** Native raw session ONLY: cardless full-width layout with collapsible thinking & tool feed. */
+  readonly cardless?: boolean;
 }
 
 export function canShowStart(
@@ -197,6 +206,25 @@ function isRealDispatchedPureWorkflow(
   return false;
 }
 
+function formatSegmentPayload(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatThinkingSeconds(elapsedMs?: number | null): string | null {
+  if (typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs < 500) return null;
+  const secs = Math.max(1, Math.round(elapsedMs / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
 function PureBotBubbleInner<T extends PureDeliveryItem>(
   props: PureBotBubbleProps<T>,
 ): ReactElement | null {
@@ -213,9 +241,12 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
     onFocusTask,
     delivery,
     markdown,
+    cardless = false,
   } = props;
 
   const [foldOpen, setFoldOpen] = useState(false);
+  const [thinkingOpen, setThinkingOpen] = useState(false);
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [workflowFooterOpen, setWorkflowFooterOpen] = useState(false);
   const [filesFooterOpen, setFilesFooterOpen] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -225,6 +256,7 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
     setStarting(false);
   }
   const foldId = useId();
+  const thinkingId = useId();
   const workflowFooterId = useId();
   const filesFooterId = useId();
 
@@ -287,6 +319,27 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
     hasDelivery ||
     showStartButton;
 
+  const narrationSegments = useMemo(
+    () => segments.filter((s) => s.kind === "narration" && s.text.trim().length > 0),
+    [segments],
+  );
+  const toolSegments = useMemo(
+    () => segments.filter((s) => s.kind === "tool"),
+    [segments],
+  );
+  const fullThinkingText = useMemo(() => {
+    const parts: string[] = [];
+    if (typeof message.thinkingTrace === "string" && message.thinkingTrace.trim()) {
+      parts.push(message.thinkingTrace.trim());
+    }
+    for (const seg of narrationSegments) {
+      const t = seg.text.trim();
+      if (t && !parts.includes(t)) parts.push(t);
+    }
+    return parts.join("\n\n");
+  }, [message.thinkingTrace, narrationSegments]);
+  const thinkingDurationLabel = formatThinkingSeconds(message.elapsedMs);
+
   // Minimal front-desk status hot bubble while running (unless paused on user approval/proposed plan)
   if (effectiveHot && !proposed && !waitingApproval) {
     const stopHandler =
@@ -301,13 +354,32 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
           turnPhase: bot.turnPhase,
         }}
         messageId={message.id}
+        cardless={cardless}
+        thinkingText={cardless ? fullThinkingText || null : undefined}
+        toolCalls={
+          cardless
+            ? toolSegments.map((s) => ({
+                id: s.id,
+                name: s.toolName || s.text,
+                summary: s.toolName ? s.text : undefined,
+                status: s.status ?? "done",
+                input: s.input,
+                result: s.result ?? s.output,
+              }))
+            : undefined
+        }
         onStop={stopHandler}
         onInspect={onFocusTask ? () => onFocusTask(focusId) : undefined}
       />
     );
   }
 
-  if (!effectiveHot && !hasText && segments.length === 0 && !hasCard) {
+  if (
+    !effectiveHot &&
+    !hasText &&
+    (cardless ? !fullThinkingText && toolSegments.length === 0 : segments.length === 0) &&
+    !hasCard
+  ) {
     return null;
   }
 
@@ -333,42 +405,180 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
       aria-busy={effectiveHot}
       style={shellStyle}
       className={cn(
-        "tp-msg-bubble-body flex min-w-0 max-w-full flex-col gap-2 rounded-[16px] rounded-bl-[5px] px-3 py-2",
-        effectiveHot ? "tp-bot-bubble-live motion-reduce:animate-none" : "tp-bot-bubble",
+        cardless
+          ? "tp-msg-bubble-body flex w-full min-w-0 max-w-full flex-col gap-3 bg-transparent p-0"
+          : "tp-msg-bubble-body flex min-w-0 max-w-full flex-col gap-2 rounded-[16px] rounded-bl-[5px] px-3 py-2",
+        !cardless && (effectiveHot ? "tp-bot-bubble-live motion-reduce:animate-none" : "tp-bot-bubble"),
       )}
     >
-      {hasText ? (
-        <StreamingMarkdown text={displayText} isStreaming={false} {...markdown} />
-      ) : null}
-
-      {segments.length > 0 && (
+      {cardless ? (
         <>
-          <button
-            type="button"
-            aria-expanded={foldOpen}
-            aria-controls={foldId}
-            onClick={() => setFoldOpen((open) => !open)}
-            className="tp-press inline-flex h-6 w-fit cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1 text-[12px] tabular-nums text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)]"
-          >
-            {foldLabel(segments.length, effectiveHot)}
-            <ChevronRight size={12} className={cn("transition-transform", foldOpen && "rotate-90")} aria-hidden />
-          </button>
-          {foldOpen && (
-            <div
-              id={foldId}
-              className="flex flex-col gap-1.5 border-l-[0.5px] border-[var(--edge-hairline)] pl-2.5 text-[12.5px] text-[var(--ink-secondary)]"
-            >
-              {segments.map((s, index) => {
-                const key = s.id || `seg-${index}`;
-                return s.kind === "narration" ? (
-                  <StreamingMarkdown key={key} text={s.text} isStreaming={false} {...markdown} />
+          {fullThinkingText ? (
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <button
+                type="button"
+                aria-expanded={thinkingOpen}
+                aria-controls={thinkingId}
+                onClick={() => setThinkingOpen((open) => !open)}
+                className="tp-press inline-flex h-[24px] w-fit cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[11.5px] font-medium tabular-nums text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)]"
+              >
+                {thinkingOpen ? (
+                  <ChevronDown size={11.5} className="shrink-0" aria-hidden />
                 ) : (
-                  <div key={key} className="truncate">
-                    {s.text}
+                  <ChevronRight size={11.5} className="shrink-0" aria-hidden />
+                )}
+                <span>思考过程{thinkingDurationLabel ? ` · ${thinkingDurationLabel}` : ""}</span>
+              </button>
+              {thinkingOpen ? (
+                <div
+                  id={thinkingId}
+                  className="max-h-[420px] overflow-y-auto whitespace-pre-wrap break-words border-l-[1.5px] pl-3 py-0.5 text-[12.5px] leading-[1.6] text-[var(--ink-tertiary)]"
+                  style={{ borderColor: "var(--edge-strong)" }}
+                >
+                  {fullThinkingText}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {toolSegments.length > 0 ? (
+            <div className="flex min-w-0 flex-col gap-0.5">
+              {toolSegments.map((s, index) => {
+                const key = s.id || `tool-${index}`;
+                const toolName = s.toolName || s.text;
+                const summaryText = s.toolName && s.text !== s.toolName ? s.text : "";
+                const inputText = formatSegmentPayload(s.input);
+                const outputText = formatSegmentPayload(s.result ?? s.output);
+                const hasInspectable = Boolean(inputText || outputText || summaryText);
+                const isOpen = Boolean(expandedTools[key]);
+                const isRunning = s.status === "running";
+                const isError = s.status === "error";
+                const isCommand =
+                  toolName === "command_execution" || /bash|shell|command|terminal|exec/i.test(toolName);
+                const isFileTool = /read|write|edit|file|view|diff|patch/i.test(toolName);
+                return (
+                  <div key={key} className="flex min-w-0 flex-col">
+                    <button
+                      type="button"
+                      disabled={!hasInspectable}
+                      aria-expanded={hasInspectable ? isOpen : undefined}
+                      onClick={() =>
+                        hasInspectable &&
+                        setExpandedTools((prev) => ({ ...prev, [key]: !prev[key] }))
+                      }
+                      className={cn(
+                        "inline-flex min-h-[26px] w-full min-w-0 items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-1.5 py-0.5 text-left text-[11.5px] transition-colors",
+                        hasInspectable && "cursor-pointer hover:bg-[var(--bg-hover)]",
+                      )}
+                    >
+                      {isRunning ? (
+                        <Loader2 size={11} className="shrink-0 animate-spin text-[var(--ink-tertiary)] motion-reduce:animate-none" aria-hidden />
+                      ) : isError ? (
+                        <AlertCircle size={11} className="shrink-0 text-[var(--status-danger)]" aria-hidden />
+                      ) : (
+                        <Check size={11} className="shrink-0 text-[var(--status-online)]" aria-hidden />
+                      )}
+                      {isCommand ? (
+                        <Terminal size={11} className="shrink-0 text-[var(--ink-muted)]" aria-hidden />
+                      ) : isFileTool ? (
+                        <FileCode2 size={11} className="shrink-0 text-[var(--ink-muted)]" aria-hidden />
+                      ) : (
+                        <Wrench size={11} className="shrink-0 text-[var(--ink-muted)]" aria-hidden />
+                      )}
+                      <span className="shrink-0 font-[family-name:var(--font-mono)] text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                        {toolName}
+                      </span>
+                      {summaryText ? (
+                        <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--ink-muted)]">
+                          {summaryText}
+                        </span>
+                      ) : null}
+                      {hasInspectable ? (
+                        isOpen ? (
+                          <ChevronDown size={11} className="ml-auto shrink-0 text-[var(--ink-muted)]" aria-hidden />
+                        ) : (
+                          <ChevronRight size={11} className="ml-auto shrink-0 text-[var(--ink-muted)]" aria-hidden />
+                        )
+                      ) : null}
+                    </button>
+                    {isOpen && hasInspectable ? (
+                      <div
+                        className="ml-4 mt-1 mb-1 flex flex-col gap-1.5 rounded-[8px] px-3 py-2 text-[11.5px]"
+                        style={{
+                          background: "var(--bg-panel)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                      >
+                        {inputText ? (
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-[10.5px] font-medium text-[var(--ink-muted)]">输入</span>
+                            <pre className="m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                              {inputText}
+                            </pre>
+                          </div>
+                        ) : null}
+                        {outputText ? (
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-[10.5px] font-medium text-[var(--ink-muted)]">输出</span>
+                            <pre className="m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                              {outputText}
+                            </pre>
+                          </div>
+                        ) : !inputText && summaryText ? (
+                          <pre className="m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                            {summaryText}
+                          </pre>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}
             </div>
+          ) : null}
+
+          {hasText ? (
+            <div className="min-w-0 text-[14.5px] leading-[1.68] text-[var(--ink-primary)]">
+              <StreamingMarkdown text={displayText} isStreaming={false} {...markdown} />
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <>
+          {hasText ? (
+            <StreamingMarkdown text={displayText} isStreaming={false} {...markdown} />
+          ) : null}
+
+          {segments.length > 0 && (
+            <>
+              <button
+                type="button"
+                aria-expanded={foldOpen}
+                aria-controls={foldId}
+                onClick={() => setFoldOpen((open) => !open)}
+                className="tp-press inline-flex h-6 w-fit cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1 text-[12px] tabular-nums text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)]"
+              >
+                {foldLabel(segments.length, effectiveHot)}
+                <ChevronRight size={12} className={cn("transition-transform", foldOpen && "rotate-90")} aria-hidden />
+              </button>
+              {foldOpen && (
+                <div
+                  id={foldId}
+                  className="flex flex-col gap-1.5 border-l-[0.5px] border-[var(--edge-hairline)] pl-2.5 text-[12.5px] text-[var(--ink-secondary)]"
+                >
+                  {segments.map((s, index) => {
+                    const key = s.id || `seg-${index}`;
+                    return s.kind === "narration" ? (
+                      <StreamingMarkdown key={key} text={s.text} isStreaming={false} {...markdown} />
+                    ) : (
+                      <div key={key} className="truncate">
+                        {s.text}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
         </>
       )}

@@ -366,6 +366,7 @@ interface WebviewTabFrameProps {
   partition: string;
   active: boolean;
   isResizing?: boolean;
+  zoomFactor?: number;
   onRegisterRef: (tabId: string, el: ExtendedWebviewElement | null) => void;
   onDomReady?: (tabId: string, el: ExtendedWebviewElement) => void;
   onUpdateTab: (tabId: string, patch: Partial<WebviewTabState>) => void;
@@ -378,6 +379,7 @@ function WebviewTabFrame({
   partition,
   active,
   isResizing = false,
+  zoomFactor = 1,
   onRegisterRef,
   onDomReady,
   onUpdateTab,
@@ -386,6 +388,19 @@ function WebviewTabFrame({
 }: WebviewTabFrameProps) {
   const elRef = useRef<ExtendedWebviewElement | null>(null);
   const readyRef = useRef(false);
+  const zoomFactorRef = useRef(zoomFactor);
+  zoomFactorRef.current = zoomFactor;
+
+  const applyZoomFactor = useCallback(() => {
+    if (!readyRef.current) return;
+    const el = elRef.current;
+    if (!el) return;
+    try {
+      el.setZoomFactor?.(zoomFactorRef.current);
+    } catch {
+      // ignore if guest webContents is not ready yet
+    }
+  }, []);
 
   const setRef = useCallback(
     (node: HTMLElement | null) => {
@@ -441,12 +456,14 @@ function WebviewTabFrame({
 
     const handleDomReady = () => {
       readyRef.current = true;
+      applyZoomFactor();
       onUpdateTab(tab.id, readNavState());
       onDomReady?.(tab.id, el);
     };
 
     const onDidNavigate = (event: Event) => {
       const navEvent = event as WebviewNavigationEvent;
+      applyZoomFactor();
       onUpdateTab(tab.id, readNavState(navEvent.url));
     };
 
@@ -508,7 +525,11 @@ function WebviewTabFrame({
       el.removeEventListener("did-fail-load", onDidFailLoad);
       el.removeEventListener("new-window", onNewWindow);
     };
-  }, [tab.id, partition, onDomReady, onUpdateTab, onFailLoad, onOpenNewTab]);
+  }, [tab.id, partition, applyZoomFactor, onDomReady, onUpdateTab, onFailLoad, onOpenNewTab]);
+
+  useEffect(() => {
+    applyZoomFactor();
+  }, [zoomFactor, applyZoomFactor]);
 
   // Do NOT pass `useragent` attribute — keep Electron's pure Chromium UA consistent with Sec-CH-UA.
   return (
@@ -599,6 +620,8 @@ export function BrowserSplitPane({
   const [savingProfile, setSavingProfile] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [paneWidth, setPaneWidth] = useState<number>(() => readSavedBrowserSplitWidth());
+  const [containerWidth, setContainerWidth] = useState<number>(() => readSavedBrowserSplitWidth());
+  const [zoomMode, setZoomMode] = useState<"fit" | "native">("fit");
   const [isResizing, setIsResizing] = useState(false);
   const [pickMode, setPickMode] = useState(false);
   const [viewportMode, setViewportMode] = useState<BrowserViewportMode>(() =>
@@ -611,6 +634,7 @@ export function BrowserSplitPane({
   const readyTabIdsRef = useRef<Set<string>>(new Set());
   const registeredWcIdRef = useRef<number | null>(null);
   const paneRootRef = useRef<HTMLDivElement | null>(null);
+  const viewportContainerRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const profileAreaRef = useRef<HTMLDivElement | null>(null);
   const overflowAreaRef = useRef<HTMLDivElement | null>(null);
@@ -877,6 +901,26 @@ export function BrowserSplitPane({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [fullscreen, onExitFullscreen, pickMode, profileMenuOpen, overflowOpen]);
+
+  // Measure browser viewport container width via ResizeObserver for proportional zoom fit
+  useEffect(() => {
+    const el = viewportContainerRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setContainerWidth(Math.round(w));
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = entries[0]?.contentRect.width;
+      if (typeof nextWidth === "number" && nextWidth > 0) {
+        setContainerWidth(Math.round(nextWidth));
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   // Keep paneWidth within [380px, clamped max] on window resize
   useEffect(() => {
@@ -1722,7 +1766,14 @@ export function BrowserSplitPane({
   };
 
   const isMobileViewport = viewportMode === "mobile";
-  const showViewportLabels = fullscreen || paneWidth >= 460;
+  const isNarrowDocked =
+    !fullscreen && !isMobileViewport && containerWidth > 0 && containerWidth < 1024;
+  const fitZoom = isNarrowDocked
+    ? Math.max(0.35, Math.min(1, containerWidth / 1280))
+    : 1;
+  const effectiveZoom = isNarrowDocked && zoomMode === "fit" ? fitZoom : 1;
+  const fitZoomPercent = Math.round(fitZoom * 100);
+  const showViewportLabels = fullscreen || paneWidth >= 560;
 
   return (
     <div
@@ -1841,6 +1892,56 @@ export function BrowserSplitPane({
             <Plus size={12} />
           </button>
         </div>
+
+        {/* Proportional Fit | 1:1 zoom toggle pill (shown when docked in narrow desktop side pane) */}
+        {isElectronWebview && isNarrowDocked ? (
+          <div
+            role="group"
+            aria-label="页面缩放模式"
+            className="inline-flex h-[22px] shrink-0 items-center rounded-full bg-[var(--bg-subtle)] p-[2px]"
+          >
+            <button
+              type="button"
+              aria-pressed={zoomMode === "fit"}
+              title="等比例全景缩放整个桌面网页，不裁切边缘"
+              onClick={() => setZoomMode("fit")}
+              className={cn(
+                "tp-tabular inline-flex h-[18px] cursor-pointer items-center whitespace-nowrap rounded-full px-1.5 text-[10px] font-medium transition-colors",
+                zoomMode === "fit"
+                  ? "bg-[var(--bg-canvas)] text-[var(--ink-primary)]"
+                  : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+              )}
+              style={{
+                border:
+                  zoomMode === "fit"
+                    ? "0.5px solid var(--edge-hairline)"
+                    : "0.5px solid transparent",
+              }}
+            >
+              全景缩放 ({fitZoomPercent}%)
+            </button>
+            <button
+              type="button"
+              aria-pressed={zoomMode === "native"}
+              title="恢复 1:1 原始比例"
+              onClick={() => setZoomMode("native")}
+              className={cn(
+                "tp-tabular inline-flex h-[18px] cursor-pointer items-center whitespace-nowrap rounded-full px-1.5 text-[10px] font-medium transition-colors",
+                zoomMode === "native"
+                  ? "bg-[var(--bg-canvas)] text-[var(--ink-primary)]"
+                  : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+              )}
+              style={{
+                border:
+                  zoomMode === "native"
+                    ? "0.5px solid var(--edge-hairline)"
+                    : "0.5px solid transparent",
+              }}
+            >
+              1:1
+            </button>
+          </div>
+        ) : null}
 
         {/* Segmented Desktop | Mobile viewport switcher */}
         <div
@@ -2261,6 +2362,7 @@ export function BrowserSplitPane({
 
       {/* Viewport Container: DOM-embedded Electron <webview> (one per open tab); JPEG preview in web mode */}
       <div
+        ref={viewportContainerRef}
         tabIndex={isElectronWebview ? -1 : 0}
         onWheel={handleViewportWheel}
         onKeyDown={handleViewportKeyDown}
@@ -2317,6 +2419,7 @@ export function BrowserSplitPane({
                   partition={browserPartition}
                   active={tab.id === (activeWebviewTab?.id ?? null)}
                   isResizing={isResizing}
+                  zoomFactor={effectiveZoom}
                   onRegisterRef={registerWebviewRef}
                   onDomReady={handleWebviewDomReady}
                   onUpdateTab={handleUpdateWebviewTab}

@@ -21,7 +21,6 @@ import {
   Plus,
   RotateCcw,
   Save,
-  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -44,6 +43,7 @@ import { buildLiveModelOptions } from "./modelHelpers.ts";
 /* -------------------------------------------------------------------------- */
 
 export type WorkflowKind = "fixed" | "fluid";
+export type NodeMode = "fixed" | "fluid";
 
 type BlockKind = "start" | "spec" | "execute" | "verify" | "converge" | "rollback";
 type DispatchMode = "parallel" | "claim" | "blind" | "auto";
@@ -84,6 +84,9 @@ interface FlowNode {
   scopeId: string;
   parentScopeId: string;
   parentIds: string[];
+
+  /** Per-component fixed vs fluid mode (defaults to "fixed") */
+  nodeMode?: NodeMode;
 
   needsConfirm: boolean;
   approvalStrategy?: ApprovalStrategy;
@@ -236,10 +239,15 @@ function uid(prefix: string) {
   return `${prefix}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function getNodeMode(node?: Pick<FlowNode, "nodeMode"> | null): NodeMode {
+  return node?.nodeMode === "fluid" ? "fluid" : "fixed";
+}
+
 function makeNode(
   overrides: Partial<FlowNode> & Pick<FlowNode, "id" | "kind" | "title" | "scopeId" | "parentScopeId" | "parentIds">,
 ): FlowNode {
   return {
+    nodeMode: "fixed",
     needsConfirm: false,
     workerType: "temp",
     memberName: "Luna",
@@ -261,6 +269,7 @@ function makeInitialNodes(
   workflowKind: WorkflowKind = "fixed",
 ): FlowNode[] {
   const isFluid = workflowKind === "fluid";
+  const mode: NodeMode = isFluid ? "fluid" : "fixed";
   const defaultWorker: WorkerType = isFluid ? "auto" : forbidSelf ? "member" : "temp";
   const defaultVerifyWorker: VerifyWorkerType = isFluid ? "auto" : forbidSelf ? "member" : "temp";
   return [
@@ -271,6 +280,7 @@ function makeInitialNodes(
       scopeId: "root",
       parentScopeId: "root",
       parentIds: [],
+      nodeMode: "fixed",
       workerType: "member",
       memberName: defaultMemberName,
     }),
@@ -281,6 +291,7 @@ function makeInitialNodes(
       scopeId: "root",
       parentScopeId: "root",
       parentIds: ["n_start"],
+      nodeMode: mode,
       designStrategy: isFluid ? undefined : "arch",
       workerType: isFluid ? "auto" : "member",
       memberName: defaultMemberName,
@@ -292,6 +303,7 @@ function makeInitialNodes(
       scopeId: "root",
       parentScopeId: "root",
       parentIds: ["n_spec_1"],
+      nodeMode: mode,
       executeStrategy: isFluid ? undefined : "tdd",
       workerType: defaultWorker,
       memberName: defaultMemberName,
@@ -303,6 +315,7 @@ function makeInitialNodes(
       scopeId: "root",
       parentScopeId: "root",
       parentIds: ["n_exec_1"],
+      nodeMode: mode,
       verifyStrategy: isFluid ? undefined : "independent",
       verifyWorkerType: defaultVerifyWorker,
       memberName: defaultMemberName,
@@ -489,6 +502,7 @@ function validateDeletion(
   nodes: FlowNode[],
   toDelete: Set<string>,
   scopeDispatch: Record<string, DispatchMode>,
+  scopeModes: Record<string, NodeMode> = {},
 ): { canDelete: boolean; reason?: string } {
   if (toDelete.size === 0) return { canDelete: false, reason: "请先选择要删除的积木" };
   if (toDelete.has("n_start")) return { canDelete: false, reason: "「任务起点」是流程入口，不可删除" };
@@ -522,8 +536,15 @@ function validateDeletion(
   for (const n of remaining) {
     if (n.kind === "converge") {
       const survivingParents = n.parentIds.filter((pid) => remainingById.has(pid));
-      if (survivingParents.length < 2) {
+      const fromFluidScope = survivingParents.some((pid) => {
+        const p = remainingById.get(pid);
+        return p && p.scopeId !== "root" && scopeModes[p.scopeId] === "fluid";
+      });
+      if (!fromFluidScope && survivingParents.length < 2) {
         return { canDelete: false, reason: `「${n.title}」至少需要 2 条前置分支才能存在，请按 ⌘ 一并选中删除` };
+      }
+      if (fromFluidScope && survivingParents.length < 1) {
+        return { canDelete: false, reason: `「${n.title}」缺少前置分支，请按 ⌘ 一并选中删除` };
       }
     }
   }
@@ -561,7 +582,7 @@ function validateDeletion(
   return { canDelete: true };
 }
 
-function unwrapSingletonScopes(nodes: FlowNode[]): FlowNode[] {
+function unwrapSingletonScopes(nodes: FlowNode[], scopeModes: Record<string, NodeMode> = {}): FlowNode[] {
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const scopeEntries = new Map<string, Set<string>>();
   for (const n of nodes) {
@@ -575,10 +596,83 @@ function unwrapSingletonScopes(nodes: FlowNode[]): FlowNode[] {
   }
   const singletonScopes = new Set<string>();
   for (const [scopeId, entries] of scopeEntries.entries()) {
-    if (entries.size < 2) singletonScopes.add(scopeId);
+    if (entries.size < 2 && scopeModes[scopeId] !== "fluid") singletonScopes.add(scopeId);
   }
   if (singletonScopes.size === 0) return nodes;
   return nodes.map((n) => (singletonScopes.has(n.scopeId) ? { ...n, scopeId: n.parentScopeId } : n));
+}
+
+function collapseScopeToSingleLane(nodes: FlowNode[], scopeId: string): {
+  nodes: FlowNode[];
+  removedIds: Set<string>;
+  keptEntryId: string | null;
+} {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const scopeMembers = nodes.filter((n) => n.scopeId === scopeId);
+  const scopeIdSet = new Set(scopeMembers.map((m) => m.id));
+  const laneEntries = scopeMembers.filter((m) =>
+    m.parentIds.some((pid) => byId.get(pid)?.scopeId !== scopeId),
+  );
+  if (laneEntries.length <= 1) {
+    return { nodes, removedIds: new Set(), keptEntryId: laneEntries[0]?.id ?? null };
+  }
+
+  const keptEntry = laneEntries[0]!;
+  const childrenInScope = new Map<string, string[]>();
+  for (const m of scopeMembers) {
+    for (const pid of m.parentIds) {
+      if (scopeIdSet.has(pid)) {
+        const list = childrenInScope.get(pid) ?? [];
+        list.push(m.id);
+        childrenInScope.set(pid, list);
+      }
+    }
+  }
+
+  const keptInScope = new Set<string>();
+  const queue = [keptEntry.id];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (keptInScope.has(cur)) continue;
+    keptInScope.add(cur);
+    for (const cid of childrenInScope.get(cur) ?? []) {
+      if (!keptInScope.has(cid)) queue.push(cid);
+    }
+  }
+
+  const removedIds = new Set<string>();
+  for (const m of scopeMembers) {
+    if (!keptInScope.has(m.id)) removedIds.add(m.id);
+  }
+  if (removedIds.size === 0) {
+    return { nodes, removedIds, keptEntryId: keptEntry.id };
+  }
+
+  // Find leaves of the kept single lane so downstream converge nodes stay connected
+  const keptLeaves = Array.from(keptInScope).filter(
+    (id) => (childrenInScope.get(id) ?? []).filter((cid) => keptInScope.has(cid)).length === 0,
+  );
+  const fallbackLeaf = keptLeaves[0] ?? keptEntry.id;
+
+  const nextNodes = nodes
+    .filter((n) => !removedIds.has(n.id))
+    .map((n) => {
+      const hadRemovedParent = n.parentIds.some((pid) => removedIds.has(pid));
+      let nextParentIds = hadRemovedParent
+        ? n.parentIds.filter((pid) => !removedIds.has(pid))
+        : n.parentIds;
+      if (hadRemovedParent && nextParentIds.length === 0) {
+        nextParentIds = [fallbackLeaf];
+      } else if (hadRemovedParent && n.kind === "converge" && !nextParentIds.some((pid) => keptInScope.has(pid))) {
+        nextParentIds = [...nextParentIds, fallbackLeaf];
+      }
+      const nextRollbackToId =
+        n.rollbackToId && removedIds.has(n.rollbackToId) ? keptEntry.id : n.rollbackToId;
+      if (nextParentIds === n.parentIds && nextRollbackToId === n.rollbackToId) return n;
+      return { ...n, parentIds: nextParentIds, rollbackToId: nextRollbackToId };
+    });
+
+  return { nodes: nextNodes, removedIds, keptEntryId: keptEntry.id };
 }
 
 const STUDIO_CSS = `
@@ -623,12 +717,24 @@ const BLOCK_STUDIO_MARKER = "/*block-studio:";
 interface SavedBlockStudioData {
   nodes: FlowNode[];
   scopeDispatch: Record<string, DispatchMode>;
+  scopeModes?: Record<string, NodeMode>;
   preservedEdges?: WorkflowNetEdge[];
   workflowKind?: WorkflowKind;
   fixedLaneCount?: number;
 }
 
-function hydrateLegacyFlowNode(raw: FlowNode & Record<string, unknown>, isFluid: boolean): FlowNode {
+function hydrateLegacyFlowNode(raw: FlowNode & Record<string, unknown>, isLegacyFluid: boolean): FlowNode {
+  const nodeMode: NodeMode =
+    raw.nodeMode === "fluid"
+      ? "fluid"
+      : raw.nodeMode === "fixed"
+        ? "fixed"
+        : raw.kind === "start"
+          ? "fixed"
+          : isLegacyFluid
+            ? "fluid"
+            : "fixed";
+  const isFluid = nodeMode === "fluid";
   const designStrategy =
     normalizeDesignStrategy(raw.designStrategy ?? raw.specOption) ?? (isFluid ? undefined : "arch");
   const executeStrategy =
@@ -640,6 +746,7 @@ function hydrateLegacyFlowNode(raw: FlowNode & Record<string, unknown>, isFluid:
     (raw.needsConfirm && !isFluid ? (raw.kind === "spec" ? "plan" : "delivery") : undefined);
   return {
     ...raw,
+    nodeMode,
     designStrategy,
     executeStrategy,
     verifyStrategy,
@@ -659,6 +766,7 @@ function extractSavedBlockStudio(description?: string): SavedBlockStudioData | n
     const parsed = JSON.parse(raw) as {
       nodes?: Array<FlowNode & Record<string, unknown>>;
       scopeDispatch?: Record<string, unknown>;
+      scopeModes?: Record<string, unknown>;
       preservedEdges?: WorkflowNetEdge[];
       workflowKind?: unknown;
       fixedLaneCount?: unknown;
@@ -681,10 +789,22 @@ function extractSavedBlockStudio(description?: string): SavedBlockStudioData | n
       for (const [k, v] of Object.entries(parsed.scopeDispatch ?? {})) {
         normalizedDispatch[k] = normalizeDispatchMode(v);
       }
-      const isFluid = workflowKind === "fluid";
+      const normalizedScopeModes: Record<string, NodeMode> = {};
+      for (const [k, v] of Object.entries(parsed.scopeModes ?? {})) {
+        normalizedScopeModes[k] = v === "fluid" ? "fluid" : "fixed";
+      }
+      const isLegacyFluid = workflowKind === "fluid";
+      let hydratedNodes = parsed.nodes.map((n) => hydrateLegacyFlowNode(n, isLegacyFluid));
+      // Enforce single-lane invariant for any fluid scope
+      for (const [scopeId, mode] of Object.entries(normalizedScopeModes)) {
+        if (mode === "fluid") {
+          hydratedNodes = collapseScopeToSingleLane(hydratedNodes, scopeId).nodes;
+        }
+      }
       return {
-        nodes: parsed.nodes.map((n) => hydrateLegacyFlowNode(n, isFluid)),
+        nodes: hydratedNodes,
         scopeDispatch: normalizedDispatch,
+        ...(Object.keys(normalizedScopeModes).length > 0 ? { scopeModes: normalizedScopeModes } : {}),
         ...(Array.isArray(parsed.preservedEdges) ? { preservedEdges: parsed.preservedEdges } : {}),
         ...(workflowKind ? { workflowKind } : {}),
         ...(fixedLaneCount !== undefined ? { fixedLaneCount } : {}),
@@ -733,6 +853,7 @@ export function parseWorkflowNetToBlocks(
 ): {
   nodes: FlowNode[];
   scopeDispatch: Record<string, DispatchMode>;
+  scopeModes: Record<string, NodeMode>;
   preservedEdges?: WorkflowNetEdge[];
   workflowKind: WorkflowKind;
   fixedLaneCount?: number;
@@ -741,6 +862,7 @@ export function parseWorkflowNetToBlocks(
     return {
       nodes: makeInitialNodes(defaultMemberName, forbidSelf, "fixed"),
       scopeDispatch: {},
+      scopeModes: {},
       workflowKind: "fixed",
     };
   }
@@ -752,6 +874,7 @@ export function parseWorkflowNetToBlocks(
   if (saved) {
     return {
       ...saved,
+      scopeModes: saved.scopeModes ?? {},
       workflowKind: saved.workflowKind ?? inferredKind,
       ...(saved.fixedLaneCount !== undefined
         ? { fixedLaneCount: saved.fixedLaneCount }
@@ -849,7 +972,7 @@ export function parseWorkflowNetToBlocks(
         }),
       );
     }
-    return { nodes, scopeDispatch: { [scopeId]: "blind" }, workflowKind: inferredKind };
+    return { nodes, scopeDispatch: { [scopeId]: "blind" }, scopeModes: {}, workflowKind: inferredKind };
   }
 
   // 2. 并行 presets
@@ -930,7 +1053,7 @@ export function parseWorkflowNetToBlocks(
       approvalStrategy: "delivery",
     });
     nodes.push(e1, e2, conv, ver);
-    return { nodes, scopeDispatch: { [scopeId]: "parallel" }, workflowKind: inferredKind };
+    return { nodes, scopeDispatch: { [scopeId]: "parallel" }, scopeModes: {}, workflowKind: inferredKind };
   }
 
   // 3. 排查诊断 → 定点修复 → 回归验收
@@ -978,6 +1101,7 @@ export function parseWorkflowNetToBlocks(
         }),
       ],
       scopeDispatch: {},
+      scopeModes: {},
       workflowKind: inferredKind,
     };
   }
@@ -1013,6 +1137,7 @@ export function parseWorkflowNetToBlocks(
         }),
       ],
       scopeDispatch: {},
+      scopeModes: {},
       workflowKind: inferredKind,
     };
   }
@@ -1046,6 +1171,7 @@ export function parseWorkflowNetToBlocks(
         }),
       ],
       scopeDispatch: {},
+      scopeModes: {},
       workflowKind: inferredKind,
     };
   }
@@ -1105,22 +1231,32 @@ export function parseWorkflowNetToBlocks(
           ? cfgExtra.reasoningEffort
           : step.config?.effort;
 
+      const explicitNodeMode: NodeMode =
+        cfgExtra.nodeMode === "fluid"
+          ? "fluid"
+          : cfgExtra.nodeMode === "fixed"
+            ? "fixed"
+            : isFluid
+              ? "fluid"
+              : "fixed";
+      const stepIsFluid = explicitNodeMode === "fluid";
+
       const designStrategy: DesignStrategy | undefined =
         normalizeDesignStrategy(explicitStrategy) ??
-        (isFluid ? undefined : step.config?.interviewFirst ? "research" : "arch");
+        (stepIsFluid ? undefined : step.config?.interviewFirst ? "research" : "arch");
       const executeStrategy: ExecuteStrategy | undefined =
         normalizeExecuteStrategy(explicitStrategy) ??
-        (isFluid
+        (stepIsFluid
           ? undefined
           : step.config?.tddMode || step.config?.executeMode === "tdd"
             ? "tdd"
             : "direct");
       const verifyStrategy: VerifyStrategy | undefined =
         normalizeVerifyStrategy(explicitStrategy) ??
-        (isFluid ? undefined : step.config?.blindMode ? "blind_pick" : "independent");
+        (stepIsFluid ? undefined : step.config?.blindMode ? "blind_pick" : "independent");
       const approvalStrategy: ApprovalStrategy | undefined =
         normalizeApprovalStrategy(explicitStrategy) ??
-        (isGate || step.config?.requireApproval ? (isFluid ? undefined : "delivery") : undefined);
+        (isGate || step.config?.requireApproval ? (stepIsFluid ? undefined : "delivery") : undefined);
 
       out.push(
         makeNode({
@@ -1130,6 +1266,7 @@ export function parseWorkflowNetToBlocks(
           scopeId: "root",
           parentScopeId: "root",
           parentIds,
+          nodeMode: explicitNodeMode,
           designStrategy,
           executeStrategy,
           verifyStrategy,
@@ -1137,8 +1274,8 @@ export function parseWorkflowNetToBlocks(
           model: restoredModel,
           engine: restoredEngine,
           reasoningEffort: restoredEffort,
-          workerType: step.config?.botName ? "member" : w,
-          verifyWorkerType: step.config?.reviewerBotName || step.config?.botName ? "member" : vw,
+          workerType: step.config?.botName ? "member" : stepIsFluid ? "auto" : w,
+          verifyWorkerType: step.config?.reviewerBotName || step.config?.botName ? "member" : stepIsFluid ? "auto" : vw,
           memberName: restoredMemberName,
           needsConfirm: isGate || Boolean(step.config?.requireApproval),
           readOnly: isReadOnly,
@@ -1157,6 +1294,7 @@ export function parseWorkflowNetToBlocks(
     return {
       nodes: out,
       scopeDispatch: scopeDispatchOut,
+      scopeModes: {},
       preservedEdges: mappedPreservedEdges,
       workflowKind: inferredKind,
       ...(inferredFixedLanes !== undefined ? { fixedLaneCount: inferredFixedLanes } : {}),
@@ -1166,6 +1304,7 @@ export function parseWorkflowNetToBlocks(
   return {
     nodes: makeInitialNodes(defaultMemberName, forbidSelf, inferredKind),
     scopeDispatch: {},
+    scopeModes: {},
     workflowKind: inferredKind,
     ...(inferredFixedLanes !== undefined ? { fixedLaneCount: inferredFixedLanes } : {}),
   };
@@ -1176,7 +1315,7 @@ export function compileBlocksToWorkflowNet(
   nodes: FlowNode[],
   scopeDispatch: Record<string, DispatchMode>,
   preservedEdges?: WorkflowNetEdge[],
-  options?: { workflowKind?: WorkflowKind; fixedLaneCount?: number },
+  options?: { workflowKind?: WorkflowKind; fixedLaneCount?: number; scopeModes?: Record<string, NodeMode> },
 ): {
   name: string;
   description: string;
@@ -1186,7 +1325,11 @@ export function compileBlocksToWorkflowNet(
   fixedLaneCount?: number;
   summary: string;
 } {
-  const workflowKind: WorkflowKind = options?.workflowKind ?? "fixed";
+  const scopeModes = options?.scopeModes ?? {};
+  const hasFluidComponent =
+    nodes.some((n) => n.kind !== "start" && getNodeMode(n) === "fluid") ||
+    Object.values(scopeModes).some((m) => m === "fluid");
+  const workflowKind: WorkflowKind = options?.workflowKind ?? (hasFluidComponent ? "fluid" : "fixed");
   const fixedLaneCount = options?.fixedLaneCount;
 
   const netNodes: WorkflowNetNode[] = nodes.map((n, idx) => {
@@ -1225,8 +1368,11 @@ export function compileBlocksToWorkflowNet(
     };
 
     const scopeDispatchForNode = n.scopeId !== "root" ? scopeDispatch[n.scopeId] : undefined;
-    const dispatchCategoryMeta: Record<string, unknown> =
-      scopeDispatchForNode && scopeDispatchForNode !== "auto"
+    const scopeModeForNode = n.scopeId !== "root" ? (scopeModes[n.scopeId] ?? "fixed") : undefined;
+    const nodeModeForNode = getNodeMode(n);
+    const dispatchCategoryMeta: Record<string, unknown> = {
+      ...(scopeModeForNode ? { scopeMode: scopeModeForNode } : {}),
+      ...(scopeDispatchForNode && scopeDispatchForNode !== "auto"
         ? {
             dispatchCategory:
               scopeDispatchForNode === "blind"
@@ -1236,7 +1382,8 @@ export function compileBlocksToWorkflowNet(
                   : "parallel",
             forkStrategy: scopeDispatchForNode,
           }
-        : {};
+        : {}),
+    };
 
     const derivedConfig: WorkflowNetNodeConfig =
       n.kind === "start"
@@ -1244,10 +1391,12 @@ export function compileBlocksToWorkflowNet(
             ...(orig?.config ?? {}),
             triggerKind: orig?.config?.triggerKind ?? "manual",
             workflowKind,
+            ...(Object.keys(scopeModes).length > 0 ? { scopeModes } : {}),
             ...(fixedLaneCount !== undefined ? { fixedLaneCount } : {}),
           } as WorkflowNetNodeConfig)
         : ({
             ...(orig?.config ?? {}),
+            nodeMode: nodeModeForNode,
             ...(blockKind && !orig?.config?.blockKind ? { blockKind } : {}),
             requireApproval: Boolean(n.needsConfirm || type === "gate"),
             ...(n.needsConfirm && n.approvalStrategy ? { approvalStrategy: n.approvalStrategy } : {}),
@@ -1377,6 +1526,7 @@ export function compileBlocksToWorkflowNet(
     ...(fixedLaneCount !== undefined ? { fixedLaneCount } : {}),
     nodes,
     scopeDispatch,
+    ...(Object.keys(scopeModes).length > 0 ? { scopeModes } : {}),
     ...(preservedEdges && preservedEdges.length > 0 ? { preservedEdges } : {}),
   };
   const serialized = `${BLOCK_STUDIO_MARKER}${JSON.stringify(serializedPayload)}*/`;
@@ -1517,21 +1667,23 @@ export function WorkflowBlockStudioModal({
     [snapshot?.models],
   );
 
-  const [forbidSelfExecute, setForbidSelfExecute] = useState(false);
+  const forbidSelfExecute = false;
   const [memberSourceTab, setMemberSourceTab] = useState<"本群" | "其他群" | "好友">("本群");
-  const [workflowKind, setWorkflowKind] = useState<WorkflowKind>(() => inferWorkflowKindFromNet(net));
-  const [fixedLaneCount, setFixedLaneCount] = useState<number | undefined>(() => inferFixedLaneCountFromNet(net));
   const [workflowName, setWorkflowName] = useState<string>(() => (net?.name ? net.name : ""));
   const [saving, setSaving] = useState(false);
   const [nodes, setNodes] = useState<FlowNode[]>(() => parseWorkflowNetToBlocks(net, defaultMemberName, false).nodes);
   const [scopeDispatch, setScopeDispatch] = useState<Record<string, DispatchMode>>(
     () => parseWorkflowNetToBlocks(net, defaultMemberName, false).scopeDispatch,
   );
+  const [scopeModes, setScopeModes] = useState<Record<string, NodeMode>>(
+    () => parseWorkflowNetToBlocks(net, defaultMemberName, false).scopeModes,
+  );
   const [preservedEdges, setPreservedEdges] = useState<WorkflowNetEdge[]>(
     () => parseWorkflowNetToBlocks(net, defaultMemberName, false).preservedEdges ?? [],
   );
   const [selectedIds, setSelectedIds] = useState<string[]>(["n_start"]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [selectedScopeId, setSelectedScopeId] = useState<string | null>(null);
 
   const forbidSelfRef = useRef(forbidSelfExecute);
   forbidSelfRef.current = forbidSelfExecute;
@@ -1539,14 +1691,15 @@ export function WorkflowBlockStudioModal({
   useEffect(() => {
     if (!open) return;
     const parsed = parseWorkflowNetToBlocks(net, defaultMemberName, forbidSelfRef.current);
-    setWorkflowKind(parsed.workflowKind);
-    setFixedLaneCount(parsed.fixedLaneCount);
     setWorkflowName(net?.name ? net.name : "");
     setNodes(parsed.nodes);
     setScopeDispatch(parsed.scopeDispatch);
+    setScopeModes(parsed.scopeModes);
     setPreservedEdges(parsed.preservedEdges ?? []);
-    setSelectedIds([parsed.nodes[Math.min(1, parsed.nodes.length - 1)]?.id ?? "n_start"]);
-    setFocusedId(null);
+    const initialSelected = parsed.nodes[Math.min(1, parsed.nodes.length - 1)]?.id ?? "n_start";
+    setSelectedIds([initialSelected]);
+    setFocusedId(initialSelected !== "n_start" ? initialSelected : null);
+    setSelectedScopeId(null);
     setConvergeMode(false);
     setConvergePickedIds([]);
     setPan({ x: 0, y: 0 });
@@ -1573,8 +1726,8 @@ export function WorkflowBlockStudioModal({
   const { positions, scopeBoxes } = useMemo(() => computeLayout(nodes), [nodes]);
   const infiniteIds = useMemo(() => findInfiniteNodeIds(nodes), [nodes]);
   const deleteCheck = useMemo(
-    () => validateDeletion(nodes, selectedIdSet, scopeDispatch),
-    [nodes, selectedIdSet, scopeDispatch],
+    () => validateDeletion(nodes, selectedIdSet, scopeDispatch, scopeModes),
+    [nodes, selectedIdSet, scopeDispatch, scopeModes],
   );
 
   const lockedConvergeScope = useMemo(() => {
@@ -1586,62 +1739,58 @@ export function WorkflowBlockStudioModal({
     setNodes((prev) => prev.map((n) => (n.id === id ? { ...n, ...patch } : n)));
   }, []);
 
-  const handleToggleForbidSelf = useCallback(() => {
-    setForbidSelfExecute((prev) => {
-      const next = !prev;
-      if (next) {
-        setNodes((list) =>
-          list.map((n) => ({
-            ...n,
-            workerType: n.workerType === "temp" ? "member" : n.workerType,
-            verifyWorkerType: n.verifyWorkerType === "temp" ? "member" : n.verifyWorkerType,
-          })),
-        );
-        flash("已开启「禁止自己做」：已移除临时工选项，仅可指派正式成员");
-      } else {
-        flash("已关闭「禁止自己做」：已恢复临时工选项");
-      }
-      return next;
-    });
-  }, [flash]);
-
-  const handleSwitchWorkflowKind = useCallback(
-    (nextKind: WorkflowKind) => {
-      if (nextKind === workflowKind) return;
-      setWorkflowKind(nextKind);
-      if (nextKind === "fixed") {
-        setNodes((prev) =>
-          prev.map((n) => ({
-            ...n,
-            workerType: n.workerType === "auto" ? (forbidSelfExecute ? "member" : "temp") : n.workerType,
-            verifyWorkerType: n.verifyWorkerType === "auto" ? (forbidSelfExecute ? "member" : "temp") : n.verifyWorkerType,
-            designStrategy: n.designStrategy ?? "arch",
-            executeStrategy: n.executeStrategy ?? "tdd",
-            verifyStrategy: n.verifyStrategy ?? "independent",
-            approvalStrategy: n.needsConfirm ? (n.approvalStrategy ?? "delivery") : n.approvalStrategy,
-          })),
-        );
-        setScopeDispatch((prev) => {
-          const next: Record<string, DispatchMode> = {};
-          for (const [k, v] of Object.entries(prev)) {
-            next[k] = v === "auto" ? "parallel" : v;
+  const handleSetNodeMode = useCallback(
+    (nodeId: string, nextMode: NodeMode) => {
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (n.id !== nodeId) return n;
+          if (getNodeMode(n) === nextMode) return n;
+          const isBlindLocked = Boolean(
+            n.lockedByBlindScopeId && scopeDispatch[n.lockedByBlindScopeId] === "blind",
+          );
+          if (nextMode === "fluid") {
+            return {
+              ...n,
+              nodeMode: "fluid",
+              workerType: "auto",
+              verifyWorkerType: "auto",
+              designStrategy: n.kind === "spec" ? undefined : n.designStrategy,
+              executeStrategy: n.kind === "execute" ? undefined : n.executeStrategy,
+              verifyStrategy: n.kind === "verify" ? (isBlindLocked ? n.verifyStrategy : undefined) : n.verifyStrategy,
+              approvalStrategy: n.needsConfirm ? undefined : n.approvalStrategy,
+              model: undefined,
+              engine: undefined,
+              reasoningEffort: undefined,
+            };
           }
-          return next;
-        });
-        flash("已切换为「固定工作流」：所有步骤、策略与模型均已锁定");
-      } else {
-        flash("已切换为「流动工作流」：未锁定参数将在运行时由 AI 动态决定");
-      }
+          return {
+            ...n,
+            nodeMode: "fixed",
+            workerType: n.workerType === "auto" ? (forbidSelfExecute ? "member" : "temp") : n.workerType,
+            verifyWorkerType:
+              n.verifyWorkerType === "auto" ? (forbidSelfExecute ? "member" : "temp") : n.verifyWorkerType,
+            designStrategy: n.kind === "spec" ? (n.designStrategy ?? "arch") : n.designStrategy,
+            executeStrategy: n.kind === "execute" ? (n.executeStrategy ?? "tdd") : n.executeStrategy,
+            verifyStrategy: n.kind === "verify" ? (n.verifyStrategy ?? "independent") : n.verifyStrategy,
+            approvalStrategy: n.needsConfirm
+              ? (n.approvalStrategy ?? (n.kind === "spec" ? "plan" : "delivery"))
+              : n.approvalStrategy,
+          };
+        }),
+      );
+      flash(
+        nextMode === "fluid"
+          ? "已切换为「流动」：策略、模型与指派默认由 AI 动态决定"
+          : "已切换为「固定」：显式锁定此组件的策略、模型与指派",
+      );
     },
-    [workflowKind, forbidSelfExecute, flash],
+    [scopeDispatch, forbidSelfExecute, flash],
   );
 
-  const handleCycleScopeDispatch = useCallback(
-    (scopeId: string) => {
-      const order: DispatchMode[] =
-        workflowKind === "fluid" ? ["auto", "parallel", "claim", "blind"] : ["parallel", "claim", "blind"];
-      const current = scopeDispatch[scopeId] ?? (workflowKind === "fluid" ? "auto" : "parallel");
-      const nextMode = order[(order.indexOf(current) + 1) % order.length]!;
+  const handleSetScopeDispatch = useCallback(
+    (scopeId: string, nextMode: DispatchMode) => {
+      const current = scopeDispatch[scopeId] ?? "parallel";
+      if (current === nextMode) return;
       setScopeDispatch((prev) => ({ ...prev, [scopeId]: nextMode }));
 
       if (nextMode === "blind") {
@@ -1750,7 +1899,7 @@ export function WorkflowBlockStudioModal({
               return {
                 ...n,
                 lockedByBlindScopeId: undefined,
-                verifyStrategy: workflowKind === "fluid" ? undefined : "independent",
+                verifyStrategy: getNodeMode(n) === "fluid" ? undefined : "independent",
               };
             }
             if (n.blindConvergeForScopeId === scopeId) {
@@ -1762,7 +1911,46 @@ export function WorkflowBlockStudioModal({
         flash("已退出「盲选竞标」：末端验收已解锁，可自由编辑或删除");
       }
     },
-    [scopeDispatch, workflowKind, forbidSelfExecute, defaultMemberName, flash],
+    [scopeDispatch, forbidSelfExecute, defaultMemberName, flash],
+  );
+
+  const handleSetScopeMode = useCallback(
+    (scopeId: string, nextMode: NodeMode) => {
+      const currentMode = scopeModes[scopeId] ?? "fixed";
+      if (currentMode === nextMode) return;
+      setScopeModes((prev) => ({ ...prev, [scopeId]: nextMode }));
+
+      if (nextMode === "fluid") {
+        setScopeDispatch((prev) => ({ ...prev, [scopeId]: "auto" }));
+        setNodes((prev) => {
+          const unlocked = prev.map((n) => {
+            if (n.lockedByBlindScopeId === scopeId) {
+              return { ...n, lockedByBlindScopeId: undefined };
+            }
+            if (n.blindConvergeForScopeId === scopeId) {
+              return { ...n, blindConvergeForScopeId: undefined };
+            }
+            return n;
+          });
+          const collapsed = collapseScopeToSingleLane(unlocked, scopeId);
+          if (collapsed.removedIds.size > 0 && collapsed.keptEntryId) {
+            setSelectedIds((sel) =>
+              sel.some((id) => collapsed.removedIds.has(id)) ? [collapsed.keptEntryId!] : sel,
+            );
+            setFocusedId((fid) => (fid && collapsed.removedIds.has(fid) ? null : fid));
+          }
+          return collapsed.nodes;
+        });
+        flash("已切换为「流动并行」：收拢为单路模板，运行时由 AI 动态展开为 N 路");
+      } else {
+        setScopeDispatch((prev) => ({
+          ...prev,
+          [scopeId]: prev[scopeId] === "auto" || !prev[scopeId] ? "parallel" : prev[scopeId],
+        }));
+        flash("已切换为「固定并行」：可自由添加多条独立分支");
+      }
+    },
+    [scopeModes, flash],
   );
 
   const handleAddBlock = useCallback(
@@ -1772,8 +1960,7 @@ export function WorkflowBlockStudioModal({
       const anchor = nodeMap.get(selectedId) ?? nodes[nodes.length - 1];
       if (!anchor) return;
       const id = uid(kind);
-      const isFluid = workflowKind === "fluid";
-      const defaultWorker: WorkerType = isFluid ? "auto" : forbidSelfExecute ? "member" : "temp";
+      const defaultWorker: WorkerType = forbidSelfExecute ? "member" : "temp";
       const next = makeNode({
         id,
         kind,
@@ -1781,11 +1968,12 @@ export function WorkflowBlockStudioModal({
         scopeId: anchor.scopeId,
         parentScopeId: anchor.parentScopeId,
         parentIds: [anchor.id],
-        designStrategy: isFluid ? undefined : "arch",
-        executeStrategy: isFluid ? undefined : "tdd",
-        verifyStrategy: isFluid ? undefined : "independent",
+        nodeMode: "fixed",
+        designStrategy: "arch",
+        executeStrategy: "tdd",
+        verifyStrategy: "independent",
         workerType: defaultWorker,
-        verifyWorkerType: isFluid ? "auto" : forbidSelfExecute ? "member" : "temp",
+        verifyWorkerType: forbidSelfExecute ? "member" : "temp",
         memberName: defaultMemberName,
         rollbackToId: kind === "rollback" || kind === "verify" ? (anchor.kind === "start" ? undefined : anchor.id) : undefined,
       });
@@ -1807,7 +1995,8 @@ export function WorkflowBlockStudioModal({
         return [...prev, next];
       });
       setSelectedIds([id]);
-      setFocusedId(null);
+      setFocusedId(id);
+      setSelectedScopeId(null);
     },
     [nodeMap, selectedId, nodes, forbidSelfExecute, defaultMemberName],
   );
@@ -1847,6 +2036,10 @@ export function WorkflowBlockStudioModal({
       const forkNode = nodeMap.get(forkNodeId);
       if (!forkNode) return;
       const childScopeId = `scope_${forkNode.id}`;
+      if (scopeModes[childScopeId] === "fluid") {
+        flash("流动并行仅设计单路模板，切换为「固定」后可添加多路分支");
+        return;
+      }
       const directChildren = nodes.filter((n) => n.parentIds.includes(forkNode.id));
       const existingInChildScope = directChildren.filter((n) => n.scopeId === childScopeId);
       const defaultWorker: WorkerType = forbidSelfExecute ? "member" : "temp";
@@ -1938,8 +2131,9 @@ export function WorkflowBlockStudioModal({
       ]);
       setSelectedIds([b2]);
       setFocusedId(null);
+      setSelectedScopeId(childScopeId);
     },
-    [nodeMap, nodes, forbidSelfExecute, defaultMemberName],
+    [nodeMap, nodes, scopeModes, forbidSelfExecute, defaultMemberName, flash],
   );
 
   const handleToggleConverge = useCallback(() => {
@@ -2021,29 +2215,30 @@ export function WorkflowBlockStudioModal({
 
       if (e.metaKey || e.ctrlKey) {
         setFocusedId(null);
+        setSelectedScopeId(null);
         setSelectedIds((prev) => (prev.includes(node.id) ? prev.filter((id) => id !== node.id) : [...prev, node.id]));
         return;
       }
 
       setSelectedIds([node.id]);
-      if (focusedId && focusedId !== node.id) {
-        setFocusedId(null);
-      }
+      setSelectedScopeId(null);
+      setFocusedId(node.kind === "start" ? null : node.id);
     },
-    [convergeMode, infiniteIds, convergePickedIds, lockedConvergeScope, flash, focusedId],
+    [convergeMode, infiniteIds, convergePickedIds, lockedConvergeScope, flash],
   );
 
   const handleToggleEdit = useCallback(
     (node: FlowNode) => {
       if (convergeMode || node.kind === "start") return;
       setSelectedIds([node.id]);
+      setSelectedScopeId(null);
       setFocusedId((cur) => (cur === node.id ? null : node.id));
     },
     [convergeMode],
   );
 
   const handleDeleteSelected = useCallback(() => {
-    const check = validateDeletion(nodes, selectedIdSet, scopeDispatch);
+    const check = validateDeletion(nodes, selectedIdSet, scopeDispatch, scopeModes);
     if (!check.canDelete) {
       if (check.reason) flash(check.reason);
       return;
@@ -2056,12 +2251,14 @@ export function WorkflowBlockStudioModal({
           parentIds: n.parentIds.filter((pid) => !selectedIdSet.has(pid)),
           rollbackToId: n.rollbackToId && selectedIdSet.has(n.rollbackToId) ? undefined : n.rollbackToId,
         })),
+      scopeModes,
     );
     setNodes(nextNodes);
     const fallback = nextNodes[nextNodes.length - 1]?.id ?? "n_start";
     setSelectedIds([fallback]);
     setFocusedId(null);
-  }, [nodes, selectedIdSet, scopeDispatch, flash]);
+    setSelectedScopeId(null);
+  }, [nodes, selectedIdSet, scopeDispatch, scopeModes, flash]);
 
   useEffect(() => {
     if (!open) return;
@@ -2077,8 +2274,9 @@ export function WorkflowBlockStudioModal({
         }
       } else if (e.key === "Escape") {
         e.preventDefault();
-        if (focusedId || convergeMode || selectedIds.length > 1) {
+        if (focusedId || selectedScopeId || convergeMode || selectedIds.length > 1) {
           setFocusedId(null);
+          setSelectedScopeId(null);
           setConvergeMode(false);
           setConvergePickedIds([]);
           if (selectedIds.length > 1) {
@@ -2091,7 +2289,7 @@ export function WorkflowBlockStudioModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, convergeMode, focusedId, selectedIds, handleDeleteSelected, onClose]);
+  }, [open, convergeMode, focusedId, selectedScopeId, selectedIds, handleDeleteSelected, onClose]);
 
   const handleSaveOrRun = useCallback(async () => {
     if (saving) return;
@@ -2102,7 +2300,7 @@ export function WorkflowBlockStudioModal({
         nodes,
         scopeDispatch,
         preservedEdges,
-        { workflowKind, fixedLaneCount },
+        { scopeModes },
       );
 
       if (turnOverrideMode) {
@@ -2181,9 +2379,8 @@ export function WorkflowBlockStudioModal({
     workflowName,
     nodes,
     scopeDispatch,
+    scopeModes,
     preservedEdges,
-    workflowKind,
-    fixedLaneCount,
     turnOverrideMode,
     onApplyTurnOverride,
     ephemeralMode,
@@ -2200,13 +2397,14 @@ export function WorkflowBlockStudioModal({
   const handleReset = () => {
     counterRef.current = 2;
     const parsed = parseWorkflowNetToBlocks(net, defaultMemberName, forbidSelfExecute);
-    setWorkflowKind(parsed.workflowKind);
-    setFixedLaneCount(parsed.fixedLaneCount);
     setNodes(parsed.nodes);
     setScopeDispatch(parsed.scopeDispatch);
+    setScopeModes(parsed.scopeModes);
     setPreservedEdges(parsed.preservedEdges ?? []);
-    setSelectedIds([parsed.nodes[Math.min(1, parsed.nodes.length - 1)]?.id ?? "n_start"]);
-    setFocusedId(null);
+    const initialSelected = parsed.nodes[Math.min(1, parsed.nodes.length - 1)]?.id ?? "n_start";
+    setSelectedIds([initialSelected]);
+    setFocusedId(initialSelected !== "n_start" ? initialSelected : null);
+    setSelectedScopeId(null);
     setConvergeMode(false);
     setConvergePickedIds([]);
     setPan({ x: 0, y: 0 });
@@ -2224,16 +2422,10 @@ export function WorkflowBlockStudioModal({
   }, [positions]);
 
   const renderCardValue = (node: FlowNode): { text: string; isDynamic: boolean } => {
-    const isFluid = workflowKind === "fluid";
+    const isFluid = getNodeMode(node) === "fluid";
     const modelTag = node.model ? ` · ${node.model.split("/").pop()?.slice(0, 14) ?? node.model}` : "";
     if (node.kind === "start") {
-      if (isFluid) {
-        return {
-          text: fixedLaneCount ? `流动入口 · 固定 ${fixedLaneCount} 路` : "流动入口 · AI 动态拆路",
-          isDynamic: fixedLaneCount === undefined,
-        };
-      }
-      return { text: "固定流程入口", isDynamic: false };
+      return { text: "流程入口", isDynamic: false };
     }
     if (node.kind === "spec") {
       if (isFluid && !node.designStrategy) {
@@ -2339,10 +2531,14 @@ export function WorkflowBlockStudioModal({
   );
 
   const focusedNode = !convergeMode && focusedId ? nodeMap.get(focusedId) ?? null : null;
+  const selectedScopeBox = useMemo(
+    () => (!convergeMode && selectedScopeId ? scopeBoxes.find((b) => b.scopeId === selectedScopeId) ?? null : null),
+    [convergeMode, selectedScopeId, scopeBoxes],
+  );
 
   const focusedConfig = useMemo(() => {
     if (!focusedNode || focusedNode.kind === "start") return null;
-    const isFluid = workflowKind === "fluid";
+    const isFluid = getNodeMode(focusedNode) === "fluid";
 
     const confirmGroup: SegOption[] = [
       {
@@ -2392,6 +2588,7 @@ export function WorkflowBlockStudioModal({
     if (focusedNode.kind === "rollback") {
       const targets = getUpstreamAncestors(nodes, focusedNode.id);
       return {
+        isFluid,
         workerGroup: null as SegOption[] | null,
         showMemberPicker: false,
         showModelRow: false,
@@ -2423,7 +2620,7 @@ export function WorkflowBlockStudioModal({
           ? [
               {
                 key: "v-auto",
-                label: "AI 动态指派",
+                label: "AI 动态决定",
                 active: focusedNode.verifyWorkerType === "auto",
                 fluid: true,
                 icon: "auto" as const,
@@ -2541,6 +2738,7 @@ export function WorkflowBlockStudioModal({
           : null;
 
       return {
+        isFluid,
         workerGroup,
         showMemberPicker: focusedNode.verifyWorkerType === "member",
         showModelRow: true,
@@ -2557,7 +2755,7 @@ export function WorkflowBlockStudioModal({
         ? [
             {
               key: "w-auto",
-              label: "AI 动态指派",
+              label: "AI 动态决定",
               active: focusedNode.workerType === "auto",
               fluid: true,
               icon: "auto" as const,
@@ -2636,6 +2834,7 @@ export function WorkflowBlockStudioModal({
             }));
 
     return {
+      isFluid,
       workerGroup,
       showMemberPicker: focusedNode.workerType === "member",
       showModelRow: true,
@@ -2645,7 +2844,7 @@ export function WorkflowBlockStudioModal({
       approvalStrategyGroup,
       verifyDualGroups: null,
     };
-  }, [focusedNode, nodes, workflowKind, forbidSelfExecute, scopeDispatch, updateNode, flash]);
+  }, [focusedNode, nodes, forbidSelfExecute, scopeDispatch, updateNode, flash]);
 
   if (!open) return null;
 
@@ -2671,6 +2870,7 @@ export function WorkflowBlockStudioModal({
         onPointerDown={(e) => {
           if (e.button !== 0) return;
           setFocusedId(null);
+          setSelectedScopeId(null);
           setPanning({ startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y });
         }}
         onPointerMove={(e) => {
@@ -2698,7 +2898,7 @@ export function WorkflowBlockStudioModal({
         >
           <span
             className="h-2 w-2 shrink-0 rounded-full"
-            style={{ backgroundColor: workflowKind === "fluid" ? "#059669" : "#4338CA" }}
+            style={{ backgroundColor: "#18181B" }}
           />
           <input
             value={workflowName}
@@ -2715,89 +2915,11 @@ export function WorkflowBlockStudioModal({
           ) : null}
         </div>
 
-        {/* Top-Center Fixed vs Fluid Switch (+ Optional Fluid Lane Lock) */}
-        <div
-          onPointerDown={(e) => e.stopPropagation()}
-          className="absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-2"
-        >
-          <div
-            className="inline-flex h-8 items-center rounded-full border p-0.5 shadow-2xs backdrop-blur-md"
-            style={{
-              backgroundColor: "rgba(255,255,255,0.94)",
-              borderColor: "rgba(13,13,13,0.12)",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => handleSwitchWorkflowKind("fixed")}
-              className="inline-flex h-7 items-center gap-1.5 rounded-full border-0 px-3 text-[11.5px] font-medium transition-colors cursor-pointer"
-              style={{
-                backgroundColor: workflowKind === "fixed" ? "#1E293B" : "transparent",
-                color: workflowKind === "fixed" ? "#FFFFFF" : "#52525B",
-              }}
-            >
-              <Lock size={11} />
-              <span>固定工作流</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSwitchWorkflowKind("fluid")}
-              className="inline-flex h-7 items-center gap-1.5 rounded-full border-0 px-3 text-[11.5px] font-medium transition-colors cursor-pointer"
-              style={{
-                backgroundColor: workflowKind === "fluid" ? "#059669" : "transparent",
-                color: workflowKind === "fluid" ? "#FFFFFF" : "#52525B",
-              }}
-            >
-              <Waves size={11.5} />
-              <span>流动工作流</span>
-            </button>
-          </div>
-
-          {workflowKind === "fluid" ? (
-            <div
-              className="inline-flex h-8 items-center gap-1 rounded-full border border-emerald-200/90 bg-white/94 px-2.5 text-[11px] font-medium text-emerald-800 shadow-2xs backdrop-blur-md"
-              title="流动工作流支持 AI 动态拆路，也可在此锁定固定路数"
-            >
-              <GitBranch size={11} className="shrink-0 text-emerald-600" />
-              <select
-                value={fixedLaneCount === undefined ? "auto" : String(fixedLaneCount)}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setFixedLaneCount(v === "auto" ? undefined : Number(v));
-                }}
-                className="cursor-pointer border-0 bg-transparent text-[11px] font-medium text-emerald-800 outline-none"
-              >
-                <option value="auto">AI 动态拆路</option>
-                <option value="2">固定 2 路</option>
-                <option value="3">固定 3 路</option>
-                <option value="4">固定 4 路</option>
-                <option value="5">固定 5 路</option>
-                <option value="6">固定 6 路</option>
-              </select>
-            </div>
-          ) : null}
-        </div>
-
-        {/* Top-Right Policy Toggle + Save/Run/Apply + Close Modal Button */}
+        {/* Top-Right Save/Run/Apply + Close Modal Button */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
           className="absolute right-4 top-4 z-30 flex items-center gap-2"
         >
-          <button
-            type="button"
-            onClick={handleToggleForbidSelf}
-            title="开启后将移除所有「临时工」选项，只能指派正式成员"
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium shadow-2xs backdrop-blur-md transition-colors cursor-pointer"
-            style={{
-              background: forbidSelfExecute ? "#0D0D0D" : "rgba(255,255,255,0.92)",
-              borderColor: forbidSelfExecute ? "#0D0D0D" : "rgba(13,13,13,0.1)",
-              color: forbidSelfExecute ? "#FFFFFF" : "#52525B",
-            }}
-          >
-            <ShieldAlert size={11.5} className={forbidSelfExecute ? "text-amber-300" : "text-zinc-400"} />
-            <span>{forbidSelfExecute ? "已禁止自己做" : "允许临时工"}</span>
-          </button>
-
           <button
             type="button"
             disabled={saving}
@@ -2827,18 +2949,133 @@ export function WorkflowBlockStudioModal({
         </div>
 
         {notice ? (
-          <div className="pointer-events-none absolute bottom-20 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-full bg-zinc-900/92 px-3.5 py-1.5 text-[12px] text-white shadow-md">
+          <div className="pointer-events-none absolute left-1/2 top-14 z-40 -translate-x-1/2 whitespace-nowrap rounded-full bg-zinc-900/92 px-3.5 py-1.5 text-[12px] text-white shadow-md">
             {notice}
           </div>
         ) : null}
 
-        {/* Top Dynamic Island: Context Config Dock (positioned cleanly below top bar) */}
+        {/* Bottom Selected-Component Configuration Bar (Parallel Scope Inspector) */}
+        {selectedScopeBox && !focusedNode ? (() => {
+          const sMode = scopeModes[selectedScopeBox.scopeId] ?? "fixed";
+          const isFluidScope = sMode === "fluid";
+          const currentDispatch = scopeDispatch[selectedScopeBox.scopeId] ?? (isFluidScope ? "auto" : "parallel");
+          const dispatchOptions: SegOption[] = [
+            ...(isFluidScope
+              ? [
+                  {
+                    key: "sd-auto",
+                    label: "AI 动态分叉",
+                    active: currentDispatch === "auto",
+                    fluid: true,
+                    icon: "auto" as const,
+                    onClick: () => handleSetScopeDispatch(selectedScopeBox.scopeId, "auto"),
+                  },
+                ]
+              : []),
+            {
+              key: "sd-parallel",
+              label: "并行派单",
+              active: currentDispatch === "parallel",
+              onClick: () => handleSetScopeDispatch(selectedScopeBox.scopeId, "parallel"),
+            },
+            {
+              key: "sd-claim",
+              label: "自由认领",
+              active: currentDispatch === "claim",
+              onClick: () => handleSetScopeDispatch(selectedScopeBox.scopeId, "claim"),
+            },
+            {
+              key: "sd-blind",
+              label: "盲选竞标",
+              active: currentDispatch === "blind",
+              onClick: () => handleSetScopeDispatch(selectedScopeBox.scopeId, "blind"),
+            },
+          ];
+          return (
+            <div className="pointer-events-none absolute inset-x-0 bottom-[72px] z-40 flex justify-center px-4">
+              <div
+                key={`scope-inspector-${selectedScopeBox.scopeId}`}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="tp-wf-island-anim pointer-events-auto flex w-auto max-w-[min(860px,94%)] flex-col items-center gap-1.5 overflow-hidden rounded-2xl border border-zinc-200/90 bg-white/96 px-3.5 py-2 shadow-xl backdrop-blur-md"
+              >
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <div className="flex shrink-0 items-center gap-1.5 pr-0.5 text-[12px] font-semibold text-zinc-900">
+                    <GitBranch size={13} className={isFluidScope ? "text-emerald-600" : "text-amber-600"} />
+                    <span>并行分支</span>
+                  </div>
+
+                  {/* Per-Component [ 固定 | 流动 ] Toggle */}
+                  <div className="inline-flex items-center rounded-full bg-zinc-100/95 p-0.5">
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => handleSetScopeMode(selectedScopeBox.scopeId, "fixed")}
+                      className="inline-flex h-6.5 items-center gap-1 whitespace-nowrap rounded-full border-0 px-2.5 text-[11px] font-medium transition-colors cursor-pointer"
+                      style={{
+                        background: !isFluidScope ? "#0D0D0D" : "transparent",
+                        color: !isFluidScope ? "#FFFFFF" : "#52525B",
+                      }}
+                    >
+                      <Lock size={10} />
+                      <span>固定</span>
+                    </button>
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => handleSetScopeMode(selectedScopeBox.scopeId, "fluid")}
+                      className="inline-flex h-6.5 items-center gap-1 whitespace-nowrap rounded-full border-0 px-2.5 text-[11px] font-medium transition-colors cursor-pointer"
+                      style={{
+                        background: isFluidScope ? "#059669" : "transparent",
+                        color: isFluidScope ? "#FFFFFF" : "#047857",
+                      }}
+                    >
+                      <Waves size={10.5} />
+                      <span>流动</span>
+                    </button>
+                  </div>
+
+                  {renderSegStrip(dispatchOptions)}
+
+                  {!isFluidScope ? (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => spawnBranchFromNode(selectedScopeBox.forkNodeId)}
+                      className="inline-flex h-6.5 items-center gap-1 rounded-full border border-zinc-200 bg-white px-2.5 text-[11px] font-medium text-zinc-700 hover:border-zinc-900 hover:text-zinc-900 cursor-pointer"
+                    >
+                      <Plus size={11} />
+                      <span>添加分支 ({selectedScopeBox.branchCount} 路)</span>
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() => setSelectedScopeId(null)}
+                    title="收起配置栏 (Esc)"
+                    className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-full border-0 bg-zinc-100 text-zinc-500 hover:bg-zinc-200 hover:text-zinc-900 cursor-pointer"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+
+                {isFluidScope ? (
+                  <div className="flex w-full items-center justify-center gap-1.5 border-t border-zinc-100 pt-1.5 text-[11px] text-emerald-700">
+                    <Sparkles size={11} className="shrink-0" />
+                    <span>流动并行 · 仅设计单路模板，运行时由 AI 动态展开为 N 路</span>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          );
+        })() : null}
+
+        {/* Bottom Selected-Component Configuration Bar (Single-Step Inspector) */}
         {focusedNode && focusedConfig ? (
-          <div className="pointer-events-none absolute inset-x-0 top-14 z-40 flex justify-center px-4">
+          <div className="pointer-events-none absolute inset-x-0 bottom-[72px] z-40 flex justify-center px-4">
             <div
               key={`island-${focusedNode.id}`}
               onPointerDown={(e) => e.stopPropagation()}
-              className="tp-wf-island-anim pointer-events-auto flex w-auto max-w-[min(820px,94%)] flex-col items-center gap-1.5 overflow-hidden rounded-2xl border border-zinc-200/90 bg-white/96 px-3 py-2 shadow-xl backdrop-blur-md"
+              className="tp-wf-island-anim pointer-events-auto flex w-auto max-w-[min(880px,94%)] flex-col items-center gap-1.5 overflow-hidden rounded-2xl border border-zinc-200/90 bg-white/96 px-3.5 py-2 shadow-xl backdrop-blur-md"
             >
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <div className="flex shrink-0 items-center gap-1.5 pr-0.5 text-[12px] font-semibold text-zinc-900">
@@ -2846,15 +3083,61 @@ export function WorkflowBlockStudioModal({
                   <span>{focusedNode.title}</span>
                 </div>
 
+                {/* Per-Component [ 固定 | 流动 ] Toggle */}
+                <div className="inline-flex items-center rounded-full bg-zinc-100/95 p-0.5">
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => handleSetNodeMode(focusedNode.id, "fixed")}
+                    className="inline-flex h-6.5 items-center gap-1 whitespace-nowrap rounded-full border-0 px-2.5 text-[11px] font-medium transition-colors cursor-pointer"
+                    style={{
+                      background: !focusedConfig.isFluid ? "#0D0D0D" : "transparent",
+                      color: !focusedConfig.isFluid ? "#FFFFFF" : "#52525B",
+                    }}
+                  >
+                    <Lock size={10} />
+                    <span>固定</span>
+                  </button>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => handleSetNodeMode(focusedNode.id, "fluid")}
+                    className="inline-flex h-6.5 items-center gap-1 whitespace-nowrap rounded-full border-0 px-2.5 text-[11px] font-medium transition-colors cursor-pointer"
+                    style={{
+                      background: focusedConfig.isFluid ? "#059669" : "transparent",
+                      color: focusedConfig.isFluid ? "#FFFFFF" : "#047857",
+                    }}
+                  >
+                    <Waves size={10.5} />
+                    <span>流动</span>
+                  </button>
+                </div>
+
                 {focusedConfig.workerGroup ? renderSegStrip(focusedConfig.workerGroup) : null}
                 {focusedConfig.primaryGroup.length > 0 ? renderSegStrip(focusedConfig.primaryGroup) : null}
                 {focusedConfig.secondaryGroup ? renderSegStrip(focusedConfig.secondaryGroup) : null}
                 {renderSegStrip(focusedConfig.confirmGroup)}
 
+                {focusedNode.scopeId !== "root" ? (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => {
+                      setFocusedId(null);
+                      setSelectedScopeId(focusedNode.scopeId);
+                    }}
+                    title="配置所属并行区域的固定/流动与派单模式"
+                    className="inline-flex h-6.5 items-center gap-1 rounded-full border border-zinc-200 bg-zinc-50 px-2 text-[10.5px] font-medium text-zinc-600 hover:border-zinc-900 hover:text-zinc-900 cursor-pointer"
+                  >
+                    <GitBranch size={10} />
+                    <span>并行设置</span>
+                  </button>
+                ) : null}
+
                 <button
                   type="button"
                   onClick={() => setFocusedId(null)}
-                  title="收起灵动岛 (Esc)"
+                  title="收起配置栏 (Esc)"
                   className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-full border-0 bg-zinc-100 text-zinc-500 hover:bg-zinc-200 hover:text-zinc-900 cursor-pointer"
                 >
                   <X size={12} />
@@ -2891,7 +3174,7 @@ export function WorkflowBlockStudioModal({
                     }}
                     className="h-6.5 max-w-[200px] cursor-pointer rounded-full border border-zinc-200 bg-zinc-50 px-2.5 text-[11px] font-medium text-zinc-800 outline-none"
                   >
-                    <option value="">{workflowKind === "fluid" ? "AI 动态选型" : "跟随成员默认"}</option>
+                    <option value="">{focusedConfig.isFluid ? "AI 动态决定" : "跟随成员默认"}</option>
                     {composerModelOptions.map((opt) => (
                       <option key={`${opt.engine}:${opt.model}`} value={opt.model}>
                         {opt.label}
@@ -2899,11 +3182,11 @@ export function WorkflowBlockStudioModal({
                     ))}
                   </select>
                   {renderSegStrip([
-                    ...(workflowKind === "fluid"
+                    ...(focusedConfig.isFluid
                       ? [
                           {
                             key: "eff-auto",
-                            label: "AI 动态",
+                            label: "AI 动态决定",
                             active: !focusedNode.reasoningEffort,
                             fluid: true,
                             icon: "auto" as const,
@@ -3043,8 +3326,11 @@ export function WorkflowBlockStudioModal({
         >
           {/* Branch Scope Boxes */}
           {scopeBoxes.map((box) => {
-            const mode = scopeDispatch[box.scopeId] ?? "parallel";
+            const sMode = scopeModes[box.scopeId] ?? "fixed";
+            const isFluidScope = sMode === "fluid";
+            const mode = scopeDispatch[box.scopeId] ?? (isFluidScope ? "auto" : "parallel");
             const isBlind = mode === "blind";
+            const isScopeSelected = selectedScopeId === box.scopeId;
             const isLockedMatch = lockedConvergeScope === box.scopeId;
             const isLockedOther = Boolean(lockedConvergeScope && lockedConvergeScope !== box.scopeId);
             return (
@@ -3055,13 +3341,15 @@ export function WorkflowBlockStudioModal({
                   left: box.minX - 20,
                   top: box.minY - 26,
                   width: box.maxX - box.minX + 40,
-                  height: box.maxY - box.minY + 44,
-                  border: isLockedMatch
-                    ? "1.5px dashed rgba(5,150,105,0.55)"
-                    : isBlind
-                      ? "1.5px dashed rgba(217,119,6,0.45)"
-                      : "1px dashed rgba(13,13,13,0.14)",
-                  background: isLockedMatch
+                  height: box.maxY - box.minY + (isFluidScope ? 64 : 44),
+                  border: isLockedMatch || isFluidScope
+                    ? "1.5px dashed rgba(5,150,105,0.52)"
+                    : isScopeSelected
+                      ? "1.5px dashed rgba(13,13,13,0.48)"
+                      : isBlind
+                        ? "1.5px dashed rgba(217,119,6,0.45)"
+                        : "1px dashed rgba(13,13,13,0.14)",
+                  background: isLockedMatch || isFluidScope
                     ? "rgba(5,150,105,0.03)"
                     : isBlind
                       ? "rgba(217,119,6,0.025)"
@@ -3069,30 +3357,77 @@ export function WorkflowBlockStudioModal({
                   opacity: isLockedOther ? 0.3 : 1,
                 }}
               >
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={() => handleCycleScopeDispatch(box.scopeId)}
-                  title="点击切换分叉策略（并行派单 / 自由认领 / 盲选竞标）"
-                  className="pointer-events-auto absolute -top-3 left-3 inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium shadow-2xs transition-colors cursor-pointer"
-                  style={{
-                    background: isBlind ? "#FFFBEB" : mode === "auto" ? "#ECFDF5" : "#FFFFFF",
-                    borderColor: isBlind ? "#F59E0B" : mode === "auto" ? "#10B981" : "#E4E4E7",
-                    color: isBlind ? "#B45309" : mode === "auto" ? "#047857" : "#52525B",
-                  }}
-                >
-                  <GitBranch size={10} />
-                  <span>
-                    {DISPATCH_LABELS[mode]} ·{" "}
-                    {workflowKind === "fluid"
-                      ? fixedLaneCount !== undefined
-                        ? `固定 ${fixedLaneCount} 路`
-                        : "AI 动态拆路"
-                      : `${box.branchCount} 路`}
-                  </span>
-                </button>
+                <div className="pointer-events-auto absolute -top-3 left-3 inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => {
+                      setFocusedId(null);
+                      setSelectedScopeId((cur) => (cur === box.scopeId ? null : box.scopeId));
+                    }}
+                    title="点击在底部配置栏切换固定/流动与分叉策略"
+                    className="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium shadow-2xs transition-colors cursor-pointer"
+                    style={{
+                      background: isScopeSelected
+                        ? isFluidScope
+                          ? "#059669"
+                          : "#0D0D0D"
+                        : isFluidScope
+                          ? "#ECFDF5"
+                          : isBlind
+                            ? "#FFFBEB"
+                            : "#FFFFFF",
+                      borderColor: isScopeSelected
+                        ? isFluidScope
+                          ? "#059669"
+                          : "#0D0D0D"
+                        : isFluidScope
+                          ? "#10B981"
+                          : isBlind
+                            ? "#F59E0B"
+                            : "#E4E4E7",
+                      color: isScopeSelected
+                        ? "#FFFFFF"
+                        : isFluidScope
+                          ? "#047857"
+                          : isBlind
+                            ? "#B45309"
+                            : "#52525B",
+                    }}
+                  >
+                    {isFluidScope ? <Waves size={10} /> : <GitBranch size={10} />}
+                    <span>
+                      {isFluidScope
+                        ? `流动并行 · ${DISPATCH_LABELS[mode]}`
+                        : `${DISPATCH_LABELS[mode]} · ${box.branchCount} 路`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => handleSetScopeMode(box.scopeId, isFluidScope ? "fixed" : "fluid")}
+                    title={isFluidScope ? "点击切回「固定并行」（可配多路）" : "点击切为「流动并行」（单路模板按事件动态拆 N 路）"}
+                    className="inline-flex h-5 items-center gap-0.5 rounded-full border px-1.5 text-[10px] font-medium shadow-2xs transition-colors cursor-pointer"
+                    style={
+                      isFluidScope
+                        ? { background: "#059669", borderColor: "#059669", color: "#FFFFFF" }
+                        : { background: "#FFFFFF", borderColor: "#D4D4D8", color: "#52525B" }
+                    }
+                  >
+                    {isFluidScope ? <Waves size={9.5} /> : <Lock size={9} />}
+                    <span>{isFluidScope ? "流动" : "固定"}</span>
+                  </button>
+                </div>
 
-                {!convergeMode ? (
+                {isFluidScope ? (
+                  <div className="pointer-events-none absolute inset-x-2 bottom-1.5 flex items-center justify-center">
+                    <span className="truncate rounded-full bg-emerald-50/95 px-2 py-0.5 text-[9.5px] font-medium text-emerald-700">
+                      流动并行 · 仅设计单路模板，运行时由 AI 动态展开为 N 路
+                    </span>
+                  </div>
+                ) : null}
+
+                {!convergeMode && !isFluidScope ? (
                   <button
                     type="button"
                     onPointerDown={(e) => e.stopPropagation()}
@@ -3279,6 +3614,7 @@ export function WorkflowBlockStudioModal({
             const isBlindLocked = Boolean(
               node.lockedByBlindScopeId && scopeDispatch[node.lockedByBlindScopeId] === "blind",
             );
+            const isNodeFluid = node.kind !== "start" && getNodeMode(node) === "fluid";
 
             if (node.kind === "verify") {
               const isDual = node.verifyExitMode === "dual";
@@ -3399,6 +3735,16 @@ export function WorkflowBlockStudioModal({
                     <div className="flex items-center gap-1">
                       <span className="h-2 w-2 rounded-full" style={{ backgroundColor: meta.dot }} />
                       <span className="text-[12px] font-semibold text-zinc-900">{node.title}</span>
+                      {isNodeFluid ? (
+                        <span
+                          className="inline-flex h-3.5 shrink-0 items-center gap-0.5 rounded-full px-1 text-[8.5px] font-medium text-emerald-700"
+                          style={{ background: "rgba(16, 185, 129, 0.12)" }}
+                          title="流动组件：未锁定项由 AI 动态决定"
+                        >
+                          <span className="h-1 w-1 rounded-full bg-emerald-500" />
+                          <span>流动</span>
+                        </span>
+                      ) : null}
                       {isBlindLocked ? <Lock size={10} className="text-amber-600" /> : null}
                       {node.needsConfirm ? (
                         <span className="rounded-full bg-zinc-100 px-1.5 text-[9px] font-medium text-zinc-600">确认</span>
@@ -3491,9 +3837,29 @@ export function WorkflowBlockStudioModal({
                 <span className="absolute -bottom-[4px] left-1/2 h-2 w-2 -translate-x-1/2 rounded-full border border-zinc-300 bg-white" />
 
                 <div className="flex items-center justify-between gap-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="h-2 w-2 rounded-full" style={{ backgroundColor: meta.dot }} />
-                    <span className="text-[12.5px] font-semibold text-zinc-900">{node.title}</span>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: meta.dot }} />
+                    <span className="truncate text-[12.5px] font-semibold text-zinc-900">{node.title}</span>
+                    {node.kind !== "start" ? (
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSetNodeMode(node.id, isNodeFluid ? "fixed" : "fluid");
+                        }}
+                        className="inline-flex h-4 shrink-0 items-center gap-0.5 rounded-full border px-1.5 text-[9px] font-medium transition-colors cursor-pointer"
+                        style={
+                          isNodeFluid
+                            ? { background: "rgba(16, 185, 129, 0.14)", borderColor: "rgba(16, 185, 129, 0.4)", color: "#047857" }
+                            : { background: "#F4F4F5", borderColor: "#E4E4E7", color: "#52525B" }
+                        }
+                        title={isNodeFluid ? "当前流动（点击切为固定）" : "当前固定（点击切为流动，由 AI 动态决定）"}
+                      >
+                        {isNodeFluid ? <Waves size={8.5} /> : <Lock size={8} />}
+                        <span>{isNodeFluid ? "流动" : "固定"}</span>
+                      </button>
+                    ) : null}
                   </div>
                   <div className="flex items-center gap-1">
                     {node.needsConfirm ? (

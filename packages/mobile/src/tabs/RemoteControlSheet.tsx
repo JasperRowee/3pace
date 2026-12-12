@@ -46,6 +46,84 @@ export interface RemoteControlSheetProps {
   onClose: () => void;
 }
 
+const RTC_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] },
+];
+const RTC_CONNECT_TIMEOUT_MS = 4_500;
+const RTC_DC_ALLOWED_ACTIONS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "scroll",
+  "hotkey",
+  "type_text",
+  "move",
+]);
+const MIN_ZOOM_SCALE = 1;
+const MAX_ZOOM_SCALE = 3.5;
+
+type MobileRtcState = "connecting" | "connected" | "fallback" | "closed";
+
+interface ViewportZoomState {
+  scale: number;
+  tx: number;
+  ty: number;
+}
+
+interface ViewportGestureState {
+  mode: "one" | "pinch";
+  stageEl: HTMLDivElement;
+  startTime: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  totalMove: number;
+  moved: boolean;
+  panned: boolean;
+  longPressFired: boolean;
+  longPressTimer: number | null;
+  pinchStartDist: number;
+  pinchStartScale: number;
+  pinchAnchorContentX: number;
+  pinchAnchorContentY: number;
+}
+
+function preferH264RecvTransceiver(transceiver: RTCRtpTransceiver): void {
+  try {
+    if (typeof transceiver.setCodecPreferences !== "function") return;
+    if (typeof RTCRtpReceiver === "undefined" || typeof RTCRtpReceiver.getCapabilities !== "function") return;
+    const caps = RTCRtpReceiver.getCapabilities("video");
+    if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
+    const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === "video/h264");
+    if (h264.length === 0) return;
+    const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== "video/h264");
+    transceiver.setCodecPreferences([...h264, ...rest]);
+  } catch {
+    // Ignore unsupported codec preference errors
+  }
+}
+
+function clampZoomTransform(
+  scale: number,
+  tx: number,
+  ty: number,
+  stageW: number,
+  stageH: number,
+): ViewportZoomState {
+  const clampedScale = Math.max(MIN_ZOOM_SCALE, Math.min(MAX_ZOOM_SCALE, scale));
+  if (clampedScale <= 1.01 || stageW <= 0 || stageH <= 0) {
+    return { scale: 1, tx: 0, ty: 0 };
+  }
+  const minTx = stageW * (1 - clampedScale);
+  const minTy = stageH * (1 - clampedScale);
+  return {
+    scale: clampedScale,
+    tx: Math.max(minTx, Math.min(0, tx)),
+    ty: Math.max(minTy, Math.min(0, ty)),
+  };
+}
+
 const MAC_FUNCTION_KEYS: ReadonlyArray<{ label: string; keys: string; ariaLabel: string }> = [
   { label: "Esc", keys: "escape", ariaLabel: "Escape" },
   { label: "Tab", keys: "tab", ariaLabel: "Tab" },
@@ -177,6 +255,29 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   const [wsConnected, setWsConnected] = useState(false);
   const [powerMenuOpen, setPowerMenuOpen] = useState(false);
 
+  // WebRTC H.264 viewer state + DataChannel ref (4.5s auto-fallback to sharp 1600/q=82 JPEG)
+  const [rtcState, setRtcState] = useState<MobileRtcState>("connecting");
+  const [rtcStream, setRtcStream] = useState<MediaStream | null>(null);
+  const [rtcVideoReady, setRtcVideoReady] = useState(false);
+  const rtcDcRef = useRef<RTCDataChannel | null>(null);
+  const rtcFallbackTriggerRef = useRef<(() => void) | null>(null);
+  const rtcFrameReadyTriggerRef = useRef<(() => void) | null>(null);
+  const portraitVideoRef = useRef<HTMLVideoElement | null>(null);
+  const fullscreenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const portraitImgRef = useRef<HTMLImageElement | null>(null);
+  const fullscreenImgRef = useRef<HTMLImageElement | null>(null);
+
+  const isRtcVideoActive = rtcState === "connected" && rtcStream !== null && rtcVideoReady;
+  const isRtcVideoActiveRef = useRef(isRtcVideoActive);
+  isRtcVideoActiveRef.current = isRtcVideoActive;
+
+  // Smooth 2-finger pinch-to-zoom (1x..3.5x) + pan state for remote screen viewport
+  const [zoom, setZoom] = useState<ViewportZoomState>({ scale: 1, tx: 0, ty: 0 });
+  const zoomRef = useRef<ViewportZoomState>(zoom);
+  zoomRef.current = zoom;
+  const viewportGestureRef = useRef<ViewportGestureState | null>(null);
+  const lastDirectTapRef = useRef<{ at: number; x: number; y: number } | null>(null);
+
   // Exact display/image aspect ratio so tap coordinates map 1:1 with zero letterboxing drift
   const [displayAspect, setDisplayAspect] = useState<number>(16 / 10);
   const screenStageRef = useRef<HTMLDivElement | null>(null);
@@ -264,6 +365,22 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     [displayAspect],
   );
 
+  const sendRtcInput = useCallback((payload: Record<string, unknown>): boolean => {
+    const dc = rtcDcRef.current;
+    if (!dc || dc.readyState !== "open") return false;
+    const rawAction = typeof payload.action === "string" ? payload.action.trim() : "";
+    const normalized =
+      rawAction === "type" ? { ...payload, action: "type_text" } : payload;
+    const finalAction = typeof normalized.action === "string" ? normalized.action : "";
+    if (!RTC_DC_ALLOWED_ACTIONS.has(finalAction)) return false;
+    try {
+      dc.send(JSON.stringify(normalized));
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const updateCursor = useCallback((next: { x: number; y: number }, emitRemoteMove = false) => {
     const clamped = {
       x: Math.max(0, Math.min(1, next.x)),
@@ -273,17 +390,23 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     setCursor(clamped);
     if (emitRemoteMove) {
       const now = Date.now();
-      const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN && now - lastMoveSentAtRef.current >= 45) {
-        lastMoveSentAtRef.current = now;
-        try {
-          ws.send(JSON.stringify({ type: "action", payload: { action: "move", x: clamped.x, y: clamped.y } }));
-        } catch {
-          // ignore transient ws send error
+      if (now - lastMoveSentAtRef.current >= 45) {
+        if (sendRtcInput({ action: "move", x: clamped.x, y: clamped.y })) {
+          lastMoveSentAtRef.current = now;
+          return;
+        }
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          lastMoveSentAtRef.current = now;
+          try {
+            ws.send(JSON.stringify({ type: "action", payload: { action: "move", x: clamped.x, y: clamped.y } }));
+          } catch {
+            // ignore transient ws send error
+          }
         }
       }
     }
-  }, []);
+  }, [sendRtcInput]);
 
   const showToast = useCallback((text: string, ok = true) => {
     setToast({ ok, text });
@@ -321,6 +444,9 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       if (trackpadStateRef.current?.longPressTimer) {
         window.clearTimeout(trackpadStateRef.current.longPressTimer);
       }
+      if (viewportGestureRef.current?.longPressTimer) {
+        window.clearTimeout(viewportGestureRef.current.longPressTimer);
+      }
       clearBlobUrls();
       void endActivePeerSession();
     };
@@ -346,9 +472,9 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
           error?: string;
         };
         if (api) {
-          data = await api.fetchPeerRemoteControlScreen(friendId, sessionId, 960);
+          data = await api.fetchPeerRemoteControlScreen(friendId, sessionId, 1600);
         } else {
-          const qs = new URLSearchParams({ sessionId, width: "960" });
+          const qs = new URLSearchParams({ sessionId, width: "1600", quality: "82" });
           const url = buildUrl(`/api/remote-control/peers/${encodeURIComponent(friendId)}/screen?${qs.toString()}`);
           if (!url) {
             data = { ok: false, error: "未连接到宿主机" };
@@ -494,9 +620,9 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     };
   }, [selectedTarget, peerState, peerSessionId, api, buildUrl, fetchPeerScreen]);
 
-  // Auto-refresh peer screen while active via HTTP fallback (only when WS is not connected)
+  // Auto-refresh peer screen while active via HTTP fallback (only when WS and WebRTC are not active)
   useEffect(() => {
-    if (selectedTarget === "self" || peerState !== "active" || !peerSessionId || wsConnected) return;
+    if (selectedTarget === "self" || peerState !== "active" || !peerSessionId || wsConnected || isRtcVideoActive) return;
     let cancelled = false;
     let timer: number | null = null;
     const loop = async () => {
@@ -512,7 +638,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [selectedTarget, peerState, peerSessionId, wsConnected, autoRefresh, fetchPeerScreen]);
+  }, [selectedTarget, peerState, peerSessionId, wsConnected, isRtcVideoActive, autoRefresh, fetchPeerScreen]);
 
   const fetchStatus = useCallback(async () => {
     const url = buildUrl("/api/remote-control/status");
@@ -572,7 +698,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
   }, [buildUrl]);
 
   const fetchScreen = useCallback(async () => {
-    const url = buildUrl(`/api/remote-control/screen?width=960&t=${Date.now()}`, true);
+    const url = buildUrl(`/api/remote-control/screen?width=1600&quality=82&t=${Date.now()}`, true);
     if (!url || screenInFlightRef.current) return;
     screenInFlightRef.current = true;
     setScreenLoading(true);
@@ -638,7 +764,341 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     void fetchStatus();
   }, [fetchStatus]);
 
-  // Fast WebSocket binary JPEG stream + low-latency action channel (auto-reconnects every 5s)
+  // WebRTC hardware H.264 viewer + DataChannel("remote-input") with automatic 4.5s fallback to JPEG
+  useEffect(() => {
+    const isPeer = selectedTarget !== "self";
+    const ready = isPeer ? peerState === "active" && Boolean(peerSessionId) : Boolean(status?.enabled);
+    if (!ready) {
+      rtcDcRef.current = null;
+      rtcFallbackTriggerRef.current = null;
+      rtcFrameReadyTriggerRef.current = null;
+      setRtcStream(null);
+      setRtcVideoReady(false);
+      setRtcState("closed");
+      return;
+    }
+
+    if (typeof RTCPeerConnection === "undefined") {
+      setRtcState("fallback");
+      return;
+    }
+
+    const signalBaseUrl = buildUrl("/api/remote-control/rtc-signal");
+    if (!signalBaseUrl) {
+      setRtcState("fallback");
+      return;
+    }
+
+    const rtcSessionId = isPeer
+      ? peerSessionId!
+      : `mobile-rtc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const rtcTarget = isPeer ? "peer" : "local";
+    const rtcFriendId = isPeer ? selectedTarget : undefined;
+
+    let stopped = false;
+    let videoFrameReady = false;
+    let pc: RTCPeerConnection | null = null;
+    let dc: RTCDataChannel | null = null;
+    let connectTimer: number | null = null;
+    let disconnectTimer: number | null = null;
+
+    setRtcState("connecting");
+    setRtcStream(null);
+    setRtcVideoReady(false);
+
+    const postSignal = async (payload: Record<string, unknown>): Promise<boolean> => {
+      try {
+        const res = await fetch(signalBaseUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({
+            target: rtcTarget,
+            ...(rtcFriendId ? { friendId: rtcFriendId } : {}),
+            sessionId: rtcSessionId,
+            role: "viewer",
+            ...payload,
+          }),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    };
+
+    const teardownPeer = () => {
+      if (connectTimer !== null) {
+        window.clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (disconnectTimer !== null) {
+        window.clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+      if (rtcDcRef.current === dc) {
+        rtcDcRef.current = null;
+      }
+      try {
+        dc?.close();
+      } catch {
+        // ignore
+      }
+      dc = null;
+      try {
+        pc?.close();
+      } catch {
+        // ignore
+      }
+      pc = null;
+    };
+
+    const triggerFallback = () => {
+      if (stopped) return;
+      stopped = true;
+      teardownPeer();
+      setRtcStream(null);
+      setRtcVideoReady(false);
+      setRtcState("fallback");
+      void postSignal({ kind: "bye" });
+    };
+
+    const notifyFrameReady = () => {
+      if (stopped || videoFrameReady) return;
+      videoFrameReady = true;
+      if (connectTimer !== null) {
+        window.clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      setRtcVideoReady(true);
+      setRtcState("connected");
+    };
+
+    rtcFallbackTriggerRef.current = triggerFallback;
+    rtcFrameReadyTriggerRef.current = notifyFrameReady;
+
+    connectTimer = window.setTimeout(() => {
+      connectTimer = null;
+      if (!stopped && !videoFrameReady) {
+        triggerFallback();
+      }
+    }, RTC_CONNECT_TIMEOUT_MS);
+
+    const startRtc = async () => {
+      try {
+        pc = new RTCPeerConnection({ iceServers: RTC_ICE_SERVERS });
+        dc = pc.createDataChannel("remote-input", { ordered: true });
+        rtcDcRef.current = dc;
+
+        const transceiver = pc.addTransceiver("video", { direction: "recvonly" });
+        preferH264RecvTransceiver(transceiver);
+
+        const remoteStream = new MediaStream();
+        let streamEmitted = false;
+
+        pc.ontrack = (evt) => {
+          if (stopped) return;
+          const stream = evt.streams?.[0] ?? remoteStream;
+          if (!evt.streams?.[0] && evt.track) {
+            remoteStream.addTrack(evt.track);
+          }
+          if (!streamEmitted) {
+            streamEmitted = true;
+            setRtcStream(stream);
+            setScreenError(null);
+          }
+        };
+
+        pc.onicecandidate = (evt) => {
+          if (stopped || !evt.candidate) return;
+          void postSignal({
+            kind: "ice",
+            candidate: evt.candidate.toJSON(),
+          });
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          if (stopped || !pc) return;
+          const iceState = pc.iceConnectionState;
+          if (iceState === "connected" || iceState === "completed") {
+            if (disconnectTimer !== null) {
+              window.clearTimeout(disconnectTimer);
+              disconnectTimer = null;
+            }
+            if (videoFrameReady) {
+              if (connectTimer !== null) {
+                window.clearTimeout(connectTimer);
+                connectTimer = null;
+              }
+              setRtcState("connected");
+            }
+          } else if (iceState === "failed") {
+            triggerFallback();
+          } else if (iceState === "disconnected") {
+            if (disconnectTimer === null) {
+              disconnectTimer = window.setTimeout(() => {
+                disconnectTimer = null;
+                if (!stopped && pc && (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed")) {
+                  triggerFallback();
+                }
+              }, 3000);
+            }
+          }
+        };
+
+        const offer = await pc.createOffer();
+        if (stopped) return;
+        await pc.setLocalDescription(offer);
+        if (stopped) return;
+
+        const offerOk = await postSignal({
+          kind: "offer",
+          sdp: offer.sdp,
+        });
+        if (!offerOk) {
+          triggerFallback();
+          return;
+        }
+
+        let sinceSeq = 0;
+        let answerSet = false;
+        const pendingCandidates: RTCIceCandidateInit[] = [];
+
+        while (!stopped) {
+          try {
+            const qs = new URLSearchParams({
+              sessionId: rtcSessionId,
+              role: "viewer",
+              since: String(sinceSeq),
+              waitMs: "1500",
+              target: rtcTarget,
+            });
+            if (rtcFriendId) qs.set("friendId", rtcFriendId);
+            if (answerSet) qs.set("haveSdp", "1");
+
+            const pollUrl = buildUrl(`/api/remote-control/rtc-signal?${qs.toString()}`);
+            if (!pollUrl) {
+              triggerFallback();
+              break;
+            }
+            const res = await fetch(pollUrl, { headers: { ...getAuthHeaders() } });
+            if (stopped) break;
+            if (!res.ok) {
+              if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+                triggerFallback();
+                break;
+              }
+              await new Promise((r) => window.setTimeout(r, 500));
+              continue;
+            }
+
+            const data = (await res.json().catch(() => null)) as {
+              ok?: boolean;
+              answer?: { sdp: string; type: "answer"; at: number } | null;
+              candidates?: Array<{ seq: number; candidate: RTCIceCandidateInit }>;
+              lastSeq?: number;
+              closed?: boolean;
+            } | null;
+
+            if (!data || stopped) break;
+            if (data.closed) {
+              triggerFallback();
+              break;
+            }
+
+            if (!answerSet && data.answer?.sdp && pc) {
+              await pc.setRemoteDescription({ type: "answer", sdp: data.answer.sdp });
+              answerSet = true;
+              while (pendingCandidates.length > 0 && !stopped && pc) {
+                const cand = pendingCandidates.shift()!;
+                try {
+                  await pc.addIceCandidate(new RTCIceCandidate(cand));
+                } catch {
+                  // ignore stale candidate
+                }
+              }
+            }
+
+            if (Array.isArray(data.candidates)) {
+              for (const item of data.candidates) {
+                if (typeof item.seq === "number" && item.seq > sinceSeq) {
+                  sinceSeq = item.seq;
+                }
+                if (item.candidate && !stopped && pc) {
+                  if (answerSet) {
+                    try {
+                      await pc.addIceCandidate(new RTCIceCandidate(item.candidate));
+                    } catch {
+                      // ignore stale candidate
+                    }
+                  } else {
+                    pendingCandidates.push(item.candidate);
+                  }
+                }
+              }
+            }
+
+            if (typeof data.lastSeq === "number" && data.lastSeq > sinceSeq) {
+              sinceSeq = data.lastSeq;
+            }
+          } catch {
+            if (stopped) break;
+            await new Promise((r) => window.setTimeout(r, 500));
+          }
+        }
+      } catch {
+        triggerFallback();
+      }
+    };
+
+    void startRtc();
+
+    return () => {
+      stopped = true;
+      rtcFallbackTriggerRef.current = null;
+      rtcFrameReadyTriggerRef.current = null;
+      teardownPeer();
+      setRtcStream(null);
+      setRtcVideoReady(false);
+      setRtcState("closed");
+      void postSignal({ kind: "bye" });
+    };
+  }, [selectedTarget, peerState, peerSessionId, status?.enabled, buildUrl]);
+
+  // Attach MediaStream to whichever <video> element is mounted (portrait or fullscreen)
+  useEffect(() => {
+    const videoEl = isFullscreen ? fullscreenVideoRef.current : portraitVideoRef.current;
+    if (!videoEl || !rtcStream) return;
+    if (videoEl.srcObject !== rtcStream) {
+      videoEl.srcObject = rtcStream;
+    }
+    if (autoRefresh || !rtcVideoReady) {
+      void videoEl.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setRtcVideoReady(false);
+        rtcFallbackTriggerRef.current?.();
+      });
+    } else {
+      videoEl.pause();
+    }
+  }, [rtcStream, isFullscreen, autoRefresh, rtcVideoReady]);
+
+  const handleRtcVideoReady = useCallback(
+    (videoEl: HTMLVideoElement) => {
+      if (videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
+      const nextAspect = videoEl.videoWidth / videoEl.videoHeight;
+      if (Math.abs(nextAspect - displayAspect) > 0.01) {
+        setDisplayAspect(nextAspect);
+      }
+      rtcFrameReadyTriggerRef.current?.();
+    },
+    [displayAspect],
+  );
+
+  const handleRtcVideoError = useCallback(() => {
+    setRtcVideoReady(false);
+    rtcFallbackTriggerRef.current?.();
+  }, []);
+
+  // Fast WebSocket binary JPEG stream + low-latency action channel (upgraded to 1600/q=82 fallback)
   useEffect(() => {
     const isPeer = selectedTarget !== "self";
     const ready = isPeer ? peerState === "active" && Boolean(peerSessionId) : Boolean(status?.enabled);
@@ -648,8 +1108,8 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     }
 
     const params = new URLSearchParams({
-      width: "960",
-      quality: "65",
+      width: "1600",
+      quality: "82",
     });
     if (isPeer && peerSessionId) {
       params.set("target", "peer");
@@ -678,7 +1138,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
           }
           setWsConnected(true);
           setScreenError(null);
-          if (!autoRefreshRef.current) {
+          if (!autoRefreshRef.current || isRtcVideoActiveRef.current) {
             ws.send(JSON.stringify({ type: "config", paused: true }));
           }
         };
@@ -782,18 +1242,18 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     };
   }, [selectedTarget, peerState, peerSessionId, status?.enabled, buildWsUrl, pushFrameUrl, showToast]);
 
-  // Sync pause/resume state to active WS stream
+  // Sync pause/resume state to active WS stream (pause JPEG frames whenever WebRTC H.264 is live)
   useEffect(() => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "config", paused: !autoRefresh }));
+      ws.send(JSON.stringify({ type: "config", paused: !autoRefresh || isRtcVideoActive }));
     }
-  }, [autoRefresh]);
+  }, [autoRefresh, isRtcVideoActive, wsConnected]);
 
-  // Automatic HTTP fallback polling for local Mac when WS is not connected
+  // Automatic HTTP fallback polling for local Mac when WS and WebRTC are not active
   useEffect(() => {
     if (selectedTarget !== "self") return;
-    if (!status?.enabled || wsConnected) return;
+    if (!status?.enabled || wsConnected || isRtcVideoActive) return;
     let cancelled = false;
     let timer: number | null = null;
     const loop = async () => {
@@ -812,7 +1272,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [selectedTarget, status?.enabled, wsConnected, autoRefresh, fetchScreen]);
+  }, [selectedTarget, status?.enabled, wsConnected, isRtcVideoActive, autoRefresh, fetchScreen]);
 
   const handleToggleEnabled = async (next: boolean) => {
     const url = buildUrl("/api/connect/mobile/config");
@@ -845,6 +1305,12 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
 
   const runAction = useCallback(
     async (payload: Record<string, unknown>, refreshAfter = false) => {
+      // Ultra-fast path: send directly over WebRTC DataChannel (sub-15ms)
+      if (sendRtcInput(payload)) {
+        setActionError(null);
+        return;
+      }
+
       // Fast path: send directly over open WebSocket (sub-50ms)
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -957,7 +1423,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
         showToast("网络异常，操作未送达", false);
       }
     },
-    [selectedTarget, peerSessionId, peerState, api, buildUrl, fetchScreen, fetchPeerScreen, showToast],
+    [selectedTarget, peerSessionId, peerState, api, buildUrl, fetchScreen, fetchPeerScreen, showToast, sendRtcInput],
   );
 
   const triggerClickAt = useCallback(
@@ -973,18 +1439,291 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     [runAction],
   );
 
+  const resetZoom = useCallback(() => {
+    setZoom({ scale: 1, tx: 0, ty: 0 });
+  }, []);
+
+  // Reset viewport zoom/pan when toggling fullscreen or switching remote target
+  useEffect(() => {
+    setZoom({ scale: 1, tx: 0, ty: 0 });
+  }, [isFullscreen, selectedTarget]);
+
+  // Accurately invert viewport zoom/pan + object-contain letterbox rect into normalized [0..1] screen coords
+  const mapClientPointToNormalized = useCallback(
+    (clientX: number, clientY: number, stageEl: HTMLDivElement | null): { x: number; y: number } | null => {
+      if (!stageEl) return null;
+      const rect = stageEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+
+      const { scale, tx, ty } = zoomRef.current;
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const ux = (sx - tx) / scale;
+      const uy = (sy - ty) / scale;
+
+      const videoEl = isFullscreen ? fullscreenVideoRef.current : portraitVideoRef.current;
+      const imgEl = isFullscreen ? fullscreenImgRef.current : portraitImgRef.current;
+      let mediaW = displayAspect;
+      let mediaH = 1;
+      if (isRtcVideoActiveRef.current && videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        mediaW = videoEl.videoWidth;
+        mediaH = videoEl.videoHeight;
+      } else if (imgEl && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+        mediaW = imgEl.naturalWidth;
+        mediaH = imgEl.naturalHeight;
+      }
+
+      const fitScale = Math.min(rect.width / mediaW, rect.height / mediaH);
+      const renderedW = mediaW * fitScale;
+      const renderedH = mediaH * fitScale;
+      const offsetX = (rect.width - renderedW) / 2;
+      const offsetY = (rect.height - renderedH) / 2;
+
+      const relX = ux - offsetX;
+      const relY = uy - offsetY;
+      if (relX < 0 || relX > renderedW || relY < 0 || relY > renderedH) {
+        return null;
+      }
+      return {
+        x: Math.max(0, Math.min(1, relX / renderedW)),
+        y: Math.max(0, Math.min(1, relY / renderedH)),
+      };
+    },
+    [displayAspect, isFullscreen],
+  );
+
   const handleScreenStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
     // Prevent double-firing from synthetic click following touchEnd on iOS
     if (Date.now() - lastTouchTapAtRef.current < 450) return;
-    const stageEl = screenStageRef.current;
-    if (!stageEl) return;
-    const rect = stageEl.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    updateCursor({ x, y });
-    triggerClickAt(x, y);
+    const stageEl = isFullscreen ? fullscreenStageRef.current : screenStageRef.current;
+    const coords = mapClientPointToNormalized(e.clientX, e.clientY, stageEl);
+    if (!coords) return;
+    updateCursor(coords);
+    triggerClickAt(coords.x, coords.y);
   };
+
+  const handleViewportTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>, stageEl: HTMLDivElement | null) => {
+      if (!stageEl) return;
+      const prev = viewportGestureRef.current;
+      if (prev?.longPressTimer) {
+        window.clearTimeout(prev.longPressTimer);
+        prev.longPressTimer = null;
+      }
+
+      // 2-finger pinch-to-zoom (1x..3.5x) + simultaneous pan around finger midpoint
+      if (e.touches.length >= 2) {
+        const t0 = e.touches[0]!;
+        const t1 = e.touches[1]!;
+        const rect = stageEl.getBoundingClientRect();
+        const midX = (t0.clientX + t1.clientX) / 2 - rect.left;
+        const midY = (t0.clientY + t1.clientY) / 2 - rect.top;
+        const dist = Math.max(12, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+        const curZoom = zoomRef.current;
+        viewportGestureRef.current = {
+          mode: "pinch",
+          stageEl,
+          startTime: Date.now(),
+          startX: midX,
+          startY: midY,
+          lastX: midX,
+          lastY: midY,
+          totalMove: 0,
+          moved: true,
+          panned: true,
+          longPressFired: false,
+          longPressTimer: null,
+          pinchStartDist: dist,
+          pinchStartScale: curZoom.scale,
+          pinchAnchorContentX: (midX - curZoom.tx) / curZoom.scale,
+          pinchAnchorContentY: (midY - curZoom.ty) / curZoom.scale,
+        };
+        return;
+      }
+
+      const t = e.touches[0];
+      if (!t) return;
+      const now = Date.now();
+      const nextState: ViewportGestureState = {
+        mode: "one",
+        stageEl,
+        startTime: now,
+        startX: t.clientX,
+        startY: t.clientY,
+        lastX: t.clientX,
+        lastY: t.clientY,
+        totalMove: 0,
+        moved: false,
+        panned: false,
+        longPressFired: false,
+        longPressTimer: null,
+        pinchStartDist: 0,
+        pinchStartScale: zoomRef.current.scale,
+        pinchAnchorContentX: 0,
+        pinchAnchorContentY: 0,
+      };
+
+      const startClientX = t.clientX;
+      const startClientY = t.clientY;
+      nextState.longPressTimer = window.setTimeout(() => {
+        const cur = viewportGestureRef.current;
+        if (!cur || cur !== nextState || cur.moved || cur.totalMove >= 8) return;
+        cur.longPressFired = true;
+        cur.longPressTimer = null;
+        const coords = mapClientPointToNormalized(startClientX, startClientY, stageEl);
+        if (!coords) return;
+        if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+          try {
+            navigator.vibrate(14);
+          } catch {
+            // ignore unsupported vibrate
+          }
+        }
+        updateCursor(coords);
+        triggerClickAt(coords.x, coords.y, "right");
+      }, 450);
+
+      viewportGestureRef.current = nextState;
+    },
+    [mapClientPointToNormalized, triggerClickAt, updateCursor],
+  );
+
+  const handleViewportTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const state = viewportGestureRef.current;
+      if (!state) return;
+      const rect = state.stageEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      if (state.mode === "pinch" && e.touches.length >= 2) {
+        const t0 = e.touches[0]!;
+        const t1 = e.touches[1]!;
+        const midX = (t0.clientX + t1.clientX) / 2 - rect.left;
+        const midY = (t0.clientY + t1.clientY) / 2 - rect.top;
+        const dist = Math.max(12, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+        const nextScale = state.pinchStartScale * (dist / state.pinchStartDist);
+        const clampedScale = Math.max(MIN_ZOOM_SCALE, Math.min(MAX_ZOOM_SCALE, nextScale));
+        const rawTx = midX - state.pinchAnchorContentX * clampedScale;
+        const rawTy = midY - state.pinchAnchorContentY * clampedScale;
+        const nextZoom = clampZoomTransform(clampedScale, rawTx, rawTy, rect.width, rect.height);
+        zoomRef.current = nextZoom;
+        setZoom(nextZoom);
+        return;
+      }
+
+      if (state.mode === "one" && e.touches.length === 1) {
+        const t = e.touches[0];
+        if (!t) return;
+        const dx = t.clientX - state.lastX;
+        const dy = t.clientY - state.lastY;
+        state.lastX = t.clientX;
+        state.lastY = t.clientY;
+        state.totalMove += Math.hypot(dx, dy);
+        if (state.totalMove >= 8) {
+          state.moved = true;
+          if (state.longPressTimer) {
+            window.clearTimeout(state.longPressTimer);
+            state.longPressTimer = null;
+          }
+        }
+        if (zoomRef.current.scale > 1.02) {
+          // Pan the zoomed remote viewport smoothly
+          state.panned = true;
+          const cur = zoomRef.current;
+          const nextZoom = clampZoomTransform(cur.scale, cur.tx + dx, cur.ty + dy, rect.width, rect.height);
+          zoomRef.current = nextZoom;
+          setZoom(nextZoom);
+        } else if (state.moved) {
+          // At 1x scale, dragging directly on the screen glides the Mac cursor
+          setIsDraggingCursor(true);
+          updateCursor(
+            {
+              x: cursorRef.current.x + dx / Math.max(200, rect.width),
+              y: cursorRef.current.y + dy / Math.max(140, rect.height),
+            },
+            true,
+          );
+        }
+      }
+    },
+    [updateCursor],
+  );
+
+  const handleViewportTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const state = viewportGestureRef.current;
+      if (!state) return;
+      if (state.longPressTimer) {
+        window.clearTimeout(state.longPressTimer);
+        state.longPressTimer = null;
+      }
+
+      // If transitioning from 2 fingers back to 1 finger while zoomed in, seamlessly continue 1-finger pan
+      if (e.touches.length === 1 && state.mode === "pinch") {
+        const t = e.touches[0]!;
+        viewportGestureRef.current = {
+          mode: "one",
+          stageEl: state.stageEl,
+          startTime: Date.now(),
+          startX: t.clientX,
+          startY: t.clientY,
+          lastX: t.clientX,
+          lastY: t.clientY,
+          totalMove: 99,
+          moved: true,
+          panned: true,
+          longPressFired: false,
+          longPressTimer: null,
+          pinchStartDist: 0,
+          pinchStartScale: zoomRef.current.scale,
+          pinchAnchorContentX: 0,
+          pinchAnchorContentY: 0,
+        };
+        return;
+      }
+
+      if (e.touches.length > 0) return;
+
+      viewportGestureRef.current = null;
+      setIsDraggingCursor(false);
+      const now = Date.now();
+      const elapsed = now - state.startTime;
+      lastTouchTapAtRef.current = now;
+
+      if (state.mode === "pinch" || state.longPressFired || state.moved || state.panned || elapsed >= 320) {
+        return;
+      }
+
+      const coords = mapClientPointToNormalized(state.startX, state.startY, state.stageEl);
+      if (!coords) return;
+
+      const prevTap = lastDirectTapRef.current;
+      const isDoubleTap =
+        prevTap !== null &&
+        now - prevTap.at < 300 &&
+        Math.hypot(coords.x - prevTap.x, coords.y - prevTap.y) < 0.06;
+
+      updateCursor(coords);
+      if (isDoubleTap) {
+        lastDirectTapRef.current = null;
+        triggerClickAt(coords.x, coords.y, "double");
+      } else {
+        lastDirectTapRef.current = { at: now, x: coords.x, y: coords.y };
+        triggerClickAt(coords.x, coords.y, "left");
+      }
+    },
+    [mapClientPointToNormalized, triggerClickAt, updateCursor],
+  );
+
+  const handleViewportTouchCancel = useCallback(() => {
+    const state = viewportGestureRef.current;
+    if (state?.longPressTimer) {
+      window.clearTimeout(state.longPressTimer);
+      state.longPressTimer = null;
+    }
+    viewportGestureRef.current = null;
+    setIsDraggingCursor(false);
+  }, []);
 
   const triggerLightHaptic = useCallback((ms = 10) => {
     if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
@@ -1344,6 +2083,16 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     [flushScrollDelta, triggerClickAt, triggerLightHaptic],
   );
 
+  const handleTrackpadTouchCancel = useCallback(() => {
+    const state = trackpadStateRef.current;
+    if (state?.longPressTimer) {
+      window.clearTimeout(state.longPressTimer);
+      state.longPressTimer = null;
+    }
+    trackpadStateRef.current = null;
+    setIsDraggingCursor(false);
+  }, []);
+
   const isPeerMode = selectedTarget !== "self";
   const isControlReady = isPeerMode ? peerState === "active" : Boolean(status?.enabled);
 
@@ -1470,23 +2219,86 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
     </>
   );
 
+  const renderZoomResetBadge = () =>
+    zoom.scale > 1.02 ? (
+      <button
+        type="button"
+        aria-label="重置缩放至 1x"
+        onTouchStart={(e) => e.stopPropagation()}
+        onTouchMove={(e) => e.stopPropagation()}
+        onTouchEnd={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          resetZoom();
+        }}
+        className="tp-tap"
+        style={{
+          position: "absolute",
+          left: 10,
+          top: 10,
+          zIndex: 20,
+          height: 26,
+          minHeight: 26,
+          padding: "0 10px",
+          borderRadius: 999,
+          border: "0.5px solid rgba(255,255,255,0.22)",
+          background: "rgba(18,18,22,0.78)",
+          backdropFilter: "blur(10px)",
+          WebkitBackdropFilter: "blur(10px)",
+          color: "#FFFFFF",
+          fontSize: 11.5,
+          fontWeight: 600,
+          fontVariantNumeric: "tabular-nums",
+          boxShadow: "0 4px 12px rgba(0,0,0,0.36)",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 5,
+        }}
+      >
+        <span>{zoom.scale.toFixed(1)}x</span>
+        <span style={{ opacity: 0.72 }}>· 1x</span>
+      </button>
+    ) : null;
+
   const renderFullscreenPortal = () => {
     if (!isFullscreen || !isControlReady || typeof document === "undefined" || !document.body) {
       return null;
     }
+    const hasVisual = Boolean(screenBlobUrl || rtcStream);
     return createPortal(
       <div
-        onTouchStart={handleTrackpadTouchStart}
-        onTouchMove={handleTrackpadTouchMove}
-        onTouchEnd={handleTrackpadTouchEnd}
-        onTouchCancel={handleTrackpadTouchEnd}
+        onTouchStart={(e) => {
+          if (fullscreenStageRef.current) {
+            handleViewportTouchStart(e, fullscreenStageRef.current);
+          } else {
+            handleTrackpadTouchStart(e);
+          }
+        }}
+        onTouchMove={(e) => {
+          if (viewportGestureRef.current) {
+            handleViewportTouchMove(e);
+          } else {
+            handleTrackpadTouchMove(e);
+          }
+        }}
+        onTouchEnd={(e) => {
+          if (viewportGestureRef.current) {
+            handleViewportTouchEnd(e);
+          } else {
+            handleTrackpadTouchEnd(e);
+          }
+        }}
+        onTouchCancel={() => {
+          handleViewportTouchCancel();
+          handleTrackpadTouchCancel();
+        }}
         style={{
           position: "fixed",
           inset: 0,
           width: "100vw",
           height: "100dvh",
           zIndex: 9999,
-          background: "#000000",
+          background: "#0B0D0E",
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
@@ -1496,10 +2308,11 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
           WebkitUserSelect: "none",
         }}
       >
-        {/* Edge-to-edge fitted live Mac display with 1:1 virtual cursor */}
-        {screenBlobUrl ? (
+        {/* Edge-to-edge fitted live Mac display with WebRTC H.264 + Pinch-to-Zoom + 1:1 virtual cursor */}
+        {hasVisual ? (
           <div
             ref={fullscreenStageRef}
+            onClick={handleScreenStageClick}
             style={{
               position: "relative",
               width: "100%",
@@ -1510,21 +2323,58 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
               overflow: "hidden",
             }}
           >
-            <img
-              src={screenBlobUrl}
-              alt="Mac 全屏画面"
-              draggable={false}
-              onLoad={(e) => handleScreenImgLoad(e.currentTarget)}
+            <div
               style={{
+                position: "relative",
                 width: "100%",
                 height: "100%",
-                objectFit: "fill",
-                display: "block",
-                userSelect: "none",
-                pointerEvents: "none",
+                transformOrigin: "0 0",
+                transform: `translate3d(${zoom.tx}px, ${zoom.ty}px, 0) scale(${zoom.scale})`,
+                willChange: "transform",
               }}
-            />
-            {renderVirtualCursorOverlay()}
+            >
+              {rtcStream && (
+                <video
+                  ref={fullscreenVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  onLoadedData={(e) => handleRtcVideoReady(e.currentTarget)}
+                  onPlaying={(e) => handleRtcVideoReady(e.currentTarget)}
+                  onError={handleRtcVideoError}
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "contain",
+                    display: "block",
+                    position: isRtcVideoActive ? "relative" : "absolute",
+                    inset: 0,
+                    opacity: isRtcVideoActive ? 1 : 0,
+                    userSelect: "none",
+                    pointerEvents: "none",
+                  }}
+                />
+              )}
+              {!isRtcVideoActive && screenBlobUrl && (
+                <img
+                  ref={fullscreenImgRef}
+                  src={screenBlobUrl}
+                  alt="Mac 全屏画面"
+                  draggable={false}
+                  onLoad={(e) => handleScreenImgLoad(e.currentTarget)}
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "contain",
+                    display: "block",
+                    userSelect: "none",
+                    pointerEvents: "none",
+                  }}
+                />
+              )}
+              {renderVirtualCursorOverlay()}
+            </div>
+            {renderZoomResetBadge()}
           </div>
         ) : (
           <div style={{ color: "rgba(255,255,255,0.75)", fontSize: 13 }}>
@@ -1997,7 +2847,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                     fontWeight: 500,
                   }}
                 >
-                  {autoRefresh ? (wsConnected ? "极速" : "实时") : "暂停"}
+                  {autoRefresh ? (isRtcVideoActive ? "WebRTC" : wsConnected ? "极速" : "实时") : "暂停"}
                 </button>
                 <button
                   type="button"
@@ -2410,14 +3260,14 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                   touchAction: "none",
                 }}
               >
-                {screenBlobUrl ? (
+                {screenBlobUrl || rtcStream ? (
                   <div
                     ref={screenStageRef}
                     onClick={handleScreenStageClick}
-                    onTouchStart={handleTrackpadTouchStart}
-                    onTouchMove={handleTrackpadTouchMove}
-                    onTouchEnd={handleTrackpadTouchEnd}
-                    onTouchCancel={handleTrackpadTouchEnd}
+                    onTouchStart={(e) => handleViewportTouchStart(e, screenStageRef.current)}
+                    onTouchMove={handleViewportTouchMove}
+                    onTouchEnd={handleViewportTouchEnd}
+                    onTouchCancel={handleViewportTouchCancel}
                     style={{
                       position: "relative",
                       width: "100%",
@@ -2431,23 +3281,60 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                       WebkitUserSelect: "none",
                     }}
                   >
-                    <img
-                      src={screenBlobUrl}
-                      alt="Mac 屏幕"
-                      draggable={false}
-                      onLoad={(e) => handleScreenImgLoad(e.currentTarget)}
+                    <div
                       style={{
+                        position: "relative",
                         width: "100%",
                         height: "100%",
-                        objectFit: "fill",
-                        display: "block",
-                        userSelect: "none",
-                        pointerEvents: "none",
+                        transformOrigin: "0 0",
+                        transform: `translate3d(${zoom.tx}px, ${zoom.ty}px, 0) scale(${zoom.scale})`,
+                        willChange: "transform",
                       }}
-                    />
+                    >
+                      {rtcStream && (
+                        <video
+                          ref={portraitVideoRef}
+                          autoPlay
+                          playsInline
+                          muted
+                          onLoadedData={(e) => handleRtcVideoReady(e.currentTarget)}
+                          onPlaying={(e) => handleRtcVideoReady(e.currentTarget)}
+                          onError={handleRtcVideoError}
+                          style={{
+                            width: "100%",
+                            height: "100%",
+                            objectFit: "contain",
+                            display: "block",
+                            position: isRtcVideoActive ? "relative" : "absolute",
+                            inset: 0,
+                            opacity: isRtcVideoActive ? 1 : 0,
+                            userSelect: "none",
+                            pointerEvents: "none",
+                          }}
+                        />
+                      )}
+                      {!isRtcVideoActive && screenBlobUrl && (
+                        <img
+                          ref={portraitImgRef}
+                          src={screenBlobUrl}
+                          alt="Mac 屏幕"
+                          draggable={false}
+                          onLoad={(e) => handleScreenImgLoad(e.currentTarget)}
+                          style={{
+                            width: "100%",
+                            height: "100%",
+                            objectFit: "contain",
+                            display: "block",
+                            userSelect: "none",
+                            pointerEvents: "none",
+                          }}
+                        />
+                      )}
 
-                    {/* Touch Ripple Overlay (native macOS cursor is included in stream) */}
-                    {renderVirtualCursorOverlay()}
+                      {/* Touch Ripple Overlay (native macOS cursor is included in stream) */}
+                      {renderVirtualCursorOverlay()}
+                    </div>
+                    {renderZoomResetBadge()}
                   </div>
                 ) : (
                   <div
@@ -2499,7 +3386,7 @@ export function RemoteControlSheet({ apiBase, api, friends = [], initialTarget, 
                 onTouchStart={handleTrackpadTouchStart}
                 onTouchMove={handleTrackpadTouchMove}
                 onTouchEnd={handleTrackpadTouchEnd}
-                onTouchCancel={handleTrackpadTouchEnd}
+                onTouchCancel={handleTrackpadTouchCancel}
                 onClick={() => {
                   // Prevent double-firing from synthetic click following touchEnd on iOS
                   if (Date.now() - lastTouchTapAtRef.current < 450) return;

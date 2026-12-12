@@ -44,6 +44,7 @@ import { handleEnginesConnectRoutes, handleFsMiniAppSdkRoutes, handleStoreRemote
 import { handleInternalNotifyWorkflowRoutes, handleStudioCrudRoutes, handleWakeupLoopRoutes, handleWakeupSkillGetRoutes } from "./routes/workflows.ts";
 import { handleBrowserHandoffRoutes } from "./routes/browser-handoff.ts";
 import { handleRemoteWebRtcRoutes } from "./routes/remote-webrtc.ts";
+import { handleLocalPreviewProxyRoutes } from "./routes/local-preview-proxy.ts";
 
 const execFileAsync = promisify(execFile);
 const attachmentThumbInflight = new Map<string, Promise<string | null>>();
@@ -477,6 +478,8 @@ export function createRequestHandler(
         sendJson(res, 404, { ok: false, error: `Unknown remote-control route: ${method} ${pathname}` });
         return;
       }
+
+      if (await handleLocalPreviewProxyRoutes({ fcGuard, getPort, remoteAccess: remoteAccessCfg }, req, res, method, pathname, url)) return;
 
       const miniAppProxyMatch = matchMiniAppProxyPath(pathname);
       if (

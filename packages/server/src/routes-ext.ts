@@ -199,6 +199,7 @@ import {
   normalizeCredentialOrigin,
   removeSiteCredential,
   saveSiteCredential,
+  storeCredentialAndIssueRef,
 } from "./runtime/credential-vault.ts";
 import {
   AUTO_OTP_PERMISSION_KV_KEY,
@@ -258,6 +259,9 @@ export interface LoginChallengeSubmission {
   ok: boolean;
   values: Record<string, string>;
   otpFetched: boolean;
+  credRefId?: string;
+  origin?: string;
+  maskedUsername?: string;
 }
 
 const pendingLoginChallengeWaiters = new Map<string, (res: LoginChallengeSubmission) => void>();
@@ -6107,7 +6111,23 @@ export async function handleExtendedMutationRoute(
 
     const challenge = existingCard.loginChallenge;
     const action = typeof body.action === "string" ? body.action.trim() : "submit";
-    const targetOrigin = normalizeCredentialOrigin(challenge?.url || challenge?.siteName || "");
+    let liveBrowserUrl = getLiveBrowserRoomUrl(cardThreadId);
+    if (!normalizeCredentialOrigin(liveBrowserUrl) && !process.env.VITEST && process.env.THREE_PACE_TEST_MODE !== "1") {
+      try {
+        const liveStatus = await getLiveBrowserStatus(store.dataDir, { roomId: cardThreadId });
+        if (liveStatus?.url && /^https?:\/\//i.test(liveStatus.url)) {
+          liveBrowserUrl = liveStatus.url;
+        }
+      } catch {
+        // ignore transient bridge lookup errors
+      }
+    }
+    const liveOrigin = normalizeCredentialOrigin(liveBrowserUrl);
+    const challengeOrigin = normalizeCredentialOrigin(challenge?.url || "");
+    const targetOrigin =
+      liveOrigin ||
+      challengeOrigin ||
+      normalizeCredentialOrigin(challenge?.siteName || "");
 
     if (action === "cancel") {
       const waiter = pendingLoginChallengeWaiters.get(cardId);
@@ -6244,8 +6264,10 @@ export async function handleExtendedMutationRoute(
       }
     }
 
-    // Save to encrypted local credential vault ONLY when user explicitly ticks remember === true
-    if (action === "submit" && body.remember === true && targetOrigin) {
+    // Persist credentials in AES-256-GCM vault via storeCredentialAndIssueRef (survives restarts!)
+    // and issue an opaque credRefId (NEVER expose plaintext password to card result / AI / logs).
+    let issuedCredRef: { credRefId: string; origin: string; maskedUsername: string } | null = null;
+    if ((action === "submit" || action === "use_saved") && targetOrigin) {
       const usernameVal =
         memValues.email ||
         memValues.username ||
@@ -6260,13 +6282,46 @@ export async function handleExtendedMutationRoute(
         )?.[1];
       if (usernameVal || passwordVal) {
         try {
-          saveSiteCredential(store.dataDir, {
+          issuedCredRef = storeCredentialAndIssueRef({
+            dataDir: store.dataDir,
             origin: targetOrigin,
-            ...(usernameVal ? { username: usernameVal } : {}),
-            ...(passwordVal !== undefined ? { password: passwordVal } : {}),
+            username: usernameVal ?? "",
+            password: passwordVal ?? "",
+            siteName: challenge?.siteName,
+            remember: body.remember !== false,
           });
+          // If the site redirected to an SSO/auth origin (e.g. chatbot.com -> accounts.livechat.com),
+          // also remember under challengeOrigin so future pre-redirect lookups recognize the saved account.
+          if (body.remember !== false && challengeOrigin && challengeOrigin !== targetOrigin) {
+            try {
+              storeCredentialAndIssueRef({
+                dataDir: store.dataDir,
+                origin: challengeOrigin,
+                username: usernameVal ?? "",
+                password: passwordVal ?? "",
+                siteName: challenge?.siteName,
+                remember: true,
+              });
+            } catch {
+              // best-effort secondary alias
+            }
+          }
         } catch {
-          // Non-fatal: do not block login submission if vault write fails
+          // Wipe in-memory secrets before returning error; NEVER mark signed_in if vault storage failed
+          for (const k of Object.keys(memValues)) {
+            memValues[k] = "";
+            delete memValues[k];
+          }
+          return {
+            handled: true,
+            status: 500,
+            payload: {
+              ok: false,
+              code: "VAULT_STORAGE_FAILED",
+              error: "加密凭据库写入失败，卡片保持待处理状态",
+              cardId,
+            },
+          };
         }
       }
     }
@@ -6276,7 +6331,7 @@ export async function handleExtendedMutationRoute(
     //   1) Direct server-side live browser fill (verified exact origin match), and/or
     //   2) Direct in-memory waiter registered via waitForLoginChallenge(cardId).
     let browserFilled = 0;
-    const liveBrowserOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(cardThreadId));
+    const liveBrowserOrigin = normalizeCredentialOrigin(liveBrowserUrl);
     if (targetOrigin && liveBrowserOrigin && liveBrowserOrigin === targetOrigin && challenge) {
       for (const [fieldName, fieldVal] of Object.entries(memValues)) {
         if (!fieldVal) continue;
@@ -6316,7 +6371,18 @@ export async function handleExtendedMutationRoute(
     if (waiter) {
       pendingLoginChallengeWaiters.delete(cardId);
       const deliveryCopy = { ...memValues };
-      waiter({ ok: true, values: deliveryCopy, otpFetched });
+      waiter({
+        ok: true,
+        values: deliveryCopy,
+        otpFetched,
+        ...(issuedCredRef
+          ? {
+              credRefId: issuedCredRef.credRefId,
+              origin: issuedCredRef.origin,
+              maskedUsername: issuedCredRef.maskedUsername,
+            }
+          : {}),
+      });
       waiterDelivered = true;
     }
     // Always wipe in-memory secrets/OTPs immediately after use
@@ -6360,6 +6426,13 @@ export async function handleExtendedMutationRoute(
         ok: true,
         status: "signed_in",
         cardId,
+        ...(issuedCredRef
+          ? {
+              credRefId: issuedCredRef.credRefId,
+              origin: issuedCredRef.origin,
+              maskedUsername: issuedCredRef.maskedUsername,
+            }
+          : {}),
         otpFetched,
         filledFields,
         browserFilled,

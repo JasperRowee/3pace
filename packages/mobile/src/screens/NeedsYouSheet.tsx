@@ -18,8 +18,9 @@ export function NeedsYouSheet({ items, snapshot, onClose, onResolve, onOpenThrea
     const map = new Map<string, ActionCardPayload>();
     if (!snapshot?.messagesByThread) return map;
     for (const msgs of Object.values(snapshot.messagesByThread)) {
+      if (!Array.isArray(msgs)) continue;
       for (const m of msgs) {
-        if (m.actionCard) map.set(m.actionCard.id, m.actionCard);
+        if (m?.actionCard) map.set(m.actionCard.id, m.actionCard);
       }
     }
     return map;
@@ -71,7 +72,12 @@ export function NeedsYouSheet({ items, snapshot, onClose, onResolve, onOpenThrea
           className="tp-scroll-y"
           style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}
         >
-          {items.map((item) => {
+          {items.length === 0 ? (
+            <div style={{ padding: "28px 12px", textAlign: "center", fontSize: 13, color: "var(--m-ink-3)" }}>
+              暂无待拍板事项
+            </div>
+          ) : (
+            items.map((item) => {
             const linkedCard = item.actionCardId ? actionCardById.get(item.actionCardId) : undefined;
             const requiredApprovals = linkedCard?.requiredApprovals ?? 0;
             const isMultisig = requiredApprovals > 1;
@@ -264,7 +270,8 @@ export function NeedsYouSheet({ items, snapshot, onClose, onResolve, onOpenThrea
                 </div>
               </div>
             );
-          })}
+            })
+          )}
         </div>
       </div>
     </div>

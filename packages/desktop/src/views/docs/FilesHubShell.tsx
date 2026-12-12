@@ -1,17 +1,19 @@
-import type { DocItem, DocKind, MountedFolder } from "@3pace/shared";
+import type { DocItem, MountedFolder } from "@3pace/shared";
 import { BotAvatar } from "@3pace/ui";
 import {
   ArrowLeft,
   ArrowUpRight,
   Check,
   ChevronRight,
-  Clapperboard,
   ClipboardCopy,
-  Code2,
   Copy,
   ExternalLink,
   Eye,
   FileCheck2,
+  Folder,
+  FolderTree,
+  LayoutGrid,
+  List,
   FileSpreadsheet,
   FileText,
   FolderGit2,
@@ -20,12 +22,9 @@ import {
   FolderPlus,
   Loader2,
   MoreHorizontal,
-  PenTool,
   Pencil,
   Plus,
-  Presentation,
   Search,
-  Shapes,
   Share2,
   SlidersHorizontal,
   Sparkles,
@@ -36,6 +35,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  Component,
+  Suspense,
+  lazy,
+  memo,
+  useLayoutEffect,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -44,16 +49,14 @@ import {
   type ChangeEvent,
   type DragEvent,
 } from "react";
-import { ShareAccessModal } from "../../components/ShareAccessModal.tsx";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { isDocSharedWithMe } from "./DocsLeftTree.tsx";
-import { newDesignContent } from "./design/newDesignScene.ts";
 import { type DocCardPreviewData, FileCardPreviewSurface } from "./FileCardPreviewSurface.tsx";
 import {
   getDefaultDocCreatePayload,
   getDocFileExtension,
   isFolderDoc,
+  isRemoteSharedDoc as isDocSharedWithMe,
   readFileAsBase64,
   resolveDocAssetUrl,
 } from "./docTemplates.ts";
@@ -65,17 +68,92 @@ import {
 const API_ORIGIN =
   typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
 
-type ExtendedDoc = DocItem & {
-  fileUrl?: string | null;
-  fileName?: string | null;
-  fileSizeBytes?: number | null;
-  fileMime?: string | null;
-  pdfUrl?: string | null;
-  pdfFileName?: string | null;
-  pdfSizeBytes?: number | null;
-  category?: string | null;
-  deletedAt?: number | null;
-};
+const ShareAccessModal = lazy(() =>
+  import("../../components/ShareAccessModal.tsx").then((m) => ({ default: m.ShareAccessModal })),
+);
+const PdfPreview = lazy(() =>
+  import("./PdfFileViewer.tsx").then((m) => ({ default: m.PdfFileViewer })),
+);
+const ArchivePreview = lazy(() =>
+  import("./ArchiveFileViewer.tsx").then((m) => ({ default: m.ArchiveFileViewer })),
+);
+
+export class FilesErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? (
+      <div role="alert" className="flex flex-1 items-center justify-center gap-2 text-[13px]">
+        加载失败
+        <button className="tp-btn tp-btn-secondary tp-btn-sm" onClick={() => this.setState({ failed: false })}>重试</button>
+      </div>
+    ) : this.props.children;
+  }
+}
+
+// The desktop client exposes mutations but no getDoc. Keep the read abortable at the transport.
+export async function getFullDoc(id: string, signal?: AbortSignal): Promise<DocItem | null> {
+  try {
+    const response = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(id)}`, { signal });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const doc: DocItem = data?.doc ?? data;
+    if (data?.ok === false || doc?.id !== id || !doc.kind || isFolderDoc(doc)) return null;
+    if (doc.kind === "file" && !doc.fileUrl && doc.fileAttachmentId) {
+      return { ...doc, fileUrl: "/api/attachments/" + encodeURIComponent(doc.fileAttachmentId) };
+    }
+    if (doc.kind === "pdf" && !doc.pdfUrl) {
+      const pdfUrl = doc.fileUrl || (doc.pdfAttachmentId && "/api/attachments/" + encodeURIComponent(doc.pdfAttachmentId));
+      return pdfUrl ? { ...doc, pdfUrl } : null;
+    }
+    return doc;
+  } catch {
+    return null;
+  }
+}
+
+export async function materializeDocPath(id: string, signal?: AbortSignal): Promise<string | null> {
+  try {
+    const response = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(id)}/materialize-path`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", signal,
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data?.ok && typeof data.filePath === "string" ? data.filePath : null;
+  } catch {
+    return null;
+  }
+}
+
+export type NativeAction = "open" | "reveal";
+
+export async function runNativeAction(action: NativeAction, path: string): Promise<boolean> {
+  try {
+    const bridge = window.threePace;
+    if (action === "reveal") return Boolean(await bridge?.revealInFinder?.(path));
+    if (bridge?.openExternalPath) return await bridge.openExternalPath(path);
+    const legacy = window.threePaceDesktop as { openPath?: (path: string) => Promise<boolean> } | undefined;
+    return Boolean(await legacy?.openPath?.(path));
+  } catch {
+    return false;
+  }
+}
+
+type DragBridge = NonNullable<Window["threePace"]> & { startFileDrag?: (path: string) => void };
+type ExtendedDoc = DocItem & { deletedAt?: number | null };
+
+const CARD_ACTION = "tp-icon-btn tp-icon-btn-sm !rounded-full !bg-[var(--bg-elevated)] shadow-sm transition-opacity group-hover:opacity-100 group-focus-within:opacity-100";
+
+function filterStyle(active: boolean) {
+  return {
+    background: active ? "var(--accent)" : "var(--bg-card)",
+    color: active ? "var(--accent-ink)" : "var(--ink-secondary)",
+  };
+}
 
 type KindScope = "all" | "folder" | "file";
 type FileTypeFilter = "all" | "docs" | "ui-present" | "board" | "code" | "media";
@@ -90,63 +168,11 @@ export interface FilesHubShellProps {
   onOpenMountedFolder: (folder: MountedFolder) => void;
 }
 
-interface CreateActionTile {
-  id: string;
-  kind: DocKind;
-  title: string;
-  sub: string;
-  bg: string;
-  iconColor: string;
-  icon: typeof FileText;
-}
-
-const CREATE_TILES: CreateActionTile[] = [
-  {
-    id: "doc",
-    kind: "doc",
-    title: "文档",
-    sub: "文字 · 表格 · PDF 多页合一",
-    bg: "linear-gradient(135deg, #F5F6F8 0%, #EBEDF2 100%)",
-    iconColor: "#18181B",
-    icon: FileText,
-  },
-  {
-    id: "slide",
-    kind: "slide",
-    title: "演示与 UI",
-    sub: "PPT 幻灯片 · Figma 多画板",
-    bg: "linear-gradient(135deg, #FFF7ED 0%, #FFEDD5 100%)",
-    iconColor: "#D97706",
-    icon: Presentation,
-  },
-  {
-    id: "board",
-    kind: "board",
-    title: "画板",
-    sub: "矢量路径 · 锚点编辑 · 组件库",
-    bg: "linear-gradient(135deg, #ECFDF5 0%, #D5F5E7 100%)",
-    iconColor: "#059669",
-    icon: Shapes,
-  },
-  {
-    id: "code",
-    kind: "code",
-    title: "代码",
-    sub: "IDE · 终端 · 工程预览",
-    bg: "linear-gradient(135deg, #232429 0%, #141518 100%)",
-    iconColor: "#FAFAFA",
-    icon: Code2,
-  },
-  {
-    id: "media",
-    kind: "media",
-    title: "媒体",
-    sub: "素材库 · 图片/视频编辑 · AI 导演",
-    bg: "linear-gradient(135deg, #FDF2F8 0%, #F9DFEE 100%)",
-    iconColor: "#BE185D",
-    icon: Clapperboard,
-  },
-];
+const CREATE_TILES = [
+  { kind: "doc", title: "文档", sub: "富文本与 Markdown", icon: FileText, color: "#4F46E5" },
+  { kind: "sheet", title: "表格", sub: "数据与公式", icon: FileSpreadsheet, color: "#059669" },
+  { kind: "pdf_template", title: "PDF 模板", sub: "发票与报价单", icon: FileCheck2, color: "#DC2626" },
+] as const;
 
 function inferUploadMime(file: File): string {
   if (file.type && file.type.trim()) return file.type;
@@ -227,13 +253,13 @@ function getKindMeta(doc: ExtendedDoc): { label: string; dot: string } {
   if (doc.kind === "slide") return { label: "PPT", dot: "#D97706" };
   if (doc.kind === "design") return { label: "UI", dot: "#4F46E5" };
   if (doc.kind === "board") return { label: "画板", dot: "#059669" };
-  if (doc.kind === "code") return { label: "代码", dot: "#18181B" };
+  if (doc.kind === "code") return { label: "代码", dot: "var(--ink-primary)" };
   if (doc.kind === "media") return { label: "媒体", dot: "#BE185D" };
   const ext = (doc.fileName || "").split(".").pop()?.toUpperCase();
   if (ext && ext.length <= 5 && ext !== (doc.fileName || "").toUpperCase()) {
-    return { label: ext, dot: "#52525B" };
+    return { label: ext, dot: "var(--ink-secondary)" };
   }
-  return { label: "文档", dot: "#52525B" };
+  return { label: "文档", dot: "var(--ink-secondary)" };
 }
 
 function matchesTypeFilter(doc: ExtendedDoc, filter: FileTypeFilter): boolean {
@@ -252,21 +278,6 @@ function matchesTypeFilter(doc: ExtendedDoc, filter: FileTypeFilter): boolean {
   if (filter === "code") return doc.kind === "code";
   if (filter === "media") return doc.kind === "media" || isImageDoc(doc);
   return true;
-}
-
-function extractTextSnippet(content?: string): string {
-  if (!content) return "";
-  const trimmed = content.trim();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      if (typeof parsed.title === "string") return parsed.title;
-      return "";
-    } catch {
-      return "";
-    }
-  }
-  return trimmed.replace(/[#*`>_]/g, "").replace(/\s+/g, " ").slice(0, 120);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -299,14 +310,12 @@ function SculpturalFolderCard({
       {/* Folder Back Shell + Top-Left Tab */}
       <div
         className="absolute top-0 left-0 h-[24px] w-[44%] rounded-t-[10px]"
-        style={{ background: isMounted ? "#E2E5EE" : "#E8E9EE" }}
+        style={{ background: "color-mix(in srgb, #F59E0B 50%, var(--bg-card))" }}
       />
       <div
         className="absolute inset-x-0 top-[12px] bottom-0 rounded-[16px] rounded-tl-[6px]"
         style={{
-          background: isMounted
-            ? "linear-gradient(180deg, #E7EAF3 0%, #DCE0EC 100%)"
-            : "linear-gradient(180deg, #ECEEF2 0%, #E3E5EA 100%)",
+          background: "color-mix(in srgb, #F59E0B 38%, var(--bg-card))",
         }}
       />
 
@@ -314,15 +323,15 @@ function SculpturalFolderCard({
       {(count > 0 || isMounted) && (
         <>
           <div
-            className="absolute right-4 left-6 top-[16px] h-[54px] -rotate-[2deg] rounded-[9px] bg-white/85 transition-transform duration-300 ease-out group-hover:-translate-y-1.5 group-hover:-rotate-[3deg]"
+            className="absolute right-4 left-6 top-[16px] h-[54px] -rotate-[2deg] rounded-[9px] bg-[var(--bg-elevated)]/85 transition-transform duration-300 ease-out group-hover:-translate-y-1.5 group-hover:-rotate-[3deg]"
             style={{ boxShadow: "0 2px 8px rgba(15, 23, 42, 0.05)" }}
           />
           <div
-            className="absolute right-6 left-4 top-[20px] h-[54px] rotate-[1.4deg] rounded-[9px] bg-white p-2.5 transition-transform duration-300 ease-out group-hover:-translate-y-2.5 group-hover:rotate-[2deg]"
+            className="absolute right-6 left-4 top-[20px] h-[54px] rotate-[1.4deg] rounded-[9px] bg-[var(--bg-elevated)] p-2.5 transition-transform duration-300 ease-out group-hover:-translate-y-2.5 group-hover:rotate-[2deg]"
             style={{ boxShadow: "0 3px 10px rgba(15, 23, 42, 0.06)" }}
           >
-            <div className="h-1 w-10 rounded-full bg-[#E4E4E7]" />
-            <div className="mt-1.5 h-1 w-16 rounded-full bg-[#F4F4F5]" />
+            <div className="h-1 w-10 rounded-full bg-[var(--bg-raised)]" />
+            <div className="mt-1.5 h-1 w-16 rounded-full bg-[var(--bg-card)]" />
           </div>
         </>
       )}
@@ -331,8 +340,8 @@ function SculpturalFolderCard({
       <div
         className="absolute inset-x-0 top-[34px] bottom-0 flex flex-col justify-between rounded-[15px] px-4 py-3 transition-shadow duration-200 group-hover:shadow-[0_12px_28px_-10px_rgba(15,23,42,0.12)]"
         style={{
-          background: "linear-gradient(180deg, #FBFBFD 0%, #F3F4F7 100%)",
-          boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 2px rgba(15, 23, 42, 0.05)",
+          background: "linear-gradient(180deg, var(--bg-elevated), color-mix(in srgb, #F59E0B 10%, var(--bg-card)))",
+          boxShadow: "var(--shadow-xs), inset 0 0 0 0.5px var(--edge-hairline)",
         }}
       >
         <div className="flex items-center justify-between">
@@ -347,16 +356,16 @@ function SculpturalFolderCard({
               {hasImg && <span className="h-1.5 w-1.5 rounded-full bg-[#7C3AED]/70" title="含图片" />}
               {hasSheet && <span className="h-1.5 w-1.5 rounded-full bg-[#059669]/70" title="含表格" />}
               {!hasPdf && !hasImg && !hasSheet && (
-                <span className="h-1.5 w-1.5 rounded-full bg-[#D4D4D8]" />
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--ink-muted)]" />
               )}
             </div>
           )}
-          <span className="tp-tabular text-[11px] font-medium text-[#71717A]">
+          <span className="tp-tabular text-[11px] font-medium text-[var(--ink-tertiary)]">
             {isMounted ? "IDE" : `${count} 项`}
           </span>
         </div>
 
-        <div className="truncate text-[11px] text-[#A1A1AA]">
+        <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
           {isMounted
             ? mountedPath || "已挂载本地目录"
             : count === 0
@@ -395,15 +404,28 @@ function EditorialFileCardSurface({
 /* Main Page                                                                  */
 /* -------------------------------------------------------------------------- */
 
-export function FilesHubShell({
+type State = ReturnType<typeof useAppState>;
+type HubData = Pick<State["snapshot"], "docs" | "docCategories" | "me" | "projects" | "bots" | "friends" | "mountedFolders">;
+
+export function FilesHubShell(props: FilesHubShellProps) {
+  const { snapshot, updateDocOptimistic, refreshSnapshot } = useAppState();
+  const { docs, docCategories, me, projects, bots, friends, mountedFolders } = snapshot;
+  const data = useMemo(() => ({ docs, docCategories, me, projects, bots, friends, mountedFolders }),
+    [docs, docCategories, me, projects, bots, friends, mountedFolders]);
+  return <Hub {...props} snapshot={data} updateDocOptimistic={updateDocOptimistic} refreshSnapshot={refreshSnapshot} />;
+}
+
+const Hub = memo(function Hub({
+  snapshot,
+  updateDocOptimistic,
+  refreshSnapshot,
   initialFolderId = null,
   requestedFolderId = null,
   onClearRequestedFolderId,
   onFolderChange,
   onOpenDoc,
   onOpenMountedFolder,
-}: FilesHubShellProps) {
-  const { snapshot, updateDocOptimistic, refreshSnapshot } = useAppState();
+}: FilesHubShellProps & Pick<State, "updateDocOptimistic" | "refreshSnapshot"> & { snapshot: HubData }) {
 
   const [kindScope, setKindScope] = useState<KindScope>("all");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
@@ -418,8 +440,9 @@ export function FilesHubShell({
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<ExtendedDoc | null>(null);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
-  const [previewsById, setPreviewsById] = useState<Record<string, DocCardPreviewData>>({});
-  const fetchedPreviewRevRef = useRef<Map<string, number>>(new Map());
+  const [listView, setListView] = useState(false);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const treeRef = useRef<HTMLDivElement>(null);
 
   // Action states
   const [uploading, setUploading] = useState(false);
@@ -442,66 +465,71 @@ export function FilesHubShell({
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
-  const materializedPathCacheRef = useRef<Map<string, string>>(new Map());
-  const materializingInflightRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  // Keep just the current drag candidate. A rename or edit invalidates the prepared file.
+  const dragPath = useRef<{
+    key: string;
+    controller: AbortController;
+    pending: Promise<string | null>;
+    path?: string;
+  } | null>(null);
+  const noticeTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => {
+    window.clearTimeout(noticeTimer.current);
+    dragPath.current?.controller.abort();
+    dragPath.current = null;
+  }, []);
 
   const showNotice = useCallback((tone: "info" | "err", text: string) => {
     setNotice({ tone, text });
-    window.setTimeout(() => {
-      setNotice((curr) => (curr?.text === text ? null : curr));
-    }, 3400);
+    window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 3400);
   }, []);
 
-  const prewarmDocPath = useCallback(async (docId: string): Promise<string | null> => {
-    const cached = materializedPathCacheRef.current.get(docId);
-    if (cached) return cached;
-    const inflight = materializingInflightRef.current.get(docId);
-    if (inflight) return inflight;
+  const preparePath = useCallback((doc: DocItem) => {
+    const key = JSON.stringify([doc.id, doc.docRev, doc.updatedAt, doc.title]);
+    if (dragPath.current?.key === key) return dragPath.current;
+    const controller = new AbortController();
+    const pending = materializeDocPath(doc.id, controller.signal);
+    const candidate: NonNullable<typeof dragPath.current> = { key, controller, pending };
+    dragPath.current = candidate;
+    void pending.then((path) => {
+      if (path) candidate.path = path;
+      else if (dragPath.current === candidate) dragPath.current = null;
+    });
+    return candidate;
+  }, []);
 
-    const req = (async () => {
+  const dragBridge = typeof window === "undefined" ? undefined : window.threePace as DragBridge | undefined;
+  const startDrag = (event: DragEvent, item: DocItem) => {
+    if (!dragBridge?.startFileDrag) return;
+    event.preventDefault();
+    const candidate = preparePath(item);
+    const start = (path: string | null) => {
+      if (candidate.controller.signal.aborted || dragPath.current !== candidate) return;
       try {
-        const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(docId)}/materialize-path`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
-        const data = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          filePath?: string;
-        } | null;
-        if (res.ok && data?.ok && data.filePath) {
-          materializedPathCacheRef.current.set(docId, data.filePath);
-          return data.filePath;
-        }
-        return null;
+        if (path) return dragBridge.startFileDrag!(path);
       } catch {
-        return null;
-      } finally {
-        materializingInflightRef.current.delete(docId);
+        // The preload may have disconnected while preparing the file.
       }
-    })();
+      showNotice("err", "无法拖出文件，请检查本地文件是否可用");
+    };
+    if (candidate.path) start(candidate.path);
+    else void candidate.pending.then(start);
+  };
 
-    materializingInflightRef.current.set(docId, req);
-    return req;
-  }, []);
-
-  // Sync requested folder navigation from parent (e.g. returning from an editor or clicking a folder link)
-  useEffect(() => {
-    if (requestedFolderId !== null && requestedFolderId !== undefined) {
-      setCurrentFolderId(requestedFolderId);
-      onClearRequestedFolderId?.();
-    }
-  }, [requestedFolderId, onClearRequestedFolderId]);
-
-  useEffect(() => {
-    onFolderChange?.(currentFolderId);
-  }, [currentFolderId, onFolderChange]);
+  const reveal = async (item: DocItem | MountedFolder) => {
+    setCardMenuId(null);
+    const path = "rootPath" in item ? item.rootPath : await preparePath(item).pending;
+    if (!path || !await runNativeAction("reveal", path)) showNotice("err", "无法在 Finder 中显示文件");
+  };
 
   // Close menus on outside click or Escape
   useEffect(() => {
-    if (!addMenuOpen && !filterPopoverOpen && !cardMenuId) return;
+    if (!treeOpen && !previewDoc && !addMenuOpen && !filterPopoverOpen && !cardMenuId) return;
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
+      if (treeOpen && !treeRef.current?.contains(target)) setTreeOpen(false);
       if (addMenuOpen && addMenuRef.current && !addMenuRef.current.contains(target)) {
         setAddMenuOpen(false);
       }
@@ -518,6 +546,8 @@ export function FilesHubShell({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        setPreviewDoc(null);
+        setTreeOpen(false);
         setAddMenuOpen(false);
         setFilterPopoverOpen(false);
         setCardMenuId(null);
@@ -530,7 +560,7 @@ export function FilesHubShell({
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [addMenuOpen, filterPopoverOpen, cardMenuId]);
+  }, [addMenuOpen, filterPopoverOpen, cardMenuId, treeOpen, previewDoc]);
 
   const localNodeId =
     snapshot.me.irohNodeId ?? (snapshot.me as typeof snapshot.me & { nodeId?: string | null }).nodeId ?? null;
@@ -553,13 +583,6 @@ export function FilesHubShell({
       const arr = m.get(pid);
       if (arr) arr.push(d);
       else m.set(pid, [d]);
-    }
-    for (const arr of m.values()) {
-      arr.sort((a, b) => {
-        if (a.kind === "folder" && b.kind !== "folder") return -1;
-        if (a.kind !== "folder" && b.kind === "folder") return 1;
-        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
-      });
     }
     return m;
   }, [allDocs]);
@@ -616,8 +639,9 @@ export function FilesHubShell({
   const breadcrumbs = useMemo(() => {
     const trail: ExtendedDoc[] = [];
     let cur = currentFolderId ? docById.get(currentFolderId) : undefined;
-    let guard = 0;
-    while (cur && guard++ < 8) {
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
       trail.unshift(cur);
       cur = cur.parentId ? docById.get(cur.parentId) : undefined;
     }
@@ -642,10 +666,18 @@ export function FilesHubShell({
       bots[0] ??
       null;
 
-    const nonFolders = allDocs
-      .filter((d) => d.kind !== "folder")
-      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-    const botDoc = nonFolders.find((d) => d.createdBy === "bot" || d.createdByBotId) ?? nonFolders[0] ?? null;
+    let latest: DocItem | null = null;
+    let latestBot: DocItem | null = null;
+    let recentCount = 0;
+    const cutoff = Date.now() - 7 * 86_400_000;
+    for (const doc of allDocs) {
+      if (doc.kind === "folder") continue;
+      if (doc.updatedAt >= cutoff) recentCount++;
+      if (!latest || doc.updatedAt > latest.updatedAt) latest = doc;
+      if ((doc.createdBy === "bot" || doc.createdByBotId) &&
+          (!latestBot || doc.updatedAt > latestBot.updatedAt)) latestBot = doc;
+    }
+    const botDoc = latestBot ?? latest;
     const docBot =
       (botDoc?.createdByBotId ? bots.find((b) => b.id === botDoc.createdByBotId) : null) ?? primaryBot;
 
@@ -654,20 +686,18 @@ export function FilesHubShell({
       rootFolders.find((f) => (childrenByParent.get(f.id)?.length ?? 0) >= 7) ?? rootFolders[0] ?? null;
     const reviewFolderCount = reviewFolder ? childrenByParent.get(reviewFolder.id)?.length ?? 0 : 0;
 
-    const now = Date.now();
-    const recentCount = nonFolders.filter((d) => now - (d.updatedAt ?? 0) <= 7 * 86_400_000).length;
-    const folderCount = allDocs.filter((d) => d.kind === "folder").length + (snapshot.mountedFolders?.length ?? 0);
+    const folderCount = allDocs.length - categoryStats.totalFiles + (snapshot.mountedFolders?.length ?? 0);
 
     return {
       botDoc,
       docBot,
       reviewFolder,
       reviewFolderCount,
-      recentCount: recentCount || nonFolders.length,
-      totalFiles: nonFolders.length,
+      recentCount,
+      totalFiles: categoryStats.totalFiles,
       folderCount,
     };
-  }, [allDocs, childrenByParent, snapshot.bots, snapshot.me.assistantBotId, snapshot.mountedFolders]);
+  }, [allDocs, childrenByParent, categoryStats.totalFiles, snapshot.bots, snapshot.me.assistantBotId, snapshot.mountedFolders]);
 
   const visibleMountedFolders = useMemo<MountedFolder[]>(() => {
     if (
@@ -704,6 +734,7 @@ export function FilesHubShell({
 
     if (q) {
       pool = allDocs.filter((d) => {
+        if (!matchesTypeFilter(d, typeFilter)) return false;
         const proj = d.projectId ? projectNameById.get(d.projectId) || "" : "";
         return `${d.title} ${d.fileName || ""} ${d.pdfFileName || ""} ${d.category || ""} ${proj}`
           .toLowerCase()
@@ -776,96 +807,151 @@ export function FilesHubShell({
     localNodeId,
   ]);
 
-  const allFoldersForMove = useMemo(() => {
-    if (!moveDoc) return [] as Array<{ id: string; title: string; depth: number }>;
-    const blocked = new Set<string>([moveDoc.id]);
-    if (isFolderDoc(moveDoc)) {
-      const queue = [moveDoc.id];
-      while (queue.length > 0) {
-        const cur = queue.shift()!;
-        for (const child of childrenByParent.get(cur) ?? []) {
-          if (isFolderDoc(child) && !blocked.has(child.id)) {
-            blocked.add(child.id);
-            queue.push(child.id);
-          }
-        }
-      }
-    }
+  const folderTree = useMemo(() => {
+    if (!moveDoc && !treeOpen) return [] as Array<{ id: string; title: string; depth: number }>;
+    const blocked = new Set<string>(moveDoc ? [moveDoc.id] : []);
+    // Skipping a folder in the walk also skips all of its descendants.
     const out: Array<{ id: string; title: string; depth: number }> = [];
     const walk = (parentKey: string, depth: number) => {
       for (const child of childrenByParent.get(parentKey) ?? []) {
         if (!isFolderDoc(child) || blocked.has(child.id)) continue;
+        blocked.add(child.id);
         out.push({ id: child.id, title: child.title, depth });
         walk(child.id, depth + 1);
       }
     };
     walk("__root__", 0);
     return out;
-  }, [moveDoc, childrenByParent]);
+  }, [moveDoc, treeOpen, childrenByParent]);
 
   const currentFolder = currentFolderId ? docById.get(currentFolderId) ?? null : null;
 
-  // Fetch real lightweight card previews for visible non-folder docs (bootstrap strips doc.content)
+  // The card wall and list share the same ordering. Mount only the visible rows and one
+  // overscan row on either side. Keep the full scroll extent even when previews arrive.
+  const gridRef = useRef<HTMLDivElement>(null);
+  const totalDisplayedCount = visibleItems.length + visibleMountedFolders.length;
+  const [viewport, setViewport] = useState({ top: -300, height: 800, width: 960 });
+  const stride = listView ? 52 : 208; // 184px card + 24px gap
+  const columns = listView ? 1 : Math.max(1, Math.floor((viewport.width + 20) / 216));
+  const rowCount = Math.ceil(totalDisplayedCount / columns);
+  const firstRow = Math.min(Math.max(0, rowCount - 1), Math.max(0, Math.floor(viewport.top / stride) - 1));
+  const endRow = Math.min(rowCount, Math.max(firstRow + 1, Math.ceil((viewport.top + viewport.height) / stride) + 1));
+  const start = firstRow * columns;
+  const end = endRow * columns;
+  const mounts = visibleMountedFolders.slice(start, end);
+  const items = useMemo(() => visibleItems.slice(
+    Math.max(0, start - visibleMountedFolders.length),
+    Math.max(0, end - visibleMountedFolders.length),
+  ), [visibleItems, start, end, visibleMountedFolders.length]);
+
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    const scroller = grid?.parentElement;
+    if (!grid || !scroller) return;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      const width = grid.clientWidth;
+      if (!width) return;
+      const top = scroller.scrollTop - grid.offsetTop;
+      const height = scroller.clientHeight;
+      setViewport((prev) => {
+        if (prev.width === width && prev.height === height &&
+            Math.floor(prev.top / stride) === Math.floor(top / stride) &&
+            Math.ceil((prev.top + height) / stride) === Math.ceil((top + height) / stride)) return prev;
+        return { width, height, top };
+      });
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(measure); };
+    const resize = new ResizeObserver(schedule);
+    resize.observe(scroller);
+    resize.observe(grid);
+    scroller.addEventListener("scroll", schedule, { passive: true });
+    measure();
+    return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      scroller.removeEventListener("scroll", schedule);
+    };
+  }, [stride, totalDisplayedCount, currentFolderId, categoryStats.items.length]);
+
+  const [previews, setPreviews] = useState(() => new Map<string, { rev: number; data: DocCardPreviewData }>());
+  // Keep an equivalent batch stable across unrelated SSE snapshots. Only successful
+  // responses count as cached, so an interrupted request never leaves a permanent blank card.
+  const batch = JSON.stringify((listView ? [] : items).concat(previewDoc ? [previewDoc] : [])
+    .filter((d) => d.kind !== "folder" && d.kind !== "pdf" && d.kind !== "file" && !isImageDoc(d))
+    .map((d) => [d.id, d.updatedAt ?? 0]));
   useEffect(() => {
-    const missingIds: string[] = [];
-    for (const item of visibleItems) {
-      if (item.kind === "folder") continue;
-      if (item.kind === "pdf" || isImageDoc(item)) continue;
-      const rev = item.updatedAt ?? 0;
-      if (fetchedPreviewRevRef.current.get(item.id) === rev) continue;
-      missingIds.push(item.id);
-      if (missingIds.length >= 80) break;
-    }
-    if (missingIds.length === 0) return;
-
-    for (const id of missingIds) {
-      const item = docById.get(id);
-      fetchedPreviewRevRef.current.set(id, item?.updatedAt ?? 0);
-    }
-
-    let cancelled = false;
+    const candidates: [string, number][] = JSON.parse(batch);
+    const missing = new Map(candidates.filter(([id, rev]) => previews.get(id)?.rev !== rev));
+    if (!missing.size) return;
+    const controller = new AbortController();
     void (async () => {
-      try {
+      const ids = [...missing.keys()];
+      const loaded = new Map<string, { rev: number; data: DocCardPreviewData }>();
+      for (let i = 0; i < ids.length; i += 80) {
+        const docIds = ids.slice(i, i + 80);
         const res = await fetch(`${API_ORIGIN}/api/docs/previews`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ docIds: missingIds }),
+          body: JSON.stringify({ docIds }),
+          signal: controller.signal,
         });
-        if (!res.ok) {
-          for (const id of missingIds) fetchedPreviewRevRef.current.delete(id);
-          return;
+        if (!res.ok) return;
+        const body = await res.json();
+        if (!body?.ok || !body.previews) return;
+        for (const id of docIds) {
+          const data = body.previews[id];
+          if (data) loaded.set(id, { rev: missing.get(id)!, data });
         }
-        const data = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          previews?: Record<string, DocCardPreviewData>;
-        } | null;
-        if (!cancelled && data?.ok && data.previews) {
-          setPreviewsById((prev) => ({ ...prev, ...data.previews }));
-        }
-      } catch {
-        for (const id of missingIds) fetchedPreviewRevRef.current.delete(id);
       }
-    })();
+      if (!controller.signal.aborted && loaded.size) {
+        setPreviews((prev) => {
+          const next = new Map(prev);
+          for (const [id, value] of loaded) {
+            next.delete(id);
+            next.set(id, value);
+          }
+          while (next.size > Math.max(256, candidates.length)) next.delete(next.keys().next().value!);
+          return next;
+        });
+      }
+    })().catch(() => { /* A card still shows file metadata offline. */ });
+    return () => controller.abort();
+  }, [batch, previews]);
 
-    return () => {
-      cancelled = true;
-    };
-  }, [visibleItems, docById]);
-
-  const goParentFolder = () => {
-    if (!currentFolderId) return;
-    setCurrentFolderId(currentFolder?.parentId ?? null);
+  const previewFor = (item: DocItem) => {
+    const cached = previews.get(item.id);
+    return cached?.rev === (item.updatedAt ?? 0) ? cached.data : undefined;
   };
 
-  const exitToRoot = () => {
-    setCurrentFolderId(null);
+  const navigateFolder = useCallback((id: string | null) => {
+    setCurrentFolderId(id);
+    setSearch("");
+    setKindScope("all");
     setCategoryFilter("all");
     setTypeFilter("all");
-    setKindScope("all");
     setProjectFilter("all");
     setSharedOnly(false);
     setPinnedOnly(false);
-  };
+    setTreeOpen(false);
+    setSelectedDocId(null);
+    gridRef.current?.parentElement?.scrollTo({ top: 0 });
+  }, []);
+
+  useEffect(() => {
+    if (requestedFolderId) {
+      navigateFolder(requestedFolderId);
+      onClearRequestedFolderId?.();
+    }
+  }, [requestedFolderId, onClearRequestedFolderId, navigateFolder]);
+
+  useEffect(() => {
+    onFolderChange?.(currentFolderId);
+  }, [currentFolderId, onFolderChange]);
+
+  const goParentFolder = () => navigateFolder(currentFolder?.parentId ?? null);
+  const exitToRoot = () => navigateFolder(null);
 
   /* ------------------------------------------------------------------------ */
   /* Real Mutations                                                           */
@@ -885,36 +971,26 @@ export function FilesHubShell({
     void refreshSnapshot();
   };
 
-  const handleCreateDoc = async (kind: DocKind) => {
+  const handleCreateDoc = async (kind: "folder" | (typeof CREATE_TILES)[number]["kind"]) => {
     setAddMenuOpen(false);
     const activeProjectId = projectFilter !== "all" ? projectFilter : null;
-    if (kind === "folder") {
-      const created = await desktopApi.createDoc({
-        title: "新建文件夹",
-        kind: "folder",
-        parentId: currentFolderId,
-        projectId: activeProjectId,
-        visibility: "private",
-        content: "",
-      });
-      if (!created) {
-        showNotice("err", "新建文件夹失败，请检查本机服务连接");
-        return;
-      }
-      await refreshSnapshot();
-      startInlineRename(created as ExtendedDoc);
+    const created = await desktopApi.createDoc({
+      ...getDefaultDocCreatePayload(kind, undefined, activeProjectId),
+      parentId: currentFolderId,
+    });
+    if (!created) {
+      showNotice("err", "创建失败，请检查本机服务连接");
       return;
     }
-
-    const base = getDefaultDocCreatePayload(kind, undefined, activeProjectId);
-    const payload = {
-      ...base,
-      ...(kind === "design" ? { content: newDesignContent() } : {}),
-      parentId: currentFolderId,
-    };
-    const created = await desktopApi.createDoc(payload);
-    if (!created) {
-      showNotice("err", "创建文件失败，请检查本机服务连接");
+    if (kind === "folder") {
+      await refreshSnapshot();
+      setKindScope("all");
+      setSearch("");
+      setCategoryFilter("all");
+      setTypeFilter("all");
+      setPinnedOnly(false);
+      setSharedOnly(false);
+      startInlineRename(created);
       return;
     }
     onOpenDoc(created);
@@ -1052,6 +1128,12 @@ export function FilesHubShell({
   const handleDuplicateDoc = async (doc: ExtendedDoc) => {
     setCardMenuId(null);
     if (isFolderDoc(doc)) return;
+    const original = await getFullDoc(doc.id);
+    if (!original) {
+      showNotice("err", "无法获取原文件，已取消创建副本");
+      return;
+    }
+    doc = original;
     const created = await desktopApi.createDoc({
       title: `${doc.title} 副本`,
       kind: doc.kind,
@@ -1062,6 +1144,9 @@ export function FilesHubShell({
       ...(doc.sheets ? { sheets: doc.sheets } : {}),
       ...(doc.slides ? { slides: doc.slides } : {}),
       ...(doc.boardNodes ? { boardNodes: doc.boardNodes } : {}),
+      ...(doc.unifiedPages ? { unifiedPages: doc.unifiedPages } : {}),
+      ...(doc.pdfUrl ? { pdfUrl: doc.pdfUrl, pdfAttachmentId: doc.pdfAttachmentId, pdfFileName: doc.pdfFileName, pdfSizeBytes: doc.pdfSizeBytes } : {}),
+      ...(doc.fileAttachmentId ? { fileAttachmentId: doc.fileAttachmentId } : {}),
       ...(doc.fileUrl ? { fileUrl: doc.fileUrl } : {}),
       ...(doc.fileName ? { fileName: doc.fileName } : {}),
       ...(doc.fileSizeBytes ? { fileSizeBytes: doc.fileSizeBytes } : {}),
@@ -1141,27 +1226,16 @@ export function FilesHubShell({
       setCategoryMenuDocId(null);
       if (isFolderDoc(doc)) return;
       try {
-        const res = await fetch(`${API_ORIGIN}/api/docs/${encodeURIComponent(doc.id)}/materialize-path`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
-        const data = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          filePath?: string;
-          error?: string;
-        } | null;
-        if (!res.ok || !data?.ok || !data.filePath) {
-          showNotice("err", data?.error || "无法准备本地文件路径");
+        const path = await preparePath(doc).pending;
+        if (!path) {
+          showNotice("err", "无法准备本地文件路径");
           return;
         }
-        materializedPathCacheRef.current.set(doc.id, data.filePath);
-
         let copied = false;
         if (typeof window.threePace?.copyFileToClipboard === "function") {
-          copied = await window.threePace.copyFileToClipboard(data.filePath);
+          copied = await window.threePace.copyFileToClipboard(path);
         } else if (typeof window.threePace?.copyFilesToClipboard === "function") {
-          const multi = await window.threePace.copyFilesToClipboard([data.filePath]);
+          const multi = await window.threePace.copyFilesToClipboard([path]);
           copied = Boolean(multi?.ok);
         }
 
@@ -1174,7 +1248,7 @@ export function FilesHubShell({
         showNotice("err", "复制文件失败，请稍后重试");
       }
     },
-    [showNotice],
+    [showNotice, preparePath],
   );
 
   const handleOpenFinderMirror = async () => {
@@ -1205,7 +1279,10 @@ export function FilesHubShell({
         void bridge.pinToFinderSidebar(data.mirrorDir).catch(() => {});
       }
       if (typeof bridge?.revealInFinder === "function") {
-        await bridge.revealInFinder(data.mirrorDir);
+        if (!await bridge.revealInFinder(data.mirrorDir)) {
+          showNotice("err", "已同步文件，但无法打开访达目录");
+          return;
+        }
         showNotice("info", `已同步 ${data.syncedCount ?? 0} 份文件，并在访达中打开 ~/3pace Files`);
       } else {
         showNotice("info", `已同步 ${data.syncedCount ?? 0} 份文件到 ${data.mirrorDir}`);
@@ -1279,16 +1356,13 @@ export function FilesHubShell({
     if (dropped.length > 0) void uploadLocalFiles(dropped);
   };
 
-  const totalDisplayedCount = visibleItems.length + visibleMountedFolders.length;
-  const previewImageSrc = previewDoc && isImageDoc(previewDoc) ? resolveDocAssetUrl(previewDoc.fileUrl) : "";
-  const previewPdfSrc = previewDoc && previewDoc.kind === "pdf" ? resolveDocAssetUrl(previewDoc.pdfUrl || previewDoc.fileUrl) : "";
 
-  // Ensure API_ORIGIN is referenced cleanly if needed for future direct API calls
-  void API_ORIGIN;
+  const previewData = previewDoc ? previewFor(previewDoc) : undefined;
+  const previewImageSrc = previewDoc && isImageDoc(previewDoc) ? resolveDocAssetUrl(previewDoc.fileUrl) : "";
 
   return (
     <div
-      className="relative h-full w-full overflow-y-auto bg-white px-11 py-9 text-[#18181B]"
+      className="@container relative h-full w-full min-w-0 overflow-y-auto bg-[var(--bg-canvas)] px-[clamp(12px,4vw,44px)] py-9 text-[var(--ink-primary)]"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1304,11 +1378,11 @@ export function FilesHubShell({
 
       {/* Drag-and-drop Upload Overlay */}
       {draggingFile && (
-        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-white/80 backdrop-blur-[2px]">
-          <div className="flex flex-col items-center gap-2 rounded-[20px] border-2 border-dashed border-[#18181B]/30 bg-white px-10 py-8 shadow-xl">
-            <Upload size={26} className="text-[#18181B]" />
-            <div className="text-[14px] font-semibold text-[#18181B]">松开即可上传到当前目录</div>
-            <div className="text-[12px] text-[#71717A]">支持 PDF、图片、文档、表格、压缩包等任意文件</div>
+        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-[var(--bg-elevated)]/80 backdrop-blur-[2px]">
+          <div className="flex flex-col items-center gap-2 rounded-[20px] border-2 border-dashed border-[var(--ink-primary)]/30 bg-[var(--bg-elevated)] px-10 py-8 shadow-xl">
+            <Upload size={26} className="text-[var(--ink-primary)]" />
+            <div className="text-[14px] font-semibold text-[var(--ink-primary)]">松开即可上传到当前目录</div>
+            <div className="text-[12px] text-[var(--ink-tertiary)]">支持 PDF、图片、文档、表格、压缩包等任意文件</div>
           </div>
         </div>
       )}
@@ -1318,9 +1392,9 @@ export function FilesHubShell({
         <div
           className="fixed right-8 bottom-6 z-50 flex items-center gap-2 rounded-full px-4 py-2 text-[12.5px] font-medium shadow-lg"
           style={{
-            background: notice.tone === "err" ? "#FEF2F2" : "#18181B",
-            color: notice.tone === "err" ? "#DC2626" : "#FFFFFF",
-            border: notice.tone === "err" ? "0.5px solid #FECACA" : "none",
+            background: notice.tone === "err" ? "var(--bg-elevated)" : "var(--ink-primary)",
+            color: notice.tone === "err" ? "var(--status-danger)" : "var(--accent-ink)",
+            border: notice.tone === "err" ? "0.5px solid var(--diff-del-edge)" : "none",
           }}
         >
           <span>{notice.text}</span>
@@ -1332,104 +1406,140 @@ export function FilesHubShell({
         <button
           type="button"
           onClick={exitToRoot}
-          className="app-no-drag cursor-pointer border-0 bg-transparent p-0 text-[26px] font-semibold tracking-[-0.03em] text-[#18181B]"
+          className="app-no-drag cursor-pointer border-0 bg-transparent p-0 text-[26px] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]"
         >
           文件
         </button>
 
-        {/* Upload / Create Menu Trigger */}
-        <div ref={addMenuRef} className="app-no-drag relative">
-          <button
-            type="button"
-            onClick={() => setAddMenuOpen((v) => !v)}
-            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-3.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90"
-          >
-            {uploading ? (
-              <Loader2 size={13.5} className="animate-spin" />
-            ) : (
-              <Plus size={13.5} strokeWidth={2.2} />
-            )}
-            <span>{uploading ? "上传中…" : "上传 / 新建"}</span>
-          </button>
-
-          {addMenuOpen && (
-            <div
-              className="absolute top-full right-0 z-30 mt-2 w-[236px] rounded-[16px] bg-white p-1.5 shadow-[0_16px_44px_rgba(15,23,42,0.14)]"
-              style={{ border: "0.5px solid rgba(15, 23, 42, 0.08)" }}
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  setAddMenuOpen(false);
-                  fileInputRef.current?.click();
-                }}
-                className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 bg-transparent px-2.5 py-2 text-left text-[12.5px] font-medium text-[#18181B] hover:bg-[#F4F4F5]"
-              >
-                <span className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[#F4F4F5] text-[#18181B]">
-                  <Upload size={13.5} />
-                </span>
-                <span>上传本地文件</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCreateDoc("folder")}
-                className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 bg-transparent px-2.5 py-2 text-left text-[12.5px] font-medium text-[#18181B] hover:bg-[#F4F4F5]"
-              >
-                <span className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[#F4F4F5] text-[#18181B]">
-                  <FolderPlus size={13.5} />
-                </span>
-                <span>新建文件夹</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleMountFolderTrigger()}
-                className="flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border-0 bg-transparent px-2.5 py-2 text-left text-[12.5px] font-medium text-[#18181B] hover:bg-[#F4F4F5]"
-              >
-                <span className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[#EEF2FF] text-[#4F46E5]">
-                  <FolderGit2 size={13.5} />
-                </span>
-                <span>挂载本地代码目录</span>
-              </button>
-
-              <div className="my-1.5 h-[0.5px] bg-[#F4F4F5]" />
-              <div className="px-2.5 py-1 text-[10.5px] font-medium text-[#A1A1AA]">
-                新建创作
-              </div>
-
-              {CREATE_TILES.map((tile) => {
-                const Icon = tile.icon;
-                return (
-                  <button
-                    key={tile.id}
-                    type="button"
-                    onClick={() => void handleCreateDoc(tile.kind)}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[10px] border-0 bg-transparent px-2.5 py-1.5 text-left transition-colors hover:bg-[#F4F4F5]"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px]"
-                        style={{ background: tile.bg, color: tile.iconColor }}
-                      >
-                        <Icon size={13.5} strokeWidth={1.9} />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="truncate text-[12.5px] font-medium text-[#18181B]">
-                          {tile.title}
-                        </div>
-                        <div className="truncate text-[10.5px] text-[#A1A1AA]">{tile.sub}</div>
-                      </div>
-                    </div>
-                    <ArrowUpRight size={12} className="shrink-0 text-[#D4D4D8]" />
+        <div className="app-no-drag flex items-center gap-2">
+          <div className="relative" ref={treeRef}>
+            <button type="button" className="tp-icon-btn tp-icon-btn-md" aria-label="文件夹树"
+              title="文件夹树" aria-expanded={treeOpen} onClick={() => setTreeOpen((v) => !v)}>
+              <FolderTree size={15} />
+            </button>
+            {treeOpen && (
+              <nav aria-label="文件夹树" className="tp-popover absolute top-full right-0 z-30 mt-2 max-h-[45vh] w-[238px] overflow-auto">
+                <button className="tp-menu-item" onClick={exitToRoot}>全部文件</button>
+                {folderTree.map(({ id, title, depth }) => (
+                  <button key={id} className="tp-menu-item" data-highlighted={currentFolderId === id}
+                    style={{ paddingLeft: 9 + Math.min(depth, 9) * 14 }} onClick={() => navigateFolder(id)}>
+                    <Folder className="shrink-0" size={15} fill="#F59E0B" color="#D97706" />
+                    <span className="flex-1 truncate">{title}</span>
                   </button>
-                );
-              })}
-            </div>
-          )}
+                ))}
+                {snapshot.mountedFolders?.map((folder) => (
+                  <button key={folder.id} className="tp-menu-item" onClick={() => {
+                    setTreeOpen(false);
+                    onOpenMountedFolder(folder);
+                  }}>
+                    <FolderGit2 size={15} color="#D97706" />
+                    <span className="flex-1 truncate">{folder.name}</span>
+                  </button>
+                ))}
+              </nav>
+            )}
+          </div>
+          <div role="group" aria-label="文件视图" className="flex shrink-0 items-center rounded-[9px] bg-[var(--bg-subtle)] p-0.5">
+            <button type="button" className="tp-icon-btn tp-icon-btn-sm" title="卡片视图" aria-label="卡片视图"
+              aria-pressed={!listView} style={!listView ? { background: "var(--bg-elevated)", boxShadow: "var(--shadow-xs)" } : undefined}
+              onClick={() => setListView(false)}><LayoutGrid size={14} /></button>
+            <button type="button" className="tp-icon-btn tp-icon-btn-sm" title="列表视图" aria-label="列表视图"
+              aria-pressed={listView} style={listView ? { background: "var(--bg-elevated)", boxShadow: "var(--shadow-xs)" } : undefined}
+              onClick={() => setListView(true)}><List size={15} /></button>
+          </div>
+          <div ref={addMenuRef} className="app-no-drag relative">
+            <button
+              type="button"
+              onClick={() => setAddMenuOpen((v) => !v)}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[var(--accent)] px-3.5 text-[12px] font-medium text-[var(--accent-ink)] transition-opacity hover:opacity-90"
+            >
+              {uploading ? (
+                <Loader2 size={13.5} className="animate-spin" />
+              ) : (
+                <Plus size={13.5} strokeWidth={2.2} />
+              )}
+              <span>{uploading ? "上传中…" : "上传 / 新建"}</span>
+            </button>
+
+            {addMenuOpen && (
+              <div
+                className="tp-popover absolute top-full right-0 z-30 mt-2 max-h-[70vh] w-[236px] overflow-auto"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddMenuOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                  className="tp-menu-item !justify-start !text-[12.5px] font-medium"
+                >
+                  <span className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[var(--bg-card)] text-[var(--ink-primary)]">
+                    <Upload size={13.5} />
+                  </span>
+                  <span>上传文件</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCreateDoc("folder")}
+                  className="tp-menu-item !justify-start !text-[12.5px] font-medium"
+                >
+                  <span className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[var(--bg-card)] text-[#D97706]">
+                    <FolderPlus size={13.5} />
+                  </span>
+                  <span>新建文件夹</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleMountFolderTrigger()}
+                  className="tp-menu-item !justify-start !text-[12.5px] font-medium"
+                >
+                  <span className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[var(--bg-card)] text-[#4F46E5]">
+                    <FolderGit2 size={13.5} />
+                  </span>
+                  <span>挂载目录</span>
+                </button>
+
+                <div className="my-1.5 h-[0.5px] bg-[var(--bg-card)]" />
+                <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--ink-tertiary)]">
+                  新建
+                </div>
+
+                {CREATE_TILES.map((tile) => {
+                  const Icon = tile.icon;
+                  return (
+                    <button
+                      key={tile.kind}
+                      type="button"
+                      onClick={() => void handleCreateDoc(tile.kind)}
+                      className="tp-menu-item"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px]"
+                          style={{ background: "var(--bg-card)", color: tile.color }}
+                        >
+                          <Icon size={13.5} strokeWidth={1.9} />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                            {tile.title}
+                          </div>
+                          <div className="truncate text-[10.5px] text-[var(--ink-tertiary)]">{tile.sub}</div>
+                        </div>
+                      </div>
+                      <ArrowUpRight size={12} className="shrink-0 text-[var(--ink-muted)]" />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Bot Collaboration Activity Strip (Always Anchored) */}
-      <div className="mt-5 grid grid-cols-3 gap-3.5 select-none">
+      <div className="mt-5 grid grid-cols-1 gap-3.5 select-none @md:grid-cols-3">
         {/* Card 1: Bot Latest Output / Update */}
         <button
           type="button"
@@ -1438,19 +1548,19 @@ export function FilesHubShell({
           }}
           className="group relative flex h-[108px] min-w-0 cursor-pointer flex-col justify-between overflow-hidden rounded-[18px] border-0 p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[0_14px_30px_-12px_rgba(79,70,229,0.16)]"
           style={{
-            background: "linear-gradient(145deg, #F5F7FF 0%, #EBEEFE 100%)",
+            background: "linear-gradient(145deg, color-mix(in srgb, #4F46E5 4%, var(--bg-canvas)), color-mix(in srgb, #4F46E5 10%, var(--bg-canvas)))",
           }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <span className="h-1.5 w-1.5 rounded-full bg-[#4F46E5]" />
-              <span className="text-[11px] font-medium text-[#4338CA]/80">
-                {botActivity.docBot?.name || "Luna"} 协作动态
+              <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                {botActivity.docBot?.name || "Bot"} 协作动态
               </span>
             </div>
             <ArrowUpRight
               size={14}
-              className="text-[#4338CA] opacity-40 transition-all duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
+              className="text-[var(--ink-secondary)] opacity-40 transition-all duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
             />
           </div>
 
@@ -1461,10 +1571,10 @@ export function FilesHubShell({
               </div>
             )}
             <div className="min-w-0 flex-1">
-              <div className="truncate text-[13.5px] font-semibold text-[#1E1B4B]">
+              <div className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
                 {botActivity.botDoc?.title || "暂无最新产出"}
               </div>
-              <div className="mt-0.5 truncate text-[11px] text-[#312E81]/60">
+              <div className="mt-0.5 truncate text-[11px] text-[var(--ink-secondary)]">
                 {botActivity.botDoc
                   ? `最近更新 · ${formatRelativeDate(botActivity.botDoc.updatedAt)} · 点击打开`
                   : "Bot 产出的文档会第一时间出现在这里"}
@@ -1477,35 +1587,35 @@ export function FilesHubShell({
         <button
           type="button"
           onClick={() => {
-            if (botActivity.reviewFolder) setCurrentFolderId(botActivity.reviewFolder.id);
+            if (botActivity.reviewFolder) navigateFolder(botActivity.reviewFolder.id);
           }}
           className="group relative flex h-[108px] min-w-0 cursor-pointer flex-col justify-between overflow-hidden rounded-[18px] border-0 p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[0_14px_30px_-12px_rgba(217,119,6,0.16)]"
           style={{
-            background: "linear-gradient(145deg, #FFFBF2 0%, #FEF3DB 100%)",
+            background: "linear-gradient(145deg, color-mix(in srgb, #F59E0B 4%, var(--bg-canvas)), color-mix(in srgb, #F59E0B 10%, var(--bg-canvas)))",
           }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <span className="h-1.5 w-1.5 rounded-full bg-[#D97706]" />
-              <span className="text-[11px] font-medium text-[#B45309]/85">待你核查</span>
+              <span className="text-[11px] font-medium text-[var(--ink-secondary)]">待你核查</span>
             </div>
             <ArrowUpRight
               size={14}
-              className="text-[#B45309] opacity-40 transition-all duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
+              className="text-[var(--ink-secondary)] opacity-40 transition-all duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
             />
           </div>
 
           <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-white/85 text-[#D97706]">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bg-elevated)]/85 text-[var(--status-warning)]">
               <FileCheck2 size={16} strokeWidth={1.9} />
             </span>
             <div className="min-w-0 flex-1">
-              <div className="truncate text-[13.5px] font-semibold text-[#451A03]">
+              <div className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
                 {botActivity.reviewFolder
                   ? `${botActivity.reviewFolder.title} 等目录`
                   : "全部资料已核查"}
               </div>
-              <div className="mt-0.5 truncate text-[11px] text-[#78350F]/65">
+              <div className="mt-0.5 truncate text-[11px] text-[var(--ink-secondary)]">
                 {botActivity.reviewFolder
                   ? `含 ${botActivity.reviewFolderCount} 份材料 · 点击进入查看`
                   : "暂无待审核文件"}
@@ -1518,35 +1628,35 @@ export function FilesHubShell({
         <button
           type="button"
           onClick={() => {
-            setCurrentFolderId(null);
+            exitToRoot();
             setKindScope("file");
             setSortBy("updated");
           }}
           className="group relative flex h-[108px] min-w-0 cursor-pointer flex-col justify-between overflow-hidden rounded-[18px] border-0 p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[0_14px_30px_-12px_rgba(5,150,105,0.16)]"
           style={{
-            background: "linear-gradient(145deg, #F2FCF7 0%, #E2F7EC 100%)",
+            background: "linear-gradient(145deg, color-mix(in srgb, #059669 4%, var(--bg-canvas)), color-mix(in srgb, #059669 10%, var(--bg-canvas)))",
           }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <span className="h-1.5 w-1.5 rounded-full bg-[#059669]" />
-              <span className="text-[11px] font-medium text-[#047857]/85">近期同步</span>
+              <span className="text-[11px] font-medium text-[var(--ink-secondary)]">近期同步</span>
             </div>
             <ArrowUpRight
               size={14}
-              className="text-[#047857] opacity-40 transition-all duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
+              className="text-[var(--ink-secondary)] opacity-40 transition-all duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100"
             />
           </div>
 
           <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-white/85 text-[#059669]">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bg-elevated)]/85 text-[#059669]">
               <Sparkles size={15.5} strokeWidth={1.9} />
             </span>
             <div className="min-w-0 flex-1">
-              <div className="truncate text-[13.5px] font-semibold text-[#064E3B]">
+              <div className="truncate text-[13.5px] font-semibold text-[var(--ink-primary)]">
                 近 7 天活跃 {botActivity.recentCount} 份
               </div>
-              <div className="mt-0.5 truncate text-[11px] text-[#065F46]/65">
+              <div className="mt-0.5 truncate text-[11px] text-[var(--ink-secondary)]">
                 共 {botActivity.folderCount} 个文件夹 · {botActivity.totalFiles} 份文件
               </div>
             </div>
@@ -1556,8 +1666,8 @@ export function FilesHubShell({
 
       {/* Editorial Toolbar Row */}
       <div
-        className="mt-6 mb-4 flex items-center justify-between gap-4 pb-2.5"
-        style={{ borderBottom: "0.5px solid rgba(15, 23, 42, 0.08)" }}
+        className="mt-6 mb-4 flex flex-wrap items-center justify-between gap-3 pb-2.5"
+        style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
       >
         {currentFolderId ? (
           <div className="flex min-w-0 items-center gap-2 select-none">
@@ -1565,7 +1675,7 @@ export function FilesHubShell({
               type="button"
               onClick={goParentFolder}
               title="返回上一级文件夹"
-              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-[#F4F4F5] px-2.5 text-[12px] font-medium text-[#18181B] transition-colors hover:bg-[#E4E4E7]"
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-[var(--bg-card)] px-2.5 text-[12px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
             >
               <ArrowLeft size={13} strokeWidth={2} />
               <span>上一级</span>
@@ -1574,19 +1684,19 @@ export function FilesHubShell({
               type="button"
               onClick={exitToRoot}
               title="直接退出到根目录"
-              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2 text-[12px] font-medium text-[#71717A] transition-colors hover:bg-[#F4F4F5] hover:text-[#18181B]"
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-2 text-[12px] font-medium text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
             >
               <X size={12.5} strokeWidth={2} />
               <span>直接退出</span>
             </button>
 
-            <span className="h-3.5 w-[1px] shrink-0 bg-[#E4E4E7]" />
+            <span className="h-3.5 w-[1px] shrink-0 bg-[var(--bg-raised)]" />
 
             <div className="flex min-w-0 items-center gap-1 overflow-x-auto text-[13px]">
               <button
                 type="button"
                 onClick={exitToRoot}
-                className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[#8E8E93] hover:text-[#18181B]"
+                className="shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
               >
                 全部
               </button>
@@ -1594,13 +1704,13 @@ export function FilesHubShell({
                 const isLast = idx === breadcrumbs.length - 1;
                 return (
                   <span key={b.id} className="inline-flex shrink-0 items-center gap-1">
-                    <ChevronRight size={13} className="text-[#A1A1AA]" />
+                    <ChevronRight size={13} className="text-[var(--ink-tertiary)]" />
                     <button
                       type="button"
-                      onClick={() => setCurrentFolderId(b.id)}
+                      onClick={() => navigateFolder(b.id)}
                       className="max-w-[160px] cursor-pointer truncate border-0 bg-transparent p-0 transition-colors hover:underline"
                       style={{
-                        color: isLast ? "#18181B" : "#8E8E93",
+                        color: isLast ? "var(--ink-primary)" : "var(--ink-tertiary)",
                         fontWeight: isLast ? 600 : 450,
                       }}
                     >
@@ -1609,7 +1719,7 @@ export function FilesHubShell({
                   </span>
                 );
               })}
-              <span className="tp-tabular ml-1.5 shrink-0 text-[12px] text-[#A1A1AA]">
+              <span className="tp-tabular ml-1.5 shrink-0 text-[12px] text-[var(--ink-tertiary)]">
                 {totalDisplayedCount} 项
               </span>
             </div>
@@ -1628,56 +1738,64 @@ export function FilesHubShell({
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setKindScope(tab.id)}
+                  onClick={() => {
+                    setKindScope(tab.id);
+                    if (tab.id === "folder") {
+                      setCategoryFilter("all");
+                      setTypeFilter("all");
+                    }
+                  }}
                   className="relative cursor-pointer border-0 bg-transparent px-0 py-1 text-[13px] transition-colors"
                   style={{
-                    color: active ? "#18181B" : "#8E8E93",
+                    color: active ? "var(--ink-primary)" : "var(--ink-tertiary)",
                     fontWeight: active ? 600 : 450,
                   }}
                 >
                   {tab.label}
                   {active && (
-                    <span className="absolute right-0 -bottom-[11px] left-0 h-[1.5px] rounded-full bg-[#18181B]" />
+                    <span className="absolute right-0 -bottom-[11px] left-0 h-[1.5px] rounded-full bg-[var(--accent)]" />
                   )}
                 </button>
               );
             })}
-            <span className="tp-tabular text-[12px] text-[#A1A1AA]">
+            <span className="tp-tabular text-[12px] text-[var(--ink-tertiary)]">
               {totalDisplayedCount} 项
             </span>
           </div>
         )}
 
         {/* Right: Minimal Search + Single Clean Filter Popover + Finder Mirror */}
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 max-w-full items-center gap-2">
           <button
             type="button"
             disabled={syncingMirror}
             onClick={() => void handleOpenFinderMirror()}
             title="在访达中打开 ~/3pace Files（可拖入边栏，供 Telegram / 微信直接选文件）"
-            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#F5F5F7] px-3 text-[12px] font-medium text-[#3F3F46] transition-colors hover:bg-[#ECEEF2] hover:text-[#18181B] disabled:opacity-60"
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[var(--bg-card)] px-3 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-60"
           >
             {syncingMirror ? (
               <Loader2 size={12.5} className="animate-spin" />
             ) : (
               <FolderOpen size={12.5} />
             )}
-            <span>访达目录</span>
+            <span className="hidden whitespace-nowrap @md:inline">访达目录</span>
           </button>
 
-          <div className="flex h-8 w-[196px] items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3 transition-colors focus-within:bg-[#ECEEF2]">
-            <Search size={12.5} className="shrink-0 text-[#A1A1AA]" />
+          <div className="flex h-8 min-w-0 w-[196px] items-center gap-1.5 rounded-full bg-[var(--bg-card)] px-3 transition-colors focus-within:bg-[var(--bg-raised)]">
+            <Search size={12.5} className="shrink-0 text-[var(--ink-tertiary)]" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              aria-label="搜索文件"
               placeholder="搜索…"
-              className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[#18181B] outline-none placeholder:text-[#A1A1AA]"
+              className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-tertiary)]"
             />
             {search && (
               <button
                 type="button"
+                aria-label="清除搜索"
                 onClick={() => setSearch("")}
-                className="cursor-pointer border-0 bg-transparent p-0 text-[#A1A1AA] hover:text-[#18181B]"
+                className="cursor-pointer border-0 bg-transparent p-0 text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
               >
                 <X size={12} />
               </button>
@@ -1689,10 +1807,7 @@ export function FilesHubShell({
               type="button"
               onClick={() => setFilterPopoverOpen((v) => !v)}
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
-              style={{
-                background: activeFilterCount > 0 ? "#18181B" : "#F5F5F7",
-                color: activeFilterCount > 0 ? "#FFFFFF" : "#3F3F46",
-              }}
+              style={filterStyle(activeFilterCount > 0)}
             >
               <SlidersHorizontal size={12.5} />
               <span>筛选</span>
@@ -1703,11 +1818,11 @@ export function FilesHubShell({
 
             {filterPopoverOpen && (
               <div
-                className="absolute top-full right-0 z-30 mt-2 w-[276px] rounded-[16px] bg-white p-4 shadow-[0_16px_44px_rgba(15,23,42,0.14)]"
-                style={{ border: "0.5px solid rgba(15, 23, 42, 0.08)" }}
+                className="absolute top-full right-0 z-30 mt-2 w-[276px] rounded-[16px] bg-[var(--bg-elevated)] p-4 shadow-[var(--shadow-popover)]"
+                style={{ border: "0.5px solid var(--edge-hairline)" }}
               >
                 <div className="mb-3 flex items-center justify-between">
-                  <span className="text-[12.5px] font-semibold text-[#18181B]">筛选与排序</span>
+                  <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">筛选与排序</span>
                   {activeFilterCount > 0 && (
                     <button
                       type="button"
@@ -1718,7 +1833,7 @@ export function FilesHubShell({
                         setPinnedOnly(false);
                         setSortBy("updated");
                       }}
-                      className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] text-[#71717A] hover:text-[#18181B]"
+                      className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
                     >
                       重置
                     </button>
@@ -1727,7 +1842,7 @@ export function FilesHubShell({
 
                 {/* Type Filter */}
                 <div className="mb-3">
-                  <div className="mb-1.5 text-[11px] text-[#A1A1AA]">类型</div>
+                  <div className="mb-1.5 text-[11px] text-[var(--ink-tertiary)]">类型</div>
                   <div className="flex flex-wrap gap-1.5">
                     {(
                       [
@@ -1744,10 +1859,7 @@ export function FilesHubShell({
                         type="button"
                         onClick={() => setTypeFilter(t.id)}
                         className="cursor-pointer rounded-full border-0 px-2.5 py-1 text-[11.5px] font-medium"
-                        style={{
-                          background: typeFilter === t.id ? "#18181B" : "#F4F4F5",
-                          color: typeFilter === t.id ? "#FFFFFF" : "#52525B",
-                        }}
+                        style={filterStyle(typeFilter === t.id)}
                       >
                         {t.label}
                       </button>
@@ -1758,16 +1870,13 @@ export function FilesHubShell({
                 {/* Project */}
                 {activeProjects.length > 0 && (
                   <div className="mb-3">
-                    <div className="mb-1.5 text-[11px] text-[#A1A1AA]">项目</div>
+                    <div className="mb-1.5 text-[11px] text-[var(--ink-tertiary)]">项目</div>
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
                         onClick={() => setProjectFilter("all")}
                         className="cursor-pointer rounded-full border-0 px-2.5 py-1 text-[11.5px] font-medium"
-                        style={{
-                          background: projectFilter === "all" ? "#18181B" : "#F4F4F5",
-                          color: projectFilter === "all" ? "#FFFFFF" : "#52525B",
-                        }}
+                        style={filterStyle(projectFilter === "all")}
                       >
                         全部
                       </button>
@@ -1777,10 +1886,7 @@ export function FilesHubShell({
                           type="button"
                           onClick={() => setProjectFilter(p.id)}
                           className="cursor-pointer rounded-full border-0 px-2.5 py-1 text-[11.5px] font-medium"
-                          style={{
-                            background: projectFilter === p.id ? "#18181B" : "#F4F4F5",
-                            color: projectFilter === p.id ? "#FFFFFF" : "#52525B",
-                          }}
+                          style={filterStyle(projectFilter === p.id)}
                         >
                           {p.name}
                         </button>
@@ -1790,7 +1896,7 @@ export function FilesHubShell({
                 )}
 
                 {/* Sort + Quick Toggles */}
-                <div className="flex items-center justify-between gap-2 border-t border-[#F4F4F5] pt-3">
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--edge-hairline)] pt-3">
                   <div className="flex items-center gap-1">
                     {(
                       [
@@ -1805,8 +1911,8 @@ export function FilesHubShell({
                         onClick={() => setSortBy(s.id)}
                         className="cursor-pointer rounded-md border-0 px-2 py-1 text-[11px] font-medium"
                         style={{
-                          background: sortBy === s.id ? "#18181B" : "transparent",
-                          color: sortBy === s.id ? "#FFFFFF" : "#71717A",
+                          background: sortBy === s.id ? "var(--ink-primary)" : "transparent",
+                          color: sortBy === s.id ? "var(--accent-ink)" : "var(--ink-tertiary)",
                         }}
                       >
                         {s.label}
@@ -1818,10 +1924,7 @@ export function FilesHubShell({
                       type="button"
                       onClick={() => setPinnedOnly((v) => !v)}
                       className="cursor-pointer rounded-md border-0 px-2 py-1 text-[11px] font-medium"
-                      style={{
-                        background: pinnedOnly ? "#18181B" : "#F4F4F5",
-                        color: pinnedOnly ? "#FFFFFF" : "#52525B",
-                      }}
+                      style={filterStyle(pinnedOnly)}
                     >
                       星标
                     </button>
@@ -1829,10 +1932,7 @@ export function FilesHubShell({
                       type="button"
                       onClick={() => setSharedOnly((v) => !v)}
                       className="cursor-pointer rounded-md border-0 px-2 py-1 text-[11px] font-medium"
-                      style={{
-                        background: sharedOnly ? "#18181B" : "#F4F4F5",
-                        color: sharedOnly ? "#FFFFFF" : "#52525B",
-                      }}
+                      style={filterStyle(sharedOnly)}
                     >
                       仅共享
                     </button>
@@ -1851,10 +1951,7 @@ export function FilesHubShell({
             type="button"
             onClick={() => setCategoryFilter("all")}
             className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
-            style={{
-              background: categoryFilter === "all" ? "#18181B" : "#F5F5F7",
-              color: categoryFilter === "all" ? "#FFFFFF" : "#52525B",
-            }}
+            style={filterStyle(categoryFilter === "all")}
           >
             <span>全部</span>
             <span className="tp-tabular text-[11px] opacity-70">{categoryStats.totalFiles}</span>
@@ -1865,12 +1962,9 @@ export function FilesHubShell({
               <button
                 key={cat.name}
                 type="button"
-                onClick={() => setCategoryFilter(active ? "all" : cat.name)}
+                onClick={() => { setKindScope("all"); setCategoryFilter(active ? "all" : cat.name); }}
                 className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
-                style={{
-                  background: active ? "#18181B" : "#F5F5F7",
-                  color: active ? "#FFFFFF" : "#52525B",
-                }}
+                style={filterStyle(active)}
               >
                 <span>{cat.name}</span>
                 <span className="tp-tabular text-[11px] opacity-70">{cat.count}</span>
@@ -1880,16 +1974,12 @@ export function FilesHubShell({
           {categoryStats.uncategorizedCount > 0 && (
             <button
               type="button"
-              onClick={() =>
-                setCategoryFilter(
-                  categoryFilter === "__uncategorized__" ? "all" : "__uncategorized__",
-                )
-              }
-              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
-              style={{
-                background: categoryFilter === "__uncategorized__" ? "#18181B" : "#F5F5F7",
-                color: categoryFilter === "__uncategorized__" ? "#FFFFFF" : "#71717A",
+              onClick={() => {
+                setKindScope("all");
+                setCategoryFilter(categoryFilter === "__uncategorized__" ? "all" : "__uncategorized__");
               }}
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-[12px] font-medium transition-colors"
+              style={filterStyle(categoryFilter === "__uncategorized__")}
             >
               <span>未分类</span>
               <span className="tp-tabular text-[11px] opacity-70">
@@ -1902,18 +1992,21 @@ export function FilesHubShell({
 
       {/* Sculptural Neutral Folders & Clean Editorial Files Grid */}
       {totalDisplayedCount === 0 ? (
-        <div className="py-20 text-center text-[13px] text-[#A1A1AA]">暂无匹配的文件</div>
+        <div className="py-20 text-center text-[13px] text-[var(--ink-tertiary)]">暂无匹配的文件</div>
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(196px,1fr))] gap-x-5 gap-y-6 pb-14">
+        <div ref={gridRef}
+          className={listView ? "grid grid-cols-1 auto-rows-[52px]" : "grid auto-rows-[184px] grid-cols-[repeat(auto-fill,minmax(min(196px,100%),1fr))] gap-x-5 gap-y-6"}
+          style={{ paddingTop: firstRow * stride, paddingBottom: (rowCount - endRow) * stride + 56 }}
+        >
           {/* Mounted Local Code Folders */}
-          {visibleMountedFolders.map((folder) => {
+          {mounts.map((folder) => {
             const menuKey = `mounted:${folder.id}`;
             const menuOpen = cardMenuId === menuKey;
             const projName = folder.projectId ? projectNameById.get(folder.projectId) : null;
             return (
               <div
                 key={menuKey}
-                className="group relative flex min-w-0 flex-col text-left"
+                className={`group relative flex min-w-0 flex-col text-left ${menuOpen ? "z-20" : ""}`}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setCardMenuId(menuKey);
@@ -1922,18 +2015,18 @@ export function FilesHubShell({
                 <button
                   type="button"
                   onClick={() => onOpenMountedFolder(folder)}
-                  className="flex min-w-0 cursor-pointer flex-col border-0 bg-transparent p-0 text-left"
+                  className={listView
+                    ? "tp-row flex h-full min-w-0 items-center gap-3 px-3 pr-12 text-left"
+                    : "flex min-w-0 cursor-pointer flex-col border-0 bg-transparent p-0 text-left"}
                 >
-                  <SculpturalFolderCard
-                    childrenDocs={[]}
-                    isMounted
-                    mountedPath={folder.rootPath}
-                  />
-                  <div className="mt-2.5 px-1">
-                    <div className="truncate text-[13px] font-medium text-[#18181B]">
+                  {listView ? <FolderGit2 size={22} color="#D97706" /> : (
+                    <SculpturalFolderCard childrenDocs={[]} isMounted mountedPath={folder.rootPath} />
+                  )}
+                  <div className={listView ? "min-w-0 flex-1" : "mt-2.5 w-full px-1"}>
+                    <div className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
                       {folder.name}
                     </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#A1A1AA]">
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--ink-tertiary)]">
                       {projName && (
                         <>
                           <span>{projName}</span>
@@ -1953,16 +2046,14 @@ export function FilesHubShell({
                       e.stopPropagation();
                       setCardMenuId(menuOpen ? null : menuKey);
                     }}
-                    className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-white/90 text-[#52525B] shadow-sm transition-opacity hover:bg-white hover:text-[#18181B] ${
-                      menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"
-                    }`}
+                    className={menuOpen ? CARD_ACTION : CARD_ACTION + " opacity-0"}
                   >
                     <MoreHorizontal size={13} />
                   </button>
                   {menuOpen && (
                     <div
-                      className="absolute top-7 right-0 z-30 w-[144px] rounded-[12px] bg-white p-1 shadow-[0_12px_32px_rgba(15,23,42,0.14)]"
-                      style={{ border: "0.5px solid rgba(15, 23, 42, 0.08)" }}
+                      className="tp-popover absolute top-7 right-0 z-30 w-[168px]"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
                     >
                       <button
                         type="button"
@@ -1970,15 +2061,20 @@ export function FilesHubShell({
                           setCardMenuId(null);
                           onOpenMountedFolder(folder);
                         }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                        className="tp-menu-item !justify-start !text-[12px]"
                       >
                         <ExternalLink size={12.5} />
                         <span>在 IDE 中打开</span>
                       </button>
+                      <button type="button" className="tp-menu-item" onClick={() => void reveal(folder)}>
+                            <span className="flex items-center gap-2 text-[12px]">
+                              <FolderOpen size={12.5} /> 在 Finder 中显示
+                            </span>
+                          </button>
                       <button
                         type="button"
                         onClick={() => void handleUnmountFolder(folder)}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#DC2626] hover:bg-[#FEF2F2]"
+                        className="tp-menu-item tp-menu-item-danger !justify-start !text-[12px]"
                       >
                         <Trash2 size={12.5} />
                         <span>取消挂载</span>
@@ -1991,7 +2087,7 @@ export function FilesHubShell({
           })}
 
           {/* Workspace Folders & Files */}
-          {visibleItems.map((item) => {
+          {items.map((item) => {
             const kids = item.kind === "folder" ? childrenByParent.get(item.id) ?? [] : [];
             const projName = item.projectId ? projectNameById.get(item.projectId) : null;
             const meta = item.kind !== "folder" ? getKindMeta(item) : null;
@@ -2005,35 +2101,20 @@ export function FilesHubShell({
             return (
               <div
                 key={item.id}
-                draggable={item.kind !== "folder" && !isRenaming}
-                className={`group relative flex min-w-0 flex-col rounded-[16px] text-left transition-shadow ${
-                  isSelected && item.kind !== "folder" ? "ring-2 ring-[#18181B]/20 ring-offset-2" : ""
+                draggable={item.kind !== "folder" && !isRenaming && !!dragBridge?.startFileDrag}
+                className={`group relative flex min-w-0 text-left transition-shadow ${menuOpen ? "z-20" : ""} ${listView
+                  ? "items-center rounded-[10px] px-3 pr-28 hover:bg-[var(--bg-hover)]"
+                  : "flex-col rounded-[16px]"} ${
+                  isSelected && item.kind !== "folder" ? "ring-2 ring-[var(--ink-primary)]/20 ring-offset-2" : ""
                 }`}
                 onPointerEnter={() => {
-                  if (item.kind !== "folder") void prewarmDocPath(item.id);
+                  if (dragBridge?.startFileDrag && item.kind !== "folder" && !isRenaming) preparePath(item);
                 }}
-                onMouseDown={() => {
-                  if (item.kind !== "folder") {
-                    setSelectedDocId(item.id);
-                    void prewarmDocPath(item.id);
-                  }
+                onMouseDown={(event) => {
+                  if (event.button === 0 && dragBridge?.startFileDrag && item.kind !== "folder" && !isRenaming) preparePath(item);
                 }}
-                onDragStart={(e) => {
-                  if (item.kind === "folder" || isRenaming) return;
-                  const bridge = window.threePace as
-                    | (NonNullable<Window["threePace"]> & {
-                        startFileDrag?: (filePath: string) => void;
-                      })
-                    | undefined;
-                  if (typeof bridge?.startFileDrag !== "function") return;
-                  const cachedPath = materializedPathCacheRef.current.get(item.id);
-                  e.preventDefault();
-                  if (cachedPath) {
-                    bridge.startFileDrag(cachedPath);
-                  } else {
-                    void prewarmDocPath(item.id);
-                    showNotice("info", "正在准备文件，请稍候再拖出");
-                  }
+                onDragStart={(event) => {
+                  if (item.kind !== "folder" && !isRenaming) startDrag(event, item);
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -2044,24 +2125,34 @@ export function FilesHubShell({
               >
                 <button
                   type="button"
+                  aria-label={item.title}
                   onFocus={() => {
                     if (item.kind !== "folder") setSelectedDocId(item.id);
                   }}
                   onClick={() => {
                     if (isRenaming) return;
                     if (item.kind === "folder") {
-                      setCurrentFolderId(item.id);
+                      navigateFolder(item.id);
                     } else {
                       setSelectedDocId(item.id);
                       onOpenDoc(item);
                     }
                   }}
-                  className="flex min-w-0 cursor-pointer flex-col border-0 bg-transparent p-0 text-left"
+                  className={listView
+                    ? "absolute inset-0 flex cursor-pointer items-center rounded-[10px] border-0 bg-transparent px-3"
+                    : "flex min-w-0 cursor-pointer flex-col border-0 bg-transparent p-0 text-left"}
                 >
-                  {item.kind === "folder" ? (
+                  {listView ? (
+                    item.kind === "folder" ? <Folder size={22} fill="#F59E0B" color="#D97706" /> :
+                    isImageDoc(item) && item.fileUrl ? (
+                      <img src={resolveDocAssetUrl(item.fileUrl)} alt="" loading="lazy" decoding="async" draggable={false}
+                        className="h-7 w-7 rounded-md object-cover ring-1 ring-[var(--edge-hairline)]" />
+                    ) : item.kind === "sheet" ? <FileSpreadsheet size={21} color={meta?.dot} /> :
+                      <FileText size={21} color={meta?.dot} />
+                  ) : item.kind === "folder" ? (
                     <SculpturalFolderCard childrenDocs={kids} />
                   ) : (
-                    <EditorialFileCardSurface doc={item} preview={previewsById[item.id]} />
+                    <EditorialFileCardSurface doc={item} preview={previewFor(item)} />
                   )}
                 </button>
 
@@ -2069,7 +2160,7 @@ export function FilesHubShell({
                 {item.pinned && (
                   <span
                     title="已星标置顶"
-                    className="pointer-events-none absolute top-2.5 left-2.5 z-10 flex h-5 w-5 items-center justify-center rounded-full bg-white/90 text-[#D97706] shadow-sm"
+                    className={`pointer-events-none absolute z-10 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--bg-elevated)] text-[#D97706] shadow-sm ${listView ? "top-4 right-24" : "top-2.5 left-2.5"}`}
                   >
                     <Star size={10.5} fill="#D97706" strokeWidth={1.8} />
                   </span>
@@ -2087,9 +2178,7 @@ export function FilesHubShell({
                           setSelectedDocId(item.id);
                           void handleCopyFileToClipboard(item);
                         }}
-                        className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-white/90 text-[#52525B] shadow-sm transition-opacity hover:bg-white hover:text-[#18181B] ${
-                          menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"
-                        }`}
+                        className={menuOpen ? CARD_ACTION : CARD_ACTION + " opacity-0"}
                       >
                         <ClipboardCopy size={11.5} />
                       </button>
@@ -2101,9 +2190,7 @@ export function FilesHubShell({
                           setSelectedDocId(item.id);
                           setPreviewDoc(item);
                         }}
-                        className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-white/90 text-[#52525B] shadow-sm transition-opacity hover:bg-white hover:text-[#18181B] ${
-                          menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"
-                        }`}
+                        className={menuOpen ? CARD_ACTION : CARD_ACTION + " opacity-0"}
                       >
                         <Eye size={12} />
                       </button>
@@ -2118,17 +2205,15 @@ export function FilesHubShell({
                       setCategoryMenuDocId(null);
                       setCardMenuId(menuOpen ? null : item.id);
                     }}
-                    className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-0 bg-white/90 text-[#52525B] shadow-sm transition-opacity hover:bg-white hover:text-[#18181B] ${
-                      menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"
-                    }`}
+                    className={menuOpen ? CARD_ACTION : CARD_ACTION + " opacity-0"}
                   >
                     <MoreHorizontal size={13} />
                   </button>
 
                   {menuOpen && (
                     <div
-                      className="absolute top-7 right-0 z-30 w-[184px] rounded-[12px] bg-white p-1 shadow-[0_12px_32px_rgba(15,23,42,0.14)]"
-                      style={{ border: "0.5px solid rgba(15, 23, 42, 0.08)" }}
+                      className="tp-popover absolute top-7 right-0 z-30 max-h-[min(440px,65vh)] w-[184px] overflow-y-auto"
+                      style={{ border: "0.5px solid var(--edge-hairline)" }}
                     >
                       {item.kind !== "folder" && (
                         <>
@@ -2138,7 +2223,7 @@ export function FilesHubShell({
                               setCardMenuId(null);
                               onOpenDoc(item);
                             }}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                            className="tp-menu-item !justify-start !text-[12px]"
                           >
                             <ExternalLink size={12.5} />
                             <span>打开编辑</span>
@@ -2149,21 +2234,26 @@ export function FilesHubShell({
                               setCardMenuId(null);
                               setPreviewDoc(item);
                             }}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                            className="tp-menu-item !justify-start !text-[12px]"
                           >
                             <Eye size={12.5} />
                             <span>快速预览</span>
                           </button>
+                          <button type="button" className="tp-menu-item" onClick={() => void reveal(item)}>
+                            <span className="flex items-center gap-2 text-[12px]">
+                              <FolderOpen size={12.5} /> 在 Finder 中显示
+                            </span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => void handleCopyFileToClipboard(item)}
-                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                            className="tp-menu-item !text-[12px]"
                           >
                             <span className="flex items-center gap-2">
                               <ClipboardCopy size={12.5} />
                               <span>复制文件</span>
                             </span>
-                            <span className="text-[10.5px] text-[#A1A1AA]">⌘C</span>
+                            <span className="text-[10.5px] text-[var(--ink-tertiary)]">⌘C</span>
                           </button>
                         </>
                       )}
@@ -2175,7 +2265,7 @@ export function FilesHubShell({
                               setCategoryMenuDocId(categorySubmenuOpen ? null : item.id);
                               setCustomCategoryDraft("");
                             }}
-                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                            className="tp-menu-item !text-[12px]"
                           >
                             <span className="flex items-center gap-2">
                               <Tag size={12.5} />
@@ -2183,13 +2273,13 @@ export function FilesHubShell({
                             </span>
                             <ChevronRight
                               size={12}
-                              className={`text-[#A1A1AA] transition-transform ${categorySubmenuOpen ? "rotate-90" : ""}`}
+                              className={`text-[var(--ink-tertiary)] transition-transform ${categorySubmenuOpen ? "rotate-90" : ""}`}
                             />
                           </button>
                           {categorySubmenuOpen && (
                             <div
-                              className="mt-1 mb-1 rounded-[10px] bg-[#FAFAFA] p-1.5"
-                              style={{ border: "0.5px solid rgba(15, 23, 42, 0.08)" }}
+                              className="mt-1 mb-1 rounded-[10px] bg-[var(--bg-panel)] p-1.5"
+                              style={{ border: "0.5px solid var(--edge-hairline)" }}
                             >
                               <div className="max-h-[140px] space-y-0.5 overflow-y-auto">
                                 {categoryStats.allCategoryNames.map((catName) => {
@@ -2199,10 +2289,10 @@ export function FilesHubShell({
                                       key={catName}
                                       type="button"
                                       onClick={() => void handleChangeCategory(item, catName)}
-                                      className="flex w-full cursor-pointer items-center justify-between gap-1.5 rounded-[7px] border-0 bg-transparent px-2 py-1 text-left text-[11.5px] text-[#18181B] hover:bg-[#ECEEF2]"
+                                      className="flex w-full cursor-pointer items-center justify-between gap-1.5 rounded-[7px] border-0 bg-transparent px-2 py-1 text-left text-[11.5px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                                     >
                                       <span className="truncate">{catName}</span>
-                                      {isCurr && <Check size={11.5} className="shrink-0 text-[#18181B]" />}
+                                      {isCurr && <Check size={11.5} className="shrink-0 text-[var(--ink-primary)]" />}
                                     </button>
                                   );
                                 })}
@@ -2210,13 +2300,13 @@ export function FilesHubShell({
                                   <button
                                     type="button"
                                     onClick={() => void handleChangeCategory(item, null)}
-                                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2 py-1 text-left text-[11.5px] text-[#71717A] hover:bg-[#ECEEF2] hover:text-[#18181B]"
+                                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2 py-1 text-left text-[11.5px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                                   >
                                     <span>移至未分类</span>
                                   </button>
                                 )}
                               </div>
-                              <div className="mt-1.5 flex items-center gap-1 border-t border-[#E4E4E7] pt-1.5">
+                              <div className="mt-1.5 flex items-center gap-1 border-t border-[var(--edge-strong)] pt-1.5">
                                 <input
                                   value={customCategoryDraft}
                                   onChange={(e) => setCustomCategoryDraft(e.target.value)}
@@ -2228,7 +2318,7 @@ export function FilesHubShell({
                                     }
                                   }}
                                   placeholder="新分类名称…"
-                                  className="min-w-0 flex-1 rounded-[6px] border border-[#E4E4E7] bg-white px-2 py-1 text-[11px] text-[#18181B] outline-none focus:border-[#18181B]"
+                                  className="min-w-0 flex-1 rounded-[6px] border border-[var(--edge-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] text-[var(--ink-primary)] outline-none focus:border-[var(--ink-primary)]"
                                 />
                                 <button
                                   type="button"
@@ -2238,7 +2328,7 @@ export function FilesHubShell({
                                       void handleChangeCategory(item, customCategoryDraft.trim());
                                     }
                                   }}
-                                  className="shrink-0 cursor-pointer rounded-[6px] border-0 bg-[#18181B] px-2 py-1 text-[10.5px] font-medium text-white disabled:opacity-40"
+                                  className="shrink-0 cursor-pointer rounded-[6px] border-0 bg-[var(--accent)] px-2 py-1 text-[10.5px] font-medium text-[var(--accent-ink)] disabled:opacity-40"
                                 >
                                   确定
                                 </button>
@@ -2250,7 +2340,7 @@ export function FilesHubShell({
                       <button
                         type="button"
                         onClick={() => void handleTogglePin(item)}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                        className="tp-menu-item !justify-start !text-[12px]"
                       >
                         <Star size={12.5} fill={item.pinned ? "#D97706" : "none"} className={item.pinned ? "text-[#D97706]" : ""} />
                         <span>{item.pinned ? "取消星标" : "星标置顶"}</span>
@@ -2259,7 +2349,7 @@ export function FilesHubShell({
                         <button
                           type="button"
                           onClick={() => startInlineRename(item)}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                          className="tp-menu-item !justify-start !text-[12px]"
                         >
                           <Pencil size={12.5} />
                           <span>重命名</span>
@@ -2272,7 +2362,7 @@ export function FilesHubShell({
                             setCardMenuId(null);
                             setMoveDoc(item);
                           }}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                          className="tp-menu-item !justify-start !text-[12px]"
                         >
                           <FolderInput size={12.5} />
                           <span>移动到…</span>
@@ -2282,7 +2372,7 @@ export function FilesHubShell({
                         <button
                           type="button"
                           onClick={() => void handleDuplicateDoc(item)}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                          className="tp-menu-item !justify-start !text-[12px]"
                         >
                           <Copy size={12.5} />
                           <span>创建副本</span>
@@ -2295,7 +2385,7 @@ export function FilesHubShell({
                             setCardMenuId(null);
                             setShareDoc(item);
                           }}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#18181B] hover:bg-[#F4F4F5]"
+                          className="tp-menu-item !justify-start !text-[12px]"
                         >
                           <Share2 size={12.5} />
                           <span>分享权限</span>
@@ -2303,11 +2393,11 @@ export function FilesHubShell({
                       )}
                       {!isRemote && (
                         <>
-                          <div className="my-1 h-[0.5px] bg-[#F4F4F5]" />
+                          <div className="my-1 h-[0.5px] bg-[var(--bg-card)]" />
                           <button
                             type="button"
                             onClick={() => void handleDeleteDoc(item)}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[12px] text-[#DC2626] hover:bg-[#FEF2F2]"
+                            className="tp-menu-item tp-menu-item-danger !justify-start !text-[12px]"
                           >
                             <Trash2 size={12.5} />
                             <span>移入回收站</span>
@@ -2319,7 +2409,9 @@ export function FilesHubShell({
                 </div>
 
                 {/* Title & Subtitle */}
-                <div className="mt-2.5 px-1">
+                <div className={listView
+                  ? `ml-10 min-w-0 flex-1 ${isRenaming ? "relative" : "pointer-events-none"}`
+                  : "mt-2.5 px-1"}>
                   {isRenaming ? (
                     <input
                       autoFocus
@@ -2334,19 +2426,19 @@ export function FilesHubShell({
                           setRenamingDocId(null);
                         }
                       }}
-                      className="w-full rounded-[6px] border border-[#18181B]/30 bg-white px-1.5 py-0.5 text-[13px] font-medium text-[#18181B] outline-none"
+                      className="w-full rounded-[6px] border border-[var(--ink-primary)]/30 bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[13px] font-medium text-[var(--ink-primary)] outline-none"
                     />
                   ) : (
                     <div
                       onDoubleClick={() => {
                         if (!isRemote) startInlineRename(item);
                       }}
-                      className="truncate text-[13px] font-medium text-[#18181B]"
+                      className="truncate text-[13px] font-medium text-[var(--ink-primary)]"
                     >
                       {item.title}
                     </div>
                   )}
-                  <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#A1A1AA]">
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--ink-tertiary)]">
                     {item.kind === "folder" ? (
                       <>
                         {projName && <span>{projName}</span>}
@@ -2377,23 +2469,24 @@ export function FilesHubShell({
       {/* Instant File Preview Lightbox Modal */}
       {previewDoc && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-6 backdrop-blur-[3px]"
+          className="tp-modal-backdrop"
+          role="dialog" aria-modal="true" aria-label="快速预览"
           onClick={() => setPreviewDoc(null)}
         >
           <div
-            className="flex h-[82vh] w-full max-w-[820px] flex-col overflow-hidden rounded-[20px] bg-white shadow-2xl"
+            className="tp-modal-panel h-[82vh] w-full max-w-[820px]"
             onClick={(e) => e.stopPropagation()}
           >
             <div
               className="flex h-12 shrink-0 items-center justify-between px-5"
-              style={{ borderBottom: "0.5px solid rgba(15, 23, 42, 0.08)" }}
+              style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
             >
               <div className="flex min-w-0 items-center gap-2">
-                <span className="truncate text-[14px] font-semibold text-[#18181B]">
-                  {previewDoc.title}
+                <span className="truncate text-[14px] font-semibold text-[var(--ink-primary)]">
+                  {previewDoc.fileName || previewDoc.pdfFileName || previewDoc.title}
                 </span>
                 {getFileSize(previewDoc) > 0 && (
-                  <span className="shrink-0 text-[11.5px] text-[#A1A1AA]">
+                  <span className="shrink-0 text-[11.5px] text-[var(--ink-tertiary)]">
                     {formatBytes(getFileSize(previewDoc))}
                   </span>
                 )}
@@ -2402,7 +2495,7 @@ export function FilesHubShell({
                 <button
                   type="button"
                   onClick={() => void handleCopyFileToClipboard(previewDoc)}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#F4F4F5] px-3 py-1.5 text-[12px] font-medium text-[#18181B] hover:bg-[#E4E4E7]"
+                  className="tp-btn tp-btn-sm tp-btn-secondary"
                 >
                   <ClipboardCopy size={12} />
                   复制文件
@@ -2414,43 +2507,59 @@ export function FilesHubShell({
                     setPreviewDoc(null);
                     onOpenDoc(target);
                   }}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[#18181B] px-3.5 py-1.5 text-[12px] font-medium text-white"
+                  className="tp-btn tp-btn-sm tp-btn-primary"
                 >
                   <ExternalLink size={12} />
                   完整编辑
                 </button>
                 <button
                   type="button"
+                  aria-label="关闭预览"
                   onClick={() => setPreviewDoc(null)}
-                  className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border-0 bg-[#F4F4F5] text-[#52525B] hover:text-[#18181B]"
+                  className="tp-icon-btn tp-icon-btn-md"
                 >
                   <X size={15} />
                 </button>
               </div>
             </div>
 
-            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[#FAFAFA] p-4">
+            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[var(--bg-panel)] p-4">
               {previewImageSrc ? (
                 <img
                   src={previewImageSrc}
                   alt={previewDoc.title}
                   className="max-h-full max-w-full rounded-[12px] object-contain shadow-sm"
                 />
-              ) : previewPdfSrc ? (
-                <iframe
-                  title={previewDoc.title}
-                  src={`${previewPdfSrc}#toolbar=1`}
-                  className="h-full w-full rounded-[12px] border-0 bg-white"
-                />
-              ) : previewDoc.content ? (
-                <div className="h-full w-full overflow-y-auto rounded-[12px] bg-white p-6 text-[13.5px] leading-[1.7] text-[#18181B]">
-                  <pre className="m-0 whitespace-pre-wrap break-words font-sans">
-                    {previewDoc.content}
-                  </pre>
-                </div>
+              ) : previewDoc.kind === "file" || previewDoc.kind === "pdf" ? (
+                <FilesErrorBoundary>
+                  <Suspense fallback={<span role="status">正在加载预览…</span>}>
+                    {previewDoc.kind === "pdf"
+                      ? <PdfPreview doc={previewDoc} readOnly />
+                      : <ArchivePreview doc={previewDoc} readOnly />}
+                  </Suspense>
+                </FilesErrorBoundary>
               ) : (
-                <div className="text-center text-[13px] text-[#71717A]">
-                  点击右上角「完整编辑」查看此文件
+                <div className="h-full w-full overflow-y-auto rounded-[12px] bg-[var(--bg-canvas)] p-6 text-[13.5px] leading-[1.7]">
+                  {previewDoc.kind === "doc" || previewDoc.kind === "code" ? (
+                    <pre className="m-0 whitespace-pre-wrap break-words font-sans">
+                      {previewDoc.content && !/^[\s]*[\[{]/.test(previewDoc.content)
+                        ? previewDoc.content.slice(0, 64000)
+                        : [previewData?.heading, ...(previewData?.lines ?? previewData?.codeLines ?? [])]
+                            .filter(Boolean).join("\n") || previewDoc.title}
+                    </pre>
+                  ) : previewData?.sheetRows?.length ? (
+                    <table className="tp-tabular w-full border-collapse">
+                      <tbody>{previewData.sheetRows.map((row, i) => (
+                        <tr key={i}>{row.map((cell, j) => (
+                          <td key={j} className="border border-[var(--edge-hairline)] p-2">{cell}</td>
+                        ))}</tr>
+                      ))}</tbody>
+                    </table>
+                  ) : (
+                    <div className="mx-auto max-w-[400px]">
+                      <EditorialFileCardSurface doc={previewDoc} preview={previewData} />
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -2461,21 +2570,21 @@ export function FilesHubShell({
       {/* Move-to-Folder Modal */}
       {moveDoc && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+          className="tp-modal-backdrop"
           onClick={() => setMoveDoc(null)}
         >
           <div
-            className="w-full max-w-[380px] overflow-hidden rounded-[18px] bg-white p-5 shadow-2xl"
+            className="w-full max-w-[380px] overflow-hidden rounded-[18px] bg-[var(--bg-elevated)] p-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center justify-between">
-              <div className="truncate text-[14px] font-semibold text-[#18181B]">
+              <div className="truncate text-[14px] font-semibold text-[var(--ink-primary)]">
                 移动「{moveDoc.title}」
               </div>
               <button
                 type="button"
                 onClick={() => setMoveDoc(null)}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-[#F4F4F5] text-[#52525B]"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-[var(--bg-card)] text-[var(--ink-secondary)]"
               >
                 <X size={14} />
               </button>
@@ -2484,21 +2593,21 @@ export function FilesHubShell({
               <button
                 type="button"
                 onClick={() => void handleMoveToFolder(null)}
-                className="flex w-full cursor-pointer items-center justify-between rounded-[10px] border-0 bg-transparent px-3 py-2 text-left text-[12.5px] font-medium text-[#18181B] hover:bg-[#F4F4F5]"
+                className="flex w-full cursor-pointer items-center justify-between rounded-[10px] border-0 bg-transparent px-3 py-2 text-left text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
               >
                 <span>根目录（全部文件）</span>
-                {!moveDoc.parentId && <span className="text-[11px] text-[#A1A1AA]">当前位置</span>}
+                {!moveDoc.parentId && <span className="text-[11px] text-[var(--ink-tertiary)]">当前位置</span>}
               </button>
-              {allFoldersForMove.map((f) => (
+              {folderTree.map((f) => (
                 <button
                   key={f.id}
                   type="button"
                   onClick={() => void handleMoveToFolder(f.id)}
                   style={{ paddingLeft: 12 + f.depth * 14 }}
-                  className="flex w-full cursor-pointer items-center justify-between rounded-[10px] border-0 bg-transparent py-2 pr-3 text-left text-[12.5px] text-[#18181B] hover:bg-[#F4F4F5]"
+                  className="flex w-full cursor-pointer items-center justify-between rounded-[10px] border-0 bg-transparent py-2 pr-3 text-left text-[12.5px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                 >
                   <span className="truncate">{f.title}</span>
-                  {moveDoc.parentId === f.id && <span className="text-[11px] text-[#A1A1AA]">当前位置</span>}
+                  {moveDoc.parentId === f.id && <span className="text-[11px] text-[var(--ink-tertiary)]">当前位置</span>}
                 </button>
               ))}
             </div>
@@ -2509,48 +2618,48 @@ export function FilesHubShell({
       {/* Manual Mount Local Folder Modal (fallback when native picker unavailable) */}
       {mountModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+          className="tp-modal-backdrop"
           onClick={() => setMountModalOpen(false)}
         >
           <div
-            className="w-full max-w-[400px] rounded-[18px] bg-white p-5 shadow-2xl"
+            className="w-full max-w-[400px] rounded-[18px] bg-[var(--bg-elevated)] p-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center justify-between">
-              <div className="text-[14px] font-semibold text-[#18181B]">挂载本地代码目录</div>
+              <div className="text-[14px] font-semibold text-[var(--ink-primary)]">挂载目录</div>
               <button
                 type="button"
                 onClick={() => setMountModalOpen(false)}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-[#F4F4F5] text-[#52525B]"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-[var(--bg-card)] text-[var(--ink-secondary)]"
               >
                 <X size={14} />
               </button>
             </div>
             <div className="space-y-3">
               <div>
-                <label className="mb-1 block text-[11.5px] text-[#71717A]">本地目录绝对路径</label>
+                <label className="mb-1 block text-[11.5px] text-[var(--ink-tertiary)]">本地目录绝对路径</label>
                 <input
                   autoFocus
                   value={mountPathDraft}
                   onChange={(e) => setMountPathDraft(e.target.value)}
                   placeholder="/Users/you/Code/my-project"
-                  className="w-full rounded-[10px] border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 text-[12.5px] text-[#18181B] outline-none focus:border-[#18181B]"
+                  className="w-full rounded-[10px] border border-[var(--edge-strong)] bg-[var(--bg-panel)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] outline-none focus:border-[var(--ink-primary)]"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11.5px] text-[#71717A]">显示名称（可选）</label>
+                <label className="mb-1 block text-[11.5px] text-[var(--ink-tertiary)]">显示名称（可选）</label>
                 <input
                   value={mountNameDraft}
                   onChange={(e) => setMountNameDraft(e.target.value)}
                   placeholder="留空则使用目录名"
-                  className="w-full rounded-[10px] border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 text-[12.5px] text-[#18181B] outline-none focus:border-[#18181B]"
+                  className="w-full rounded-[10px] border border-[var(--edge-strong)] bg-[var(--bg-panel)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)] outline-none focus:border-[var(--ink-primary)]"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => setMountModalOpen(false)}
-                  className="cursor-pointer rounded-full border-0 bg-[#F4F4F5] px-4 py-1.5 text-[12px] font-medium text-[#52525B]"
+                  className="cursor-pointer rounded-full border-0 bg-[var(--bg-card)] px-4 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)]"
                 >
                   取消
                 </button>
@@ -2558,7 +2667,7 @@ export function FilesHubShell({
                   type="button"
                   disabled={!mountPathDraft.trim() || mountBusy}
                   onClick={() => void handleSubmitMountModal()}
-                  className="cursor-pointer rounded-full border-0 bg-[#18181B] px-4 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+                  className="cursor-pointer rounded-full border-0 bg-[var(--accent)] px-4 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] disabled:opacity-40"
                 >
                   {mountBusy ? "挂载中…" : "挂载"}
                 </button>
@@ -2570,27 +2679,31 @@ export function FilesHubShell({
 
       {/* Share Access Modal */}
       {shareDoc && (
-        <ShareAccessModal
-          open={Boolean(shareDoc)}
-          resourceKind="doc"
-          resourceId={shareDoc.id}
-          resourceTitle={shareDoc.title}
-          visibility={shareDoc.visibility}
-          accessGrants={shareDoc.grants ?? []}
-          friends={snapshot.friends}
-          projects={snapshot.projects}
-          ownerId={shareDoc.ownerId}
-          ownerName={shareDoc.ownerName}
-          isOwner={!isDocSharedWithMe(shareDoc, localNodeId)}
-          onClose={() => setShareDoc(null)}
-          onSaved={async ({ visibility, accessGrants }) => {
-            if (shareDoc.kind !== "media") {
-              await updateDocOptimistic(shareDoc.id, { visibility, grants: accessGrants });
-            }
-            await refreshSnapshot();
-          }}
-        />
+        <FilesErrorBoundary>
+          <Suspense fallback={<div role="status" className="tp-modal-backdrop">正在加载分享权限…</div>}>
+            <ShareAccessModal
+              open={Boolean(shareDoc)}
+              resourceKind="doc"
+              resourceId={shareDoc.id}
+              resourceTitle={shareDoc.title}
+              visibility={shareDoc.visibility}
+              accessGrants={shareDoc.grants ?? []}
+              friends={snapshot.friends}
+              projects={snapshot.projects}
+              ownerId={shareDoc.ownerId}
+              ownerName={shareDoc.ownerName}
+              isOwner={!isDocSharedWithMe(shareDoc, localNodeId)}
+              onClose={() => setShareDoc(null)}
+              onSaved={async ({ visibility, accessGrants }) => {
+                if (shareDoc.kind !== "media") {
+                  await updateDocOptimistic(shareDoc.id, { visibility, grants: accessGrants });
+                }
+                await refreshSnapshot();
+              }}
+            />
+          </Suspense>
+        </FilesErrorBoundary>
       )}
     </div>
   );
-}
+});

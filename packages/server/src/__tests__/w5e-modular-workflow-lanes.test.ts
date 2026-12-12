@@ -393,6 +393,217 @@ describe("W5E: Modular lanes workflow compiler", () => {
     const second = compileModularLanesWorkflow(spec);
     expect(first).toEqual(second);
   });
+
+  it("supports mixed fluid parallel + fixed design/tdd/review expanding 3 runtime lanes into 7 execution units converging into Astra 6.3 review", () => {
+    const spec: ModularLanesWorkflowSpec = {
+      name: "Mixed Fluid+Fixed Pipeline",
+      goal: "Ship three independent modules with fixed per-stage models",
+      parallelNodeMode: "fluid",
+      modules: ["parallel", "design", "tdd", "review"],
+      lanes: [
+        {
+          id: "auth",
+          title: "Auth",
+          prompt: "Implement OAuth flow",
+          allowedFiles: ["src/auth.ts"],
+          acceptanceCriteria: ["auth tests green"],
+        },
+        {
+          id: "billing",
+          title: "Billing",
+          prompt: "Implement billing webhook",
+          allowedFiles: ["src/billing.ts"],
+          acceptanceCriteria: ["billing tests green"],
+        },
+        {
+          id: "sync",
+          title: "Sync",
+          prompt: "Implement offline sync",
+          allowedFiles: ["src/sync.ts"],
+          acceptanceCriteria: ["sync tests green"],
+        },
+      ],
+      stageModels: {
+        design: {
+          nodeMode: "fixed",
+          engine: "claude",
+          model: "claude-opus-5-5",
+          reasoningEffort: "medium",
+        },
+        tdd: {
+          nodeMode: "fixed",
+          engine: "gemini",
+          model: "gemini-4-neon",
+          reasoningEffort: "medium",
+        },
+        review: {
+          nodeMode: "fixed",
+          engine: "codex",
+          model: "gpt-6.3-astra",
+          reasoningEffort: "high",
+        },
+      },
+      stageStrategy: {
+        design: "arch",
+        tdd: "tdd",
+        review: "independent",
+      },
+    };
+
+    const compiled = compileModularLanesWorkflow(spec);
+
+    expect(compiled.parallelNodeMode).toBe("fluid");
+    expect(compiled.laneIds).toEqual(["auth", "billing", "sync"]);
+    expect(compiled.nodes.map((n) => n.type)).toEqual(["trigger", "parallel", "parallel", "agent"]);
+
+    const designNode = compiled.nodes[1]!;
+    const tddNode = compiled.nodes[2]!;
+    const reviewNode = compiled.nodes[3]!;
+    const designCfg = designNode.config as ModularNodeConfig;
+    const tddCfg = tddNode.config as ModularNodeConfig;
+    const reviewCfg = reviewNode.config as ModularNodeConfig;
+
+    const designBranches = (designCfg.branches ?? []) as ModularLaneBranch[];
+    const tddBranches = (tddCfg.branches ?? []) as ModularLaneBranch[];
+
+    // 3 design branches + 3 tdd branches + 1 review node = 7 logical execution nodes
+    expect(designBranches).toHaveLength(3);
+    expect(tddBranches).toHaveLength(3);
+    const totalLogicalNodes = designBranches.length + tddBranches.length + 1;
+    expect(totalLogicalNodes).toBe(7);
+
+    // Fixed design stage preserves Opus 5.5 (medium) across all 3 fluidly expanded lanes
+    expect(designCfg.parallelNodeMode).toBe("fluid");
+    expect(designCfg.nodeMode).toBe("fixed");
+    expect(designCfg.dynamicByAi).toBeUndefined();
+    expect(designCfg.stageStrategy).toBe("arch");
+    for (const br of designBranches) {
+      expect(br.nodeMode).toBe("fixed");
+      expect(br.dynamicByAi).toBeUndefined();
+      expect(br.engine).toBe("claude");
+      expect(br.model).toBe("claude-opus-5-5");
+      expect(br.reasoningEffort).toBe("medium");
+    }
+
+    // Fixed tdd stage preserves Neon (medium) and chains each lane from design
+    expect(tddCfg.parallelNodeMode).toBe("fluid");
+    expect(tddCfg.nodeMode).toBe("fixed");
+    expect(tddCfg.dynamicByAi).toBeUndefined();
+    expect(tddCfg.stageStrategy).toBe("tdd");
+    for (const br of tddBranches) {
+      expect(br.nodeMode).toBe("fixed");
+      expect(br.dynamicByAi).toBeUndefined();
+      expect(br.engine).toBe("gemini");
+      expect(br.model).toBe("gemini-4-neon");
+      expect(br.reasoningEffort).toBe("medium");
+      expect(br.instruction).toContain(`{{lane:${br.laneId}.prev}}`);
+    }
+
+    // All 3 lanes converge into the single fixed Astra 6.3 (high) review node
+    expect(compiled.edges.map((e) => [e.from, e.to])).toEqual([
+      [compiled.nodes[0]!.id, designNode.id],
+      [designNode.id, tddNode.id],
+      [tddNode.id, reviewNode.id],
+    ]);
+    expect(reviewCfg.nodeMode).toBe("fixed");
+    expect(reviewCfg.dynamicByAi).toBeUndefined();
+    expect(reviewCfg.engine).toBe("codex");
+    expect(reviewCfg.model).toBe("gpt-6.3-astra");
+    expect(reviewCfg.reasoningEffort).toBe("high");
+    expect(reviewCfg.instruction).toContain("auth");
+    expect(reviewCfg.instruction).toContain("billing");
+    expect(reviewCfg.instruction).toContain("sync");
+  });
+
+  it("marks fluid inner stages as dynamicByAi while preserving fixed sibling stages and fixed parallel per-lane overrides", () => {
+    // 1. workflowKind: "fluid" with one fixed inner stage + one fluid inner stage
+    const fluidCompiled = compileModularLanesWorkflow({
+      workflowKind: "fluid",
+      modules: ["parallel", "design", "tdd", "review"],
+      lanes: [
+        { id: "a", title: "Lane A", prompt: "Do A", model: "should-not-override-fluid-template" },
+        { id: "b", title: "Lane B", prompt: "Do B" },
+      ],
+      stageModels: {
+        design: { nodeMode: "fixed", model: "claude-opus-5-5", reasoningEffort: "medium" },
+        tdd: { nodeMode: "fluid" },
+        review: { nodeMode: "fluid" },
+      },
+    });
+
+    const fluidDesignCfg = fluidCompiled.nodes[1]!.config as ModularNodeConfig;
+    const fluidTddCfg = fluidCompiled.nodes[2]!.config as ModularNodeConfig;
+    const fluidReviewCfg = fluidCompiled.nodes[3]!.config as ModularNodeConfig;
+
+    expect(fluidDesignCfg.nodeMode).toBe("fixed");
+    expect(fluidDesignCfg.dynamicByAi).toBeUndefined();
+    for (const br of (fluidDesignCfg.branches ?? []) as ModularLaneBranch[]) {
+      expect(br.model).toBe("claude-opus-5-5");
+      expect(br.nodeMode).toBe("fixed");
+      expect(br.dynamicByAi).toBeUndefined();
+    }
+
+    expect(fluidTddCfg.nodeMode).toBe("fluid");
+    expect(fluidTddCfg.dynamicByAi).toBe(true);
+    for (const br of (fluidTddCfg.branches ?? []) as ModularLaneBranch[]) {
+      expect(br.nodeMode).toBe("fluid");
+      expect(br.dynamicByAi).toBe(true);
+      expect(br.model).toBeUndefined();
+    }
+
+    expect(fluidReviewCfg.nodeMode).toBe("fluid");
+    expect(fluidReviewCfg.dynamicByAi).toBe(true);
+
+    // 2. Fixed parallel preserves explicit per-lane model/bot overrides (3-model blind selection)
+    const fixedBlind = compileModularLanesWorkflow({
+      parallelNodeMode: "fixed",
+      fixedLaneCount: 3,
+      modules: ["parallel", "design", "review"],
+      lanes: [
+        {
+          id: "m1",
+          title: "Candidate Opus",
+          prompt: "Design architecture",
+          botId: "bot_opus",
+          engine: "claude",
+          model: "claude-opus-5-5",
+          reasoningEffort: "high",
+        },
+        {
+          id: "m2",
+          title: "Candidate Neon",
+          prompt: "Design architecture",
+          botId: "bot_neon",
+          engine: "gemini",
+          model: "gemini-4-neon",
+          reasoningEffort: "medium",
+        },
+        {
+          id: "m3",
+          title: "Candidate Astra",
+          prompt: "Design architecture",
+          botId: "bot_astra",
+          engine: "codex",
+          model: "gpt-6.3-astra",
+          reasoningEffort: "high",
+        },
+      ],
+      stageStrategy: {
+        fork: "blind",
+        review: "ai_blind",
+      },
+    });
+
+    const blindCfg = fixedBlind.nodes[1]!.config as ModularNodeConfig;
+    const blindBranches = (blindCfg.branches ?? []) as ModularLaneBranch[];
+    expect(blindCfg.parallelNodeMode).toBe("fixed");
+    expect(blindCfg.dispatchCategory).toBe("blind");
+    expect(blindBranches.map((b) => ({ botId: b.botId, engine: b.engine, model: b.model, reasoningEffort: b.reasoningEffort }))).toEqual([
+      { botId: "bot_opus", engine: "claude", model: "claude-opus-5-5", reasoningEffort: "high" },
+      { botId: "bot_neon", engine: "gemini", model: "gemini-4-neon", reasoningEffort: "medium" },
+      { botId: "bot_astra", engine: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" },
+    ]);
+  });
 });
 
 describe("W5E: Modular lanes workflow integration", () => {

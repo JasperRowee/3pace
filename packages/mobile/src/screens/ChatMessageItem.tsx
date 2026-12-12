@@ -41,9 +41,12 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  FileDiff,
   FileSpreadsheet,
   FileText,
   Forward,
+  Globe,
+  Image as ImageIcon,
   ListChecks,
   Loader2,
   Lock,
@@ -93,6 +96,222 @@ import {
   type TaskCardActionResult,
 } from "./MobileLiveTaskCard.tsx";
 
+interface ProducedArtifactChip {
+  key: string;
+  kind: "file" | "diff" | "web";
+  label: string;
+  sublabel?: string;
+  fileType?: "image" | "pdf" | "doc" | "sheet" | "code" | "file";
+  attachment?: ChatAttachment;
+  localFilePath?: string;
+  docId?: string;
+  diffText?: string;
+  port?: number;
+  webPath?: string;
+  proxyPath?: string;
+}
+
+const LOCALHOST_URL_EXTRACT_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1):(\d{4,5})(\/[^\s)`"'<>]*)?/gi;
+const BLOCKED_PREVIEW_PORTS = new Set([19300, 19310]);
+
+function classifyProducedFileType(
+  name: string,
+  mime?: string,
+  kindHint?: string,
+): ProducedArtifactChip["fileType"] {
+  const lowerName = name.toLowerCase();
+  const lowerMime = (mime ?? "").toLowerCase();
+  const lowerKind = (kindHint ?? "").toLowerCase();
+  if (lowerKind === "image" || lowerMime.startsWith("image/") || /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(lowerName)) {
+    return "image";
+  }
+  if (lowerKind === "pdf" || lowerMime.includes("pdf") || lowerName.endsWith(".pdf")) {
+    return "pdf";
+  }
+  if (lowerKind === "sheet" || /\.(csv|tsv|xlsx?|numbers)$/i.test(lowerName)) {
+    return "sheet";
+  }
+  if (lowerKind === "code" || /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|c|cpp|h|css|scss|html|json|yaml|yml|toml|sh|sql)$/i.test(lowerName)) {
+    return "code";
+  }
+  if (lowerKind === "doc" || /\.(md|markdown|txt|docx?|rtf)$/i.test(lowerName)) {
+    return "doc";
+  }
+  return "file";
+}
+
+function extractProducedArtifactChips(
+  chainMessages: Message[],
+  chainAttachments: ChatAttachment[],
+  bodyText: string,
+): ProducedArtifactChip[] {
+  const chips: ProducedArtifactChip[] = [];
+  const seen = new Set<string>();
+
+  const pushChip = (chip: ProducedArtifactChip) => {
+    if (seen.has(chip.key)) return;
+    seen.add(chip.key);
+    chips.push(chip);
+  };
+
+  for (const cm of chainMessages) {
+    const cmAny = cm as Message & {
+      artifacts?: Array<Record<string, unknown>>;
+      liveTaskCard?: (LiveTaskCardPayload & { files?: Array<unknown> }) | null;
+    };
+
+    // 1. msg.artifacts
+    if (Array.isArray(cmAny.artifacts)) {
+      for (const raw of cmAny.artifacts) {
+        if (!raw || typeof raw !== "object") continue;
+        const localFilePath =
+          typeof raw.localFilePath === "string"
+            ? raw.localFilePath.trim()
+            : typeof raw.filePath === "string"
+              ? raw.filePath.trim()
+              : typeof raw.path === "string"
+                ? raw.path.trim()
+                : "";
+        const docId = typeof raw.docId === "string" ? raw.docId.trim() : "";
+        const rawTitle =
+          typeof raw.title === "string" && raw.title.trim()
+            ? raw.title.trim()
+            : typeof raw.name === "string" && raw.name.trim()
+              ? raw.name.trim()
+              : localFilePath
+                ? localFilePath.split("/").pop() || localFilePath
+                : "";
+        if (!rawTitle && !localFilePath && !docId) continue;
+        const label = rawTitle || "产出文件";
+        const diffText = typeof raw.diff === "string" && raw.diff.trim() ? raw.diff : undefined;
+        const rawKind = typeof raw.kind === "string" ? raw.kind : "";
+        const rawMime = typeof raw.mimeType === "string" ? raw.mimeType : "";
+        const isDiff = Boolean(diffText) || rawKind === "diff" || rawMime === "text/x-diff" || /\.(diff|patch)$/i.test(label);
+        const key = isDiff
+          ? `diff:${localFilePath || label}`
+          : `file:${docId || localFilePath || (typeof raw.id === "string" ? raw.id : label)}`;
+        pushChip({
+          key,
+          kind: isDiff ? "diff" : "file",
+          label,
+          fileType: classifyProducedFileType(label, rawMime, rawKind),
+          ...(localFilePath ? { localFilePath } : {}),
+          ...(docId ? { docId } : {}),
+          ...(diffText ? { diffText } : {}),
+        });
+      }
+    }
+
+    // 2. msg.liveTaskCard?.files
+    const cardFiles = cmAny.liveTaskCard?.files;
+    if (Array.isArray(cardFiles)) {
+      for (const rawFile of cardFiles) {
+        if (typeof rawFile === "string") {
+          const p = rawFile.trim();
+          if (!p) continue;
+          const label = p.split("/").pop() || p;
+          const isDiff = /\.(diff|patch)$/i.test(label);
+          pushChip({
+            key: `${isDiff ? "diff" : "file"}:${p}`,
+            kind: isDiff ? "diff" : "file",
+            label,
+            fileType: classifyProducedFileType(label),
+            localFilePath: p,
+          });
+          continue;
+        }
+        if (!rawFile || typeof rawFile !== "object") continue;
+        const obj = rawFile as Record<string, unknown>;
+        const localFilePath =
+          typeof obj.path === "string"
+            ? obj.path.trim()
+            : typeof obj.filePath === "string"
+              ? obj.filePath.trim()
+              : typeof obj.localFilePath === "string"
+                ? obj.localFilePath.trim()
+                : "";
+        const label =
+          (typeof obj.title === "string" && obj.title.trim()) ||
+          (typeof obj.name === "string" && obj.name.trim()) ||
+          (localFilePath ? localFilePath.split("/").pop() || localFilePath : "");
+        if (!label && !localFilePath) continue;
+        const diffText = typeof obj.diff === "string" && obj.diff.trim() ? obj.diff : undefined;
+        const additions = typeof obj.additions === "number" && obj.additions > 0 ? obj.additions : 0;
+        const deletions = typeof obj.deletions === "number" && obj.deletions > 0 ? obj.deletions : 0;
+        const status = typeof obj.status === "string" ? obj.status.toLowerCase() : "";
+        const isDiff =
+          Boolean(diffText) ||
+          additions > 0 ||
+          deletions > 0 ||
+          status === "modified" ||
+          status === "added" ||
+          status === "deleted" ||
+          /\.(diff|patch)$/i.test(label);
+        const sublabel =
+          additions > 0 || deletions > 0
+            ? [additions > 0 ? `+${additions}` : "", deletions > 0 ? `-${deletions}` : ""].filter(Boolean).join(" ")
+            : undefined;
+        pushChip({
+          key: `${isDiff ? "diff" : "file"}:${localFilePath || label}`,
+          kind: isDiff ? "diff" : "file",
+          label: label || "代码变更",
+          ...(sublabel ? { sublabel } : {}),
+          fileType: classifyProducedFileType(label),
+          ...(localFilePath ? { localFilePath } : {}),
+          ...(diffText ? { diffText } : {}),
+        });
+      }
+    }
+  }
+
+  // 3. msg.attachments (chainAttachments)
+  for (const att of chainAttachments) {
+    const label = (att.name || "").trim() || (att.localPath ? att.localPath.split("/").pop() || "附件" : "附件");
+    const isDiff =
+      att.mimeType === "text/x-diff" ||
+      att.mimeType === "text/x-patch" ||
+      /\.(diff|patch)$/i.test(label);
+    const key = `${isDiff ? "diff" : "file"}:${att.localPath || att.id || att.url || label}`;
+    pushChip({
+      key,
+      kind: isDiff ? "diff" : "file",
+      label,
+      fileType: classifyProducedFileType(label, att.mimeType, att.kind),
+      attachment: att,
+      ...(att.localPath ? { localFilePath: att.localPath } : {}),
+      ...(isDiff && att.textPreview ? { diffText: att.textPreview } : {}),
+    });
+  }
+
+  // 4. Localhost preview URLs in text (http://localhost:<port> or http://127.0.0.1:<port>)
+  const combinedTexts = [bodyText, ...chainMessages.map((m) => m.text ?? "")].join("\n");
+  LOCALHOST_URL_EXTRACT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = LOCALHOST_URL_EXTRACT_RE.exec(combinedTexts)) !== null) {
+    const port = Number(m[1]);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || BLOCKED_PREVIEW_PORTS.has(port)) {
+      continue;
+    }
+    const rawPath = (m[2] ?? "/").replace(/[.,;:!?)\]}，。；：！？]+$/, "") || "/";
+    const normalizedPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+    const proxyPath = `/api/mobile/localhost-preview/${port}${normalizedPath}`;
+    const shortLabel =
+      normalizedPath !== "/" && normalizedPath.length <= 24
+        ? `预览 localhost:${port}${normalizedPath}`
+        : `预览 localhost:${port}`;
+    pushChip({
+      key: `web:${port}${normalizedPath}`,
+      kind: "web",
+      label: shortLabel,
+      port,
+      webPath: normalizedPath,
+      proxyPath,
+    });
+  }
+
+  return chips;
+}
+
 const QUICK_FLUENT_REACTION_EMOJIS = FLUENT_EMOJI_PICKER_LIST.slice(0, 6);
 
 const LEGACY_EMOJI_MAP: Record<string, string> = {
@@ -115,7 +334,7 @@ const LEGACY_EMOJI_MAP: Record<string, string> = {
 };
 
 function normalizeNativeEmoji(raw: string): string {
-  const key = raw.trim();
+  const key = (raw ?? "").trim();
   return LEGACY_EMOJI_MAP[key] ?? key;
 }
 
@@ -182,7 +401,7 @@ function extractTraceStepsFromMessage(msg: Message): RecordedTraceStep[] {
     idx: number,
   ) => {
     if (typeof raw === "string") {
-      const trimmed = raw.trim();
+      const trimmed = (raw ?? "").trim();
       if (trimmed) {
         out.push({ id: `${fallbackKind}-${idx}`, kind: fallbackKind, label: fallbackLabel, text: trimmed });
       }
@@ -271,7 +490,7 @@ function parseBotMessagePresentation(msg: Message): {
     strippedText = strippedText.slice(digestMatch[0].length);
     const names = (digestMatch[1] ?? "")
       .split(/[,，/·•|]+/)
-      .map((s) => s.trim())
+      .map((s) => (s ?? "").trim())
       .filter(Boolean);
     digestToolCalls = names.map((name, idx) => ({
       id: `digest-${idx}-${name}`,
@@ -281,9 +500,9 @@ function parseBotMessagePresentation(msg: Message): {
     }));
   }
 
-  const trimmed = strippedText.trim();
+  const trimmed = (strippedText ?? "").trim();
   let isStopped = false;
-  let bodyText = strippedText.trim();
+  let bodyText = (strippedText ?? "").trim();
   if (trimmed === STOPPED_GENERATION_MARKER) {
     isStopped = true;
     bodyText = "";
@@ -387,13 +606,13 @@ function ExpandedCompletedWorkflowCard({
       className="tp-action-card"
       style={{
         width: "100%",
-        padding: "9px 11px",
+        padding: expanded ? "9px 11px" : "8px 11px",
         borderRadius: 12,
-        border: "0.5px solid var(--m-border)",
-        background: "var(--m-surface)",
+        border: "0.5px solid rgba(15, 23, 42, 0.08)",
+        background: "#FFFFFF",
         display: "flex",
         flexDirection: "column",
-        gap: 7,
+        gap: expanded ? 7 : 0,
       }}
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -511,18 +730,17 @@ function ExpandedCompletedWorkflowCard({
       )}
 
       {expanded && (steps.length > 0 || (workers.length > 0 && card.mode !== "blind") || claimTasks.length > 0) && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            borderTop: "0.5px solid rgba(15, 23, 42, 0.06)",
+            paddingTop: 6,
+          }}
+        >
           {steps.length > 0 && (
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                borderRadius: 10,
-                background: "var(--m-card-soft)",
-                border: "0.5px solid var(--m-hairline)",
-                overflow: "hidden",
-              }}
-            >
+            <div style={{ display: "flex", flexDirection: "column" }}>
               {steps.map((step, idx) => {
                 const parsed = parseWaveStepTitle(step.title);
                 const prevWave = idx > 0 ? parseWaveStepTitle(steps[idx - 1]!.title).waveLabel : null;
@@ -2459,7 +2677,7 @@ function compileMemberMatcher(members: InlineMentionMember[]): CompiledMemberMat
   const byLower = new Map<string, InlineMentionMember>();
   const unique: InlineMentionMember[] = [];
   for (const raw of members) {
-    const trimmed = raw.name.trim();
+    const trimmed = (raw.name ?? "").trim();
     if (!trimmed) continue;
     const lower = trimmed.toLowerCase();
     if (byLower.has(lower)) continue;
@@ -2642,7 +2860,7 @@ function renderPlainTextWithMentions(
 }
 
 function normalizeLocalFilePath(rawHref: string): string {
-  const cleaned = rawHref.trim().replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "");
+  const cleaned = (rawHref ?? "").trim().replace(/^file:\/\//i, "").replace(/#L\d+(?:-L?\d+)?$/i, "");
   try {
     return decodeURIComponent(cleaned);
   } catch {
@@ -2659,8 +2877,8 @@ function renderInlineMarkdown(
   return tokens.map((tok, idx) => {
     const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
     if (linkMatch && linkMatch[1] && linkMatch[2]) {
-      const label = linkMatch[1].trim();
-      const href = linkMatch[2].trim();
+      const label = (linkMatch[1] ?? "").trim();
+      const href = (linkMatch[2] ?? "").trim();
       if (LOCAL_FILE_HREF_RE.test(href)) {
         const cleanPath = normalizeLocalFilePath(href);
         const displayName = label || cleanPath.split("/").pop() || "file";
@@ -2718,7 +2936,7 @@ function renderInlineMarkdown(
       return <React.Fragment key={idx}>{label}</React.Fragment>;
     }
     if (/^file:\/\//i.test(tok)) {
-      const href = tok.trim();
+      const href = (tok ?? "").trim();
       const cleanPath = normalizeLocalFilePath(href);
       const displayName = cleanPath.split("/").pop() || "file";
       const isCode = CODE_FILE_EXT_RE.test(cleanPath) || CODE_FILE_EXT_RE.test(displayName);
@@ -2815,7 +3033,7 @@ function renderBotProse(
     return (
       <div key={bIdx} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         {lines.map((ln, lIdx) => {
-          const trimmed = ln.trim();
+          const trimmed = (ln ?? "").trim();
           if (!trimmed) return <div key={lIdx} style={{ height: 4 }} />;
           const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
           if (headingMatch && headingMatch[2]) {
@@ -3293,11 +3511,13 @@ export function ChatMessageItem({
       }
     }
     if (msg.role === "bot" && msg.senderName) {
-      const normalizedName = msg.senderName.trim().toLowerCase();
-      const fromGroup = groupBots.find((b) => b.name.trim().toLowerCase() === normalizedName);
-      if (fromGroup) return fromGroup;
-      for (const candidate of botMap.values()) {
-        if (candidate.name.trim().toLowerCase() === normalizedName) return candidate;
+      const normalizedName = (msg.senderName ?? "").trim().toLowerCase();
+      if (normalizedName) {
+        const fromGroup = groupBots.find((b) => (b.name ?? "").trim().toLowerCase() === normalizedName);
+        if (fromGroup) return fromGroup;
+        for (const candidate of botMap.values()) {
+          if ((candidate.name ?? "").trim().toLowerCase() === normalizedName) return candidate;
+        }
       }
     }
     return undefined;
@@ -3320,8 +3540,10 @@ export function ChatMessageItem({
       if (byId) return byId;
     }
     if (msg.senderName) {
-      const needle = msg.senderName.trim().toLowerCase();
-      return friends.find((f) => f.name.trim().toLowerCase() === needle);
+      const needle = (msg.senderName ?? "").trim().toLowerCase();
+      if (needle) {
+        return friends.find((f) => (f.name ?? "").trim().toLowerCase() === needle);
+      }
     }
     return undefined;
   }, [isRemoteHuman, friends, msg.senderFriendId, msg.senderName]);
@@ -4504,10 +4726,10 @@ export function ChatMessageItem({
   const isRedundantTaskCardTitle = Boolean(
     msg.kind === "task_card" &&
       msg.liveTaskCard &&
-      presentation.bodyText.trim() === (msg.liveTaskCard.title ?? "").trim(),
+      (presentation.bodyText ?? "").trim() === (msg.liveTaskCard.title ?? "").trim(),
   );
   const currentBodyText = isRedundantTaskCardTitle ? "" : presentation.bodyText;
-  const hasNonEmptyFinalBody = Boolean(currentBodyText.trim());
+  const hasNonEmptyFinalBody = Boolean((currentBodyText ?? "").trim());
 
   // Aggregate ALL workflow liveTaskCards across the consecutive same-Bot chain (deduped by taskLineId keeping latest)
   const chainTaskCards = useMemo(() => {
@@ -4660,7 +4882,7 @@ export function ChatMessageItem({
     !isTaskCardConfirmed(msg.liveTaskCard, presentation.bodyText);
   const isUnconfirmedEmptyStream =
     isStreaming &&
-    !currentBodyText.trim() &&
+    !(currentBodyText ?? "").trim() &&
     presentation.toolCalls.length === 0 &&
     chainInlineLiveSteps.length === 0 &&
     chainPendingActionCards.length === 0 &&
@@ -4695,7 +4917,7 @@ export function ChatMessageItem({
     (anyChainStreaming || isChainBotActive) &&
     !isApprovalState &&
     coalescedPriorMessages.length === 0 &&
-    !msg.text.trim() &&
+    !(msg.text ?? "").trim() &&
     chainAttachments.length === 0 &&
     !card &&
     !msg.blindResult &&
@@ -4941,7 +5163,7 @@ export function ChatMessageItem({
           });
         }
       }
-      const cleanText = priorPres.bodyText.trim();
+      const cleanText = (priorPres.bodyText ?? "").trim();
       const isRedundantPriorTaskTitle = Boolean(
         prior.kind === "task_card" &&
           prior.liveTaskCard &&
@@ -4979,7 +5201,7 @@ export function ChatMessageItem({
     coalescedPriorItems.length +
     (resolvedCard ? 1 : 0);
 
-  const hasFinalOutputText = Boolean(currentBodyText.trim());
+  const hasFinalOutputText = Boolean((currentBodyText ?? "").trim());
   const hasProposedTaskCard = chainTaskCards.some((t) => t.isProposed);
   const collapseWorkflowsInTerminal = !isUnifiedHot && !isApprovalState && !hasProposedTaskCard && hasFinalOutputText;
   const collapsedWorkflowStepsCount = chainTaskCards.reduce(
@@ -5227,8 +5449,8 @@ export function ChatMessageItem({
               display: "flex",
               flexDirection: "column",
               borderRadius: 11,
-              background: "var(--m-card-soft)",
-              border: "0.5px solid var(--m-hairline)",
+              background: "#FFFFFF",
+              border: "0.5px solid rgba(15, 23, 42, 0.08)",
               overflow: "hidden",
             }}
           >
@@ -5641,12 +5863,134 @@ export function ChatMessageItem({
   const hasVisibleResolvedActionCard = Boolean(
     resolvedCard &&
       chainTaskCards.length === 0 &&
-      (msg.kind === "action_card" || !currentBodyText.trim()),
+      (msg.kind === "action_card" || !(currentBodyText ?? "").trim()),
   );
   const hasChainWorkflows = chainTaskCards.length > 0 || chainWorkflowSteps.length > 0;
+  const { topAttachments, bottomDeliveryAttachments } = useMemo(() => {
+    const normalizeMatchKey = (raw?: string | null): string => {
+      const cleaned = (raw ?? "").trim().replace(/[?#].*$/, "");
+      if (!cleaned) return "";
+      const base = cleaned.split(/[\\/]/).pop() ?? cleaned;
+      return base
+        .replace(/\.(pdf|docx?|xlsx?|pptx?|csv|png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i, "")
+        .trim()
+        .toLowerCase();
+    };
+    const isDeliveryArtifact = (att: ChatAttachment): boolean => {
+      const mime = (att.mimeType ?? "").toLowerCase();
+      const name = (att.name ?? "").toLowerCase();
+      const isImg =
+        att.kind === "image" ||
+        mime.startsWith("image/") ||
+        /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(name);
+      const isPdf = mime === "application/pdf" || /\.pdf$/i.test(name);
+      const isOffice =
+        mime.includes("officedocument") ||
+        mime.includes("msword") ||
+        mime.includes("ms-excel") ||
+        mime.includes("ms-powerpoint") ||
+        /\.(docx?|xlsx?|pptx?|csv)$/i.test(name);
+      return isImg || isPdf || isOffice;
+    };
+    const useBottomStrip = !isUnifiedHot && (hasChainWorkflows || Boolean((currentBodyText ?? "").trim()));
+    const bottom: ChatAttachment[] = useBottomStrip ? chainAttachments.filter(isDeliveryArtifact) : [];
+    const deliveredKeys = new Set<string>();
+    const recordAttKeys = (att: ChatAttachment) => {
+      if (att.id) deliveredKeys.add(`id:${att.id}`);
+      if (att.url) deliveredKeys.add(`url:${att.url}`);
+      if (att.localPath) deliveredKeys.add(`path:${att.localPath}`);
+      const lowerName = (att.name ?? "").trim().toLowerCase();
+      if (lowerName) deliveredKeys.add(`name:${lowerName}`);
+      const norm = normalizeMatchKey(att.name || att.localPath || att.url);
+      if (norm) deliveredKeys.add(`norm:${norm}`);
+    };
+    for (const att of bottom) recordAttKeys(att);
+    for (const ref of chainDocRefs) {
+      if (ref.docId) deliveredKeys.add(`id:${ref.docId}`);
+      const lowerTitle = (ref.title ?? "").trim().toLowerCase();
+      if (lowerTitle) deliveredKeys.add(`name:${lowerTitle}`);
+      const norm = normalizeMatchKey(ref.title);
+      if (norm) deliveredKeys.add(`norm:${norm}`);
+    }
+    const isMatched = (att: ChatAttachment): boolean => {
+      if (att.id && deliveredKeys.has(`id:${att.id}`)) return true;
+      if (att.url && deliveredKeys.has(`url:${att.url}`)) return true;
+      if (att.localPath && deliveredKeys.has(`path:${att.localPath}`)) return true;
+      const lowerName = (att.name ?? "").trim().toLowerCase();
+      if (lowerName && deliveredKeys.has(`name:${lowerName}`)) return true;
+      const norm = normalizeMatchKey(att.name || att.localPath || att.url);
+      if (norm && deliveredKeys.has(`norm:${norm}`)) return true;
+      return false;
+    };
+    const top = chainAttachments.filter((att) => !isMatched(att));
+    return { topAttachments: top, bottomDeliveryAttachments: bottom };
+  }, [chainAttachments, chainDocRefs, isUnifiedHot, hasChainWorkflows, currentBodyText]);
+  const producedArtifactChips = useMemo(
+    () => extractProducedArtifactChips(chainMessages, chainAttachments, currentBodyText),
+    [chainMessages, chainAttachments, currentBodyText],
+  );
+
+  const handleOpenProducedChip = (chip: ProducedArtifactChip) => {
+    if (chip.kind === "web" && chip.proxyPath) {
+      const resolvedUrl = resolveMobileFileUrl(chip.proxyPath, apiBase);
+      const webTitle =
+        chip.webPath && chip.webPath !== "/"
+          ? `localhost:${chip.port}${chip.webPath}`
+          : `localhost:${chip.port}`;
+      const syntheticWebAtt: ChatAttachment = {
+        id: "",
+        name: webTitle,
+        mimeType: "text/x-3pace-web-preview",
+        sizeBytes: 0,
+        kind: "file",
+        url: chip.proxyPath,
+      };
+      onOpenAttachment?.(syntheticWebAtt, resolvedUrl);
+      return;
+    }
+    if (chip.kind === "diff") {
+      if (chip.diffText || chip.attachment?.textPreview) {
+        const diffText = chip.diffText ?? chip.attachment?.textPreview ?? "";
+        const rawPath = chip.attachment?.url || (chip.localFilePath ? `/api/files/raw?path=${encodeURIComponent(chip.localFilePath)}` : "");
+        const resolvedUrl = rawPath ? resolveMobileFileUrl(rawPath, apiBase) : "";
+        const diffAtt: ChatAttachment = chip.attachment
+          ? { ...chip.attachment, mimeType: "text/x-diff", textPreview: diffText }
+          : {
+              id: "",
+              name: chip.label,
+              mimeType: "text/x-diff",
+              sizeBytes: diffText.length,
+              kind: "file",
+              url: rawPath,
+              localPath: chip.localFilePath,
+              textPreview: diffText,
+            };
+        onOpenAttachment?.(diffAtt, resolvedUrl);
+        return;
+      }
+      if (chip.localFilePath) {
+        handleOpenFileLink(chip.localFilePath, chip.label);
+        return;
+      }
+    }
+    if (chip.attachment) {
+      const resolvedUrl = resolveMobileFileUrl(chip.attachment.url, apiBase);
+      onOpenAttachment?.(chip.attachment, resolvedUrl);
+      return;
+    }
+    if (chip.docId && onOpenDoc) {
+      onOpenDoc(chip.docId);
+      return;
+    }
+    if (chip.localFilePath) {
+      handleOpenFileLink(chip.localFilePath, chip.label);
+    }
+  };
+
   const botHasRichBlocks = Boolean(
     chainAttachments.length > 0 ||
       chainDocRefs.length > 0 ||
+      producedArtifactChips.length > 0 ||
       hasChainWorkflows ||
       Boolean(loopState) ||
       presentation.isStopped ||
@@ -5664,8 +6008,8 @@ export function ChatMessageItem({
     !anyChainStreaming &&
     !isChainBotActive &&
     coalescedPriorMessages.length === 0 &&
-    !msg.text.trim() &&
-    !currentBodyText.trim() &&
+    !(msg.text ?? "").trim() &&
+    !(currentBodyText ?? "").trim() &&
     chainAttachments.length === 0 &&
     chainDocRefs.length === 0 &&
     !msg.liveTaskCard &&
@@ -5991,14 +6335,19 @@ export function ChatMessageItem({
             );
           })()
         ) : (
-          /* Cooled-down Unified Bot Bubble (Crisp Airy White Bubble + Character Accent — completed workflows & subtasks stay expanded!) */
+          /* Cooled-down Pure White Unified Bot Bubble (v0.8.15 calm #FFFFFF surface + crisp 0.5px hairline) */
           <div
             className={`tp-msg-bubble-bot ${botHasRichBlocks ? "is-wide" : ""}`}
-            style={
-              botAccentColor
+            style={{
+              ...(botAccentColor
                 ? ({ "--m-bot-accent": botAccentColor } as React.CSSProperties)
-                : undefined
-            }
+                : {}),
+              background: "#FFFFFF",
+              border: "0.5px solid rgba(15, 23, 42, 0.08)",
+              boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
+              borderRadius: "6px 16px 16px 16px",
+              padding: "10px 13px 8px",
+            }}
             onClick={handleBubbleClick}
             onTouchStart={handleBubbleTouchStart}
             onTouchMove={handleBubbleTouchMove}
@@ -6022,9 +6371,9 @@ export function ChatMessageItem({
 
                 {!collapseWorkflowsInTerminal && renderChainWorkflows()}
 
-                {chainAttachments.length > 0 && (
+                {topAttachments.length > 0 && (
                   <MobileAttachmentsStrip
-                    attachments={chainAttachments}
+                    attachments={topAttachments}
                     apiBase={apiBase}
                     onPreview={setLightboxUrl}
                     onOpenAttachment={onOpenAttachment}
@@ -6038,7 +6387,29 @@ export function ChatMessageItem({
                   </div>
                 )}
 
-                {renderDocRefPills()}
+                {(bottomDeliveryAttachments.length > 0 || chainDocRefs.length > 0) && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      paddingTop: currentBodyText ? 7 : 0,
+                      marginTop: currentBodyText ? 2 : 0,
+                      borderTop: currentBodyText ? "0.5px solid rgba(15, 23, 42, 0.06)" : undefined,
+                    }}
+                  >
+                    {bottomDeliveryAttachments.length > 0 && (
+                      <MobileAttachmentsStrip
+                        attachments={bottomDeliveryAttachments}
+                        apiBase={apiBase}
+                        onPreview={setLightboxUrl}
+                        onOpenAttachment={onOpenAttachment}
+                        onSavePdfToDocs={onSavePdfToDocs}
+                      />
+                    )}
+                    {renderDocRefPills()}
+                  </div>
+                )}
 
                 {presentation.isStopped && (
                   <div
@@ -6170,6 +6541,108 @@ export function ChatMessageItem({
 
                 {/* Skill Share Card */}
                 {skill && renderSkillShareCard()}
+
+                {/* Produced Artifacts Strip (Files / Diffs / Localhost Web Previews) */}
+                {!anyChainStreaming && producedArtifactChips.length > 0 && (
+                  <div
+                    data-mobile-artifacts-strip
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      paddingTop: 7,
+                      marginTop: 2,
+                      borderTop: "0.5px solid var(--m-hairline)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 5,
+                        fontSize: 11,
+                        fontWeight: 550,
+                        color: "var(--m-ink-3)",
+                      }}
+                    >
+                      <span>本轮产出</span>
+                      <span className="tp-tabular" style={{ opacity: 0.8 }}>
+                        · {producedArtifactChips.length}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {producedArtifactChips.map((chip) => {
+                        const icon =
+                          chip.kind === "web" ? (
+                            <Globe size={12.5} strokeWidth={1.9} style={{ color: "#2563EB", flexShrink: 0 }} />
+                          ) : chip.kind === "diff" ? (
+                            <FileDiff size={12.5} strokeWidth={1.9} style={{ color: "#D97706", flexShrink: 0 }} />
+                          ) : chip.fileType === "image" ? (
+                            <ImageIcon size={12.5} strokeWidth={1.9} style={{ color: "#189A8D", flexShrink: 0 }} />
+                          ) : chip.fileType === "pdf" ? (
+                            <FileText size={12.5} strokeWidth={1.9} style={{ color: "#DC2626", flexShrink: 0 }} />
+                          ) : chip.fileType === "sheet" ? (
+                            <FileSpreadsheet size={12.5} strokeWidth={1.9} style={{ color: "#1F9D55", flexShrink: 0 }} />
+                          ) : chip.fileType === "code" ? (
+                            <FileCode2 size={12.5} strokeWidth={1.9} style={{ color: "#7C5CFF", flexShrink: 0 }} />
+                          ) : (
+                            <FileText size={12.5} strokeWidth={1.9} style={{ color: "#2563EB", flexShrink: 0 }} />
+                          );
+                        return (
+                          <button
+                            key={chip.key}
+                            type="button"
+                            data-artifact-chip={chip.kind}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenProducedChip(chip);
+                            }}
+                            className="tp-tap"
+                            style={{
+                              maxWidth: "100%",
+                              minHeight: 28,
+                              padding: "4px 9px",
+                              borderRadius: 8,
+                              border: "0.5px solid var(--m-border)",
+                              background: "var(--m-card-soft)",
+                              color: "var(--m-ink)",
+                              fontSize: 12,
+                              fontWeight: 500,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              cursor: "pointer",
+                            }}
+                          >
+                            {icon}
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                maxWidth: 210,
+                              }}
+                            >
+                              {chip.label}
+                            </span>
+                            {chip.sublabel && (
+                              <span
+                                className="tp-tabular"
+                                style={{
+                                  fontSize: 10.5,
+                                  color: "var(--m-ink-3)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {chip.sublabel}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {/* Single Compact Monochrome Collapsible Summary Row (folds workflows/steps, tools & drafts on demand) */}
                 {terminalCollapsedCount > 0 && (

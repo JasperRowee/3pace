@@ -351,6 +351,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "browser_navigate",
       "browser_screenshot",
       "browser_action",
+      "browser_fill_credential",
       "miniapp_read_page",
       "miniapp_action",
       "workflow_progress",

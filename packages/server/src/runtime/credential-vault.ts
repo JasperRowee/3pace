@@ -27,6 +27,34 @@ export interface CredentialVaultOptions {
   forceFileFallback?: boolean;
 }
 
+export interface StoreCredentialAndIssueRefInput {
+  dataDir: string;
+  origin: string;
+  username: string;
+  password: string;
+  siteName?: string;
+  remember?: boolean;
+}
+
+export interface IssuedCredentialRef {
+  credRefId: string;
+  origin: string;
+  maskedUsername: string;
+}
+
+export type RedeemCredentialRefResult =
+  | { ok: true; username: string; password: string; origin: string }
+  | { ok: false; reason: "INVALID_CRED_REF" | "CRED_REF_NOT_FOUND" | "INVALID_PAGE_ORIGIN" | "ORIGIN_MISMATCH"; error: string };
+
+interface StoredCredentialRefEntry {
+  credRefId: string;
+  origin: string;
+  username: string;
+  password: string;
+  siteName?: string;
+  savedAt: number;
+}
+
 /**
  * Normalizes any URL or host strictly to its exact origin (`protocol + "//" + host`),
  * preserving exact subdomain, scheme, and non-default port.
@@ -66,6 +94,10 @@ function vaultDir(dataDir: string): string {
 
 function encryptedVaultPath(dataDir: string): string {
   return path.join(vaultDir(dataDir), "site-creds.enc");
+}
+
+function encryptedRefVaultPath(dataDir: string): string {
+  return path.join(vaultDir(dataDir), "cred-refs.enc");
 }
 
 function metaIndexPath(dataDir: string): string {
@@ -143,11 +175,38 @@ function writeEncryptedVaultMap(
   dataDir: string,
   map: VaultRecordMap,
 ): void {
+  writeEncryptedJsonFile(dataDir, encryptedVaultPath(dataDir), map);
+}
+
+function readEncryptedJsonFile<T>(dataDir: string, filePath: string): T | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const env = JSON.parse(raw) as Partial<EncryptedEnvelope>;
+    if (env.v !== 1 || env.alg !== "aes-256-gcm" || !env.iv || !env.tag || !env.ct) {
+      return null;
+    }
+    const key = loadOrCreateMasterKey(dataDir);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(env.iv, "base64"));
+    decipher.setAuthTag(Buffer.from(env.tag, "base64"));
+    const plaintext = Buffer.concat([
+      decipher.update(Buffer.from(env.ct, "base64")),
+      decipher.final(),
+    ]).toString("utf8");
+    const parsed = JSON.parse(plaintext) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeEncryptedJsonFile(dataDir: string, filePath: string, payload: unknown): void {
   ensureVaultDir(dataDir);
   const key = loadOrCreateMasterKey(dataDir);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-  const plaintext = Buffer.from(JSON.stringify(map), "utf8");
+  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
   const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
   const envelope: EncryptedEnvelope = {
@@ -157,7 +216,6 @@ function writeEncryptedVaultMap(
     tag: tag.toString("base64"),
     ct: ct.toString("base64"),
   };
-  const filePath = encryptedVaultPath(dataDir);
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(envelope), { mode: 0o600, encoding: "utf8" });
   fs.renameSync(tmpPath, filePath);
@@ -166,6 +224,28 @@ function writeEncryptedVaultMap(
   } catch {
     // ignore chmod errors
   }
+}
+
+function readCredentialRefMap(dataDir: string): Record<string, StoredCredentialRefEntry> {
+  return readEncryptedJsonFile<Record<string, StoredCredentialRefEntry>>(dataDir, encryptedRefVaultPath(dataDir)) ?? {};
+}
+
+function writeCredentialRefMap(dataDir: string, map: Record<string, StoredCredentialRefEntry>): void {
+  writeEncryptedJsonFile(dataDir, encryptedRefVaultPath(dataDir), map);
+}
+
+export function maskCredentialUsername(username?: string): string {
+  const trimmed = typeof username === "string" ? username.trim() : "";
+  if (!trimmed) return "";
+  const atIdx = trimmed.indexOf("@");
+  if (atIdx > 0) {
+    const local = trimmed.slice(0, atIdx);
+    const domain = trimmed.slice(atIdx);
+    const visible = local.length > 2 ? local.slice(0, 2) : local.slice(0, 1);
+    return `${visible}***${domain}`;
+  }
+  if (trimmed.length <= 2) return "***";
+  return `${trimmed.slice(0, 2)}***`;
 }
 
 function readMetaIndex(dataDir: string): Record<string, SavedSiteCredentialMeta> {
@@ -334,7 +414,107 @@ export function removeSiteCredential(
     removed = true;
   }
 
+  if (fs.existsSync(encryptedRefVaultPath(dataDir))) {
+    const refMap = readCredentialRefMap(dataDir);
+    let refChanged = false;
+    for (const [refId, entry] of Object.entries(refMap)) {
+      if (entry.origin === origin) {
+        delete refMap[refId];
+        refChanged = true;
+      }
+    }
+    if (refChanged) {
+      writeCredentialRefMap(dataDir, refMap);
+      removed = true;
+    }
+  }
+
   return removed;
+}
+
+/**
+ * Store encrypted credentials in the AES-256-GCM vault (persisted across server restarts)
+ * and issue an opaque `credRefId` that the AI can safely hold without ever seeing the password.
+ */
+export function storeCredentialAndIssueRef(
+  input: StoreCredentialAndIssueRefInput,
+): IssuedCredentialRef {
+  const origin = normalizeCredentialOrigin(input.origin);
+  if (!origin) {
+    throw new Error("Invalid site origin for credential vault");
+  }
+  const username = typeof input.username === "string" ? input.username.trim() : "";
+  const password = typeof input.password === "string" ? input.password : "";
+  const siteName = typeof input.siteName === "string" && input.siteName.trim() ? input.siteName.trim() : undefined;
+  const savedAt = Date.now();
+  const credRefId = `cred_${crypto.randomBytes(16).toString("hex")}`;
+
+  const refMap = readCredentialRefMap(input.dataDir);
+  refMap[credRefId] = {
+    credRefId,
+    origin,
+    username,
+    password,
+    ...(siteName ? { siteName } : {}),
+    savedAt,
+  };
+  writeCredentialRefMap(input.dataDir, refMap);
+
+  if (input.remember !== false) {
+    saveSiteCredential(input.dataDir, {
+      origin,
+      ...(username ? { username } : {}),
+      password,
+    });
+  }
+
+  return {
+    credRefId,
+    origin,
+    maskedUsername: maskCredentialUsername(username),
+  };
+}
+
+/**
+ * Redeem an opaque `credRefId` strictly inside server-side browser fill code.
+ * Verifies `currentPageUrl` has the EXACT SAME normalized origin as the stored credential.
+ * NEVER return the redeemed password to AI responses or logs.
+ */
+export function redeemCredentialRef(
+  dataDir: string,
+  credRefId: string,
+  currentPageUrl: string,
+): RedeemCredentialRefResult {
+  const normalizedRef = typeof credRefId === "string" ? credRefId.trim() : "";
+  if (!normalizedRef) {
+    return { ok: false, reason: "INVALID_CRED_REF", error: "Missing or invalid credRefId" };
+  }
+  const refMap = readCredentialRefMap(dataDir);
+  const entry = refMap[normalizedRef];
+  if (!entry) {
+    return { ok: false, reason: "CRED_REF_NOT_FOUND", error: "Credential reference not found" };
+  }
+  const currentOrigin = normalizeCredentialOrigin(currentPageUrl);
+  if (!currentOrigin) {
+    return {
+      ok: false,
+      reason: "INVALID_PAGE_ORIGIN",
+      error: "Current browser page does not have a valid HTTPS or localhost origin",
+    };
+  }
+  if (currentOrigin !== entry.origin) {
+    return {
+      ok: false,
+      reason: "ORIGIN_MISMATCH",
+      error: `Origin mismatch: stored credential is bound to ${entry.origin}, refusing to fill on ${currentOrigin}`,
+    };
+  }
+  return {
+    ok: true,
+    username: entry.username,
+    password: entry.password,
+    origin: entry.origin,
+  };
 }
 
 export function createCredentialVault(dataDir: string, opts?: CredentialVaultOptions) {
@@ -343,5 +523,9 @@ export function createCredentialVault(dataDir: string, opts?: CredentialVaultOpt
     get: (origin: string) => getSiteCredential(dataDir, origin, opts),
     list: () => listSiteCredentials(dataDir, opts),
     remove: (origin: string) => removeSiteCredential(dataDir, origin, opts),
+    storeAndIssueRef: (input: Omit<StoreCredentialAndIssueRefInput, "dataDir">) =>
+      storeCredentialAndIssueRef({ dataDir, ...input }),
+    redeemRef: (credRefId: string, currentPageUrl: string) =>
+      redeemCredentialRef(dataDir, credRefId, currentPageUrl),
   };
 }

@@ -82,7 +82,7 @@ const state: LiveBrowserState = {
   port: null,
   profileDir: "",
   profileId: "default",
-  headless: true,
+  headless: Boolean(process.env.VITEST || process.env.THREE_PACE_TEST_MODE === "1"),
   ws: null,
   activeTargetId: null,
   nextMsgId: 1,
@@ -938,6 +938,9 @@ export async function getLiveBrowserStatus(
     `/browser-webview/status${qs}`,
   );
   if (liveWebview && liveWebview.attached !== false && liveWebview.ok && liveWebview.running) {
+    if (liveWebview.url && /^https?:\/\//i.test(liveWebview.url)) {
+      setLiveBrowserRoomUrl(normRoom, liveWebview.url);
+    }
     const reg = loadBrowserProfilesRegistry();
     return {
       ...liveWebview,
@@ -953,6 +956,9 @@ export async function getLiveBrowserStatus(
   // 2. Fallback to Electron BrowserHost / Chrome CDP
   const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("GET", `/browser/status${qs}`);
   if (bridged) {
+    if (bridged.url && /^https?:\/\//i.test(bridged.url)) {
+      setLiveBrowserRoomUrl(normRoom, bridged.url);
+    }
     return {
       ...bridged,
       roomId: bridged.roomId ?? normRoom,
@@ -1005,8 +1011,12 @@ export async function launchLiveBrowser(
         ? reg.roomProfiles[normRoom]!
         : "default";
     const targetProfileDir = opts?.profileDir?.trim() || profileDirForId(dataDir, effectiveProfileId);
-    // Default headless: true (--headless=new) so fallback Chrome NEVER pops up unexpectedly!
-    const headless = opts?.headless !== false;
+    // Default headed (headless: false) in interactive desktop runtime so OAuth/CAPTCHA/login works cleanly;
+    // stay headless in automated tests (VITEST / THREE_PACE_TEST_MODE=1) or when caller explicitly requests headless: true.
+    const headless =
+      typeof opts?.headless === "boolean"
+        ? opts.headless
+        : Boolean(process.env.VITEST || process.env.THREE_PACE_TEST_MODE === "1");
 
     if (!chromePath) {
       return {

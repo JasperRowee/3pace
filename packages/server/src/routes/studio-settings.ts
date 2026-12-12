@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { MiniAppItem } from "@3pace/shared";
+import type { Bot, MiniAppItem, ThreadSummary } from "@3pace/shared";
 import { authorizeSheetReviewDecision, resolveRequestActor } from "../vault/doc-access.ts";
 import { decideBoardReviewChecked, isBoardReview, parseGenericBoardDecision } from "../vault/board-decision.ts";
 import { ensureOpenCodeHarnessOnDemand } from "../ai/engines.ts";
@@ -774,6 +774,31 @@ export async function handleEnginesConnectRoutes(
   return false;
 }
 
+const NATIVE_RAW_ENGINES = new Set<"claude" | "codex" | "antigravity-acp">([
+  "claude",
+  "codex",
+  "antigravity-acp",
+]);
+
+function parseNativeEngine(raw: unknown): "claude" | "codex" | "antigravity-acp" | null {
+  if (typeof raw === "string" && NATIVE_RAW_ENGINES.has(raw as "claude" | "codex" | "antigravity-acp")) {
+    return raw as "claude" | "codex" | "antigravity-acp";
+  }
+  return null;
+}
+
+function defaultModelForNativeEngine(engine: "claude" | "codex" | "antigravity-acp"): string {
+  if (engine === "codex") return "gpt-5.4";
+  if (engine === "antigravity-acp") return "gemini-3.1-pro-high";
+  return "claude-sonnet-4-6";
+}
+
+function labelForNativeEngine(engine: "claude" | "codex" | "antigravity-acp"): string {
+  if (engine === "codex") return "Codex";
+  if (engine === "antigravity-acp") return "Antigravity";
+  return "Claude";
+}
+
 export async function handleFsMiniAppSdkRoutes(
   ctx: StudioSettingsRouteCtx,
   req: IncomingMessage,
@@ -1181,6 +1206,189 @@ export async function handleFsMiniAppSdkRoutes(
     }
     writeMiniAppStorageFile(store.dataDir, safeSlug, merged);
     sendJson(res, 200, { ok: true, slug: safeSlug, data: merged });
+    return true;
+  }
+
+  if (method === "POST" && pathname === "/api/threads/native") {
+    const nativeEngine = parseNativeEngine(body.engine ?? body.nativeEngine) ?? "claude";
+    const nativeAttachMcp = body.attachMcp !== false && body.nativeAttachMcp !== false;
+    const nativeEphemeral = Boolean(body.ephemeral ?? body.nativeEphemeral);
+    const requestedModel = typeof body.model === "string" ? body.model.trim() : "";
+    const model = requestedModel || defaultModelForNativeEngine(nativeEngine);
+    const requestedTitle = typeof body.title === "string" ? body.title.trim() : "";
+    const title = requestedTitle || "新对话";
+    const now = Date.now();
+    const botId = makeId("bot_native");
+    const threadId = makeId("thread_native");
+
+    const created = store.mutate("native_raw_session_create", (snap) => {
+      const bot: Bot = {
+        id: botId,
+        name: title,
+        title: "Native Raw CLI",
+        ownerId: snap.me.id,
+        ownerName: snap.me.name,
+        ownerDeviceName: snap.me.deviceName,
+        avatarShape: "hex",
+        avatarColor: "black",
+        engine: nativeEngine,
+        model,
+        memoryGeneral: "",
+        memoryOwnerPrivate: "",
+        systemPrompt: "",
+        callPolicy: {
+          allowedCallers: ["me"],
+          allowChatAndRead: true,
+          allowDocAndSheetWrite: true,
+          allowShellExecution: true,
+          allowMiniAppWrite: true,
+          allowBrowserControl: true,
+          allowOsControl: false,
+          exposeOwnerPrivateMemoryInGroups: false,
+        },
+        skillIds: [],
+        busy: false,
+        turnPhase: "idle",
+        nativeRawSession: true,
+        nativeAttachMcp,
+        nativeEphemeral,
+        nativeEngine,
+        dmThreadId: threadId,
+        createdAt: now,
+      };
+      const thread: ThreadSummary = {
+        id: threadId,
+        kind: "bot_dm",
+        targetId: botId,
+        title,
+        subtitle: "",
+        pinned: false,
+        hidden: false,
+        unreadCount: 0,
+        lastMessagePreview: "",
+        lastMessageAt: now,
+        nativeRawSession: true,
+        nativeAttachMcp,
+        nativeEphemeral,
+        nativeEngine,
+      };
+      snap.bots.push(bot);
+      snap.threads.unshift(thread);
+      snap.messagesByThread[threadId] = [];
+      return { thread: structuredClone(thread), bot: structuredClone(bot) };
+    });
+
+    sendJson(res, 200, {
+      ok: true,
+      threadId,
+      botId,
+      thread: created.thread,
+      bot: created.bot,
+    });
+    return true;
+  }
+
+  if (method === "PATCH" && (params = matchPath(pathname, "/api/threads/:threadId/native"))) {
+    const threadId = params.threadId!;
+    const rawEngine = body.nativeEngine ?? body.engine;
+    const parsedEngine = rawEngine !== undefined ? parseNativeEngine(rawEngine) : null;
+    if (rawEngine !== undefined && !parsedEngine) {
+      sendJson(res, 400, {
+        ok: false,
+        error: "Invalid nativeEngine (expected claude | codex | antigravity-acp)",
+      });
+      return true;
+    }
+    const nextEphemeral =
+      typeof body.nativeEphemeral === "boolean"
+        ? body.nativeEphemeral
+        : typeof body.ephemeral === "boolean"
+          ? body.ephemeral
+          : undefined;
+    const nextAttachMcp =
+      typeof body.nativeAttachMcp === "boolean"
+        ? body.nativeAttachMcp
+        : typeof body.attachMcp === "boolean"
+          ? body.attachMcp
+          : undefined;
+    const requestedModel = typeof body.model === "string" ? body.model.trim() : "";
+    const requestedTitle = typeof body.title === "string" ? body.title.trim() : "";
+
+    const snapBefore = store.getSnapshotReadOnly();
+    const existingThread = snapBefore.threads.find((t) => t.id === threadId);
+    if (!existingThread) {
+      sendJson(res, 404, { ok: false, error: "Thread not found" });
+      return true;
+    }
+    const existingBot =
+      snapBefore.bots.find((b) => b.id === existingThread.targetId) ??
+      snapBefore.bots.find((b) => b.dmThreadId === existingThread.id);
+    if (existingThread.nativeRawSession !== true || !existingBot || existingBot.nativeRawSession !== true) {
+      sendJson(res, 409, {
+        ok: false,
+        code: "NOT_NATIVE_RAW_SESSION",
+        error: "Target thread or associated bot is not a native raw session",
+      });
+      return true;
+    }
+
+    const updated = store.mutate("native_raw_session_patch", (snap) => {
+      const thread = snap.threads.find((t) => t.id === threadId);
+      if (!thread) return { status: 404 as const };
+      const bot =
+        snap.bots.find((b) => b.id === thread.targetId) ??
+        snap.bots.find((b) => b.dmThreadId === thread.id);
+      if (thread.nativeRawSession !== true || !bot || bot.nativeRawSession !== true) {
+        return { status: 409 as const };
+      }
+
+      if (nextEphemeral !== undefined) {
+        thread.nativeEphemeral = nextEphemeral;
+        bot.nativeEphemeral = nextEphemeral;
+      }
+      if (nextAttachMcp !== undefined) {
+        thread.nativeAttachMcp = nextAttachMcp;
+        bot.nativeAttachMcp = nextAttachMcp;
+      }
+      if (parsedEngine) {
+        thread.nativeEngine = parsedEngine;
+        bot.nativeEngine = parsedEngine;
+        bot.engine = parsedEngine;
+        bot.model = requestedModel || defaultModelForNativeEngine(parsedEngine);
+      } else if (requestedModel) {
+        bot.model = requestedModel;
+      }
+      if (requestedTitle) {
+        thread.title = requestedTitle;
+        bot.name = requestedTitle;
+      }
+
+      return {
+        status: 200 as const,
+        thread: structuredClone(thread),
+        bot: structuredClone(bot),
+      };
+    });
+
+    if (updated.status === 404) {
+      sendJson(res, 404, { ok: false, error: "Thread not found" });
+      return true;
+    }
+    if (updated.status === 409) {
+      sendJson(res, 409, {
+        ok: false,
+        code: "NOT_NATIVE_RAW_SESSION",
+        error: "Target thread or associated bot is not a native raw session",
+      });
+      return true;
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      threadId,
+      thread: updated.thread,
+      bot: updated.bot,
+    });
     return true;
   }
 

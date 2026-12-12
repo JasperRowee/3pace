@@ -59,7 +59,7 @@ function formatSpotlightPreview(raw?: string | null): string {
 }
 
 function extractMessageSnippet(m: Message): string {
-  let text = (m.text ?? "").trim();
+  let text = typeof m.text === "string" ? m.text.trim() : "";
   if (/^\[digest\]/i.test(text)) {
     const nl = text.indexOf("\n");
     if (nl >= 0) {
@@ -209,11 +209,11 @@ export function ChatsTab({
     );
   }, [assistantBot, normalizedThreads]);
 
-  const isSearching = query.trim().length > 0;
+  const isSearching = (query ?? "").trim().length > 0;
   const showSpotlight = !isSearching && Boolean(assistantBot);
 
   const visibleThreads = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = (query ?? "").trim().toLowerCase();
     return normalizedThreads.filter((t) => {
       if (!isSearching && t.hidden) return false;
       // Avoid duplicating the centered assistant spotlight when not searching
@@ -221,9 +221,9 @@ export function ChatsTab({
       if (kindFilter !== "all" && t.kind !== kindFilter) return false;
       if (!q) return true;
       return (
-        t.title.toLowerCase().includes(q) ||
+        (t.title ?? "").toLowerCase().includes(q) ||
         (t.projectName ?? "").toLowerCase().includes(q) ||
-        t.lastMessagePreview.toLowerCase().includes(q)
+        (t.lastMessagePreview ?? "").toLowerCase().includes(q)
       );
     });
   }, [normalizedThreads, isSearching, showSpotlight, assistantThread, kindFilter, query]);
@@ -611,7 +611,7 @@ export function ChatsTab({
           <div className="tp-hairline-b" style={{ padding: "9px 16px", background: "var(--m-canvas)" }}>
             <button
               type="button"
-              onClick={() => setInboxOpen(true)}
+              onClick={() => setNeedsYouOpen(true)}
               style={{
                 width: "100%",
                 border: "1px solid var(--m-border)",
@@ -767,7 +767,7 @@ export function ChatsTab({
       {/* Sheets */}
       {needsYouOpen && (
         <NeedsYouSheet
-          items={snapshot.needsYou}
+          items={pendingApprovals}
           snapshot={snapshot}
           onClose={() => setNeedsYouOpen(false)}
           onResolve={(item, dec) => void handleQuickResolveNeedsYou(item, dec)}

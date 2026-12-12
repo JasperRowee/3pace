@@ -21,7 +21,11 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../lib/api.ts";
-import { RemoteRtcViewerClient, type RemoteRtcViewerState } from "../lib/remoteRtcViewer.ts";
+import {
+  RemoteRtcViewerClient,
+  type RemoteRtcQualityPreset,
+  type RemoteRtcViewerState,
+} from "../lib/remoteRtcViewer.ts";
 
 export type RemoteScreenControlTarget =
   | { mode: "local"; title?: string }
@@ -58,11 +62,17 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
 
 const MODIFIER_ONLY_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "CapsLock"]);
 
+const QUALITY_PRESET_OPTIONS: ReadonlyArray<{ id: RemoteRtcQualityPreset; label: string }> = [
+  { id: "2k", label: "原画 2K" },
+  { id: "1080p", label: "清晰 1080p" },
+  { id: "eco", label: "省流" },
+];
+
 function buildRemoteControlWsUrl(
   target: RemoteScreenControlTarget,
   sessionId: string | null,
-  width = 1280,
-  quality = 65,
+  width = 1920,
+  quality = 85,
 ): string | null {
   if (typeof window === "undefined") return null;
   const params = new URLSearchParams({
@@ -137,6 +147,9 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
   const [rtcStream, setRtcStream] = useState<MediaStream | null>(null);
   const [rtcVideoReady, setRtcVideoReady] = useState(false);
   const [rtcFps, setRtcFps] = useState(0);
+  const [qualityPreset, setQualityPreset] = useState<RemoteRtcQualityPreset>("2k");
+  const qualityPresetRef = useRef<RemoteRtcQualityPreset>("2k");
+  qualityPresetRef.current = qualityPreset;
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -346,6 +359,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
       target: target.mode,
       sessionId: rtcSessionId,
       friendId: target.mode === "peer" ? target.friendId : undefined,
+      quality: qualityPresetRef.current,
       onStream: (stream) => {
         setRtcStream(stream);
         setErrorMsg(null);
@@ -377,6 +391,11 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
       setRtcFps(0);
     };
   }, [target, phase, sessionId]);
+
+  const handleSelectQuality = useCallback((preset: RemoteRtcQualityPreset) => {
+    setQualityPreset(preset);
+    rtcClientRef.current?.setQuality(preset);
+  }, []);
 
   const handleRtcVideoReady = useCallback(() => {
     const videoEl = videoRef.current;
@@ -443,7 +462,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
   // Fast WebSocket binary JPEG stream + low-latency action channel with periodic retry
   useEffect(() => {
     if (!target || phase !== "active") return;
-    const wsUrl = buildRemoteControlWsUrl(target, sessionId, 1280, 65);
+    const wsUrl = buildRemoteControlWsUrl(target, sessionId, 1920, 85);
     if (!wsUrl) return;
 
     let cancelled = false;
@@ -566,7 +585,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
     try {
       if (target.mode === "local") {
         const res = await fetch(
-          `${API_ORIGIN}/api/remote-control/screen?width=1280&format=json&t=${Date.now()}`,
+          `${API_ORIGIN}/api/remote-control/screen?width=1920&quality=85&format=json&t=${Date.now()}`,
         );
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
@@ -581,7 +600,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
         }
         pushFrameUrl(data.dataUrl);
       } else if (sessionId) {
-        const res = await desktopApi.fetchPeerRemoteControlScreen(target.friendId, sessionId, 1120);
+        const res = await desktopApi.fetchPeerRemoteControlScreen(target.friendId, sessionId, 1920);
         if (gen !== sessionGenRef.current) return;
         if (!res.ok || !res.base64) {
           if (res.error === "session_ended" || res.error === "session_not_found") {
@@ -939,6 +958,41 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {phase === "active" ? (
               <>
+                <div
+                  role="group"
+                  aria-label="画质档位"
+                  className="inline-flex h-[26px] items-center rounded-full p-0.5"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {QUALITY_PRESET_OPTIONS.map((opt) => {
+                    const active = qualityPreset === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => handleSelectQuality(opt.id)}
+                        className={cn(
+                          "tp-press inline-flex h-[21px] items-center rounded-full px-2 text-[11px] transition-colors cursor-pointer",
+                          active
+                            ? "font-medium text-[var(--ink-primary)]"
+                            : "text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
+                        )}
+                        style={{
+                          background: active ? "var(--bg-elevated)" : "transparent",
+                          boxShadow: active ? "var(--shadow-xs)" : "none",
+                          border: "none",
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
                 <button
                   type="button"
                   onClick={() => setAutoRefresh((v) => !v)}

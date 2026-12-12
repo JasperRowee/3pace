@@ -30,6 +30,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
@@ -144,7 +145,8 @@ function normalizeSandboxStatus(raw: unknown): SandboxStatusPayload | null {
 
 /**
  * Scales a logical 16:9 desktop viewport (default 1280×720) proportionally
- * to fit a compact container width without cropping or blowing up page chrome.
+ * like `object-contain` to fit both container width and height without ever
+ * cropping any edge.
  */
 function ScaledViewport({
   logicalWidth = 1280,
@@ -156,44 +158,128 @@ function ScaledViewport({
   children: ReactNode;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [containerWidth, setContainerWidth] = useState(0);
+  const [size, setSize] = useState({ width: 0, height: 0 });
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const syncWidth = () => {
-      const w = el.getBoundingClientRect().width;
-      if (w > 0) setContainerWidth(w);
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        setSize({ width: rect.width, height: rect.height });
+      }
     };
-    syncWidth();
+    syncSize();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
-      const nextWidth = entries[0]?.contentRect.width;
-      if (typeof nextWidth === "number" && nextWidth > 0) {
-        setContainerWidth(nextWidth);
+      const rect = entries[0]?.contentRect;
+      if (rect && (rect.width > 0 || rect.height > 0)) {
+        setSize({ width: rect.width, height: rect.height });
       }
     });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
-  const scale = containerWidth > 0 ? containerWidth / logicalWidth : 0.22;
+  const scale =
+    size.width > 0 && size.height > 0
+      ? Math.min(size.width / logicalWidth, size.height / logicalHeight)
+      : size.width > 0
+        ? size.width / logicalWidth
+        : 0.22;
+
+  const scaledW = Math.round(logicalWidth * scale);
+  const scaledH = Math.round(logicalHeight * scale);
 
   return (
-    <div ref={containerRef} className="relative h-full w-full overflow-hidden bg-white">
+    <div
+      ref={containerRef}
+      className="relative flex h-full w-full items-center justify-center overflow-hidden"
+      style={{ background: "var(--bg-subtle)" }}
+    >
       <div
-        className="pointer-events-none absolute top-0 left-0 overflow-hidden"
-        style={{
-          width: logicalWidth,
-          height: logicalHeight,
-          transform: `scale(${scale})`,
-          transformOrigin: "top left",
-        }}
+        className="relative shrink-0 overflow-hidden bg-white"
+        style={{ width: scaledW, height: scaledH }}
       >
-        {children}
+        <div
+          className="pointer-events-none absolute top-0 left-0 overflow-hidden"
+          style={{
+            width: logicalWidth,
+            height: logicalHeight,
+            transform: `scale(${scale})`,
+            transformOrigin: "top left",
+          }}
+        >
+          {children}
+        </div>
       </div>
     </div>
   );
+}
+
+/**
+ * Applies proportional zoom (`containerWidth / 1280`) to an Electron `<webview>`
+ * when docked in a narrow side panel or compact tile so the full desktop page
+ * scales down cleanly instead of cropping a corner.
+ */
+function useProportionalWebviewZoom(
+  containerRef: RefObject<HTMLDivElement | null>,
+  webviewRef: RefObject<ElectronWebviewElement | null>,
+  enabled: boolean,
+  options?: { minZoom?: number; logicalWidth?: number; thresholdWidth?: number; depsKey?: string },
+) {
+  const minZoom = options?.minZoom ?? 0.35;
+  const logicalWidth = options?.logicalWidth ?? 1280;
+  const thresholdWidth = options?.thresholdWidth ?? 1024;
+  const depsKey = options?.depsKey ?? "";
+  const [containerWidth, setContainerWidth] = useState(0);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setContainerWidth(Math.round(w));
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const next = entries[0]?.contentRect.width;
+      if (typeof next === "number" && next > 0) {
+        setContainerWidth(Math.round(next));
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [containerRef, enabled, depsKey]);
+
+  const zoom =
+    enabled && containerWidth > 0 && containerWidth < thresholdWidth
+      ? Math.max(minZoom, Math.min(1, containerWidth / logicalWidth))
+      : 1;
+
+  useEffect(() => {
+    if (!enabled) return;
+    const wv = webviewRef.current;
+    if (!wv) return;
+    const applyZoom = () => {
+      try {
+        wv.setZoomFactor?.(zoom);
+      } catch {
+        // ignore until guest webContents is ready
+      }
+    };
+    applyZoom();
+    wv.addEventListener("dom-ready", applyZoom);
+    wv.addEventListener("did-navigate", applyZoom);
+    return () => {
+      wv.removeEventListener("dom-ready", applyZoom);
+      wv.removeEventListener("did-navigate", applyZoom);
+    };
+  }, [webviewRef, enabled, zoom, depsKey]);
+
+  return zoom;
 }
 
 export interface SharedScreenSurfaceProps {
@@ -224,6 +310,10 @@ function CloudComputerScreen({
   const isElectron = Boolean(typeof window !== "undefined" && window.threePace?.isElectron);
   const [bgMacEnv, setBgMacEnv] = useState<RuntimeEnvironmentStatus | null>(null);
   const [loading, setLoading] = useState(false);
+  const bgViewportRef = useRef<HTMLDivElement | null>(null);
+  const bgWebviewRef = useRef<ElectronWebviewElement | null>(null);
+
+  useProportionalWebviewZoom(bgViewportRef, bgWebviewRef, Boolean(!compact && isElectron));
 
   const loadEnv = useCallback(async () => {
     setLoading(true);
@@ -373,9 +463,15 @@ function CloudComputerScreen({
         ) : null}
       </div>
 
-      <div className="relative flex min-h-0 flex-1 flex-col bg-white dark:bg-[#111113]">
+      <div
+        ref={bgViewportRef}
+        className="relative flex min-h-0 flex-1 flex-col bg-white dark:bg-[#111113]"
+      >
         {isElectron ? (
           <webview
+            ref={(node) => {
+              bgWebviewRef.current = node as ElectronWebviewElement | null;
+            }}
             src={fallbackUrl}
             partition="persist:3pace-background-mac"
             allowpopups={true}
@@ -899,7 +995,7 @@ function HostLiveScreen({
       className="relative flex h-full w-full flex-col overflow-hidden"
       style={{ background: "#0d0d0f", color: "#f4f4f6" }}
     >
-      {/* Live Video/Frame Viewport */}
+      {/* Live Video/Frame Viewport — full aspect ratio, object-contain (never cropped) */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
         {frameUrl ? (
           <img
@@ -907,7 +1003,7 @@ function HostLiveScreen({
             alt="本机实时屏幕"
             draggable={false}
             onLoad={handleFrameLoad}
-            className="h-full w-full object-contain select-none"
+            className="h-full w-full max-h-full max-w-full object-contain select-none"
           />
         ) : (
           <div className="flex flex-col items-center justify-center gap-2 px-4 text-center">
@@ -1018,25 +1114,17 @@ function MiniAppPureScreen({
   }, [snapshot.miniApps, miniAppId]);
 
   const sharedWebviewRef = useRef<ElectronWebviewElement | null>(null);
+  const miniViewportRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!chosen || chosen.kind !== "url" || !isElectron) return;
-    const el = sharedWebviewRef.current;
-    if (!el) return;
-    const targetZoom = compact ? 0.75 : 1;
-    const applyZoom = () => {
-      try {
-        el.setZoomFactor?.(targetZoom);
-      } catch {
-        // ignore if guest webContents is not ready yet
-      }
-    };
-    applyZoom();
-    el.addEventListener("dom-ready", applyZoom);
-    return () => {
-      el.removeEventListener("dom-ready", applyZoom);
-    };
-  }, [chosen, compact, isElectron]);
+  useProportionalWebviewZoom(
+    miniViewportRef,
+    sharedWebviewRef,
+    Boolean(chosen && chosen.kind === "url" && isElectron),
+    {
+      minZoom: compact ? 0.2 : 0.35,
+      depsKey: chosen?.id ?? "",
+    },
+  );
 
   useEffect(() => {
     if (!chosen || chosen.kind !== "url" || !isElectron) return;
@@ -1202,7 +1290,7 @@ function MiniAppPureScreen({
   return (
     <div className="group/mini relative flex h-full w-full flex-col overflow-hidden bg-white">
       {/* Pure content mode: NO top switcher pill, NO navigation bar */}
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div ref={miniViewportRef} className="relative flex min-h-0 flex-1 flex-col">
         {compact && !isElectronUrlWebview ? (
           <ScaledViewport logicalWidth={1280} logicalHeight={720}>
             {renderSurfaceContent(true)}
@@ -1255,6 +1343,14 @@ function BrowserSharedScreen({
   const [currentUrl, setCurrentUrl] = useState(resolvedInitial);
   const [urlInput, setUrlInput] = useState(resolvedInitial);
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
+  const browserViewportRef = useRef<HTMLDivElement | null>(null);
+
+  useProportionalWebviewZoom(
+    browserViewportRef,
+    webviewRef,
+    Boolean(!compact && isElectron),
+    { depsKey: currentUrl },
+  );
 
   useEffect(() => {
     const next = normalizeBrowserUrl(browserUrl || DEFAULT_BROWSER_URL);
@@ -1395,7 +1491,7 @@ function BrowserSharedScreen({
         />
       </div>
 
-      <div className="relative flex min-h-0 flex-1 flex-col bg-white">
+      <div ref={browserViewportRef} className="relative flex min-h-0 flex-1 flex-col bg-white">
         {isElectron ? (
           <webview
             ref={webviewRef}

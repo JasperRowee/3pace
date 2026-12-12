@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import type {
-  AgentWakeup,
   AppBootstrapSnapshot,
   ArtifactItem,
   Bot,
@@ -12,19 +11,12 @@ import type {
   TeamCustomPermission,
   ThreadSummary,
 } from "@3pace/shared";
-import { Badge, BotAvatar, PersonAvatar, Switch } from "@3pace/ui";
+import { BotAvatar, PersonAvatar, Switch } from "@3pace/ui";
 import {
   Activity,
-  AlertCircle,
   ArrowLeft,
-  ArrowUpRight,
-  Bell,
   BellOff,
   Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Circle,
   EyeOff,
   Layers,
   Loader2,
@@ -32,18 +24,14 @@ import {
   Minus,
   Pin,
   Plus,
-  Repeat,
   Shield,
-  Square,
   Trash2,
   UserMinus,
   UserPlus,
   Users,
-  Zap,
 } from "lucide-react";
 import type { MobileApiClient } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
-import { formatShortTime } from "../format.ts";
 import { useMobileI18n } from "../lib/i18n.tsx";
 import { InspectorTasksView } from "./InspectorTasksView.tsx";
 
@@ -74,55 +62,6 @@ type BotWithRuntimeSettings = Bot & {
   autoPatrolEnabled?: boolean;
   maxConcurrency?: number;
 };
-
-function describeWakeupTrigger(w: AgentWakeup): string {
-  switch (w.triggerKind) {
-    case "on_bot_complete":
-      return `等待 ${w.targetBotName || "成员"} 完成后唤醒`;
-    case "on_process_exit":
-      return `等待后台进程${w.targetProcessId ? ` (${w.targetProcessId.slice(0, 8)})` : ""} 结束后唤醒`;
-    case "on_file_change":
-      return `监听文件变更${w.targetFilePath ? `：${w.targetFilePath.split("/").pop() || w.targetFilePath}` : ""}`;
-    case "after_delay":
-      return `定时唤醒${w.triggerAt ? ` · ${formatShortTime(w.triggerAt)}` : ""}`;
-    default:
-      return "条件触发唤醒";
-  }
-}
-
-function taskStatusLabel(status: TaskLineItem["status"], phase?: string): { label: string; tone: "online" | "warning" | "neutral" } {
-  if (phase === "awaiting_approval") return { label: "待确认方案", tone: "warning" };
-  if (phase === "cancelled") return { label: "已取消", tone: "neutral" };
-  if (status === "running") return { label: "进行中", tone: "online" };
-  if (status === "waiting_user") return { label: "待确认", tone: "warning" };
-  if (status === "done") return { label: "已完成", tone: "neutral" };
-  if (status === "failed") return { label: "已失败", tone: "warning" };
-  return { label: status, tone: "neutral" };
-}
-
-function formatTaskElapsed(task: TaskLineItem): string {
-  const isActive = task.status === "running" || task.status === "waiting_user";
-  const now = Date.now();
-  if (isActive) {
-    const startTs = task.liveTaskCard?.startedAt ?? task.createdAt ?? task.updatedAt;
-    if (!startTs || !Number.isFinite(startTs)) return "刚刚";
-    const diffSec = Math.max(0, Math.floor((now - startTs) / 1000));
-    if (diffSec < 60) return `${diffSec}s`;
-    const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return `${diffMin}m`;
-    const diffHr = Math.floor(diffMin / 60);
-    return `${diffHr}h ${diffMin % 60}m`;
-  }
-  const refTs = task.completedAt ?? task.updatedAt ?? task.createdAt;
-  if (!refTs || !Number.isFinite(refTs)) return "刚刚";
-  const diffMin = Math.max(0, Math.floor((now - refTs) / 60_000));
-  if (diffMin < 1) return "刚刚";
-  if (diffMin < 60) return `${diffMin}分钟前`;
-  const diffHours = Math.floor(diffMin / 60);
-  if (diffHours < 24) return `${diffHours}小时前`;
-  const d = new Date(refTs);
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
-}
 
 export function ChatInspectorSheet({
   thread,
@@ -264,7 +203,6 @@ export function ChatInspectorSheet({
   const [wakeupBusyId, setWakeupBusyId] = useState<string | null>(null);
   const [dismissedWakeupIds, setDismissedWakeupIds] = useState<Record<string, boolean>>({});
   const [stoppingTaskIds, setStoppingTaskIds] = useState<Record<string, boolean>>({});
-  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
 
   // Normal Bot DM: Auto-Patrol & Thread Concurrency Cap (default 1)
   const [autoPatrolLocal, setAutoPatrolLocal] = useState<boolean>(
@@ -430,7 +368,7 @@ export function ChatInspectorSheet({
 
   const handleSaveGroupName = async () => {
     if (!group || nameSaving) return;
-    const trimmed = groupNameDraft.trim();
+    const trimmed = (groupNameDraft ?? "").trim();
     if (!trimmed) return;
     setNameSaving(true);
     try {
@@ -562,7 +500,7 @@ export function ChatInspectorSheet({
       ...memberBotIds.map((id) => botNameMap.get(id)).filter((x): x is string => Boolean(x)),
     ];
     const resolvedName =
-      dmGroupNameDraft.trim() ||
+      (dmGroupNameDraft ?? "").trim() ||
       (autoParticipants.length > 0 ? `${autoParticipants.slice(0, 3).join("、")} 群聊` : `${thread.title} 群聊`);
 
     setCreatingDmGroup(true);
@@ -693,8 +631,8 @@ export function ChatInspectorSheet({
         {
           key: "tasks",
           label:
-            threadTasks.length + pendingWakeups.length + threadDiffs.length > 0
-              ? `${t("dock.tasks", "任务")} ${threadTasks.length + pendingWakeups.length + threadDiffs.length}`
+            threadTasks.length + pendingWakeups.length + threadArtifacts.length + threadDiffs.length > 0
+              ? `${t("dock.tasks", "任务")} ${threadTasks.length + pendingWakeups.length + threadArtifacts.length + threadDiffs.length}`
               : t("dock.tasks", "任务"),
         },
         { key: "settings", label: t("dock.settings", "设置") },
@@ -1717,9 +1655,9 @@ export function ChatInspectorSheet({
                             </button>
                             <button
                               type="button"
-                              disabled={!newPermName.trim()}
+                              disabled={!(newPermName ?? "").trim()}
                               onClick={async () => {
-                                const trimmed = newPermName.trim();
+                                const trimmed = (newPermName ?? "").trim();
                                 if (!trimmed) return;
                                 const next: TeamCustomPermission[] = [
                                   ...customPermsDraft,
@@ -1742,8 +1680,8 @@ export function ChatInspectorSheet({
                                 padding: "0 11px",
                                 borderRadius: 999,
                                 border: "none",
-                                background: newPermName.trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                                color: newPermName.trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                                background: (newPermName ?? "").trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                                color: (newPermName ?? "").trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
                                 fontSize: 11,
                                 fontWeight: 600,
                               }}
@@ -1851,621 +1789,25 @@ export function ChatInspectorSheet({
             </>
           )}
 
-          {/* TAB 3: TASKS (Aligned with desktop DockTasksTab: 进行中 / 待触发唤醒 / 产出与变更 / 已完成) */}
-          {tab === "tasks" && (() => {
-            const activeThreadTasks = threadTasks.filter(
-              (tl) => tl.status === "running" || tl.status === "waiting_user",
-            );
-            const completedThreadTasks = threadTasks.filter(
-              (tl) => tl.status !== "running" && tl.status !== "waiting_user",
-            );
-            const botById = new Map(snapshot.bots.map((b) => [b.id, b]));
-
-            const renderTaskCard = (tl: TaskLineItem) => {
-              const targetMessageId =
-                tl.cardMessageId ||
-                tl.liveTaskCard?.loopState?.cardMessageId ||
-                msgIdByTaskLineId.get(tl.id) ||
-                null;
-              const statusInfo = taskStatusLabel(tl.status, tl.liveTaskCard?.phase);
-              const loopState = tl.liveTaskCard?.loopState;
-              const isActiveTask = tl.status === "running" || tl.status === "waiting_user";
-              const isStopping = Boolean(stoppingTaskIds[tl.id]);
-              const hasDetails = tl.steps.length > 0 || tl.subagents.length > 0;
-              const isExpanded = expandedTaskIds[tl.id] ?? isActiveTask;
-              const totalSteps = tl.steps.length;
-              const doneSteps = tl.steps.filter((s) => s.status === "done").length;
-              const pct =
-                tl.status === "done"
-                  ? 100
-                  : typeof tl.progressPct === "number"
-                    ? Math.max(0, Math.min(100, Math.round(tl.progressPct)))
-                    : totalSteps > 0
-                      ? Math.max(0, Math.min(100, Math.round((doneSteps / totalSteps) * 100)))
-                      : tl.status === "running"
-                        ? 30
-                        : 0;
-              const showProgressBar =
-                totalSteps > 0 || isActiveTask || typeof tl.progressPct === "number";
-              const leadBot = botById.get(tl.leadBotId);
-              const elapsedText = formatTaskElapsed(tl);
-
-              return (
-                <div
-                  key={tl.id}
-                  style={{
-                    borderRadius: 12,
-                    border: "0.5px solid #E4E4E7",
-                    background: "#FFFFFF",
-                    overflow: "hidden",
-                    display: "flex",
-                    flexDirection: "column",
-                  }}
-                >
-                  {/* Summary Header */}
-                  <div
-                    onClick={() => {
-                      if (!hasDetails) return;
-                      setExpandedTaskIds((prev) => ({ ...prev, [tl.id]: !isExpanded }));
-                    }}
-                    style={{
-                      padding: "10px 12px",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 7,
-                      cursor: hasDetails ? "pointer" : "default",
-                    }}
-                  >
-                    {/* Line 1: Status Dot + Title + Ratio + Actions */}
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-                        {tl.status === "running" ? (
-                          <span
-                            style={{
-                              width: 7,
-                              height: 7,
-                              borderRadius: 999,
-                              background: "#16A34A",
-                              flexShrink: 0,
-                            }}
-                          />
-                        ) : tl.status === "done" ? (
-                          <CheckCircle2 size={13.5} strokeWidth={1.9} style={{ color: "#18181B", flexShrink: 0 }} />
-                        ) : tl.status === "waiting_user" ? (
-                          <span
-                            style={{
-                              width: 7,
-                              height: 7,
-                              borderRadius: 999,
-                              background: "#71717A",
-                              flexShrink: 0,
-                            }}
-                          />
-                        ) : (
-                          <AlertCircle size={13.5} strokeWidth={1.9} style={{ color: "#DC2626", flexShrink: 0 }} />
-                        )}
-                        <span
-                          style={{
-                            fontSize: 13,
-                            fontWeight: 600,
-                            color: "#18181B",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                            minWidth: 0,
-                          }}
-                        >
-                          {tl.title}
-                        </span>
-                      </div>
-
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                        <span
-                          className="tp-tabular"
-                          style={{
-                            fontSize: 11,
-                            fontWeight: isActiveTask ? 600 : 450,
-                            color: isActiveTask ? "#18181B" : "#71717A",
-                          }}
-                        >
-                          {totalSteps > 0 ? `${doneSteps}/${totalSteps}` : statusInfo.label}
-                        </span>
-                        {onJumpToMessage && targetMessageId && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onJumpToMessage(targetMessageId);
-                            }}
-                            title="前往气泡"
-                            aria-label="前往气泡"
-                            className="tp-tap"
-                            style={{
-                              width: 26,
-                              height: 26,
-                              minWidth: 26,
-                              minHeight: 26,
-                              padding: 0,
-                              borderRadius: 7,
-                              border: "none",
-                              background: "transparent",
-                              color: "#71717A",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                            }}
-                          >
-                            <ArrowUpRight size={13.5} strokeWidth={1.9} />
-                          </button>
-                        )}
-                        {isActiveTask && (
-                          <button
-                            type="button"
-                            disabled={isStopping}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleStopTaskLine(tl.id);
-                            }}
-                            title="停止任务"
-                            aria-label="停止任务"
-                            className="tp-tap"
-                            style={{
-                              height: 24,
-                              minHeight: 24,
-                              padding: "0 8px",
-                              borderRadius: 999,
-                              border: "0.5px solid #E4E4E7",
-                              background: "#FAFAFA",
-                              color: "#18181B",
-                              fontSize: 11,
-                              fontWeight: 550,
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              gap: 4,
-                              opacity: isStopping ? 0.45 : 1,
-                            }}
-                          >
-                            {isStopping ? (
-                              <Loader2 size={10.5} className="animate-spin" />
-                            ) : (
-                              <Square size={8.5} fill="currentColor" strokeWidth={1.6} />
-                            )}
-                            <span>停止</span>
-                          </button>
-                        )}
-                        {hasDetails && (
-                          isExpanded ? (
-                            <ChevronDown size={13} style={{ color: "#A1A1AA" }} />
-                          ) : (
-                            <ChevronRight size={13} style={{ color: "#A1A1AA" }} />
-                          )
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Line 2: Step Progress Bar */}
-                    {showProgressBar && (
-                      <div
-                        style={{
-                          width: "100%",
-                          height: isActiveTask ? 3 : 2,
-                          borderRadius: 999,
-                          background: "#F4F4F5",
-                          overflow: "hidden",
-                        }}
-                      >
-                        <div
-                          style={{
-                            width: `${Math.max(pct, tl.status === "running" ? 12 : 0)}%`,
-                            height: "100%",
-                            borderRadius: 999,
-                            background: tl.status === "failed" ? "#DC2626" : "#18181B",
-                            opacity: tl.status === "done" ? 0.35 : 1,
-                            transition: "width 240ms ease",
-                          }}
-                        />
-                      </div>
-                    )}
-
-                    {/* Line 3: Lead Bot + Loop Info + Elapsed Badge */}
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        fontSize: 11,
-                        color: "#71717A",
-                      }}
-                    >
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                        {leadBot && <BotAvatar bot={leadBot} size={14} staticOnly />}
-                        <span
-                          style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {leadBot?.name ?? "AI 助手"}
-                        </span>
-                        {loopState && (
-                          <span
-                            className="tp-tabular"
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 3,
-                              padding: "0.5px 6px",
-                              borderRadius: 999,
-                              background: "#F4F4F5",
-                              color: "#52525B",
-                              fontSize: 10.5,
-                              flexShrink: 0,
-                            }}
-                          >
-                            <Repeat size={10} />
-                            第 {loopState.currentRound}
-                            {loopState.maxRounds ? `/${loopState.maxRounds}` : ""} 轮
-                          </span>
-                        )}
-                      </div>
-
-                      <span
-                        className="tp-tabular"
-                        style={{
-                          padding: "1px 6px",
-                          borderRadius: 999,
-                          background: "#F4F4F5",
-                          color: "#71717A",
-                          fontSize: 10.5,
-                          fontWeight: 500,
-                          flexShrink: 0,
-                        }}
-                      >
-                        {elapsedText}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Expandable Steps & Subagents */}
-                  {hasDetails && isExpanded && (
-                    <div
-                      style={{
-                        borderTop: "0.5px solid #F4F4F5",
-                        background: "#FAFAFA",
-                        padding: "8px 12px 10px",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 6,
-                      }}
-                    >
-                      {tl.steps.length > 0 && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                          {tl.steps.map((s) => (
-                            <div
-                              key={s.id}
-                              style={{
-                                fontSize: 12,
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                              }}
-                            >
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                                {s.status === "done" ? (
-                                  <CheckCircle2 size={12.5} strokeWidth={1.9} style={{ color: "#18181B", flexShrink: 0 }} />
-                                ) : s.status === "running" ? (
-                                  <Loader2 size={12.5} strokeWidth={2} className="animate-spin" style={{ color: "#18181B", flexShrink: 0 }} />
-                                ) : s.status === "blocked" ? (
-                                  <AlertCircle size={12.5} strokeWidth={1.9} style={{ color: "#71717A", flexShrink: 0 }} />
-                                ) : (
-                                  <Circle size={11.5} strokeWidth={1.7} style={{ color: "#A1A1AA", flexShrink: 0 }} />
-                                )}
-                                <span
-                                  style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                    color:
-                                      s.status === "done"
-                                        ? "#71717A"
-                                        : s.status === "running"
-                                          ? "#18181B"
-                                          : "#52525B",
-                                    fontWeight: s.status === "running" ? 550 : 400,
-                                  }}
-                                >
-                                  {s.title}
-                                </span>
-                              </div>
-                              {s.assigneeName && (
-                                <span style={{ fontSize: 11, color: "#A1A1AA", flexShrink: 0 }}>
-                                  {s.assigneeName}
-                                </span>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {tl.subagents.length > 0 && (
-                        <div
-                          style={{
-                            display: "flex",
-                            flexWrap: "wrap",
-                            gap: 5,
-                            paddingTop: tl.steps.length > 0 ? 5 : 0,
-                            borderTop: tl.steps.length > 0 ? "0.5px solid #E4E4E7" : "none",
-                          }}
-                        >
-                          {tl.subagents.map((sub) => (
-                            <span
-                              key={sub.id}
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                padding: "2px 7px",
-                                borderRadius: 999,
-                                border: "0.5px solid #E4E4E7",
-                                background: "#FFFFFF",
-                                color: sub.status === "running" ? "#18181B" : "#71717A",
-                                fontSize: 11,
-                                fontWeight: 500,
-                              }}
-                            >
-                              {sub.status === "running" && (
-                                <span style={{ width: 5, height: 5, borderRadius: 999, background: "#16A34A" }} />
-                              )}
-                              <span>子代理 · {sub.role}</span>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            };
-
-            return (
-              <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                {/* Section 1: 进行中 */}
-                {activeThreadTasks.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        color: "#71717A",
-                        padding: "0 2px",
-                      }}
-                    >
-                      <span>进行中</span>
-                      <span className="tp-tabular" style={{ color: "#A1A1AA" }}>{activeThreadTasks.length}</span>
-                    </div>
-                    {activeThreadTasks.map(renderTaskCard)}
-                  </div>
-                )}
-
-                {/* Section 2: 待触发唤醒 */}
-                {pendingWakeups.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        color: "#71717A",
-                        padding: "0 2px",
-                      }}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                        <Bell size={12} />
-                        <span>待触发唤醒</span>
-                      </span>
-                      <span className="tp-tabular" style={{ color: "#A1A1AA" }}>{pendingWakeups.length}</span>
-                    </div>
-                    {pendingWakeups.map((w) => {
-                      const busy = wakeupBusyId === w.id;
-                      return (
-                        <div
-                          key={w.id}
-                          style={{
-                            borderRadius: 12,
-                            border: "0.5px solid #E4E4E7",
-                            padding: "10px 12px",
-                            background: "#FFFFFF",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 6,
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                            <span style={{ fontSize: 13, fontWeight: 600, color: "#18181B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {w.subscriberBotName}
-                            </span>
-                            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                              <Badge tone="neutral">待唤醒</Badge>
-                              {w.cardMessageId && onJumpToMessage && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onJumpToMessage(w.cardMessageId!);
-                                  }}
-                                  title="前往气泡"
-                                  aria-label="前往气泡"
-                                  className="tp-tap"
-                                  style={{
-                                    width: 26,
-                                    height: 26,
-                                    minWidth: 26,
-                                    minHeight: 26,
-                                    padding: 0,
-                                    borderRadius: 7,
-                                    border: "none",
-                                    background: "transparent",
-                                    color: "#71717A",
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    justifyContent: "center",
-                                  }}
-                                >
-                                  <ArrowUpRight size={13.5} strokeWidth={1.9} />
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          <div style={{ fontSize: 12, color: "#52525B", lineHeight: 1.4 }}>
-                            {describeWakeupTrigger(w)}
-                          </div>
-                          {w.instruction && (
-                            <div
-                              style={{
-                                fontSize: 12,
-                                color: "#71717A",
-                                lineHeight: 1.45,
-                                background: "#FAFAFA",
-                                borderRadius: 8,
-                                padding: "6px 8px",
-                              }}
-                            >
-                              {w.instruction}
-                            </div>
-                          )}
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleCancelWakeup(w.id)}
-                              className="tp-tap"
-                              style={{
-                                height: 28,
-                                minHeight: 28,
-                                minWidth: 0,
-                                padding: "0 10px",
-                                borderRadius: 999,
-                                border: "0.5px solid #E4E4E7",
-                                background: "#FFFFFF",
-                                color: "#52525B",
-                                fontSize: 11.5,
-                                fontWeight: 500,
-                                opacity: busy ? 0.6 : 1,
-                              }}
-                            >
-                              取消
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleFireWakeup(w.id)}
-                              className="tp-tap"
-                              style={{
-                                height: 28,
-                                minHeight: 28,
-                                minWidth: 0,
-                                padding: "0 11px",
-                                borderRadius: 999,
-                                border: "none",
-                                background: "#18181B",
-                                color: "#FFFFFF",
-                                fontSize: 11.5,
-                                fontWeight: 550,
-                                gap: 4,
-                                opacity: busy ? 0.6 : 1,
-                              }}
-                            >
-                              {busy ? <Loader2 size={11} className="animate-spin" /> : <Zap size={11.5} />}
-                              <span>立即唤醒</span>
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Section 3: 产出与变更 */}
-                {(threadArtifacts.length > 0 || threadDiffs.length > 0) && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        color: "#71717A",
-                        padding: "0 2px",
-                      }}
-                    >
-                      <span>产出与变更</span>
-                      <span className="tp-tabular" style={{ color: "#A1A1AA" }}>
-                        {threadArtifacts.length + threadDiffs.length}
-                      </span>
-                    </div>
-                    <InspectorTasksView
-                      tasks={[]}
-                      diffs={threadDiffs}
-                      artifacts={threadArtifacts}
-                      onRevertDiff={handleRevertDiff}
-                      onPreviewArtifact={onPreviewArtifact}
-                    />
-                  </div>
-                )}
-
-                {/* Section 4: 已完成 */}
-                {completedThreadTasks.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        color: "#71717A",
-                        padding: "0 2px",
-                      }}
-                    >
-                      <span>已完成</span>
-                      <span className="tp-tabular" style={{ color: "#A1A1AA" }}>{completedThreadTasks.length}</span>
-                    </div>
-                    {completedThreadTasks.map(renderTaskCard)}
-                  </div>
-                )}
-
-                {pendingWakeups.length === 0 &&
-                  threadTasks.length === 0 &&
-                  threadDiffs.length === 0 &&
-                  threadArtifacts.length === 0 && (
-                    <div
-                      style={{
-                        padding: "28px 16px",
-                        borderRadius: 12,
-                        border: "0.5px dashed #E4E4E7",
-                        background: "#FAFAFA",
-                        textAlign: "center",
-                        fontSize: 12.5,
-                        color: "#71717A",
-                        lineHeight: 1.55,
-                      }}
-                    >
-                      暂无运行中任务、待触发唤醒、产出文件或待审变更。
-                    </div>
-                  )}
-              </div>
-            );
-          })()}
+          {/* TAB 3: TASKS (v0.8.15 Mission Control Tasks Drawer) */}
+          {tab === "tasks" && (
+            <InspectorTasksView
+              tasks={threadTasks}
+              wakeups={pendingWakeups}
+              diffs={threadDiffs}
+              artifacts={threadArtifacts}
+              bots={snapshot.bots}
+              msgIdByTaskLineId={msgIdByTaskLineId}
+              stoppingTaskIds={stoppingTaskIds}
+              wakeupBusyId={wakeupBusyId}
+              onStopTask={(taskLineId) => void handleStopTaskLine(taskLineId)}
+              onFireWakeup={(wakeupId) => void handleFireWakeup(wakeupId)}
+              onCancelWakeup={(wakeupId) => void handleCancelWakeup(wakeupId)}
+              onJumpToMessage={onJumpToMessage}
+              onRevertDiff={handleRevertDiff}
+              onPreviewArtifact={onPreviewArtifact}
+            />
+          )}
 
           {/* TAB 4: SETTINGS */}
           {tab === "settings" && (
@@ -2504,7 +1846,7 @@ export function ChatInspectorSheet({
                     />
                     <button
                       type="button"
-                      disabled={!groupNameDraft.trim() || nameSaving || groupNameDraft.trim() === group.name}
+                      disabled={!(groupNameDraft ?? "").trim() || nameSaving || (groupNameDraft ?? "").trim() === (group.name ?? "")}
                       onClick={() => void handleSaveGroupName()}
                       className="tp-tap"
                       style={{
@@ -2520,7 +1862,7 @@ export function ChatInspectorSheet({
                         gap: 4,
                         flexShrink: 0,
                         opacity:
-                          !groupNameDraft.trim() || nameSaving || groupNameDraft.trim() === group.name
+                          !(groupNameDraft ?? "").trim() || nameSaving || (groupNameDraft ?? "").trim() === (group.name ?? "")
                             ? 0.4
                             : 1,
                       }}

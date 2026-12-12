@@ -43,6 +43,8 @@ export interface ResolveOtpInput {
   challengeStartedAt?: number;
   /** One-time approval granted via Tier 2 permission card (does not grant permanent permission). */
   allowOnce?: boolean;
+  /** When true, require non-empty full email body text and reject subject/snippet-only matches. */
+  requireBody?: boolean;
 }
 
 export type OtpResolutionResult =
@@ -73,6 +75,70 @@ const OTP_KEYWORD_PATTERN =
   /(verification\s*code|verify\s*code|security\s*code|one[-\s]*time\s*(?:pass)?code|passcode|login\s*code|auth(?:entication)?\s*code|confirm(?:ation)?\s*code|\botp\b|\b2fa\b|\bpin\b|code\s*(?:is|:|：)|验证码|校验码|动态码|安全码|登录码|确认码|一次性密码)/i;
 
 const OTP_DIGIT_GLOBAL = /\b(\d{4,8})\b/g;
+
+function normalizeEmailBodyText(raw: string): string {
+  if (!raw || typeof raw !== "string") return "";
+  // Strip HTML tags/styles/scripts when an email body is HTML so full-body extraction sees clean text
+  const stripped = /<[a-z!/][^>]*>/i.test(raw)
+    ? raw
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&amp;/gi, "&")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    : raw;
+  return stripped.replace(/\s+/g, " ").trim();
+}
+
+export interface ExtractOtpFromEmailOptions {
+  /** When true, full email `body` must be present and non-empty; subject/snippet-only matches are rejected. */
+  requireBody?: boolean;
+}
+
+/**
+ * Extracts an OTP code from an email candidate, ALWAYS inspecting full email `body` text first
+ * (never relying solely on subject/snippet when full body is present).
+ * When `opts.requireBody` is true, rejects candidates whose full `body` is missing or empty,
+ * and never returns a code that does not appear in the full body.
+ */
+export function extractOtpFromEmail(
+  msg: OtpMailCandidate,
+  opts?: ExtractOtpFromEmailOptions,
+): string | null {
+  if (!msg || typeof msg !== "object") return null;
+  const fullBody = typeof msg.body === "string" ? normalizeEmailBodyText(msg.body) : "";
+  const requireBody = opts?.requireBody === true;
+
+  if (requireBody) {
+    if (!fullBody) return null;
+    const fromBodyDirect = extractOtpCodeFromText(fullBody);
+    if (fromBodyDirect) return fromBodyDirect;
+    // If verification keyword is in subject/snippet and the code itself is in the full body
+    const headerContext = [msg.subject, msg.snippet].filter(Boolean).join(" ");
+    if (headerContext && OTP_KEYWORD_PATTERN.test(headerContext)) {
+      let m: RegExpExecArray | null;
+      OTP_DIGIT_GLOBAL.lastIndex = 0;
+      while ((m = OTP_DIGIT_GLOBAL.exec(fullBody)) !== null) {
+        const candidate = m[1];
+        if (!candidate || /^(19|20)\d{2}$/.test(candidate)) continue;
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  // Always inspect full email body first so a full-body code is never missed or shadowed by snippet/subject
+  if (fullBody) {
+    const fromBody = extractOtpCodeFromText(fullBody);
+    if (fromBody) return fromBody;
+  }
+
+  const combined = [fullBody, msg.snippet, msg.subject].filter(Boolean).join(" \n ");
+  return extractOtpCodeFromText(combined);
+}
 
 /**
  * Extracts a 4-8 digit OTP code near verification keywords from a single text block.
@@ -122,6 +188,7 @@ export function extractOtpCodeFromText(text: string): string | null {
 export function extractOtpFromMessages(
   messages: readonly OtpMailCandidate[],
   nowMs: number = Date.now(),
+  opts?: ExtractOtpFromEmailOptions,
 ): { code: string; messageId?: string; source?: string } | null {
   if (!Array.isArray(messages) || messages.length === 0) return null;
 
@@ -139,8 +206,7 @@ export function extractOtpFromMessages(
     .sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0));
 
   for (const msg of eligible) {
-    const combined = [msg.subject, msg.snippet, msg.body].filter(Boolean).join(" \n ");
-    const code = extractOtpCodeFromText(combined);
+    const code = extractOtpFromEmail(msg, opts);
     if (code) {
       return {
         code,
@@ -210,9 +276,15 @@ export function extractOtpCandidatesFromComposioPayload(payload: unknown): OtpMa
           ? obj.messageText
           : typeof obj.body === "string"
             ? obj.body
-            : typeof obj.text === "string"
-              ? obj.text
-              : undefined;
+            : typeof obj.bodyText === "string"
+              ? obj.bodyText
+              : typeof obj.plainBody === "string"
+                ? obj.plainBody
+                : typeof obj.htmlBody === "string"
+                  ? obj.htmlBody
+                  : typeof obj.text === "string"
+                    ? obj.text
+                    : undefined;
       if (subject || snippet || body) {
         const ts =
           parseTimestampMs(obj.timestampMs) ??
@@ -282,6 +354,7 @@ export async function resolveOtp(
       siteDomain: input.siteDomain,
       challengeId: key.challengeId,
       challengeStartedAt: key.challengeStartedAt,
+      ...(input.requireBody !== undefined ? { requireBody: input.requireBody } : {}),
     },
     deps,
     effectiveLedger,
@@ -570,7 +643,9 @@ export function resolveOtpChallengeSync(
         });
       }
     }
-    const bound = resolveBoundOtpFromCandidates(key, mailbox, candidates, effectiveLedger, nowMs);
+    const bound = resolveBoundOtpFromCandidates(key, mailbox, candidates, effectiveLedger, nowMs, {
+      requireBody: input.requireBody,
+    });
     return mapBoundOtpResultToResolution(bound, key, effectiveLedger);
   }
 
@@ -784,8 +859,9 @@ function resolveBoundOtpFromCandidates(
   rawCandidates: readonly OtpMailCandidate[],
   ledger: OtpChallengeLedger,
   nowMs?: number,
+  opts?: ExtractOtpFromEmailOptions,
 ): BoundOtpResult {
-  const eligible = ledger.filterCandidates(key, rawCandidates, nowMs).filter((item) => {
+  const eligible = ledger.filterCandidates(key, rawCandidates, nowMs, opts).filter((item) => {
     if (ledger === otpChallengeLedger) return true;
     if (item.messageId && otpChallengeLedger.isConsumed(key, item.messageId)) return false;
     if (otpChallengeLedger.isConsumed(key, item.code)) return false;
@@ -893,6 +969,27 @@ export type OtpRedeemResult =
   | { ok: true; code: string }
   | { ok: false; reason: "already_consumed" | "not_found" | "expired" | "binding_mismatch" };
 
+export type BrowserOtpRedeemResult =
+  | { ok: true; code: string; site: string; challengeId: string }
+  | {
+      ok: false;
+      reason: "invalid_url" | "already_consumed" | "not_found" | "expired" | "domain_mismatch";
+    };
+
+function extractExactPageHost(currentPageUrl: string): string | null {
+  if (typeof currentPageUrl !== "string") return null;
+  const trimmed = currentPageUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
 interface StoredOtpRef {
   code: string;
   codeHash: string;
@@ -964,6 +1061,7 @@ export class OtpChallengeLedger {
     key: OtpChallengeKey,
     msgs: readonly OtpMailCandidate[],
     nowMs?: number,
+    opts?: ExtractOtpFromEmailOptions,
   ): Array<{ code: string; messageId?: string; source?: string; timestampMs?: number }> {
     if (!Array.isArray(msgs) || msgs.length === 0) return [];
     const effectiveNow = nowMs ?? this.now();
@@ -971,8 +1069,7 @@ export class OtpChallengeLedger {
 
     for (const msg of msgs) {
       if (!candidateMatchesBinding(msg, key, effectiveNow)) continue;
-      const combined = [msg.subject, msg.snippet, msg.body].filter(Boolean).join(" \n ");
-      const code = extractOtpCodeFromText(combined);
+      const code = extractOtpFromEmail(msg, opts);
       if (!code) continue;
       if (msg.id && this.isConsumed(key, msg.id)) continue;
       if (this.isConsumed(key, code)) continue;
@@ -1114,6 +1211,52 @@ export class OtpChallengeLedger {
     return res.ok ? res.code : null;
   }
 
+  /**
+   * Server-side browser-fill redemption: verifies exact site domain match against `currentPageUrl`
+   * before atomically consuming the single-use OTP ref and returning `{ ok: true, code }`.
+   */
+  redeemRefForBrowser(otpRefId: string, currentPageUrl: string): BrowserOtpRedeemResult {
+    const pageHost = extractExactPageHost(currentPageUrl);
+    if (!pageHost) {
+      return { ok: false, reason: "invalid_url" };
+    }
+    const nowMs = this.now();
+    if (this.consumedRefIds.has(otpRefId)) {
+      return { ok: false, reason: "already_consumed" };
+    }
+    const entry = this.refs.get(otpRefId);
+    if (!entry) {
+      return { ok: false, reason: "not_found" };
+    }
+    if (nowMs - entry.issuedAt > OTP_MAX_AGE_MS) {
+      this.refs.delete(otpRefId);
+      this.clearReservations(otpRefId, entry);
+      return { ok: false, reason: "expired" };
+    }
+    const boundHost = entry.site.trim().toLowerCase().replace(/\.+$/, "");
+    if (!boundHost || pageHost !== boundHost) {
+      return { ok: false, reason: "domain_mismatch" };
+    }
+
+    const redeemed = this.redeemRefWithStatus(otpRefId, {
+      site: entry.site,
+      account: entry.account,
+      challengeId: entry.challengeId,
+    });
+    if (!redeemed.ok) {
+      return {
+        ok: false,
+        reason: redeemed.reason === "binding_mismatch" ? "domain_mismatch" : redeemed.reason,
+      };
+    }
+    return {
+      ok: true,
+      code: redeemed.code,
+      site: boundHost,
+      challengeId: entry.challengeId,
+    };
+  }
+
   requestResend(challengeId: string): { allowed: boolean; count: number } {
     const current = this.resendCounts.get(challengeId) ?? 0;
     if (current >= OTP_MAX_RESENDS_PER_CHALLENGE) {
@@ -1130,6 +1273,18 @@ export class OtpChallengeLedger {
 }
 
 export const otpChallengeLedger = new OtpChallengeLedger();
+
+/**
+ * Server-side browser-fill helper: verifies exact site domain match against `currentPageUrl`
+ * before returning `{ ok: true, code }` strictly to the browser fill layer.
+ */
+export function redeemOtpRefForBrowser(
+  otpRefId: string,
+  currentPageUrl: string,
+  ledger: OtpChallengeLedger = otpChallengeLedger,
+): BrowserOtpRedeemResult {
+  return ledger.redeemRefForBrowser(otpRefId, currentPageUrl);
+}
 
 export async function resolveBoundOtp(
   key: OtpChallengeKey,
@@ -1160,5 +1315,7 @@ export async function resolveBoundOtp(
 
   const nowMs = deps.now ? deps.now() : undefined;
   const rawCandidates = await deps.fetchRecentMessages(mailbox, hint);
-  return resolveBoundOtpFromCandidates(key, mailbox, rawCandidates, ledger, nowMs);
+  return resolveBoundOtpFromCandidates(key, mailbox, rawCandidates, ledger, nowMs, {
+    requireBody: input.requireBody,
+  });
 }

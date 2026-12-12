@@ -45,11 +45,12 @@ function formatSilentDuration(totalSec: number): string {
 }
 
 export function parseWaveStepTitle(title: string): { waveLabel: string | null; cleanTitle: string } {
-  const m = /^\[\s*(Wave\s*\d+[^\]]*)\s*\]\s*(.*)$/i.exec((title ?? "").trim());
-  if (!m) return { waveLabel: null, cleanTitle: title };
-  const waveLabel = m[1]!.replace(/\s+/g, " ").trim();
-  const rest = m[2]!.trim();
-  return { waveLabel, cleanTitle: rest || title };
+  const safeTitle = title ?? "";
+  const m = /^\[\s*(Wave\s*\d+[^\]]*)\s*\]\s*(.*)$/i.exec(safeTitle.trim());
+  if (!m) return { waveLabel: null, cleanTitle: safeTitle };
+  const waveLabel = (m[1] ?? "").replace(/\s+/g, " ").trim();
+  const rest = (m[2] ?? "").trim();
+  return { waveLabel, cleanTitle: rest || safeTitle };
 }
 
 export function isTaskCardConfirmed(card?: LiveTaskCardPayload | null, bodyText?: string): boolean {
@@ -130,11 +131,18 @@ export function MobileLiveTaskCard({
   const [actionError, setActionError] = useState<string | null>(null);
   const [localWinnerId, setLocalWinnerId] = useState<string | null>(null);
   const [localSavedRef, setLocalSavedRef] = useState<boolean>(false);
-  const [expanded, setExpanded] = useState(card.phase !== "completed");
+  const [expanded, setExpanded] = useState(
+    card.phase === "awaiting_approval" || card.phase === "proposed",
+  );
   const prevPhaseRef = useRef(card.phase);
   useEffect(() => {
     if (prevPhaseRef.current !== "completed" && card.phase === "completed") {
       setExpanded(false);
+    } else if (
+      prevPhaseRef.current !== "awaiting_approval" &&
+      card.phase === "awaiting_approval"
+    ) {
+      setExpanded(true);
     }
     prevPhaseRef.current = card.phase;
   }, [card.phase]);
@@ -239,6 +247,37 @@ export function MobileLiveTaskCard({
     return Math.max(0, Math.floor((nowMs - lastActivityTs) / 1000));
   }, [isActive, lastActivityTs, nowMs]);
 
+  const elapsedSec = useMemo(() => {
+    if (!isActive) return 0;
+    const baseTs = card.startedAt || card.updatedAt || 0;
+    if (baseTs <= 0) return 0;
+    return Math.max(0, Math.floor((nowMs - baseTs) / 1000));
+  }, [isActive, card.startedAt, card.updatedAt, nowMs]);
+
+  const phaseText = isInterrupted
+    ? "已中断"
+    : localResolved === "approved" && card.phase === "awaiting_approval"
+      ? "已确认，准备执行"
+      : PHASE_LABELS[card.phase];
+
+  const activeActionLabel = useMemo(() => {
+    const runningStep = steps.find((s) => s.status === "running");
+    if (runningStep) {
+      const parsed = parseWaveStepTitle(runningStep.title);
+      if (parsed.cleanTitle.trim()) return parsed.cleanTitle.trim();
+    }
+    const runningWorker = workers.find((w) => w.status === "running");
+    if (runningWorker) {
+      const label = (runningWorker.summary || runningWorker.task || runningWorker.role || "").trim();
+      if (label) return label;
+    }
+    const claimedTask = claimTasks.find((t) => t.status === "claimed");
+    if (claimedTask && (claimedTask.title ?? "").trim()) {
+      return (claimedTask.title ?? "").trim();
+    }
+    return (card.title ?? "").trim() || phaseText;
+  }, [steps, workers, claimTasks, card.title, phaseText]);
+
   const hasRunningTool = useMemo(() => {
     if (!isActive) return false;
     for (const st of steps) {
@@ -332,7 +371,7 @@ export function MobileLiveTaskCard({
 
   const handleAddTaskSubmit = async () => {
     if (!onAddTask || busyAction) return;
-    const trimmed = addTaskTitle.trim();
+    const trimmed = (addTaskTitle ?? "").trim();
     if (!trimmed) return;
     setBusyAction("add_task");
     setActionError(null);
@@ -357,13 +396,18 @@ export function MobileLiveTaskCard({
     }
   };
 
-  const phaseText = isInterrupted
-    ? "已中断"
-    : localResolved === "approved" && card.phase === "awaiting_approval"
-      ? "已确认，准备执行"
-      : PHASE_LABELS[card.phase];
-
   const activeContender = blindContenders[activeContenderIdx] ?? blindContenders[0] ?? null;
+
+  const isCompletedClean = card.phase === "completed" && !isInterrupted;
+  const activeTimingLabel = !isActive
+    ? null
+    : silentSec >= 20
+      ? hasRunningTool
+        ? `脚本执行中 · 已运行 ${formatSilentDuration(silentSec)}`
+        : `已静默 ${formatSilentDuration(silentSec)}`
+      : elapsedSec >= 1
+        ? formatSilentDuration(elapsedSec)
+        : null;
 
   return (
     <>
@@ -371,17 +415,17 @@ export function MobileLiveTaskCard({
         className="tp-action-card"
         style={{
           width: "100%",
-          padding: "10px 12px",
+          padding: expanded || isAwaiting ? "9px 12px" : "8px 11px",
           borderRadius: 14,
-          border: "0.5px solid var(--m-border)",
-          background: "var(--m-surface)",
+          border: "0.5px solid rgba(15, 23, 42, 0.08)",
+          background: "#FFFFFF",
           display: "flex",
           flexDirection: "column",
-          gap: 8,
+          gap: expanded || isAwaiting ? 8 : 0,
         }}
       >
-        {/* Header Row */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        {/* Single-Line Pure-White Unified Header Row */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, minHeight: 22 }}>
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
@@ -401,40 +445,63 @@ export function MobileLiveTaskCard({
             {isInterrupted ? (
               <span
                 style={{
-                  width: 7,
-                  height: 7,
+                  width: 6.5,
+                  height: 6.5,
                   borderRadius: 999,
-                  background: "var(--m-ink-3)",
+                  background: "#A1A1AA",
                   flexShrink: 0,
                 }}
               />
-            ) : card.phase === "completed" ? (
-              <CheckCircle2 size={14} strokeWidth={1.9} style={{ color: "var(--status-online, #16A34A)", flexShrink: 0 }} />
+            ) : isCompletedClean ? (
+              <CheckCircle2 size={13.5} strokeWidth={2} style={{ color: "#16A34A", flexShrink: 0 }} />
             ) : isActive ? (
-              <Loader2 size={14} strokeWidth={2} className="animate-spin" style={{ color: "var(--m-ink)", flexShrink: 0 }} />
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 6.5,
+                  height: 6.5,
+                  borderRadius: 999,
+                  background: "#18181B",
+                  animation: "tp-m-live-pulse 2.2s ease-in-out infinite",
+                  flexShrink: 0,
+                }}
+              />
             ) : (
               <span
                 style={{
-                  width: 7,
-                  height: 7,
+                  width: 6.5,
+                  height: 6.5,
                   borderRadius: 999,
-                  background: isAwaiting ? "var(--m-ink)" : "var(--m-ink-3)",
+                  background: isAwaiting ? "#18181B" : "#A1A1AA",
                   flexShrink: 0,
                 }}
               />
             )}
             <span
               style={{
-                fontSize: 13.5,
+                fontSize: 13,
                 fontWeight: 500,
-                color: "var(--m-ink)",
+                color: "#18181B",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
               }}
             >
-              {card.title || "执行任务"}
+              {isActive ? activeActionLabel : (card.title ?? "").trim() || "执行任务"}
             </span>
+            {activeTimingLabel && (
+              <span
+                className="tp-tabular"
+                style={{
+                  fontSize: 11.5,
+                  color: hasRunningTool && silentSec >= 20 ? "#52525B" : "#A1A1AA",
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                · {activeTimingLabel}
+              </span>
+            )}
           </button>
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -442,37 +509,32 @@ export function MobileLiveTaskCard({
               <button
                 type="button"
                 disabled={busyAction !== null}
-                onClick={() => void handleStop()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleStop();
+                }}
                 className="tp-tap"
                 style={{
-                  height: 24,
-                  minHeight: 24,
+                  height: 22,
+                  minHeight: 22,
                   padding: "0 8px",
                   borderRadius: 999,
-                  border: "0.5px solid rgba(220, 38, 38, 0.28)",
-                  background: "rgba(220, 38, 38, 0.08)",
-                  color: "#DC2626",
+                  border: "0.5px solid rgba(15, 23, 42, 0.12)",
+                  background: "transparent",
+                  color: "#71717A",
                   fontSize: 11,
                   fontWeight: 500,
-                  gap: 4,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3.5,
+                  cursor: "pointer",
+                  opacity: busyAction === "stop" ? 0.55 : 1,
                 }}
               >
-                <Square size={8.5} fill="currentColor" />
+                <Square size={8} fill="currentColor" />
                 <span>{busyAction === "stop" ? "停止中" : "停止"}</span>
               </button>
             )}
-            <span
-              style={{
-                fontSize: 10.5,
-                fontWeight: 400,
-                padding: "1.5px 7px",
-                borderRadius: 999,
-                background: "var(--m-subtle)",
-                color: "var(--m-ink-2)",
-              }}
-            >
-              {MODE_LABELS[card.mode] ?? card.mode}
-            </span>
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
@@ -482,98 +544,51 @@ export function MobileLiveTaskCard({
                 padding: 0,
                 display: "inline-flex",
                 alignItems: "center",
-                gap: 4,
+                gap: 3,
                 cursor: "pointer",
               }}
             >
               <span
                 className="tp-tabular"
                 style={{
-                  fontSize: 11,
-                  fontWeight: 500,
-                  color: isAwaiting ? "var(--m-ink)" : "var(--m-ink-3)",
+                  fontSize: 11.5,
+                  fontWeight: 450,
+                  color: isAwaiting ? "#18181B" : "#71717A",
+                  whiteSpace: "nowrap",
                 }}
               >
-                {totalCount > 0
-                  ? isInterrupted
-                    ? `已中断 · ${doneCount}/${totalCount}`
-                    : `${doneCount}/${totalCount}`
-                  : phaseText}
+                {isCompletedClean
+                  ? totalCount > 0
+                    ? `已完成 · ${totalCount} 步`
+                    : "已完成"
+                  : totalCount > 0
+                    ? isInterrupted
+                      ? `已中断 · ${doneCount}/${totalCount}`
+                      : `${doneCount}/${totalCount}`
+                    : phaseText}
               </span>
               {expanded ? (
-                <ChevronDown size={13} style={{ color: "var(--m-ink-3)" }} />
+                <ChevronDown size={13} style={{ color: "#A1A1AA" }} />
               ) : (
-                <ChevronRight size={13} style={{ color: "var(--m-ink-3)" }} />
+                <ChevronRight size={13} style={{ color: "#A1A1AA" }} />
               )}
             </button>
           </div>
         </div>
 
-        {/* Silent / Running Tool Activity Indicator */}
-        {isActive && silentSec >= 20 && (
+        {/* Body Details — Clean Flat Ordered Rows (no heavy nested grey boxes) */}
+        {expanded && (
           <div
             style={{
               display: "flex",
-              alignItems: "center",
-              gap: 6,
-              marginTop: 2,
-              fontSize: 11,
-              color: hasRunningTool ? "#52525B" : "#A1A1AA",
+              flexDirection: "column",
+              gap: 4,
+              borderTop: "0.5px solid rgba(15, 23, 42, 0.06)",
+              paddingTop: 6,
             }}
           >
-            <span
-              style={{
-                width: 5,
-                height: 5,
-                borderRadius: 999,
-                background: hasRunningTool ? "#18181B" : "#D4D4D8",
-                flexShrink: 0,
-              }}
-            />
-            <span className="tp-tabular">
-              {hasRunningTool
-                ? `脚本执行中 · 已运行 ${formatSilentDuration(silentSec)}`
-                : `已静默 ${formatSilentDuration(silentSec)} 无新动作`}
-            </span>
-          </div>
-        )}
-
-        {/* Progress Hairline (hidden when completed & collapsed into a single summary row) */}
-        {totalCount > 0 && (expanded || card.phase !== "completed") && (
-          <div
-            style={{
-              height: 2,
-              borderRadius: 999,
-              background: "var(--m-subtle)",
-              overflow: "hidden",
-            }}
-          >
-            <div
-              style={{
-                width: `${Math.round((doneCount / totalCount) * 100)}%`,
-                height: "100%",
-                borderRadius: 999,
-                background: "var(--m-ink)",
-                transition: "width 240ms ease",
-              }}
-            />
-          </div>
-        )}
-
-        {/* Body Details — Compact Single-Row Items */}
-        {expanded && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
             {steps.length > 0 && (
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  borderRadius: 10,
-                  background: "var(--m-card-soft)",
-                  border: "0.5px solid var(--m-hairline)",
-                  overflow: "hidden",
-                }}
-              >
+              <div style={{ display: "flex", flexDirection: "column" }}>
                 {steps.map((step, idx) => {
                   const parsed = parseWaveStepTitle(step.title);
                   const prevWave = idx > 0 ? parseWaveStepTitle(steps[idx - 1]!.title).waveLabel : null;
@@ -582,28 +597,19 @@ export function MobileLiveTaskCard({
                     <React.Fragment key={step.id || `${idx}`}>
                       {showWaveDivider && (
                         <div
-                          className={idx > 0 ? "tp-hairline-t" : undefined}
                           style={{
-                            padding: "5px 10px",
+                            padding: "4px 2px",
                             display: "flex",
                             alignItems: "center",
                             gap: 8,
-                            background: "color-mix(in srgb, var(--m-subtle) 65%, transparent)",
                             userSelect: "none",
                           }}
                         >
                           <span
                             style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              padding: "1px 7px",
-                              borderRadius: 999,
                               fontSize: 10.5,
-                              fontWeight: 550,
-                              letterSpacing: "0.01em",
-                              color: "var(--m-ink-2)",
-                              background: "var(--m-surface)",
-                              border: "0.5px solid var(--m-hairline)",
+                              fontWeight: 500,
+                              color: "#71717A",
                               flexShrink: 0,
                             }}
                           >
@@ -614,21 +620,21 @@ export function MobileLiveTaskCard({
                             style={{
                               flex: 1,
                               height: 0.5,
-                              background: "var(--m-hairline)",
+                              background: "rgba(15, 23, 42, 0.06)",
                             }}
                           />
                         </div>
                       )}
                       <div
-                        className={idx > 0 || showWaveDivider ? "tp-hairline-t" : undefined}
                         style={{
-                          padding: "7px 10px",
+                          padding: "5px 2px",
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
                           gap: 8,
                           fontSize: 12.5,
-                          color: step.status === "done" ? "var(--m-ink-2)" : "var(--m-ink)",
+                          color: step.status === "done" ? "#71717A" : "#18181B",
+                          borderTop: idx > 0 && !showWaveDivider ? "0.5px solid rgba(15, 23, 42, 0.04)" : undefined,
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
@@ -641,6 +647,17 @@ export function MobileLiveTaskCard({
                             }
                           />
                           <span
+                            className="tp-tabular"
+                            style={{
+                              fontSize: 11,
+                              color: "#A1A1AA",
+                              minWidth: 14,
+                              flexShrink: 0,
+                            }}
+                          >
+                            {idx + 1}
+                          </span>
+                          <span
                             style={{
                               fontWeight: step.status === "running" ? 500 : 400,
                               overflow: "hidden",
@@ -652,7 +669,7 @@ export function MobileLiveTaskCard({
                           </span>
                         </div>
                         {step.toolCalls && step.toolCalls.length > 0 && (
-                          <span className="tp-tabular" style={{ fontSize: 10.5, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                          <span className="tp-tabular" style={{ fontSize: 10.5, color: "#A1A1AA", flexShrink: 0 }}>
                             {step.toolCalls.length} 次工具
                           </span>
                         )}
@@ -664,26 +681,17 @@ export function MobileLiveTaskCard({
             )}
 
             {workers.length > 0 && card.mode !== "blind" && (
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  borderRadius: 10,
-                  background: "var(--m-card-soft)",
-                  border: "0.5px solid var(--m-hairline)",
-                  overflow: "hidden",
-                }}
-              >
+              <div style={{ display: "flex", flexDirection: "column" }}>
                 {workers.map((w, idx) => (
                   <div
                     key={w.id}
-                    className={idx > 0 ? "tp-hairline-t" : undefined}
                     style={{
-                      padding: "7px 10px",
+                      padding: "5px 2px",
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
                       gap: 8,
+                      borderTop: idx > 0 ? "0.5px solid rgba(15, 23, 42, 0.04)" : undefined,
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
@@ -699,7 +707,7 @@ export function MobileLiveTaskCard({
                         style={{
                           fontSize: 12.5,
                           fontWeight: 500,
-                          color: "var(--m-ink)",
+                          color: "#18181B",
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
@@ -711,7 +719,7 @@ export function MobileLiveTaskCard({
                         <span
                           style={{
                             fontSize: 11.5,
-                            color: "var(--m-ink-3)",
+                            color: "#71717A",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
@@ -725,7 +733,7 @@ export function MobileLiveTaskCard({
                       style={{
                         fontSize: 10.5,
                         fontFamily: "var(--font-mono)",
-                        color: "var(--m-ink-3)",
+                        color: "#A1A1AA",
                         flexShrink: 0,
                       }}
                     >
@@ -737,26 +745,17 @@ export function MobileLiveTaskCard({
             )}
 
             {claimTasks.length > 0 && (
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  borderRadius: 10,
-                  background: "var(--m-card-soft)",
-                  border: "0.5px solid var(--m-hairline)",
-                  overflow: "hidden",
-                }}
-              >
+              <div style={{ display: "flex", flexDirection: "column" }}>
                 {claimTasks.map((ct, idx) => (
                   <div
                     key={ct.id}
-                    className={idx > 0 ? "tp-hairline-t" : undefined}
                     style={{
-                      padding: "7px 10px",
+                      padding: "5px 2px",
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
                       gap: 8,
+                      borderTop: idx > 0 ? "0.5px solid rgba(15, 23, 42, 0.04)" : undefined,
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
@@ -764,7 +763,7 @@ export function MobileLiveTaskCard({
                       <span
                         style={{
                           fontSize: 12.5,
-                          color: "var(--m-ink)",
+                          color: "#18181B",
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
@@ -774,7 +773,7 @@ export function MobileLiveTaskCard({
                       </span>
                     </div>
                     {ct.claimedByLabel && (
-                      <span style={{ fontSize: 11, color: "var(--m-ink-3)", flexShrink: 0 }}>
+                      <span style={{ fontSize: 11, color: "#A1A1AA", flexShrink: 0 }}>
                         {ct.claimedByLabel}
                       </span>
                     )}
@@ -1026,7 +1025,7 @@ export function MobileLiveTaskCard({
                   </button>
                   <button
                     type="button"
-                    disabled={busyAction === "add_task" || !addTaskTitle.trim()}
+                    disabled={busyAction === "add_task" || !(addTaskTitle ?? "").trim()}
                     onClick={() => void handleAddTaskSubmit()}
                     className="tp-tap"
                     style={{
@@ -1035,8 +1034,8 @@ export function MobileLiveTaskCard({
                       padding: "0 12px",
                       borderRadius: 999,
                       border: "none",
-                      background: addTaskTitle.trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
-                      color: addTaskTitle.trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
+                      background: (addTaskTitle ?? "").trim() ? "var(--m-capsule-bg)" : "var(--m-subtle)",
+                      color: (addTaskTitle ?? "").trim() ? "var(--m-capsule-ink)" : "var(--m-ink-3)",
                       fontSize: 11.5,
                       fontWeight: 600,
                       gap: 4,

@@ -17,6 +17,7 @@ export const MODULAR_STAGES = [
 export type ModularStage = (typeof MODULAR_STAGES)[number];
 export type ModularWorkStage = Exclude<ModularStage, "parallel">;
 export type WorkflowKind = "fixed" | "fluid";
+export type NodeMode = "fixed" | "fluid";
 export type ForkStageStrategy = "parallel" | "claim" | "blind";
 export type DesignStageStrategy = "arch" | "align" | "research";
 export type ExecuteStageStrategy = "tdd" | "direct" | "verify_as_you_go";
@@ -39,27 +40,39 @@ export interface ModularLaneSpec {
   id?: string;
   title: string;
   prompt: string;
+  botId?: string | null;
+  botName?: string | null;
+  engine?: string;
+  model?: string;
+  reasoningEffort?: "low" | "medium" | "high";
   allowedFiles?: string[];
   acceptanceCriteria?: string[];
 }
 
 export interface StageModelSpec {
+  nodeMode?: NodeMode;
   botId?: string | null;
   engine?: string;
   model?: string;
   reasoningEffort?: "low" | "medium" | "high";
 }
 
+export type StageModelOverride = StageModelSpec;
+
 export interface ModularLanesWorkflowSpec {
   name?: string;
   goal?: string;
   workflowKind?: WorkflowKind;
+  parallelNodeMode?: NodeMode;
+  stageNodeModes?: Partial<Record<ModularStage, NodeMode>>;
   fixedLaneCount?: number;
   modules: ModularStage[];
   lanes: ModularLaneSpec[];
   stageModels?: Partial<Record<ModularWorkStage, StageModelSpec>>;
   stageStrategy?: StageStrategySpec;
 }
+
+export type ModularWorkflowSpec = ModularLanesWorkflowSpec;
 
 export interface ModularLanesEnvelope {
   kind: typeof MODULAR_LANES_ENVELOPE_KIND;
@@ -72,6 +85,9 @@ export type ModularNodeConfig = WorkflowNetNodeConfig & {
   permissionMode: "general" | "read_only";
   workMode?: "readonly" | "tdd" | "direct";
   workflowKind?: WorkflowKind;
+  nodeMode?: NodeMode;
+  parallelNodeMode?: NodeMode;
+  dynamicByAi?: boolean;
   fixedLaneCount?: number;
   stageStrategy?: string;
   engine?: string;
@@ -82,6 +98,8 @@ export type ModularNodeConfig = WorkflowNetNodeConfig & {
 export type ModularLaneBranch = WorkflowNetParallelBranch & {
   laneId: string;
   workMode: "readonly" | "tdd" | "direct";
+  nodeMode?: NodeMode;
+  dynamicByAi?: boolean;
   model?: string;
   engine?: string;
   reasoningEffort?: "low" | "medium" | "high";
@@ -92,6 +110,7 @@ export type ModularLaneBranch = WorkflowNetParallelBranch & {
 export interface CompiledModularWorkflow {
   name: string;
   workflowKind?: WorkflowKind;
+  parallelNodeMode?: NodeMode;
   fixedLaneCount?: number;
   nodes: WorkflowNetNode[];
   edges: WorkflowNetEdge[];
@@ -119,6 +138,7 @@ export class ModularLanesCompileError extends Error {
 const VALID_STAGE_SET = new Set<string>(MODULAR_STAGES);
 const VALID_EFFORT_SET = new Set<string>(["low", "medium", "high"]);
 const VALID_WORKFLOW_KIND_SET = new Set<string>(["fixed", "fluid"]);
+const VALID_NODE_MODE_SET = new Set<string>(["fixed", "fluid"]);
 const VALID_FORK_STRATEGY_SET = new Set<string>(["parallel", "claim", "blind"]);
 const VALID_DESIGN_STRATEGY_SET = new Set<string>(["arch", "align", "research"]);
 const VALID_EXECUTE_STRATEGY_SET = new Set<string>(["tdd", "direct", "verify_as_you_go"]);
@@ -174,6 +194,9 @@ function normalizeStageModelSpec(raw: unknown): StageModelSpec | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const out: StageModelSpec = {};
+  if (typeof obj.nodeMode === "string" && VALID_NODE_MODE_SET.has(obj.nodeMode)) {
+    out.nodeMode = obj.nodeMode as NodeMode;
+  }
   if (typeof obj.botId === "string" && obj.botId.trim()) {
     out.botId = obj.botId.trim();
   } else if (obj.botId === null) {
@@ -189,6 +212,19 @@ function normalizeStageModelSpec(raw: unknown): StageModelSpec | undefined {
     const eff = obj.reasoningEffort.trim().toLowerCase();
     if (VALID_EFFORT_SET.has(eff)) {
       out.reasoningEffort = eff as "low" | "medium" | "high";
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeStageNodeModes(raw: unknown): Partial<Record<ModularStage, NodeMode>> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<ModularStage, NodeMode>> = {};
+  for (const stage of MODULAR_STAGES) {
+    const val = obj[stage];
+    if (typeof val === "string" && VALID_NODE_MODE_SET.has(val)) {
+      out[stage] = val as NodeMode;
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -264,12 +300,35 @@ export function normalizeModularLanesSpec(raw: unknown): ModularLanesWorkflowSpe
       );
     }
     const id = typeof lObj.id === "string" && lObj.id.trim() ? lObj.id.trim() : undefined;
+    const botId =
+      typeof lObj.botId === "string" && lObj.botId.trim()
+        ? lObj.botId.trim()
+        : lObj.botId === null
+          ? null
+          : undefined;
+    const botName =
+      typeof lObj.botName === "string" && lObj.botName.trim()
+        ? lObj.botName.trim()
+        : lObj.botName === null
+          ? null
+          : undefined;
+    const engine = typeof lObj.engine === "string" && lObj.engine.trim() ? lObj.engine.trim() : undefined;
+    const model = typeof lObj.model === "string" && lObj.model.trim() ? lObj.model.trim() : undefined;
+    const rawEffort = typeof lObj.reasoningEffort === "string" ? lObj.reasoningEffort.trim().toLowerCase() : "";
+    const reasoningEffort = VALID_EFFORT_SET.has(rawEffort)
+      ? (rawEffort as "low" | "medium" | "high")
+      : undefined;
     const allowedFiles = sanitizeStringList(lObj.allowedFiles, 50);
     const acceptanceCriteria = sanitizeStringList(lObj.acceptanceCriteria, 20);
     lanes.push({
       ...(id ? { id } : {}),
       title,
       prompt,
+      ...(botId !== undefined ? { botId } : {}),
+      ...(botName !== undefined ? { botName } : {}),
+      ...(engine ? { engine } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(allowedFiles ? { allowedFiles } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
     });
@@ -296,6 +355,11 @@ export function normalizeModularLanesSpec(raw: unknown): ModularLanesWorkflowSpe
     typeof obj.workflowKind === "string" && VALID_WORKFLOW_KIND_SET.has(obj.workflowKind)
       ? (obj.workflowKind as WorkflowKind)
       : undefined;
+  const parallelNodeMode: NodeMode | undefined =
+    typeof obj.parallelNodeMode === "string" && VALID_NODE_MODE_SET.has(obj.parallelNodeMode)
+      ? (obj.parallelNodeMode as NodeMode)
+      : undefined;
+  const stageNodeModes = normalizeStageNodeModes(obj.stageNodeModes);
   const fixedLaneCount =
     typeof obj.fixedLaneCount === "number" &&
     Number.isInteger(obj.fixedLaneCount) &&
@@ -309,6 +373,8 @@ export function normalizeModularLanesSpec(raw: unknown): ModularLanesWorkflowSpe
     ...(name ? { name } : {}),
     ...(goal ? { goal } : {}),
     ...(workflowKind ? { workflowKind } : {}),
+    ...(parallelNodeMode ? { parallelNodeMode } : {}),
+    ...(stageNodeModes ? { stageNodeModes } : {}),
     ...(fixedLaneCount !== undefined ? { fixedLaneCount } : {}),
     modules,
     lanes,
@@ -321,6 +387,11 @@ interface ResolvedLane {
   laneId: string;
   title: string;
   prompt: string;
+  botId?: string | null;
+  botName?: string | null;
+  engine?: string;
+  model?: string;
+  reasoningEffort?: "low" | "medium" | "high";
   allowedFiles?: string[];
   acceptanceCriteria?: string[];
 }
@@ -343,6 +414,11 @@ function resolveLaneIds(lanes: ModularLaneSpec[]): ResolvedLane[] {
       laneId: candidate,
       title: lane.title,
       prompt: lane.prompt,
+      ...(lane.botId !== undefined ? { botId: lane.botId } : {}),
+      ...(lane.botName !== undefined ? { botName: lane.botName } : {}),
+      ...(lane.engine ? { engine: lane.engine } : {}),
+      ...(lane.model ? { model: lane.model } : {}),
+      ...(lane.reasoningEffort ? { reasoningEffort: lane.reasoningEffort } : {}),
       ...(lane.allowedFiles ? { allowedFiles: [...lane.allowedFiles] } : {}),
       ...(lane.acceptanceCriteria ? { acceptanceCriteria: [...lane.acceptanceCriteria] } : {}),
     };
@@ -496,17 +572,27 @@ export function compileModularLanesWorkflow(
 
   const resolvedLanes = resolveLaneIds(spec.lanes);
   const laneIds = resolvedLanes.map((l) => l.laneId);
+  const effectiveParallelNodeMode: NodeMode | undefined =
+    spec.parallelNodeMode ?? spec.stageNodeModes?.parallel ?? spec.workflowKind;
+  const isFluidParallel = effectiveParallelNodeMode === "fluid";
 
   const modularSourceSpec: ModularLanesWorkflowSpec = {
     ...(spec.name ? { name: spec.name } : {}),
     ...(spec.goal ? { goal: spec.goal } : {}),
     ...(spec.workflowKind ? { workflowKind: spec.workflowKind } : {}),
+    ...(spec.parallelNodeMode ? { parallelNodeMode: spec.parallelNodeMode } : {}),
+    ...(spec.stageNodeModes ? { stageNodeModes: { ...spec.stageNodeModes } } : {}),
     ...(spec.fixedLaneCount !== undefined ? { fixedLaneCount: spec.fixedLaneCount } : {}),
     modules: [...spec.modules],
     lanes: resolvedLanes.map((lane) => ({
       id: lane.laneId,
       title: lane.title,
       prompt: lane.prompt,
+      ...(lane.botId !== undefined ? { botId: lane.botId } : {}),
+      ...(lane.botName !== undefined ? { botName: lane.botName } : {}),
+      ...(lane.engine ? { engine: lane.engine } : {}),
+      ...(lane.model ? { model: lane.model } : {}),
+      ...(lane.reasoningEffort ? { reasoningEffort: lane.reasoningEffort } : {}),
       ...(lane.allowedFiles ? { allowedFiles: [...lane.allowedFiles] } : {}),
       ...(lane.acceptanceCriteria ? { acceptanceCriteria: [...lane.acceptanceCriteria] } : {}),
     })),
@@ -530,6 +616,7 @@ export function compileModularLanesWorkflow(
       config: {
         triggerKind: "manual",
         ...(spec.workflowKind ? { workflowKind: spec.workflowKind } : {}),
+        ...(effectiveParallelNodeMode ? { parallelNodeMode: effectiveParallelNodeMode } : {}),
         ...(spec.fixedLaneCount !== undefined ? { fixedLaneCount: spec.fixedLaneCount } : {}),
         modularSourceSpec,
       } as WorkflowNetNodeConfig,
@@ -550,6 +637,13 @@ export function compileModularLanesWorkflow(
     col += 1;
 
     const stageModel = spec.stageModels?.[stage];
+    const effectiveStageNodeMode: NodeMode | undefined =
+      stageModel?.nodeMode ?? spec.stageNodeModes?.[stage];
+    const isDynamicByAi = effectiveStageNodeMode === "fluid";
+    const nodeModeExtras: Partial<ModularNodeConfig> = {
+      ...(effectiveStageNodeMode ? { nodeMode: effectiveStageNodeMode } : {}),
+      ...(isDynamicByAi ? { dynamicByAi: true } : {}),
+    };
     const modelExtras: Partial<ModularNodeConfig> = {
       ...(stageModel?.botId !== undefined ? { botId: stageModel.botId } : {}),
       ...(stageModel?.engine ? { engine: stageModel.engine } : {}),
@@ -566,6 +660,7 @@ export function compileModularLanesWorkflow(
         approverKind: "requester",
         requireApproval: true,
         ...(approvalStrategy ? { stageStrategy: approvalStrategy } : {}),
+        ...nodeModeExtras,
         ...modelExtras,
       };
       nodes.push({
@@ -593,6 +688,7 @@ export function compileModularLanesWorkflow(
         ...(isBlindReview ? { blindMode: true } : {}),
         ...(reviewStrategy ? { stageStrategy: reviewStrategy } : {}),
         instruction: buildReviewInstruction(resolvedLanes, spec.goal),
+        ...nodeModeExtras,
         ...modelExtras,
       };
       nodes.push({
@@ -631,20 +727,33 @@ export function compileModularLanesWorkflow(
       const isFirstLaneStage = laneStageCount === 0;
       laneStageCount += 1;
 
-      const branches: ModularLaneBranch[] = resolvedLanes.map((lane) => ({
-        id: `lane_${lane.laneId}`,
-        laneId: lane.laneId,
-        label: lane.title,
-        access,
-        workMode,
-        instruction: buildBranchInstruction(lane, !isDesign, isFirstLaneStage, spec.goal),
-        ...(stageModel?.botId !== undefined ? { botId: stageModel.botId } : {}),
-        ...(stageModel?.engine ? { engine: stageModel.engine } : {}),
-        ...(stageModel?.model ? { model: stageModel.model } : {}),
-        ...(stageModel?.reasoningEffort ? { reasoningEffort: stageModel.reasoningEffort } : {}),
-        ...(!isDesign && lane.allowedFiles ? { allowedFiles: [...lane.allowedFiles] } : {}),
-        ...(lane.acceptanceCriteria ? { acceptanceCriteria: [...lane.acceptanceCriteria] } : {}),
-      }));
+      const branches: ModularLaneBranch[] = resolvedLanes.map((lane) => {
+        // Fluid parallel expands the single-lane stage template deterministically across N runtime lanes.
+        // Fixed (or default) parallel preserves explicit per-lane model/bot overrides over stage defaults.
+        const branchBotId = !isFluidParallel && lane.botId !== undefined ? lane.botId : stageModel?.botId;
+        const branchBotName = !isFluidParallel && lane.botName !== undefined ? lane.botName : undefined;
+        const branchEngine = (!isFluidParallel && lane.engine) || stageModel?.engine;
+        const branchModel = (!isFluidParallel && lane.model) || stageModel?.model;
+        const branchEffort = (!isFluidParallel && lane.reasoningEffort) || stageModel?.reasoningEffort;
+
+        return {
+          id: `lane_${lane.laneId}`,
+          laneId: lane.laneId,
+          label: lane.title,
+          access,
+          workMode,
+          instruction: buildBranchInstruction(lane, !isDesign, isFirstLaneStage, spec.goal),
+          ...(effectiveStageNodeMode ? { nodeMode: effectiveStageNodeMode } : {}),
+          ...(isDynamicByAi ? { dynamicByAi: true } : {}),
+          ...(branchBotId !== undefined ? { botId: branchBotId } : {}),
+          ...(branchBotName !== undefined ? { botName: branchBotName } : {}),
+          ...(branchEngine ? { engine: branchEngine } : {}),
+          ...(branchModel ? { model: branchModel } : {}),
+          ...(branchEffort ? { reasoningEffort: branchEffort } : {}),
+          ...(!isDesign && lane.allowedFiles ? { allowedFiles: [...lane.allowedFiles] } : {}),
+          ...(lane.acceptanceCriteria ? { acceptanceCriteria: [...lane.acceptanceCriteria] } : {}),
+        };
+      });
 
       const config: ModularNodeConfig = {
         modularStage: stage,
@@ -657,9 +766,11 @@ export function compileModularLanesWorkflow(
         branchExecuteMode: workMode,
         ...(isTdd ? { tddMode: true } : {}),
         ...(stageStrategyVal ? { stageStrategy: stageStrategyVal } : {}),
+        ...(effectiveParallelNodeMode ? { parallelNodeMode: effectiveParallelNodeMode } : {}),
         ...(spec.fixedLaneCount !== undefined ? { fixedLaneCount: spec.fixedLaneCount } : {}),
         instruction: "",
         branches,
+        ...nodeModeExtras,
         ...modelExtras,
       };
 
@@ -687,6 +798,7 @@ export function compileModularLanesWorkflow(
         ...(stageStrategyVal ? { stageStrategy: stageStrategyVal } : {}),
         ...(globalAllowedFiles.length > 0 ? { allowedFiles: globalAllowedFiles } : {}),
         instruction: buildGlobalStageInstruction(stage, resolvedLanes, spec.goal),
+        ...nodeModeExtras,
         ...modelExtras,
       };
 
@@ -720,6 +832,7 @@ export function compileModularLanesWorkflow(
   return {
     name,
     ...(spec.workflowKind ? { workflowKind: spec.workflowKind } : {}),
+    ...(effectiveParallelNodeMode ? { parallelNodeMode: effectiveParallelNodeMode } : {}),
     ...(spec.fixedLaneCount !== undefined ? { fixedLaneCount: spec.fixedLaneCount } : {}),
     nodes,
     edges,

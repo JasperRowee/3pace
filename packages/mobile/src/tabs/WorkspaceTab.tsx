@@ -277,8 +277,8 @@ function extractMiniAppHost(rawUrl?: string): string {
   }
 }
 
-function getMiniAppMonogram(name: string): string {
-  const trimmed = name.trim();
+function getMiniAppMonogram(name?: string | null): string {
+  const trimmed = (name ?? "").trim();
   if (!trimmed) return "A";
   const first = trimmed[0]!;
   return /[a-z0-9]/i.test(first) ? trimmed.slice(0, 2).toUpperCase() : first;
@@ -537,9 +537,9 @@ export function WorkspaceTab({
 
   const handleSaveNativeMail = async () => {
     if (!mailModalPreset || mailSubmitting) return;
-    const email = mailEmail.trim();
-    const password = mailPassword.trim();
-    const imapHost = mailImapHost.trim();
+    const email = (mailEmail ?? "").trim();
+    const password = (mailPassword ?? "").trim();
+    const imapHost = (mailImapHost ?? "").trim();
     if (!email || !password || !imapHost) {
       setMailFeedback("请填写完整邮箱地址、密码/授权码与 IMAP 主机");
       return;
@@ -557,7 +557,7 @@ export function WorkspaceTab({
           password,
           imapHost,
           imapPort: Number(mailImapPort) || 993,
-          smtpHost: mailSmtpHost.trim() || imapHost.replace(/^imap\./i, "smtp."),
+          smtpHost: (mailSmtpHost ?? "").trim() || imapHost.replace(/^imap\./i, "smtp."),
           smtpPort: Number(mailSmtpPort) || 587,
         }),
       });
@@ -727,9 +727,9 @@ export function WorkspaceTab({
   }, [localAddedSkills, snapExt.skills, skillEdits, deletedSkillIds]);
 
   const handleSaveSkillEdit = async (skillId: string) => {
-    const name = editSkillName.trim();
+    const name = (editSkillName ?? "").trim();
     if (!name) return;
-    const description = editSkillDesc.trim();
+    const description = (editSkillDesc ?? "").trim();
     const contentMd = editSkillContentMd;
     setSkillEdits((prev) => ({
       ...prev,
@@ -792,7 +792,7 @@ export function WorkspaceTab({
   };
 
   const handleImportGithubSkill = async () => {
-    const raw = githubSkillUrl.trim();
+    const raw = (githubSkillUrl ?? "").trim();
     if (!raw || importingSkill) return;
     setImportingSkill(true);
     setImportFeedback(null);
@@ -910,7 +910,7 @@ export function WorkspaceTab({
   }, [snapshot.bots, recentDocs, childrenByParent, allDocs]);
 
   const visibleFiles = useMemo(() => {
-    const q = fileSearch.trim().toLowerCase();
+    const q = (fileSearch ?? "").trim().toLowerCase();
     // When filtering by specific file type at root (PDF / 文档 / 表格 / 画布 / 图片), search across all docs so nested PDFs are immediately surfaced!
     const useFlatPool = Boolean(q) || (!currentFolderId && fileScope !== "all" && fileScope !== "folder");
     let pool = useFlatPool
@@ -975,16 +975,18 @@ export function WorkspaceTab({
   };
 
   const handleSaveWorkflow = async () => {
-    const name = wfDraftName.trim();
+    const name = (wfDraftName ?? "").trim();
     if (!name || wfSaving) return;
     setWfSaving(true);
+    const desc = (wfDraftDesc ?? "").trim();
     const validSteps = wfDraftSteps
-      .map((st, idx) => ({ ...st, title: st.title.trim() || `步骤 ${idx + 1}` }))
+      .map((st, idx) => ({ ...st, title: (st.title ?? "").trim() || `步骤 ${idx + 1}` }))
       .filter((st) => st.title.length > 0);
     const nodes: WorkflowNetNodeItem[] = [
       { id: "n_trigger", type: "trigger", label: "手动启动", x: 60, y: 140, config: { triggerKind: "manual" } },
       ...validSteps.map((st, idx) => {
         const bot = botsList.find((b) => b.id === st.botId);
+        const instruction = (st.instruction ?? "").trim();
         return {
           id: st.id || `n_step_${idx + 1}`,
           type: "agent",
@@ -994,7 +996,7 @@ export function WorkspaceTab({
           config: {
             ...(st.botId ? { botId: st.botId } : {}),
             ...(bot ? { botName: bot.name } : {}),
-            ...(st.instruction.trim() ? { instruction: st.instruction.trim() } : {}),
+            ...(instruction ? { instruction } : {}),
           },
         };
       }),
@@ -1009,12 +1011,12 @@ export function WorkspaceTab({
       if (wfEditingId) {
         setWorkflowEdits((prev) => ({
           ...prev,
-          [wfEditingId]: { name, description: wfDraftDesc.trim() || undefined, nodes, edges },
+          [wfEditingId]: { name, description: desc || undefined, nodes, edges },
         }));
         const res = await fetch(`${apiBase}/api/workflow-nets/${encodeURIComponent(wfEditingId)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-          body: JSON.stringify({ name, description: wfDraftDesc.trim(), nodes, edges }),
+          body: JSON.stringify({ name, description: desc, nodes, edges }),
         });
         const data = (await res.json().catch(() => null)) as { ok?: boolean; net?: WorkflowNetItem } | null;
         if (data?.net) {
@@ -1025,13 +1027,13 @@ export function WorkspaceTab({
         const res = await fetch(`${apiBase}/api/workflow-nets`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-          body: JSON.stringify({ name, description: wfDraftDesc.trim(), enabled: true, nodes, edges }),
+          body: JSON.stringify({ name, description: desc, enabled: true, nodes, edges }),
         });
         const data = (await res.json().catch(() => null)) as { ok?: boolean; net?: WorkflowNetItem } | null;
         const created: WorkflowNetItem = data?.net ?? {
           id: `wfnet_local_${Date.now()}`,
           name,
-          description: wfDraftDesc.trim() || undefined,
+          description: desc || undefined,
           enabled: true,
           nodes,
           edges,
@@ -1174,8 +1176,8 @@ export function WorkspaceTab({
   // --- MCP Servers CRUD Handlers ---
   const handleCreateMcpServer = async () => {
     if (mcpSubmitting) return;
-    const name = mcpDraftName.trim();
-    const commandOrUrl = mcpDraftCommandOrUrl.trim();
+    const name = (mcpDraftName ?? "").trim();
+    const commandOrUrl = (mcpDraftCommandOrUrl ?? "").trim();
     if (!name || !commandOrUrl) {
       setMcpFeedback("请填写服务名称与 URL 或启动命令");
       return;
@@ -1264,8 +1266,8 @@ export function WorkspaceTab({
 
   const handleSaveMiniApp = async () => {
     if (miniAppSubmitting) return;
-    const name = miniAppDraftName.trim();
-    const rawUrl = miniAppDraftUrl.trim();
+    const name = (miniAppDraftName ?? "").trim();
+    const rawUrl = (miniAppDraftUrl ?? "").trim();
     if (!name) {
       setMiniAppFeedback("请填写小程序名称");
       return;
@@ -1275,7 +1277,7 @@ export function WorkspaceTab({
       return;
     }
     const url = rawUrl ? (/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith("/") ? rawUrl : `https://${rawUrl}`) : undefined;
-    const description = miniAppDraftDesc.trim();
+    const description = (miniAppDraftDesc ?? "").trim();
     setMiniAppSubmitting(true);
     setMiniAppFeedback(null);
 
@@ -2299,7 +2301,7 @@ export function WorkspaceTab({
                           <span style={{ fontSize: 8.5, fontWeight: 700, color: item.kind === "pdf" ? "#DC2626" : "#71717A" }}>
                             {item.kind === "pdf" ? "PDF" : "文档"}
                           </span>
-                          {item.content && item.content.trim() && !item.content.trim().startsWith("{") ? (
+                          {typeof item.content === "string" && item.content.trim() && !item.content.trim().startsWith("{") ? (
                             <div style={{ fontSize: 7.5, lineHeight: 1.35, color: "#52525B", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
                               {item.content.replace(/[#*_`>\[\]]/g, "").trim().slice(0, 70)}
                             </div>
@@ -2371,7 +2373,7 @@ export function WorkspaceTab({
               {proj.description && (
                 <div style={{ fontSize: 12.5, color: "#52525B", marginTop: 4, lineHeight: 1.5 }}>{proj.description}</div>
               )}
-              {proj.sharedMarkdown && proj.sharedMarkdown.trim() && (
+              {typeof proj.sharedMarkdown === "string" && proj.sharedMarkdown.trim() && (
                 <div style={{ marginTop: 10, paddingTop: 10, borderTop: "0.5px solid #EAEAEF", fontSize: 12, color: "#3F3F46", lineHeight: 1.55, whiteSpace: "pre-wrap", maxHeight: 120, overflow: "hidden" }}>
                   {proj.sharedMarkdown.trim().slice(0, 260)}
                 </div>
@@ -3083,14 +3085,14 @@ export function WorkspaceTab({
                     </button>
                     <button
                       type="button"
-                      disabled={!wfDraftName.trim() || wfSaving}
+                      disabled={!(wfDraftName ?? "").trim() || wfSaving}
                       onClick={() => void handleSaveWorkflow()}
                       style={{
                         flex: 2,
                         height: 42,
                         borderRadius: 12,
                         border: "none",
-                        background: wfDraftName.trim() ? "#18181B" : "#D4D4D8",
+                        background: (wfDraftName ?? "").trim() ? "#18181B" : "#D4D4D8",
                         color: "#FFFFFF",
                         fontSize: 13.5,
                         fontWeight: 650,
@@ -3156,14 +3158,14 @@ export function WorkspaceTab({
                 />
                 <button
                   type="button"
-                  disabled={!githubSkillUrl.trim() || importingSkill}
+                  disabled={!(githubSkillUrl ?? "").trim() || importingSkill}
                   onClick={() => void handleImportGithubSkill()}
                   style={{
                     height: 34,
                     padding: "0 13px",
                     borderRadius: 10,
                     border: "none",
-                    background: githubSkillUrl.trim() && !importingSkill ? "#18181B" : "#D4D4D8",
+                    background: (githubSkillUrl ?? "").trim() && !importingSkill ? "#18181B" : "#D4D4D8",
                     color: "#FFFFFF",
                     fontSize: 12,
                     fontWeight: 600,
@@ -3239,10 +3241,10 @@ export function WorkspaceTab({
                   .filter((s) => {
                     if (skillFilter === "enabled" && s.installed === false) return false;
                     if (skillFilter === "disabled" && s.installed !== false) return false;
-                    if (skillQuery.trim()) {
+                    if ((skillQuery ?? "").trim()) {
                       return `${s.name} ${s.description || ""} ${s.category || ""}`
                         .toLowerCase()
-                        .includes(skillQuery.trim().toLowerCase());
+                        .includes((skillQuery ?? "").trim().toLowerCase());
                     }
                     return true;
                   })

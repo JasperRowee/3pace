@@ -221,19 +221,22 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     };
   }, [activeThreadKey]);
 
-  // Automatically open BrowserSplitPane ONLY when AI explicitly passes revealScreen: true (detail.reveal === true)
+  // Never auto-open the full right split sidebar (BrowserSplitPane) when AI navigates.
+  // Keep the compact dock Screen -> Browser as an always-on live preview; the right split sidebar
+  // opens ONLY when the user explicitly clicks to open it.
   useEffect(() => {
     const onAiNavigate = (e: Event) => {
       const detail = (e as CustomEvent<{ roomId?: string; url?: string; reveal?: boolean }>).detail;
-      if (!detail?.url || detail.reveal !== true) return;
+      if (!detail?.url) return;
       const targetRoom = (detail.roomId || "").trim();
       if (targetRoom && targetRoom !== "default" && activeThreadKey && targetRoom !== activeThreadKey) {
         return;
       }
       setAiBrowserNavUrl(detail.url);
       setExpandedFile(null);
-      setScreenDisplayMode("dock");
-      setBrowserSplitOpen(true);
+      setFloatingDockVisible(true);
+      setActiveDockSection("screen");
+      setActiveScreenSubTab("browser");
     };
     window.addEventListener(BROWSER_AI_NAVIGATE_EVENT, onAiNavigate);
     return () => window.removeEventListener(BROWSER_AI_NAVIGATE_EVENT, onAiNavigate);
@@ -305,7 +308,8 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     group?.sharedScreen?.updatedAt,
   ]);
 
-  // Also auto-open Screen → Browser dock ONLY when a bot explicitly reveals the browser (lastAiAction.reveal === true)
+  // Keep the compact dock Screen → Browser preview visible when a bot performs a fresh browser action
+  // (never auto-opening the full right split sidebar — user opens that manually).
   useEffect(() => {
     if (!activeThreadKey || !hasActiveBotTurnInThread) return;
     let cancelled = false;
@@ -318,7 +322,6 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
         const lastAiAction = status.lastAiAction as ({ at?: number; reveal?: boolean } | null | undefined);
         const actionAt = lastAiAction?.at;
         if (
-          lastAiAction?.reveal === true &&
           typeof actionAt === "number" &&
           actionAt > lastSeenAiBrowserActionAtRef.current &&
           Date.now() - actionAt < 8_000
@@ -774,7 +777,14 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
             onSelectSection={setActiveDockSection}
             activeScreenSubTab={activeScreenSubTab}
             onSelectScreenSubTab={setActiveScreenSubTab}
-            sharedScreen={effectiveSharedScreen}
+            sharedScreen={
+              aiBrowserNavUrl
+                ? {
+                    ...(effectiveSharedScreen ?? { activeKind: "browser" as const, updatedAt: Date.now() }),
+                    browserUrl: aiBrowserNavUrl,
+                  }
+                : effectiveSharedScreen
+            }
             screenDisplayMode={screenDisplayMode}
             onSelectScreenKind={handleSelectScreenKind}
             onUpdateSharedScreen={handleUpdateSharedScreen}
@@ -995,7 +1005,14 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
                 {standaloneSidebarKind === "screen" && activeScreenKind ? (
                   <StandaloneScreenSidebar
                     kind={activeScreenKind}
-                    sharedScreen={effectiveSharedScreen}
+                    sharedScreen={
+              aiBrowserNavUrl
+                ? {
+                    ...(effectiveSharedScreen ?? { activeKind: "browser" as const, updatedAt: Date.now() }),
+                    browserUrl: aiBrowserNavUrl,
+                  }
+                : effectiveSharedScreen
+            }
                     memberBots={memberBots}
                     onUpdateSharedScreen={handleUpdateSharedScreen}
                     onReturnToDock={() => setScreenDisplayMode("dock")}

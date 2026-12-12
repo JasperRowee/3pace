@@ -35,6 +35,7 @@ import {
   cn,
 } from "@3pace/ui";
 import {
+  AlertCircle,
   ArrowUpRight,
   Bell,
   Check,
@@ -73,6 +74,7 @@ import {
   Sparkles,
   Square,
   Table2,
+  Terminal,
   Trash2,
   Undo2,
   Volume2,
@@ -167,6 +169,8 @@ export interface MessageBubbleRowProps {
   unifiedChainMode?: boolean;
   unifiedChainIsFirst?: boolean;
   unifiedChainIsLast?: boolean;
+  /** Native raw session ONLY: cardless full-width layout with collapsible thinking & tool feed. */
+  cardless?: boolean;
   onOpenDoc: (docId: string) => void;
   onRefresh: () => Promise<void>;
 }
@@ -708,9 +712,12 @@ interface RecordedToolCall {
   summary?: string;
   kind?: string;
   text?: string;
-  status: "running" | "done";
+  status: "running" | "done" | "error";
   startedAt?: number;
   finishedAt?: number;
+  input?: unknown;
+  output?: unknown;
+  result?: unknown;
 }
 
 interface TraceNarrationStep {
@@ -1392,6 +1399,173 @@ function LoopStatusBar({
           })}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function formatToolPayload(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatThinkingDuration(elapsedMs?: number | null): string | null {
+  if (typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs < 500) return null;
+  const secs = Math.max(1, Math.round(elapsedMs / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+function CollapsibleThinkingBlock({
+  narrationSegments,
+  elapsedMs,
+}: {
+  narrationSegments: string[];
+  elapsedMs?: number | null;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const fullThinking = useMemo(
+    () => narrationSegments.map((s) => s.trim()).filter(Boolean).join("\n\n"),
+    [narrationSegments],
+  );
+  if (!fullThinking) return null;
+  const durationLabel = formatThinkingDuration(elapsedMs);
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        className="tp-press inline-flex h-6 w-fit cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1 text-[12px] tabular-nums text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+      >
+        {expanded ? (
+          <ChevronDown size={12} className="shrink-0" aria-hidden="true" />
+        ) : (
+          <ChevronRight size={12} className="shrink-0" aria-hidden="true" />
+        )}
+        <span>思考过程{durationLabel ? ` · ${durationLabel}` : ""}</span>
+      </button>
+      {expanded ? (
+        <div
+          className="max-h-[420px] overflow-y-auto whitespace-pre-wrap break-words border-l-2 pl-3 text-[12.5px] leading-relaxed text-[var(--ink-tertiary)]"
+          style={{ borderColor: "var(--edge-strong)" }}
+        >
+          {fullThinking}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function CompleteToolExecutionFeed({ toolCalls }: { toolCalls: RecordedToolCall[] }) {
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  if (toolCalls.length === 0) return null;
+
+  return (
+    <div className="flex w-full min-w-0 flex-col gap-1">
+      {toolCalls.map((step, idx) => {
+        const key = step.id || `${step.name}-${idx}`;
+        const isRunning = step.status === "running";
+        const isError = step.status === "error";
+        const summaryText =
+          step.summary &&
+          step.summary.trim() &&
+          step.summary.trim() !== step.name &&
+          step.summary.trim() !== `正在调用工具: ${step.name}`
+            ? step.summary.trim()
+            : "";
+        const inputText = formatToolPayload(step.input);
+        const outputText = formatToolPayload(step.result ?? step.output ?? step.text);
+        const hasInspectable = Boolean(inputText || outputText || summaryText);
+        const isOpen = Boolean(expandedIds[key]);
+        const isCommand =
+          step.name === "command_execution" || /bash|shell|command|terminal|exec/i.test(step.name);
+        const isFileTool = /read|write|edit|file|view|diff|patch/i.test(step.name);
+
+        return (
+          <div key={key} className="flex min-w-0 flex-col">
+            <button
+              type="button"
+              disabled={!hasInspectable}
+              aria-expanded={hasInspectable ? isOpen : undefined}
+              onClick={() =>
+                hasInspectable &&
+                setExpandedIds((prev) => ({ ...prev, [key]: !prev[key] }))
+              }
+              className={cn(
+                "inline-flex w-full min-w-0 items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-1.5 py-1 text-left text-[12px] transition-colors",
+                hasInspectable && "cursor-pointer hover:bg-[var(--bg-hover)]",
+              )}
+            >
+              {isRunning ? (
+                <Loader2 size={11.5} className="shrink-0 animate-spin text-[var(--ink-tertiary)] motion-reduce:animate-none" aria-hidden="true" />
+              ) : isError ? (
+                <AlertCircle size={11.5} className="shrink-0 text-[var(--status-danger)]" aria-hidden="true" />
+              ) : (
+                <Check size={11.5} className="shrink-0 text-[var(--status-online)]" aria-hidden="true" />
+              )}
+              {isCommand ? (
+                <Terminal size={11} className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+              ) : isFileTool ? (
+                <FileCode2 size={11} className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+              ) : (
+                <Wrench size={11} className="shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+              )}
+              <span className="shrink-0 font-[family-name:var(--font-mono)] text-[11.5px] font-medium text-[var(--ink-primary)]">
+                {step.name}
+              </span>
+              {summaryText ? (
+                <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--ink-tertiary)]">
+                  {summaryText}
+                </span>
+              ) : null}
+              {hasInspectable ? (
+                isOpen ? (
+                  <ChevronDown size={11.5} className="ml-auto shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={11.5} className="ml-auto shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                )
+              ) : null}
+            </button>
+            {isOpen && hasInspectable ? (
+              <div
+                className="ml-4 mt-1 flex flex-col gap-1.5 rounded-[8px] px-2.5 py-2 text-[11.5px]"
+                style={{
+                  background: "var(--bg-panel)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                {inputText ? (
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[10.5px] font-medium text-[var(--ink-muted)]">输入</span>
+                    <pre className="m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                      {inputText}
+                    </pre>
+                  </div>
+                ) : null}
+                {outputText ? (
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[10.5px] font-medium text-[var(--ink-muted)]">输出</span>
+                    <pre className="m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                      {outputText}
+                    </pre>
+                  </div>
+                ) : !inputText && summaryText ? (
+                  <pre className="m-0 max-h-[360px] overflow-auto whitespace-pre-wrap break-words font-[family-name:var(--font-mono)] text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                    {summaryText}
+                  </pre>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -3204,6 +3378,8 @@ export interface UnifiedBotChainBubbleProps {
   inlineMembers?: InlineMemberEntity[];
   isHot: boolean;
   anyPinned?: boolean;
+  /** Native raw session ONLY: cardless full-width layout. */
+  cardless?: boolean;
   children: ReactNode;
   liveTailFooter?: ReactNode;
   launchActionsFooter?: ReactNode;
@@ -3216,6 +3392,7 @@ export function UnifiedBotChainBubble({
   inlineMembers,
   isHot,
   anyPinned = false,
+  cardless = false,
   children,
   liveTailFooter,
   launchActionsFooter,
@@ -3239,42 +3416,44 @@ export function UnifiedBotChainBubble({
       : "thinking"
     : null;
 
-  return (
-    <div className="group/chain relative flex w-full min-w-0 flex-col gap-1.5 hover:z-30 focus-within:z-30">
-      <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
-        <span className="shrink-0 text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
-          {name}
-        </span>
-        {anyPinned ? (
-          <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
-        ) : null}
-      </div>
+  const chainBotId = bot?.id ?? firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? null;
 
-      {quoted ? (
-        <div style={{ paddingLeft: rowGutter }} className="flex min-w-0 max-w-full">
-          <QuotePill quoted={quoted} align="start" inlineMembers={inlineMembers} />
+  if (!cardless) {
+    const avatarEl = (
+      <BotAvatar
+        bot={
+          bot ?? {
+            id: firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? firstMsg.id,
+            name,
+            avatarShape: rawFirst.senderAvatarShape ?? undefined,
+            avatarColor: rawFirst.senderAvatarColor ?? undefined,
+          }
+        }
+        state={avatarTurnPhase ? (avatarStateForTurnPhase(avatarTurnPhase) ?? undefined) : undefined}
+        size={BOT_AVATAR}
+      />
+    );
+
+    return (
+      <div className="group/chain relative flex w-full min-w-0 flex-col gap-1.5 hover:z-30 focus-within:z-30">
+        <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
+          <span className="shrink-0 text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
+            {name}
+          </span>
+          {anyPinned ? (
+            <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+          ) : null}
         </div>
-      ) : null}
 
-      <div className="flex items-start gap-2">
-        <div className="shrink-0" style={{ width: BOT_AVATAR }}>
-          {(() => {
-            const chainBotId = bot?.id ?? firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? null;
-            const avatarEl = (
-              <BotAvatar
-                bot={
-                  bot ?? {
-                    id: firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? firstMsg.id,
-                    name,
-                    avatarShape: rawFirst.senderAvatarShape ?? undefined,
-                    avatarColor: rawFirst.senderAvatarColor ?? undefined,
-                  }
-                }
-                state={avatarTurnPhase ? (avatarStateForTurnPhase(avatarTurnPhase) ?? undefined) : undefined}
-                size={BOT_AVATAR}
-              />
-            );
-            return chainBotId ? (
+        {quoted ? (
+          <div style={{ paddingLeft: rowGutter }} className="flex min-w-0 max-w-full">
+            <QuotePill quoted={quoted} align="start" inlineMembers={inlineMembers} />
+          </div>
+        ) : null}
+
+        <div className="flex items-start gap-2">
+          <div className="shrink-0" style={{ width: BOT_AVATAR }}>
+            {chainBotId ? (
               <button
                 type="button"
                 aria-label={`查看 ${name} 的 Bot 名片`}
@@ -3286,41 +3465,132 @@ export function UnifiedBotChainBubble({
               </button>
             ) : (
               avatarEl
-            );
-          })()}
-        </div>
-
-        <div
-          className="flex min-w-0 flex-col items-start gap-1.5"
-          style={{ maxWidth: `calc(100% - ${rowGutter}px)` }}
-        >
-          <div
-            className={cn(
-              "tp-msg-bubble-body relative flex max-w-full flex-col rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
-              isHot ? "tp-bot-bubble-live" : "tp-bot-bubble",
             )}
-            style={
-              {
-                fontSize: 14.5,
-                lineHeight: 1.55,
-                color: "var(--ink-primary)",
-                "--tp-bot-accent": botAccentColor,
-              } as CSSProperties
-            }
-          >
-            {children}
-            {liveTailFooter ? (
-              <div
-                className="mt-2.5 pt-2"
-                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-              >
-                {liveTailFooter}
-              </div>
-            ) : null}
           </div>
 
-          {launchActionsFooter}
+          <div
+            className="flex min-w-0 flex-col items-start gap-1.5"
+            style={{ maxWidth: `calc(100% - ${rowGutter}px)` }}
+          >
+            <div
+              className={cn(
+                "tp-msg-bubble-body relative flex max-w-full flex-col rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
+                isHot ? "tp-bot-bubble-live" : "tp-bot-bubble",
+              )}
+              style={
+                {
+                  fontSize: 14.5,
+                  lineHeight: 1.55,
+                  color: "var(--ink-primary)",
+                  "--tp-bot-accent": botAccentColor,
+                } as CSSProperties
+              }
+            >
+              {children}
+              {liveTailFooter ? (
+                <div
+                  className="mt-2.5 pt-2"
+                  style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+                >
+                  {liveTailFooter}
+                </div>
+              ) : null}
+            </div>
+
+            {launchActionsFooter}
+          </div>
         </div>
+      </div>
+    );
+  }
+
+  const chainTimeLabel = firstMsg.createdAt
+    ? new Date(firstMsg.createdAt).toLocaleTimeString("zh-CN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      })
+    : "";
+  const chainModelLabel = bot?.model?.trim() || "";
+  const chainAvatarEl = (
+    <BotAvatar
+      bot={
+        bot ?? {
+          id: firstMsg.senderBotId ?? firstMsg.actionCard?.botId ?? firstMsg.id,
+          name,
+          avatarShape: rawFirst.senderAvatarShape ?? undefined,
+          avatarColor: rawFirst.senderAvatarColor ?? undefined,
+        }
+      }
+      state={avatarTurnPhase ? (avatarStateForTurnPhase(avatarTurnPhase) ?? undefined) : undefined}
+      size={22}
+    />
+  );
+
+  return (
+    <div className="group/chain relative flex w-full min-w-0 flex-col gap-1.5 hover:z-30 focus-within:z-30">
+      <div className="flex min-w-0 items-center gap-2">
+        {chainBotId ? (
+          <button
+            type="button"
+            aria-label={`查看 ${name} 的 Bot 名片`}
+            title={`查看 ${name} 的 Bot 名片`}
+            onClick={() => openBotProfile(chainBotId)}
+            className="tp-press block shrink-0 cursor-pointer border-0 bg-transparent p-0"
+          >
+            {chainAvatarEl}
+          </button>
+        ) : (
+          <div className="shrink-0">{chainAvatarEl}</div>
+        )}
+        <span className="shrink-0 font-medium text-[var(--ink-primary)]" style={{ fontSize: 13 }}>
+          {name}
+        </span>
+        {chainModelLabel ? (
+          <span className="truncate font-[family-name:var(--font-mono)] text-[11px] text-[var(--ink-muted)]">
+            {chainModelLabel}
+          </span>
+        ) : null}
+        {chainTimeLabel ? (
+          <span className="tp-tabular shrink-0 text-[11px] text-[var(--ink-muted)] select-none">
+            {chainTimeLabel}
+          </span>
+        ) : null}
+        {anyPinned ? (
+          <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} />
+        ) : null}
+      </div>
+
+      {quoted ? (
+        <div className="flex min-w-0 max-w-full">
+          <QuotePill quoted={quoted} align="start" inlineMembers={inlineMembers} />
+        </div>
+      ) : null}
+
+      <div className="flex w-full min-w-0 flex-col items-start gap-1.5">
+        <div
+          className="tp-msg-bubble-body relative flex w-full min-w-0 max-w-full flex-col bg-transparent p-0 break-words"
+          style={
+            {
+              fontSize: 14.5,
+              lineHeight: 1.6,
+              color: "var(--ink-primary)",
+              "--tp-bot-accent": botAccentColor,
+            } as CSSProperties
+          }
+        >
+          {children}
+          {liveTailFooter ? (
+            <div
+              className="mt-2.5 pt-2"
+              style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+            >
+              {liveTailFooter}
+            </div>
+          ) : null}
+        </div>
+
+        {launchActionsFooter}
       </div>
     </div>
   );
@@ -3367,6 +3637,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   unifiedChainMode = false,
   unifiedChainIsFirst = true,
   unifiedChainIsLast = true,
+  cardless = false,
   onOpenDoc,
   onRefresh,
 }: MessageBubbleRowProps) {
@@ -5222,16 +5493,19 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const botBubbleInnerContent = isMinimalFrontDeskHot ? (
     <StatusHotBubble
       frameless
+      cardless={cardless}
       bot={effectiveBot}
       run={{
         startedAt: effectiveLiveTaskCard?.startedAt ?? matchedTaskLine?.createdAt ?? msg.createdAt,
         turnPhase: effectiveBot?.turnPhase,
       }}
       messageId={msg.id}
+      thinkingText={cardless && narrationSegments.length > 0 ? narrationSegments.join("\n\n") : undefined}
+      toolCalls={cardless ? toolCalls : undefined}
       onStop={handleHotStop}
       onInspect={() => (onFocusTask ?? focusTask)(coldFocusTargetId)}
     />
-  ) : canBotInlineTime ? (
+  ) : !cardless && canBotInlineTime ? (
     <div className="tp-inline-ts-wrap">
       <StreamingMarkdown
         text={bodyText}
@@ -5248,13 +5522,24 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       </span>
     </div>
   ) : (
-    <div className="flex flex-col gap-2">
+    <div className={cn("flex flex-col gap-2", cardless && "w-full min-w-0")}>
       {loopState ? (
         <LoopStatusBar
           loopState={loopState}
           threadId={msg.threadId}
           onRefresh={onRefresh}
         />
+      ) : null}
+
+      {cardless && narrationSegments.length > 0 ? (
+        <CollapsibleThinkingBlock
+          narrationSegments={narrationSegments}
+          elapsedMs={settledElapsedMs}
+        />
+      ) : null}
+
+      {cardless && toolCalls.length > 0 ? (
+        <CompleteToolExecutionFeed toolCalls={toolCalls} />
       ) : null}
 
       {hasTextBody ? (
@@ -5522,8 +5807,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
       {!isLiveDraft && !isMessageLiveGenerating && !hasActiveLiveTask && !useQuietForegroundToolHeader && !hasUnifiedWorkflowBar ? (
         <SettledScaffoldingFooter
-          toolCalls={toolCalls}
-          narrationSegments={narrationSegments}
+          toolCalls={cardless ? [] : toolCalls}
+          narrationSegments={cardless ? [] : narrationSegments}
           isStopped={isStopped}
           stoppedStatusText={stoppedStatusText}
           isStoppedStatusOnlyBody={isStoppedStatusOnlyBody}
@@ -6115,48 +6400,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         </div>
       ) : null}
       <div className={cn("relative flex min-w-0 flex-1 flex-col gap-1.5", multiSelectMode && "pointer-events-none")}>
-        <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
-          <span
-            className={cn(
-              "shrink-0",
-              isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]",
-            )}
-            style={{ fontSize: 12.5 }}
-          >
-            {name}
-          </span>
-          {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
-        </div>
-        {quoted ? (
-          <div style={{ paddingLeft: rowGutter }} className="flex min-w-0 max-w-full">
-            <QuotePill quoted={quoted} align="start" inlineMembers={effectiveInlineMembers} />
-          </div>
-        ) : null}
-
-        <div className="flex items-end gap-2">
-          <div className="shrink-0" style={{ width: rowAvatarSize }}>
-            {isRemoteHuman ? (
-              remoteFriendId ? (
-                <button
-                  type="button"
-                  aria-label={`查看 ${name} 的好友资料`}
-                  title={`查看 ${name} 的好友资料`}
-                  onClick={() =>
-                    window.dispatchEvent(
-                      new CustomEvent("3pace:open-profile", {
-                        detail: { mode: "friend", friendId: remoteFriendId },
-                      }),
-                    )
-                  }
-                  className="tp-press block rounded-full border-0 bg-transparent p-0 cursor-pointer"
-                >
-                  <PersonAvatar name={name} avatarUrl={remoteAvatarUrl} size={HUMAN_AVATAR} />
-                </button>
-              ) : (
-                <PersonAvatar name={name} avatarUrl={remoteAvatarUrl} size={HUMAN_AVATAR} />
-              )
-            ) : (
-              (() => {
+        {cardless && !isRemoteHuman ? (
+          <>
+            <div className="flex min-w-0 items-center gap-2">
+              {(() => {
                 const targetBotId =
                   resolvedBot?.id ?? msg.senderBotId ?? msg.actionCard?.botId ?? null;
                 const botAvatarEl = (
@@ -6180,7 +6427,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                             ) ?? undefined)
                           : undefined
                     }
-                    size={BOT_AVATAR}
+                    size={22}
                   />
                 );
                 return targetBotId ? (
@@ -6189,19 +6436,135 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     aria-label={`查看 ${name} 的 Bot 名片`}
                     title={`查看 ${name} 的 Bot 名片`}
                     onClick={() => openBotProfile(targetBotId)}
-                    className="tp-press block cursor-pointer border-0 bg-transparent p-0"
+                    className="tp-press block shrink-0 cursor-pointer border-0 bg-transparent p-0"
                   >
                     {botAvatarEl}
                   </button>
                 ) : (
-                  botAvatarEl
+                  <div className="shrink-0">{botAvatarEl}</div>
                 );
-              })()
-            )}
-          </div>
+              })()}
+              <span
+                className="shrink-0 font-medium text-[var(--ink-primary)]"
+                style={{ fontSize: 13 }}
+              >
+                {name}
+              </span>
+              {effectiveBot?.model ? (
+                <span className="truncate font-[family-name:var(--font-mono)] text-[11px] text-[var(--ink-muted)]">
+                  {effectiveBot.model}
+                </span>
+              ) : null}
+              {bubbleTime ? (
+                <span className="tp-tabular shrink-0 text-[11px] text-[var(--ink-muted)] select-none">
+                  {bubbleTime}
+                </span>
+              ) : null}
+              {cacheHitBadge}
+              {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
+            </div>
+            {quoted ? (
+              <div className="flex min-w-0 max-w-full">
+                <QuotePill quoted={quoted} align="start" inlineMembers={effectiveInlineMembers} />
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <div className="flex min-w-0 items-center gap-2" style={{ paddingLeft: rowGutter }}>
+              <span
+                className={cn(
+                  "shrink-0",
+                  isRemoteHuman ? "font-medium text-[var(--ink-secondary)]" : "text-[var(--ink-tertiary)]",
+                )}
+                style={{ fontSize: 12.5 }}
+              >
+                {name}
+              </span>
+              {msg.pinned ? <Pin size={11} className="shrink-0" style={{ color: "var(--ink-muted)" }} /> : null}
+            </div>
+            {quoted ? (
+              <div style={{ paddingLeft: rowGutter }} className="flex min-w-0 max-w-full">
+                <QuotePill quoted={quoted} align="start" inlineMembers={effectiveInlineMembers} />
+              </div>
+            ) : null}
+          </>
+        )}
+
+        <div className={cn("flex", cardless && !isRemoteHuman ? "w-full min-w-0 flex-col" : "items-end gap-2")}>
+          {!(cardless && !isRemoteHuman) ? (
+            <div className="shrink-0" style={{ width: rowAvatarSize }}>
+              {isRemoteHuman ? (
+                remoteFriendId ? (
+                  <button
+                    type="button"
+                    aria-label={`查看 ${name} 的好友资料`}
+                    title={`查看 ${name} 的好友资料`}
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent("3pace:open-profile", {
+                          detail: { mode: "friend", friendId: remoteFriendId },
+                        }),
+                      )
+                    }
+                    className="tp-press block rounded-full border-0 bg-transparent p-0 cursor-pointer"
+                  >
+                    <PersonAvatar name={name} avatarUrl={remoteAvatarUrl} size={HUMAN_AVATAR} />
+                  </button>
+                ) : (
+                  <PersonAvatar name={name} avatarUrl={remoteAvatarUrl} size={HUMAN_AVATAR} />
+                )
+              ) : (
+                (() => {
+                  const targetBotId =
+                    resolvedBot?.id ?? msg.senderBotId ?? msg.actionCard?.botId ?? null;
+                  const botAvatarEl = (
+                    <BotAvatar
+                      bot={
+                        resolvedBot ?? {
+                          id: msg.senderBotId ?? msg.actionCard?.botId ?? msg.id,
+                          name,
+                          avatarShape: rawMsg.senderAvatarShape ?? undefined,
+                          avatarColor: rawMsg.senderAvatarColor ?? undefined,
+                        }
+                      }
+                      state={
+                        activeBotTurnPhase
+                          ? (avatarStateForTurnPhase(activeBotTurnPhase) ?? undefined)
+                          : isLiveDraft || isAwaitingApproval || isInteractiveLiveTaskCard
+                            ? (avatarStateForTurnPhase(
+                                isAwaitingApproval || isInteractiveLiveTaskCard
+                                  ? "waiting_approval"
+                                  : "thinking",
+                              ) ?? undefined)
+                            : undefined
+                      }
+                      size={BOT_AVATAR}
+                    />
+                  );
+                  return targetBotId ? (
+                    <button
+                      type="button"
+                      aria-label={`查看 ${name} 的 Bot 名片`}
+                      title={`查看 ${name} 的 Bot 名片`}
+                      onClick={() => openBotProfile(targetBotId)}
+                      className="tp-press block cursor-pointer border-0 bg-transparent p-0"
+                    >
+                      {botAvatarEl}
+                    </button>
+                  ) : (
+                    botAvatarEl
+                  );
+                })()
+              )}
+            </div>
+          ) : null}
           <div
-            className="flex min-w-0 flex-col items-start gap-1.5"
-            style={{ maxWidth: `calc(100% - ${rowGutter}px)` }}
+            className={cn(
+              "flex min-w-0 flex-col items-start gap-1.5",
+              cardless && !isRemoteHuman && "w-full",
+            )}
+            style={cardless && !isRemoteHuman ? undefined : { maxWidth: `calc(100% - ${rowGutter}px)` }}
           >
             {topAttachments.length > 0 ? (
               <div className="flex max-w-full items-start gap-2">
@@ -6287,6 +6650,9 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                     turnPhase: effectiveBot?.turnPhase,
                   }}
                   messageId={msg.id}
+                  cardless={cardless}
+                  thinkingText={cardless && narrationSegments.length > 0 ? narrationSegments.join("\n\n") : undefined}
+                  toolCalls={cardless ? toolCalls : undefined}
                   onStop={handleHotStop}
                   onInspect={() => (onFocusTask ?? focusTask)(coldFocusTargetId)}
                   className={searchRingClass}
@@ -6294,16 +6660,19 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
               ) : (
               <div
                 className={cn(
-                  "tp-msg-bubble-body max-w-full rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
-                  isLiveDraft || isAwaitingApproval || isInteractiveLiveTaskCard
-                    ? "tp-bot-bubble-live"
-                    : "tp-bot-bubble",
+                  cardless
+                    ? "tp-msg-bubble-body w-full min-w-0 max-w-full bg-transparent p-0 break-words"
+                    : "tp-msg-bubble-body max-w-full rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
+                  !cardless &&
+                    (isLiveDraft || isAwaitingApproval || isInteractiveLiveTaskCard
+                      ? "tp-bot-bubble-live"
+                      : "tp-bot-bubble"),
                   searchRingClass,
                 )}
                 style={
                   {
                     fontSize: 14.5,
-                    lineHeight: 1.55,
+                    lineHeight: cardless ? 1.6 : 1.55,
                     color: "var(--ink-primary)",
                     "--tp-bot-accent": botAccentColor,
                   } as CSSProperties
@@ -6311,7 +6680,18 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
               >
                 {botBubbleInnerContent}
 
-                {!canBotInlineTime ? (
+                {cardless ? (
+                  botReactionsInsideBubble ? (
+                    <div className="mt-1.5 flex flex-wrap items-end justify-between gap-x-2.5 gap-y-1">
+                      <MessageReactionsBar
+                        reactions={reactions}
+                        localActorIds={localActorIds}
+                        align="start"
+                        onToggle={(emoji) => void handleToggleReaction(emoji)}
+                      />
+                    </div>
+                  ) : null
+                ) : !canBotInlineTime ? (
                   botReactionsInsideBubble ? (
                     <div className="mt-1.5 flex flex-wrap items-end justify-between gap-x-2.5 gap-y-1">
                       <MessageReactionsBar

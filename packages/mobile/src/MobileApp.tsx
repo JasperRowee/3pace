@@ -88,6 +88,29 @@ function saveCachedEngines(list: EngineAccountStatus[]): void {
   }
 }
 
+function sanitizeMessagesByThread(raw?: Record<string, Message[]>): Record<string, Message[]> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, Message[]> = {};
+  for (const [threadId, list] of Object.entries(raw)) {
+    if (!Array.isArray(list)) {
+      out[threadId] = [];
+      continue;
+    }
+    out[threadId] = list
+      .filter((m): m is Message => Boolean(m && typeof m === "object"))
+      .map((m) =>
+        typeof m.text === "string" && typeof m.senderName === "string"
+          ? m
+          : {
+              ...m,
+              text: typeof m.text === "string" ? m.text : "",
+              senderName: typeof m.senderName === "string" ? m.senderName : "",
+            },
+      );
+  }
+  return out;
+}
+
 export function MobileApp({
   snapshot: propSnapshot,
   apiBase = "http://127.0.0.1:19300",
@@ -96,7 +119,7 @@ export function MobileApp({
   onToggleTheme: propOnToggleTheme,
   embeddedPreview = false,
 }: MobileAppProps) {
-  const { snapshot, theme, isOffline, connectionState, effectiveApiBase, onToggleTheme, onRefresh } = useStandaloneBridge({
+  const { snapshot: rawSnapshot, theme, isOffline, connectionState, effectiveApiBase, onToggleTheme, onRefresh } = useStandaloneBridge({
     snapshot: propSnapshot,
     apiBase,
     onRefresh: propOnRefresh,
@@ -104,6 +127,14 @@ export function MobileApp({
     onToggleTheme: propOnToggleTheme,
     embeddedPreview,
   });
+
+  const snapshot = useMemo<AppBootstrapSnapshot>(
+    () => ({
+      ...rawSnapshot,
+      messagesByThread: sanitizeMessagesByThread(rawSnapshot.messagesByThread),
+    }),
+    [rawSnapshot],
+  );
 
   const { isDuoWide, isSplitWide, railEdge } = useDuoLayout({ embeddedPreview });
 
@@ -403,9 +434,9 @@ export function MobileApp({
     if (embeddedPreview || typeof window === "undefined" || typeof document === "undefined") return;
     const docEl = document.documentElement;
     const isNativeKbManaged = () =>
-      getComputedStyle(docEl).getPropertyValue("--tp-native-kb-managed").trim() === "1";
+      (getComputedStyle(docEl).getPropertyValue("--tp-native-kb-managed") ?? "").trim() === "1";
     const getNativeKbHeight = () => {
-      const raw = getComputedStyle(docEl).getPropertyValue("--tp-kb-height").trim();
+      const raw = (getComputedStyle(docEl).getPropertyValue("--tp-kb-height") ?? "").trim();
       const parsed = parseFloat(raw);
       return Number.isFinite(parsed) ? parsed : 0;
     };
@@ -682,7 +713,7 @@ export function MobileApp({
       bridge.postMessage({
         type: "postLocalNotification",
         title: t.title || "3pace",
-        body: t.lastMessagePreview?.trim() || "收到一条新消息",
+        body: (typeof t.lastMessagePreview === "string" ? t.lastMessagePreview.trim() : "") || "收到一条新消息",
         threadId: t.id,
         badge: totalUnread,
       });

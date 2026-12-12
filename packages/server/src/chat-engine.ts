@@ -620,6 +620,24 @@ export function postThreadMessage(
     thread.hidden = false;
     thread.lastMessagePreview = body.text || (safeAttachments?.length ? `[附件] ${safeAttachments[0]!.name}` : "");
     thread.lastMessageAt = now;
+    // Auto-name native raw sessions from the first user message (just like ChatGPT / Claude / Antigravity)
+    if (
+      thread.nativeRawSession === true &&
+      (thread.title === "新对话" || thread.title.startsWith("原生会话"))
+    ) {
+      const cleanedTitle = (body.text || (safeAttachments?.length ? safeAttachments[0]!.name : ""))
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 24);
+      if (cleanedTitle) {
+        thread.title = cleanedTitle;
+        const matchedNativeBot =
+          snap.bots.find((b) => b.id === thread.targetId || b.dmThreadId === thread.id);
+        if (matchedNativeBot) {
+          matchedNativeBot.name = cleanedTitle;
+        }
+      }
+    }
 
     const existingMsgs = snap.messagesByThread[threadId] ?? [];
     const safeClientMsgId =

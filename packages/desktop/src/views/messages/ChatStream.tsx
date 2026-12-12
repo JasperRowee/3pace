@@ -76,7 +76,6 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { createPortal } from "react-dom";
 import {
   COMPOSER_SHARE_STAGE_EVENT,
   drainStagedComposerShares,
@@ -166,6 +165,8 @@ export interface ChatStreamProps {
 
 /** The thread's reading column: fills a narrow pane, then centers cleanly with wide gutters. */
 const COLUMN = "mx-auto w-full max-w-[46rem] px-6";
+/** Native raw session centered reading column (780px optimal reading width). */
+const NATIVE_COLUMN = "max-w-[780px] mx-auto w-full px-6";
 
 const DEFAULT_DISCUSSION_STATE: DiscussionChannelState = {
   enabled: false,
@@ -351,25 +352,6 @@ function resolveWorkflowNetFlowKind(net?: WorkflowNetDefinition | null): Workflo
   }
   if (net.kind === "standing") return "fixed";
   return "fluid";
-}
-
-function workflowFlowBadgeMeta(flowKind: WorkflowFlowKind): {
-  label: string;
-  className: string;
-  borderColor: string;
-} {
-  if (flowKind === "fixed") {
-    return {
-      label: "固定",
-      className: "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
-      borderColor: "rgba(99, 102, 241, 0.24)",
-    };
-  }
-  return {
-    label: "流动",
-    className: "bg-teal-500/10 text-teal-700 dark:text-teal-300",
-    borderColor: "rgba(20, 184, 166, 0.26)",
-  };
 }
 
 const DISCUSS_EXEC_INTENT_RE =
@@ -1284,23 +1266,6 @@ export function ChatStream({
     ? (attachedWorkflowByThread[currentThreadId] ?? null)
     : null;
 
-  const [workflowPickerOpen, setWorkflowPickerOpen] = useState(false);
-  const [workflowPickerPos, setWorkflowPickerPos] = useState<{
-    left: number;
-    bottom: number;
-  } | null>(null);
-  const workflowPickerBtnRef = useRef<HTMLButtonElement | null>(null);
-  const workflowPickerPopoverRef = useRef<HTMLDivElement | null>(null);
-
-  const savedWorkflowNets = useMemo(
-    () =>
-      [...(snapshot.workflowNets ?? [])].sort(
-        (a, b) =>
-          Number(Boolean(b.builtIn)) - Number(Boolean(a.builtIn)) || b.updatedAt - a.updatedAt,
-      ),
-    [snapshot.workflowNets],
-  );
-
   const attachedWorkflowFlowKind = useMemo<WorkflowFlowKind>(() => {
     if (!attachedWorkflow) return "fluid";
     if (attachedWorkflow.flowKind) return attachedWorkflow.flowKind;
@@ -1310,67 +1275,6 @@ export function ChatStream({
     }
     return "fluid";
   }, [attachedWorkflow, snapshot.workflowNets]);
-
-  useEffect(() => {
-    setWorkflowPickerOpen(false);
-  }, [currentThreadId]);
-
-  useEffect(() => {
-    if (!workflowPickerOpen) return;
-    const updatePosition = () => {
-      const btn = workflowPickerBtnRef.current;
-      if (!btn) return;
-      const r = btn.getBoundingClientRect();
-      const popW = 296;
-      const left = Math.max(12, Math.min(r.left, window.innerWidth - popW - 12));
-      const bottom = Math.max(12, window.innerHeight - r.top + 8);
-      setWorkflowPickerPos({ left, bottom });
-    };
-    updatePosition();
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (workflowPickerBtnRef.current?.contains(target)) return;
-      if (workflowPickerPopoverRef.current?.contains(target)) return;
-      setWorkflowPickerOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setWorkflowPickerOpen(false);
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", updatePosition);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", updatePosition);
-    };
-  }, [workflowPickerOpen]);
-
-  const handleToggleMountWorkflow = useCallback(
-    (net: WorkflowNetDefinition) => {
-      if (!currentThreadId) return;
-      const isSameMounted = attachedWorkflow?.netId === net.id && !attachedWorkflow?.ephemeral;
-      setAttachedWorkflowByThread((prev) => ({
-        ...prev,
-        [currentThreadId]: isSameMounted
-          ? null
-          : {
-              netId: net.id,
-              netName: net.name,
-              flowKind: resolveWorkflowNetFlowKind(net),
-              modelTier: "auto",
-              reasoningEffort: "default",
-              turnOverride: null,
-            },
-      }));
-      setWorkflowPickerOpen(false);
-      if (!isSameMounted) {
-        window.requestAnimationFrame(() => inputRef.current?.focus());
-      }
-    },
-    [attachedWorkflow?.ephemeral, attachedWorkflow?.netId, currentThreadId],
-  );
 
   const handleUpdateAttachedWorkflowPrefs = useCallback(
     (patch: Partial<Pick<AttachedWorkflowState, "modelTier" | "reasoningEffort">>) => {
@@ -1395,7 +1299,8 @@ export function ChatStream({
       const detail = (
         e as CustomEvent<{
           threadId?: string;
-          netId?: string;
+          netId?: string | null;
+          detach?: boolean;
           ephemeral?: boolean;
           netName?: string;
           flowKind?: WorkflowFlowKind;
@@ -1403,7 +1308,17 @@ export function ChatStream({
           edges?: WorkflowNetEdge[];
         }>
       ).detail;
-      if (!detail?.threadId || !detail.netName) return;
+      if (!detail?.threadId) return;
+      if (detail.detach) {
+        setAttachedWorkflowByThread((prev) => {
+          if (!prev[detail.threadId!]) return prev;
+          const next = { ...prev };
+          delete next[detail.threadId!];
+          return next;
+        });
+        return;
+      }
+      if (!detail.netName) return;
       const isEphemeral = Boolean(
         detail.ephemeral && Array.isArray(detail.nodes) && Array.isArray(detail.edges),
       );
@@ -3127,6 +3042,37 @@ export function ChatStream({
   );
 
   const [destroyingEphemeral, setDestroyingEphemeral] = useState(false);
+  const [patchingNative, setPatchingNative] = useState(false);
+
+  const handlePatchNativeSession = useCallback(
+    async (patch: {
+      nativeEphemeral?: boolean;
+      nativeAttachMcp?: boolean;
+      nativeEngine?: "claude" | "codex" | "antigravity-acp";
+    }) => {
+      if (!thread || patchingNative) return;
+      setPatchingNative(true);
+      try {
+        const apiOrigin =
+          typeof window !== "undefined" && window.location.protocol === "file:"
+            ? "http://127.0.0.1:19300"
+            : "";
+        const res = await fetch(`${apiOrigin}/api/threads/${encodeURIComponent(thread.id)}/native`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+        if (res.ok) {
+          await refreshSnapshot();
+        }
+      } finally {
+        if (!isUnmountedRef.current) {
+          setPatchingNative(false);
+        }
+      }
+    },
+    [thread, patchingNative, refreshSnapshot],
+  );
 
   const handleDestroyEphemeral = useCallback(async () => {
     if (!thread || destroyingEphemeral) return;
@@ -3751,14 +3697,52 @@ export function ChatStream({
     return candidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
   })();
 
+  const isNativeRawSession = Boolean(thread.nativeRawSession);
+  const isDarkIncognito = isNativeRawSession && Boolean(thread.nativeEphemeral);
+  const incognitoThemeStyle: CSSProperties = isDarkIncognito
+    ? ({
+        colorScheme: "dark",
+        background: "var(--bg-canvas)",
+        color: "var(--ink-primary)",
+        "--bg-canvas": "#0E1014",
+        "--bg-panel": "#13161C",
+        "--bg-elevated": "#171A21",
+        "--bg-subtle": "#1C2029",
+        "--bg-raised": "#222732",
+        "--bg-card": "#161920",
+        "--bg-hover": "rgba(255, 255, 255, 0.06)",
+        "--bg-active": "#242936",
+        "--bubble-user": "#222631",
+        "--bubble-user-ink": "#F4F4F5",
+        "--ink-primary": "#F4F4F5",
+        "--ink-secondary": "#C4C8D0",
+        "--ink-tertiary": "#8E95A2",
+        "--ink-muted": "#636A77",
+        "--edge-hairline": "rgba(255, 255, 255, 0.10)",
+        "--edge-strong": "rgba(255, 255, 255, 0.16)",
+        "--composer-ring": "rgba(255, 255, 255, 0.12)",
+        "--accent": "#F4F4F5",
+        "--accent-ink": "#0E1014",
+        "--accent-text": "#F4F4F5",
+        "--status-online": "#3FCF7F",
+        "--status-warning": "#E6B85C",
+        "--status-danger": "#FF6B6B",
+        "--selection-bg": "rgba(244, 244, 245, 0.14)",
+        "--shadow-xs": "0 1px 2px rgba(0, 0, 0, 0.45)",
+        "--shadow-float": "0 1px 1px rgba(0, 0, 0, 0.35), 0 10px 28px -10px rgba(0, 0, 0, 0.65)",
+        "--shadow-popover": "0 14px 36px -8px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.4)",
+      } as CSSProperties)
+    : { background: "var(--bg-canvas)" };
+
   return (
     <section
+      data-theme={isDarkIncognito ? "dark" : undefined}
       onDragEnter={handleSectionDragEnter}
       onDragOver={handleSectionDragOver}
       onDragLeave={handleSectionDragLeave}
       onDrop={handleSectionDrop}
-      className="relative flex h-full min-w-0 flex-1 flex-col"
-      style={{ background: "var(--bg-canvas)" }}
+      className="relative flex h-full min-w-0 flex-1 flex-col transition-colors duration-200"
+      style={incognitoThemeStyle}
     >
       {/* Hidden File Input for + Menu Upload */}
       <input
@@ -3796,42 +3780,143 @@ export function ChatStream({
                 : "translateX(0px)",
           }}
         >
-          <TopRoomPill
-            thread={thread}
-            snapshot={snapshot}
-            group={group}
-            dmBot={dmBot}
-            project={project}
-            memberBots={memberBots}
-            recipientBotIds={recipientBotIds}
-            queuedBotIds={queuedBotIds}
-            modelOptions={modelOptions}
-            liveEngines={liveEngines}
-            stopping={stopping}
-            composerActive={composerFocused || draft.trim().length > 0}
-            onMentionBot={mentionBot}
-            onStopTurn={(botId) => void handleStop(botId)}
-            onOpenOverview={() => openRoomSection("overview")}
-            onOpenBotScreen={(bot) => setScreenModalBotId(bot.id)}
-            onUpdateBot={updateBot}
-            onJumpToActiveTask={() => {
-              const reversed = [...messages].reverse();
-              const pendingApprovalMsg = reversed.find(
-                (m) =>
-                  (m.kind === "action_card" && m.actionCard?.status === "pending") ||
-                  m.liveTaskCard?.phase === "awaiting_approval" ||
-                  Boolean(m.blindResult && !m.blindResult.winnerWorkerId),
-              );
-              const activeTaskMsg =
-                pendingApprovalMsg ??
-                reversed.find((m) => Boolean(m.liveTaskCard && m.liveTaskCard.phase !== "completed"));
-              if (activeTaskMsg) {
-                scrollToMessageById(activeTaskMsg.id, true);
-              } else {
-                setActiveSection("inbox");
-              }
-            }}
-          />
+          {thread.nativeRawSession ? (
+            <div
+              className="app-no-drag pointer-events-auto flex h-[36px] items-center gap-1.5 rounded-full px-2 select-none"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-float)",
+              }}
+            >
+              <span
+                className="inline-flex items-center gap-1 pl-1 pr-0.5 text-[11.5px] font-medium"
+                style={{ color: "var(--ink-tertiary)" }}
+                title="纯原生 CLI 会话 · 零 3pace 系统提示词"
+              >
+                <Terminal size={12.5} strokeWidth={1.85} />
+                <span>原生</span>
+              </span>
+              <div
+                className="flex items-center rounded-full p-0.5"
+                style={{ background: "var(--bg-subtle)" }}
+                role="group"
+                aria-label="原生引擎切换"
+              >
+                {(
+                  [
+                    { id: "claude", label: "Claude" },
+                    { id: "codex", label: "Codex" },
+                    { id: "antigravity-acp", label: "Antigravity" },
+                  ] as const
+                ).map((eng) => {
+                  const activeEngine =
+                    thread.nativeEngine ??
+                    (dmBot?.engine === "codex" || dmBot?.engine === "antigravity-acp"
+                      ? dmBot.engine
+                      : "claude");
+                  const selected = activeEngine === eng.id;
+                  return (
+                    <button
+                      key={eng.id}
+                      type="button"
+                      disabled={patchingNative}
+                      onClick={() => {
+                        if (!selected) {
+                          void handlePatchNativeSession({ nativeEngine: eng.id });
+                        }
+                      }}
+                      className="tp-press cursor-pointer rounded-full px-2.5 py-0.5 text-[11.5px] transition-colors disabled:opacity-60"
+                      style={{
+                        background: selected ? "var(--bg-elevated)" : "transparent",
+                        color: selected ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                        fontWeight: selected ? 600 : 500,
+                        boxShadow: selected ? "var(--shadow-xs)" : "none",
+                      }}
+                    >
+                      {eng.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <span
+                className="h-3.5 w-[0.5px] shrink-0"
+                style={{ background: "var(--edge-strong)" }}
+                aria-hidden="true"
+              />
+              <button
+                type="button"
+                disabled={patchingNative}
+                onClick={() =>
+                  void handlePatchNativeSession({
+                    nativeAttachMcp: thread.nativeAttachMcp === false,
+                  })
+                }
+                title={
+                  thread.nativeAttachMcp !== false
+                    ? "已挂载 threepace_collab MCP（点击关闭）"
+                    : "已断开 threepace_collab MCP（点击开启）"
+                }
+                className="tp-press inline-flex h-[24px] cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11.5px] font-medium transition-colors disabled:opacity-60"
+                style={{
+                  background:
+                    thread.nativeAttachMcp !== false ? "var(--bg-subtle)" : "transparent",
+                  color:
+                    thread.nativeAttachMcp !== false
+                      ? "var(--ink-primary)"
+                      : "var(--ink-muted)",
+                }}
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{
+                    background:
+                      thread.nativeAttachMcp !== false
+                        ? "var(--status-online)"
+                        : "var(--ink-muted)",
+                  }}
+                />
+                <span>3pace MCP</span>
+              </button>
+            </div>
+          ) : (
+            <TopRoomPill
+              thread={thread}
+              snapshot={snapshot}
+              group={group}
+              dmBot={dmBot}
+              project={project}
+              memberBots={memberBots}
+              recipientBotIds={recipientBotIds}
+              queuedBotIds={queuedBotIds}
+              modelOptions={modelOptions}
+              liveEngines={liveEngines}
+              stopping={stopping}
+              composerActive={composerFocused || draft.trim().length > 0}
+              onMentionBot={mentionBot}
+              onStopTurn={(botId) => void handleStop(botId)}
+              onOpenOverview={() => openRoomSection("overview")}
+              onOpenBotScreen={(bot) => setScreenModalBotId(bot.id)}
+              onUpdateBot={updateBot}
+              onJumpToActiveTask={() => {
+                const reversed = [...messages].reverse();
+                const pendingApprovalMsg = reversed.find(
+                  (m) =>
+                    (m.kind === "action_card" && m.actionCard?.status === "pending") ||
+                    m.liveTaskCard?.phase === "awaiting_approval" ||
+                    Boolean(m.blindResult && !m.blindResult.winnerWorkerId),
+                );
+                const activeTaskMsg =
+                  pendingApprovalMsg ??
+                  reversed.find((m) => Boolean(m.liveTaskCard && m.liveTaskCard.phase !== "completed"));
+                if (activeTaskMsg) {
+                  scrollToMessageById(activeTaskMsg.id, true);
+                } else {
+                  setActiveSection("inbox");
+                }
+              }}
+            />
+          )}
           {thread.kind === "friend_dm" && dmFriend?.appVersion ? (
             <span
               className="app-no-drag pointer-events-auto tp-tabular inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium select-none"
@@ -3849,6 +3934,55 @@ export function ChatStream({
 
         {/* Top-Right Clean Icon Bar */}
         <div className="app-no-drag pointer-events-auto flex shrink-0 flex-1 items-center justify-end gap-1">
+          {thread.nativeRawSession ? (
+            <button
+              type="button"
+              disabled={patchingNative}
+              aria-pressed={Boolean(thread.nativeEphemeral)}
+              onClick={() =>
+                void handlePatchNativeSession({
+                  nativeEphemeral: !Boolean(thread.nativeEphemeral),
+                })
+              }
+              title={
+                thread.nativeEphemeral
+                  ? "临时原生会话已开启：不保存长期记忆（点击关闭）"
+                  : "切换为临时原生会话：不保存长期记忆"
+              }
+              className="tp-press inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-colors disabled:opacity-60"
+              style={{
+                background: thread.nativeEphemeral ? "var(--accent)" : "var(--bg-elevated)",
+                color: thread.nativeEphemeral ? "var(--accent-ink)" : "var(--ink-secondary)",
+                border: thread.nativeEphemeral
+                  ? "0.5px solid transparent"
+                  : "1px dashed var(--edge-strong)",
+                boxShadow: "var(--shadow-xs)",
+              }}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="shrink-0"
+                aria-hidden="true"
+              >
+                <path d="M10.1 2.182a10 10 0 0 1 3.8 0" />
+                <path d="M13.9 21.818a10 10 0 0 1-3.8 0" />
+                <path d="M17.609 3.721a10 10 0 0 1 2.69 2.7" />
+                <path d="M2.182 13.9a10 10 0 0 1 0-3.8" />
+                <path d="M20.279 17.609a10 10 0 0 1-2.7 2.69" />
+                <path d="M21.818 10.1a10 10 0 0 1 0 3.8" />
+                <path d="M3.721 6.391a10 10 0 0 1 2.7-2.69" />
+                <path d="m2 21 3.2-1.1a10 10 0 0 1-2.1-2.1Z" />
+              </svg>
+              <span>临时</span>
+            </button>
+          ) : null}
           {chatSearchOpen ? (
             <div
               className="flex h-[32px] items-center gap-1 rounded-full pl-2.5 pr-1"
@@ -4066,22 +4200,51 @@ export function ChatStream({
       <div
         ref={scrollContainerRef}
         onScroll={handleStreamScroll}
-        className="flex-1 overflow-y-auto transition-[padding-right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
-        style={{ paddingRight: rightFloatingInset }}
+        className="flex-1 overflow-y-auto transition-[padding-right,background-color] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+        style={{ paddingRight: rightFloatingInset, background: "var(--bg-canvas)" }}
       >
         <div
           ref={messagesInnerRef}
           className={cn(
-            COLUMN,
-            "flex flex-col gap-2.5 pb-10",
-            pinnedMessages.length > 0 ? "pt-[102px]" : "pt-[72px]",
+            isNativeRawSession ? NATIVE_COLUMN : COLUMN,
+            "flex flex-col pb-10",
+            isNativeRawSession
+              ? "gap-5 [&_.tp-user-bubble]:max-w-[76%] [&_.tp-user-bubble]:rounded-[18px] [&_.tp-user-bubble]:px-3.5 [&_.tp-user-bubble]:py-1.5 [&_.tp-user-bubble]:text-[14px] [&_.tp-user-bubble]:leading-[1.55] [&_.tp-user-bubble]:shadow-none"
+              : "gap-2.5",
+            pinnedMessages.length > 0 ? "pt-[102px]" : isNativeRawSession ? "pt-[76px]" : "pt-[72px]",
           )}
         >
           {visibleMessages.length === 0 && suppressedPendingMessages.length === 0 ? (
-            <div className="flex flex-col items-center gap-3 py-24" style={{ color: "var(--ink-tertiary)" }}>
-              <ThreadFace thread={thread} snapshot={snapshot} size={56} />
-              <span style={{ fontSize: 13.5 }}>和 {thread.title} 说点什么</span>
-            </div>
+            isNativeRawSession ? (
+              <div className="flex flex-col items-center gap-2 py-28 text-center" style={{ color: "var(--ink-tertiary)" }}>
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-2.5 w-2.5 rounded-full"
+                  style={
+                    isDarkIncognito
+                      ? {
+                          border: "1.5px dashed var(--ink-primary)",
+                          background: "color-mix(in srgb, var(--ink-primary) 16%, transparent)",
+                        }
+                      : {
+                          background: "var(--ink-muted)",
+                          opacity: 0.65,
+                        }
+                  }
+                />
+                <span style={{ fontSize: 15, fontWeight: 550, letterSpacing: "-0.015em", color: "var(--ink-primary)" }}>
+                  {thread.title}
+                </span>
+                <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                  {isDarkIncognito ? "临时无痕原生会话 · 不写入长期记忆" : "原生 CLI 会话 · 零系统提示词干扰"}
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-3 py-24" style={{ color: "var(--ink-tertiary)" }}>
+                <ThreadFace thread={thread} snapshot={snapshot} size={56} />
+                <span style={{ fontSize: 13.5 }}>和 {thread.title} 说点什么</span>
+              </div>
+            )
           ) : null}
 
           {(() => {
@@ -4220,6 +4383,7 @@ export function ChatStream({
                   <MessageBubbleRow
                     key={msg.id}
                     msg={msg}
+                    cardless={isNativeRawSession}
                     quoted={inUnified ? undefined : rawQuoted}
                     bot={resolvedMsgBot}
                     friends={snapshot.friends}
@@ -4395,6 +4559,7 @@ export function ChatStream({
                 const chainStatusHotBubble = (
                   <StatusHotBubble
                     frameless
+                    cardless={isNativeRawSession}
                     bot={chainBot}
                     run={{
                       startedAt: chainStartedAt,
@@ -4472,6 +4637,7 @@ export function ChatStream({
                   key={`chain-${chain.key}`}
                   firstMsg={firstMsg}
                   bot={chainBot}
+                  cardless={isNativeRawSession}
                   quoted={firstRawQuoted}
                   inlineMembers={roomInlineMembers}
                   isHot={chainIsHot}
@@ -4516,39 +4682,52 @@ export function ChatStream({
                 {renderedChains}
                 {/* 0ms Instant Live Thinking / Activity Bubble (standalone when not merged into last same-bot Hot Bubble) */}
                 {showInstantLiveDraft && !mergeInstantLiveIntoLastChain ? (
-                  <div className="flex w-full min-w-0 flex-col gap-1.5">
-                    {instantLiveDraftBot ? (
-                      <div className="flex items-center gap-2" style={{ paddingLeft: 36 }}>
-                        <span className="text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
-                          {instantLiveDraftBot.name}
-                        </span>
-                      </div>
-                    ) : null}
-                    <div className="flex items-end gap-2">
-                      <div className="shrink-0" style={{ width: 28 }}>
-                        {instantLiveDraftBot ? (
-                          <BotAvatar
-                            bot={instantLiveDraftBot}
-                            state={instantLiveAvatarState}
-                            size={28}
-                          />
-                        ) : (
-                          <div
-                            className="flex h-[28px] w-[28px] items-center justify-center rounded-full text-[11px] font-medium text-[var(--ink-secondary)]"
-                            style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
-                          >
-                            AI
-                          </div>
-                        )}
-                      </div>
+                  isNativeRawSession ? (
+                    <div className="flex w-full min-w-0 flex-col">
                       <StatusHotBubble
+                        cardless
                         bot={instantLiveDraftBot}
                         run={instantLiveRunMeta}
                         onStop={isThreadBusy ? () => handleStop(instantLiveDraftBot?.id) : undefined}
                         onInspect={instantLiveFocusTarget ? () => focusTask(instantLiveFocusTarget) : undefined}
                       />
                     </div>
-                  </div>
+                  ) : (
+                    <div className="flex w-full min-w-0 flex-col gap-1.5">
+                      {instantLiveDraftBot ? (
+                        <div className="flex items-center gap-2" style={{ paddingLeft: 36 }}>
+                          <span className="text-[var(--ink-tertiary)]" style={{ fontSize: 12.5 }}>
+                            {instantLiveDraftBot.name}
+                          </span>
+                        </div>
+                      ) : null}
+                      <div className="flex items-end gap-2">
+                        <div className="shrink-0" style={{ width: 28 }}>
+                          {instantLiveDraftBot ? (
+                            <BotAvatar
+                              bot={instantLiveDraftBot}
+                              state={instantLiveAvatarState}
+                              size={28}
+                            />
+                          ) : (
+                            <div
+                              className="flex h-[28px] w-[28px] items-center justify-center rounded-full text-[11px] font-medium text-[var(--ink-secondary)]"
+                              style={{ background: "var(--bg-subtle)", border: "0.5px solid var(--edge-hairline)" }}
+                            >
+                              AI
+                            </div>
+                          )}
+                        </div>
+                        <StatusHotBubble
+                          cardless={isNativeRawSession}
+                          bot={instantLiveDraftBot}
+                          run={instantLiveRunMeta}
+                          onStop={isThreadBusy ? () => handleStop(instantLiveDraftBot?.id) : undefined}
+                          onInspect={instantLiveFocusTarget ? () => focusTask(instantLiveFocusTarget) : undefined}
+                        />
+                      </div>
+                    </div>
+                  )
                 ) : null}
               </>
             );
@@ -4558,10 +4737,10 @@ export function ChatStream({
 
       {/* Composer Footer */}
       <footer
-        className="shrink-0 pb-4 transition-[padding-right] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
-        style={{ paddingRight: rightFloatingInset }}
+        className="shrink-0 pb-4 transition-[padding-right,background-color] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+        style={{ paddingRight: rightFloatingInset, background: "var(--bg-canvas)" }}
       >
-        <div className={COLUMN}>
+        <div className={isNativeRawSession ? NATIVE_COLUMN : COLUMN}>
           {multiSelectMode ? (
             <div
               className="flex flex-wrap items-center justify-between gap-2 rounded-[18px] px-4 py-2.5"
@@ -4710,7 +4889,6 @@ export function ChatStream({
           >
             {/* Composer Workflow Extension Bar — seamless top extension when a workflow is mounted */}
             {attachedWorkflow ? (() => {
-              const badge = workflowFlowBadgeMeta(attachedWorkflowFlowKind);
               const displayName = attachedWorkflow.turnOverride?.name || attachedWorkflow.netName;
               const currentTier: WorkflowTurnModelTier = attachedWorkflow.modelTier ?? "auto";
               const currentEffort: WorkflowTurnReasoningEffort =
@@ -4723,18 +4901,8 @@ export function ChatStream({
                     borderBottom: "0.5px solid var(--edge-hairline)",
                   }}
                 >
-                  {/* Left: Flow badge + workflow name + 编辑本轮 + × unmount */}
+                  {/* Left: Clean workflow name + 编辑本轮 + × unmount */}
                   <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    <span
-                      className={cn(
-                        "inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[10.5px] font-medium",
-                        badge.className,
-                      )}
-                      style={{ border: `0.5px solid ${badge.borderColor}` }}
-                    >
-                      {badge.label}
-                    </span>
-                    <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">·</span>
                     <span
                       className="min-w-0 truncate text-[12px] font-medium text-[var(--ink-primary)]"
                       title={displayName}
@@ -4778,17 +4946,13 @@ export function ChatStream({
                     </button>
                   </div>
 
-                  {/* Right: Inline compact selectors for 本轮模型档位 & 思考强度 */}
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  {/* Right: Flat inline selectors for 本轮模型档位 & 思考强度 (no nested white cards) */}
+                  <div className="flex shrink-0 items-center gap-2.5">
                     <label
-                      className="inline-flex h-[22px] items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-[var(--ink-tertiary)]"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
+                      className="inline-flex h-[22px] cursor-pointer items-center gap-1 text-[11px] text-[var(--ink-tertiary)] transition-colors hover:text-[var(--ink-secondary)]"
                       title="本轮模型档位"
                     >
-                      <span className="shrink-0 select-none">档位</span>
+                      <span className="shrink-0 select-none">档位 ·</span>
                       <span className="relative inline-flex items-center">
                         <select
                           aria-label="本轮模型档位"
@@ -4798,7 +4962,7 @@ export function ChatStream({
                               modelTier: e.target.value as WorkflowTurnModelTier,
                             })
                           }
-                          className="cursor-pointer appearance-none border-0 bg-transparent pr-3.5 pl-0.5 text-[11px] font-medium text-[var(--ink-primary)] outline-none"
+                          className="cursor-pointer appearance-none border-0 bg-transparent pr-3.5 text-[11px] font-medium text-[var(--ink-primary)] outline-none"
                         >
                           {WORKFLOW_TURN_MODEL_TIERS.map((opt) => (
                             <option key={opt.value} value={opt.value}>
@@ -4814,15 +4978,17 @@ export function ChatStream({
                       </span>
                     </label>
 
+                    <span
+                      className="h-3 w-[0.5px] shrink-0"
+                      style={{ background: "var(--edge-hairline)" }}
+                      aria-hidden="true"
+                    />
+
                     <label
-                      className="inline-flex h-[22px] items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-[var(--ink-tertiary)]"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
+                      className="inline-flex h-[22px] cursor-pointer items-center gap-1 text-[11px] text-[var(--ink-tertiary)] transition-colors hover:text-[var(--ink-secondary)]"
                       title="本轮思考强度"
                     >
-                      <span className="shrink-0 select-none">思考</span>
+                      <span className="shrink-0 select-none">思考 ·</span>
                       <span className="relative inline-flex items-center">
                         <select
                           aria-label="本轮思考强度"
@@ -4832,7 +4998,7 @@ export function ChatStream({
                               reasoningEffort: e.target.value as WorkflowTurnReasoningEffort,
                             })
                           }
-                          className="cursor-pointer appearance-none border-0 bg-transparent pr-3.5 pl-0.5 text-[11px] font-medium text-[var(--ink-primary)] outline-none"
+                          className="cursor-pointer appearance-none border-0 bg-transparent pr-3.5 text-[11px] font-medium text-[var(--ink-primary)] outline-none"
                         >
                           {WORKFLOW_TURN_REASONING_EFFORTS.map((opt) => (
                             <option key={opt.value} value={opt.value}>
@@ -5378,44 +5544,6 @@ export function ChatStream({
                 }}
               />
 
-              {/* Quick-Mount Workflow Button */}
-              <button
-                ref={workflowPickerBtnRef}
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={workflowPickerOpen}
-                title={
-                  attachedWorkflow
-                    ? `已挂载工作流：${attachedWorkflow.netName}（点击切换或卸载）`
-                    : "快捷挂载工作流"
-                }
-                onClick={() => setWorkflowPickerOpen((v) => !v)}
-                className={cn(
-                  "tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border-0 px-2 text-[12px] whitespace-nowrap transition-colors select-none outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-black/15 dark:focus-visible:ring-white/20",
-                  attachedWorkflow
-                    ? "font-medium text-[var(--ink-primary)]"
-                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
-                )}
-                style={
-                  attachedWorkflow
-                    ? {
-                        background: "var(--bg-subtle)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }
-                    : undefined
-                }
-              >
-                <Layers size={13} strokeWidth={1.85} className="shrink-0" />
-                <span>工作流</span>
-                {attachedWorkflow ? (
-                  <span
-                    aria-hidden="true"
-                    className="h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ background: "var(--status-online)" }}
-                  />
-                ) : null}
-              </button>
-
               <span className="flex-1" />
 
               {voiceDraft.voiceState !== "idle" || voiceHint || voiceDraft.lastRawVoiceDraft ? (
@@ -5698,129 +5826,6 @@ export function ChatStream({
         onSaved={handleWorkflowModalSaved}
         onClose={() => setWorkflowEditorModal((prev) => ({ ...prev, open: false }))}
       />
-
-      {/* Quick-Mount Workflow Popover */}
-      {workflowPickerOpen && workflowPickerPos && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              ref={workflowPickerPopoverRef}
-              role="menu"
-              aria-label="快捷挂载工作流"
-              className="fixed w-[296px] overflow-hidden rounded-[14px]"
-              style={{
-                left: workflowPickerPos.left,
-                bottom: workflowPickerPos.bottom,
-                zIndex: 9500,
-                background: "var(--bg-elevated)",
-                border: "0.5px solid var(--edge-strong)",
-                boxShadow: "var(--shadow-popover)",
-              }}
-            >
-              <div
-                className="flex items-center justify-between px-3 py-2"
-                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
-              >
-                <div className="flex items-center gap-1.5">
-                  <Layers size={12} strokeWidth={1.9} className="text-[var(--ink-secondary)]" />
-                  <span className="text-[12px] font-medium text-[var(--ink-primary)]">
-                    挂载工作流
-                  </span>
-                  <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
-                    {savedWorkflowNets.length}
-                  </span>
-                </div>
-                {attachedWorkflow ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAttachedWorkflowByThread((prev) => ({
-                        ...prev,
-                        [thread.id]: null,
-                      }));
-                      setWorkflowPickerOpen(false);
-                    }}
-                    className="tp-press cursor-pointer rounded-[6px] border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                  >
-                    取消挂载
-                  </button>
-                ) : null}
-              </div>
-
-              <div className="max-h-[280px] overflow-y-auto p-1.5">
-                {savedWorkflowNets.length === 0 ? (
-                  <div className="px-2.5 py-5 text-center text-[12px] text-[var(--ink-tertiary)]">
-                    暂无已保存的工作流
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-0.5">
-                    {savedWorkflowNets.map((net) => {
-                      const flowKind = resolveWorkflowNetFlowKind(net);
-                      const badge = workflowFlowBadgeMeta(flowKind);
-                      const isMounted =
-                        attachedWorkflow?.netId === net.id && !attachedWorkflow?.ephemeral;
-                      return (
-                        <button
-                          key={net.id}
-                          type="button"
-                          role="menuitem"
-                          onClick={() => handleToggleMountWorkflow(net)}
-                          className="flex w-full cursor-pointer items-start gap-2 rounded-[9px] border-0 px-2 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
-                          style={{
-                            background: isMounted ? "var(--bg-raised)" : "transparent",
-                          }}
-                        >
-                          <span
-                            className={cn(
-                              "mt-0.5 inline-flex h-[17px] shrink-0 items-center rounded-full px-1.5 text-[10px] font-medium",
-                              badge.className,
-                            )}
-                            style={{ border: `0.5px solid ${badge.borderColor}` }}
-                          >
-                            {badge.label}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
-                              {net.name}
-                            </div>
-                            {net.description ? (
-                              <div className="mt-0.5 truncate text-[11px] text-[var(--ink-tertiary)]">
-                                {net.description}
-                              </div>
-                            ) : null}
-                          </div>
-                          {isMounted ? (
-                            <span className="mt-0.5 inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-[var(--ink-primary)]">
-                              <Check size={12.5} strokeWidth={2.2} />
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div
-                className="p-1.5"
-                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setWorkflowPickerOpen(false);
-                    handleOpenWorkflowEditor({ createNew: true });
-                  }}
-                  className="tp-press flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] border-0 bg-transparent px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                >
-                  <Plus size={13} strokeWidth={2} />
-                  <span>新建工作流</span>
-                </button>
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
     </section>
   );
 }

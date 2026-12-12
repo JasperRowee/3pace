@@ -5,18 +5,27 @@ import {
   Check,
   Copy,
   Download,
+  ExternalLink,
   FileText,
   Folder,
   Forward,
+  Globe,
   Loader2,
+  RefreshCw,
   Share2,
 } from "lucide-react";
 import {
+  getAuthHeaders,
   type ArtifactPreviewMeta,
   type MobileApiClient,
 } from "../api.ts";
 import { SwipeBackScreen } from "../components/SwipeBackScreen.tsx";
-import { buildMobileDownloadUrl, resolveMobileFileUrl, shareExternally } from "../lib/nativeShare.ts";
+import {
+  buildMobileDownloadUrl,
+  resolveAbsoluteFileUrl,
+  resolveMobileFileUrl,
+  shareExternally,
+} from "../lib/nativeShare.ts";
 import { downloadTrustedFile } from "../lib/trustedFileBlob.ts";
 import { publicFileUrl, trustedFileFetch } from "../lib/trustedFileUrl.ts";
 import {
@@ -40,6 +49,146 @@ export interface MobileFilePreviewTarget {
   resolvedUrl?: string;
   localFilePath?: string;
   title?: string;
+  /** Optional unified diff text to render in Diff view. */
+  diffText?: string;
+  /** Optional proxied localhost preview URL (/api/mobile/localhost-preview/:port/...). */
+  webPreviewUrl?: string;
+}
+
+const LOCALHOST_PREVIEW_PATH_RE = /\/api\/mobile\/localhost-preview\/(\d+)(\/[^?#]*)?/;
+
+function buildPreviewUrlWithTicket(rawUrl: string, ticket: string): string {
+  try {
+    const base = typeof window !== "undefined" ? window.location.href : "http://127.0.0.1";
+    const parsed = new URL(rawUrl, base);
+    parsed.searchParams.delete("token");
+    parsed.searchParams.set("pt", ticket);
+    if (/^https?:\/\//i.test(rawUrl)) {
+      return parsed.toString();
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    const hashIdx = rawUrl.indexOf("#");
+    const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+    const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : "";
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}pt=${encodeURIComponent(ticket)}${hash}`;
+  }
+}
+
+function looksLikeUnifiedDiff(text: string): boolean {
+  if (!text) return false;
+  const sample = text.slice(0, 4096);
+  if (/^diff --git /m.test(sample)) return true;
+  if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(sample)) return true;
+  if (/^--- .+\n\+\+\+ /m.test(sample)) return true;
+  return false;
+}
+
+function MobileUnifiedDiffView({ diffText }: { diffText: string }) {
+  const { lines, additions, deletions } = useMemo(() => {
+    const rawLines = diffText.replace(/\r\n/g, "\n").split("\n");
+    let add = 0;
+    let del = 0;
+    const parsed = rawLines.map((line, idx) => {
+      if (line.startsWith("+++ ") || line.startsWith("--- ") || line.startsWith("diff --git ") || line.startsWith("index ")) {
+        return { idx, kind: "meta" as const, text: line };
+      }
+      if (line.startsWith("@@")) {
+        return { idx, kind: "hunk" as const, text: line };
+      }
+      if (line.startsWith("+")) {
+        add += 1;
+        return { idx, kind: "add" as const, text: line };
+      }
+      if (line.startsWith("-")) {
+        del += 1;
+        return { idx, kind: "del" as const, text: line };
+      }
+      return { idx, kind: "ctx" as const, text: line };
+    });
+    return { lines: parsed, additions: add, deletions: del };
+  }, [diffText]);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {(additions > 0 || deletions > 0) && (
+        <div
+          className="tp-tabular"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 11.5,
+            fontWeight: 550,
+            color: "var(--m-ink-3)",
+          }}
+        >
+          <span>代码变更</span>
+          {additions > 0 && (
+            <span style={{ color: "var(--status-online, #1f9d55)" }}>+{additions}</span>
+          )}
+          {deletions > 0 && (
+            <span style={{ color: "var(--status-danger, #d93a3a)" }}>-{deletions}</span>
+          )}
+        </div>
+      )}
+      <div
+        data-mobile-diff-view
+        style={{
+          overflowX: "auto",
+          WebkitOverflowScrolling: "touch",
+          borderRadius: 12,
+          border: "0.5px solid var(--m-border)",
+          background: "var(--m-card-soft)",
+          fontFamily: "var(--font-mono)",
+          fontSize: 12,
+          lineHeight: 1.55,
+          userSelect: "text",
+        }}
+      >
+        <div style={{ minWidth: "max-content", padding: "8px 0" }}>
+          {lines.map((line) => {
+            const bg =
+              line.kind === "add"
+                ? "rgba(31, 157, 85, 0.12)"
+                : line.kind === "del"
+                  ? "rgba(217, 58, 58, 0.11)"
+                  : line.kind === "hunk"
+                    ? "rgba(37, 99, 235, 0.08)"
+                    : line.kind === "meta"
+                      ? "var(--m-subtle)"
+                      : "transparent";
+            const color =
+              line.kind === "add"
+                ? "var(--status-online, #1f9d55)"
+                : line.kind === "del"
+                  ? "var(--status-danger, #d93a3a)"
+                  : line.kind === "hunk"
+                    ? "#2563EB"
+                    : line.kind === "meta"
+                      ? "var(--m-ink-3)"
+                      : "var(--m-ink)";
+            return (
+              <div
+                key={line.idx}
+                data-diff-line={line.kind}
+                style={{
+                  padding: "0 12px",
+                  background: bg,
+                  color,
+                  whiteSpace: "pre",
+                  fontWeight: line.kind === "hunk" ? 600 : 400,
+                }}
+              >
+                {line.text || " "}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export interface MobileFilePreviewSheetProps {
@@ -532,6 +681,10 @@ export function MobileFilePreviewSheet({
   const [sharing, setSharing] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
+  const [webFrameKey, setWebFrameKey] = useState(0);
+  const [webPreviewTicket, setWebPreviewTicket] = useState<string | null>(null);
+  const [webPreviewTicketLoading, setWebPreviewTicketLoading] = useState(false);
+  const [webPreviewTicketError, setWebPreviewTicketError] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const showShareToast = (msg: string) => {
@@ -553,6 +706,101 @@ export function MobileFilePreviewSheet({
     (target?.localFilePath ? target.localFilePath.split("/").pop() || "本地文件" : "文件预览");
   const initialMime = target?.attachment?.mimeType || "";
   const lookupId = target?.artifact?.id || target?.attachment?.id || "";
+
+  const webPreviewCandidate = useMemo(() => {
+    if (target?.webPreviewUrl) return target.webPreviewUrl;
+    if (initialMime === "text/x-3pace-web-preview") {
+      return target?.resolvedUrl || target?.attachment?.url || "";
+    }
+    const candidate = target?.resolvedUrl || target?.attachment?.url || "";
+    if (LOCALHOST_PREVIEW_PATH_RE.test(candidate)) return candidate;
+    return "";
+  }, [target?.webPreviewUrl, target?.resolvedUrl, target?.attachment?.url, initialMime]);
+
+  const isLocalWebPreview = Boolean(webPreviewCandidate);
+  const webPreviewPort = useMemo(() => {
+    if (!webPreviewCandidate) return null;
+    const m = webPreviewCandidate.match(LOCALHOST_PREVIEW_PATH_RE);
+    if (!m) return null;
+    const parsed = Number(m[1]);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  }, [webPreviewCandidate]);
+
+  useEffect(() => {
+    if (!target || !isLocalWebPreview) {
+      setWebPreviewTicket(null);
+      setWebPreviewTicketLoading(false);
+      setWebPreviewTicketError(null);
+      return;
+    }
+    if (webPreviewPort === null) {
+      setWebPreviewTicket(null);
+      setWebPreviewTicketLoading(false);
+      setWebPreviewTicketError("无效的本地预览端口");
+      return;
+    }
+
+    const ctrl = new AbortController();
+    setWebPreviewTicket(null);
+    setWebPreviewTicketLoading(true);
+    setWebPreviewTicketError(null);
+
+    void (async () => {
+      try {
+        const ticketUrl = resolveAbsoluteFileUrl("/api/mobile/localhost-preview/ticket", api.baseUrl);
+        const res = await fetch(ticketUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(),
+          },
+          body: JSON.stringify({ port: webPreviewPort }),
+          signal: ctrl.signal,
+        });
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          ticket?: string;
+          error?: string;
+        } | null;
+        if (ctrl.signal.aborted) return;
+        if (!res.ok || !json?.ok || typeof json.ticket !== "string" || !json.ticket.trim()) {
+          setWebPreviewTicketError(json?.error || `获取预览票据失败 (${res.status})`);
+          return;
+        }
+        setWebPreviewTicket(json.ticket.trim());
+      } catch {
+        if (!ctrl.signal.aborted) {
+          setWebPreviewTicketError("获取本地预览票据失败，请重试");
+        }
+      } finally {
+        if (!ctrl.signal.aborted) {
+          setWebPreviewTicketLoading(false);
+        }
+      }
+    })();
+
+    return () => ctrl.abort();
+  }, [target, isLocalWebPreview, webPreviewPort, api.baseUrl, webFrameKey]);
+
+  const webPreviewSrc = useMemo(() => {
+    if (!webPreviewCandidate || !webPreviewTicket) return "";
+    const resolved = resolveAbsoluteFileUrl(webPreviewCandidate, api.baseUrl);
+    return buildPreviewUrlWithTicket(resolved, webPreviewTicket);
+  }, [webPreviewCandidate, webPreviewTicket, api.baseUrl]);
+
+  const webPreviewDisplayLabel = useMemo(() => {
+    const m = webPreviewCandidate.match(LOCALHOST_PREVIEW_PATH_RE);
+    if (!m) return fileName;
+    const port = m[1];
+    const sub = m[2] && m[2] !== "/" ? m[2] : "";
+    return `localhost:${port}${sub}`;
+  }, [webPreviewCandidate, fileName]);
+
+  const isExplicitDiff =
+    Boolean(target?.diffText) ||
+    initialMime === "text/x-diff" ||
+    initialMime === "text/x-patch" ||
+    /\.(diff|patch)$/i.test(fileName);
 
   const effectiveMime = meta?.mimeType || initialMime;
   const effectiveSize = meta?.sizeBytes ?? target?.attachment?.sizeBytes;
@@ -588,6 +836,28 @@ export function MobileFilePreviewSheet({
     textAbortRef.current = textAbort;
 
     const run = async () => {
+      // -2. Sandboxed localhost web preview iframe: no file fetch needed
+      if (isLocalWebPreview) {
+        setLoading(false);
+        return;
+      }
+
+      // -1. Inline unified diff text (from target.diffText or synthetic diff attachment)
+      if (typeof target.diffText === "string") {
+        setTextBody(target.diffText);
+        setLoading(false);
+        return;
+      }
+      if (
+        (initialMime === "text/x-diff" || initialMime === "text/x-patch") &&
+        typeof target.attachment?.textPreview === "string" &&
+        target.attachment.textPreview.length > 0
+      ) {
+        setTextBody(target.attachment.textPreview);
+        setLoading(false);
+        return;
+      }
+
       setLoading(true);
       try {
         // 0. Local file path (from intercepted Markdown links)
@@ -683,7 +953,7 @@ export function MobileFilePreviewSheet({
       cancelled = true;
       textAbort.abort();
     };
-  }, [target, lookupId, api, fileName, initialMime, rawUrl]);
+  }, [target, lookupId, api, fileName, initialMime, rawUrl, isLocalWebPreview]);
 
   // Forward: next aligned page, oldest pages dropped beyond the window cap.
   const loadMoreText = async () => {
@@ -761,6 +1031,8 @@ export function MobileFilePreviewSheet({
     }
     return textBody;
   }, [shownText, isJson]);
+
+  const isDiffView = isExplicitDiff || (formattedText !== null && looksLikeUnifiedDiff(formattedText));
 
   if (!target) return null;
 
@@ -894,7 +1166,11 @@ export function MobileFilePreviewSheet({
                     whiteSpace: "nowrap",
                   }}
                 >
-                  {[effectiveMime.split(";")[0], formatBytes(effectiveSize)].filter(Boolean).join(" · ") || "文件"}
+                  {isLocalWebPreview
+                    ? `本地隧道预览 · ${webPreviewDisplayLabel}`
+                    : isDiffView
+                      ? "代码变更 Diff"
+                      : [effectiveMime.split(";")[0], formatBytes(effectiveSize)].filter(Boolean).join(" · ") || "文件"}
                 </div>
               </div>
             </div>
@@ -971,7 +1247,162 @@ export function MobileFilePreviewSheet({
                   : "var(--m-canvas)",
           }}
         >
-          {loading ? (
+          {isLocalWebPreview ? (
+            <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+              <div
+                className="tp-hairline-b"
+                style={{
+                  padding: "7px 12px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  background: "var(--m-panel, var(--m-subtle))",
+                  flexShrink: 0,
+                }}
+              >
+                <div
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    padding: "4px 9px",
+                    borderRadius: 8,
+                    background: "var(--m-surface)",
+                    border: "0.5px solid var(--m-border)",
+                    fontSize: 12,
+                    fontFamily: "var(--font-mono)",
+                    color: "var(--m-ink-2)",
+                  }}
+                >
+                  <Globe size={12.5} style={{ color: "#2563EB", flexShrink: 0 }} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {webPreviewDisplayLabel}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWebFrameKey((k) => k + 1)}
+                  aria-label="刷新预览"
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 10px",
+                    borderRadius: 8,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    fontSize: 12,
+                    fontWeight: 500,
+                    gap: 4,
+                    flexShrink: 0,
+                  }}
+                >
+                  <RefreshCw size={12.5} />
+                  <span>刷新</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!webPreviewSrc}
+                  onClick={() => {
+                    if (webPreviewSrc) {
+                      window.open(webPreviewSrc, "_blank", "noopener,noreferrer");
+                    }
+                  }}
+                  aria-label="外部打开"
+                  className="tp-tap"
+                  style={{
+                    height: 30,
+                    minHeight: 30,
+                    padding: "0 10px",
+                    borderRadius: 8,
+                    border: "0.5px solid var(--m-border)",
+                    background: "var(--m-surface)",
+                    color: "var(--m-ink)",
+                    fontSize: 12,
+                    fontWeight: 500,
+                    gap: 4,
+                    flexShrink: 0,
+                    opacity: webPreviewSrc ? 1 : 0.5,
+                  }}
+                >
+                  <ExternalLink size={12.5} />
+                  <span>外部打开</span>
+                </button>
+              </div>
+              {webPreviewTicketLoading ? (
+                <div
+                  style={{
+                    flex: 1,
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 8,
+                    color: "var(--m-ink-3)",
+                    fontSize: 13,
+                  }}
+                >
+                  <Loader2 size={18} className="animate-spin" />
+                  <span>正在建立安全预览通道…</span>
+                </div>
+              ) : webPreviewTicketError || !webPreviewSrc ? (
+                <div
+                  style={{
+                    flex: 1,
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 10,
+                    padding: 24,
+                    textAlign: "center",
+                    color: "var(--m-ink-3)",
+                    fontSize: 13,
+                  }}
+                >
+                  <span>{webPreviewTicketError || "无法加载本地预览"}</span>
+                  <button
+                    type="button"
+                    onClick={() => setWebFrameKey((k) => k + 1)}
+                    className="tp-tap"
+                    style={{
+                      height: 32,
+                      minHeight: 32,
+                      padding: "0 14px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-border)",
+                      background: "var(--m-surface)",
+                      color: "var(--m-ink)",
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                    }}
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : (
+                <iframe
+                  key={webFrameKey}
+                  data-mobile-localhost-preview
+                  src={webPreviewSrc}
+                  title={fileName}
+                  sandbox="allow-scripts allow-forms"
+                  referrerPolicy="no-referrer"
+                  style={{
+                    flex: 1,
+                    width: "100%",
+                    minHeight: 0,
+                    border: "none",
+                    background: "var(--bg-canvas, #ffffff)",
+                  }}
+                />
+              )}
+            </div>
+          ) : loading ? (
             <div
               style={{
                 flex: 1,
@@ -1032,7 +1463,9 @@ export function MobileFilePreviewSheet({
                   {textPaging.loading ? "正在读取…" : "加载前面的内容"}
                 </button>
               ) : null}
-              {isCsv && shownText !== null ? (
+              {isDiffView ? (
+                <MobileUnifiedDiffView diffText={formattedText} />
+              ) : isCsv && shownText !== null ? (
                 <MobileCsvTable text={shownText} eof={!textPaging || textPaging.win.eof} />
               ) : (
               <pre
@@ -1214,7 +1647,7 @@ export function MobileFilePreviewSheet({
             <span>{sharing ? "分享中…" : "分享"}</span>
           </button>
 
-          {(downloadUrl || rawUrl) && (
+          {!isLocalWebPreview && (downloadUrl || rawUrl) && (
             <button
               type="button"
               disabled={downloading}

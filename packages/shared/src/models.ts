@@ -399,6 +399,11 @@ export interface Bot {
   autoPatrolEnabled?: boolean;
   /** Personal assistant dispatch scope: "all" (AI + real human members, default) or "real_members_only" (coordinate/handoff to humans only, never spawn/delegate to AI) */
   dispatchScope?: "all" | "real_members_only";
+  /** Native raw CLI session fields (zero 3pace system prompt, optional 3pace MCP) */
+  nativeRawSession?: boolean;
+  nativeAttachMcp?: boolean;
+  nativeEphemeral?: boolean;
+  nativeEngine?: "claude" | "codex" | "antigravity-acp";
   currentActivity?: string | null;
   dmThreadId: string;
   createdAt: number;
@@ -924,6 +929,14 @@ export interface ThreadSummary {
   ephemeral?: boolean;
   /** Enforces physical read-only mode (no file/shell/memory/send mutations) */
   readOnly?: boolean;
+  /** Pure native raw CLI session: zero 3pace system prompt injected (100% native harness & KV cache) */
+  nativeRawSession?: boolean;
+  /** Default true: keeps threepace_collab MCP mounted even in native raw session mode */
+  nativeAttachMcp?: boolean;
+  /** Temporary/incognito native session toggle (no long-term memory saved) */
+  nativeEphemeral?: boolean;
+  /** Selected native CLI engine for native raw session */
+  nativeEngine?: "claude" | "codex" | "antigravity-acp";
 }
 
 export interface FileContextCapsule {

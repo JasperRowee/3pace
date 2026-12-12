@@ -43,6 +43,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
   X,
@@ -93,6 +94,7 @@ import {
 } from "./MobileForwardSheet.tsx";
 import { MobileRemoteBotDebugSheet } from "./MobileRemoteBotDebugSheet.tsx";
 import { MobileWorkflowNetSheet } from "./MobileWorkflowNetSheet.tsx";
+import { MobileBrowserScreenSheet, type LiveBrowserDriver } from "./MobileBrowserScreenSheet.tsx";
 import { MobileBotProfileSheet, MobileFriendProfileSheet } from "../components/MobileBotProfileSheet.tsx";
 
 interface LiveMobileStream {
@@ -299,6 +301,13 @@ export function ChatDetailScreen({
   const [localGroupRouting, setLocalGroupRouting] = useState<GroupRecipientRouting | null>(null);
   const [workflowTab, setWorkflowTab] = useState<WorkflowTopMode>("none");
   const [workflowNetSheetOpen, setWorkflowNetSheetOpen] = useState(false);
+  const [browserSheetOpen, setBrowserSheetOpen] = useState(false);
+  const [liveBrowserBanner, setLiveBrowserBanner] = useState<{
+    active: boolean;
+    driver: LiveBrowserDriver;
+    title?: string;
+    url?: string;
+  } | null>(null);
   const [remoteDebugBot, setRemoteDebugBot] = useState<Bot | null>(null);
   const [greenlighting, setGreenlighting] = useState(false);
   const [localApprovalPolicy, setLocalApprovalPolicy] = useState<"auto_internal" | "strict" | null>(null);
@@ -745,6 +754,8 @@ export function ChatDetailScreen({
     setProfileBotId(null);
     setProfileFriendId(null);
     setRemoteDebugBot(null);
+    setBrowserSheetOpen(false);
+    setLiveBrowserBanner(null);
     setLocalDiscussionOverride(null);
     setPermissionSheetOpen(false);
     setReplyingTo(null);
@@ -792,6 +803,69 @@ export function ChatDetailScreen({
       stopSpeaking();
     };
   }, [thread.id]);
+
+  // Poll live AI browser / handoff status for the current room to show the floating banner pill
+  useEffect(() => {
+    if (isOffline || thread.kind === "friend_dm") {
+      setLiveBrowserBanner(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const [handoffRes, browserRes] = await Promise.all([
+          fetch(api.buildAuthedUrl(`/api/browser/handoff/status?roomId=${encodeURIComponent(thread.id)}`), {
+            headers: getAuthHeaders(),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null),
+          api.browserStatus(thread.id).catch(() => null),
+        ]);
+        if (cancelled) return;
+        const hStatus = (handoffRes as { status?: { driver?: LiveBrowserDriver } | null } | null)?.status ?? null;
+        if (hStatus?.driver === "human") {
+          setLiveBrowserBanner({
+            active: true,
+            driver: "human",
+            title: browserRes?.title,
+            url: browserRes?.url,
+          });
+          return;
+        }
+        if (
+          hStatus?.driver === "ai" ||
+          (browserRes?.running && (browserRes.activeBotName || browserRes.lastAiAction))
+        ) {
+          setLiveBrowserBanner({
+            active: true,
+            driver: "ai",
+            title: browserRes?.title,
+            url: browserRes?.url,
+          });
+          return;
+        }
+        setLiveBrowserBanner(null);
+      } catch {
+        // ignore transient network errors
+      }
+    };
+
+    void poll();
+    if (browserSheetOpen) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        void poll();
+      }
+    }, 2600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [api, thread.id, thread.kind, isOffline, browserSheetOpen]);
 
   useEffect(() => {
     setStreamsByMsgId({});
@@ -1584,7 +1658,7 @@ export function ChatDetailScreen({
   };
 
   const batchForwardCandidates = useMemo(() => {
-    const q = batchForwardQuery.trim().toLowerCase();
+    const q = (batchForwardQuery ?? "").trim().toLowerCase();
     return snapshot.threads
       .filter((t) => {
         if (batchForwardFilter !== "all" && t.kind !== batchForwardFilter) return false;
@@ -1932,7 +2006,7 @@ export function ChatDetailScreen({
     const members: InlineMentionMember[] = [];
     const seen = new Set<string>();
     const pushMember = (member: InlineMentionMember) => {
-      const trimmed = member.name.trim();
+      const trimmed = (member.name ?? "").trim();
       const key = trimmed.toLowerCase();
       if (!key || seen.has(key)) return;
       seen.add(key);
@@ -2785,8 +2859,8 @@ export function ChatDetailScreen({
                         >
                           {!selectedHeaderBot.isRemoteFriendBot &&
                           (unifiedBrands.length === 0 ||
-                            !selectedHeaderBot.model?.trim() ||
-                            /^gpt-6\.2/i.test(selectedHeaderBot.model.trim()))
+                            !(selectedHeaderBot.model ?? "").trim() ||
+                            /^gpt-6\.2/i.test((selectedHeaderBot.model ?? "").trim()))
                             ? "未绑定模型"
                             : selectedHeaderBot.model || selectedHeaderBot.engine}
                         </div>
@@ -3108,6 +3182,76 @@ export function ChatDetailScreen({
             })()}
           </div>
         </div>
+
+        {/* Floating Live AI Browser / Takeover Banner Pill (1-tap opens MobileBrowserScreenSheet) */}
+        {liveBrowserBanner?.active && !selectedHeaderBot && (
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "center",
+              padding: "4px 12px 0",
+              pointerEvents: "none",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setBrowserSheetOpen(true)}
+              className="tp-tap"
+              style={
+                liveBrowserBanner.driver === "human"
+                  ? {
+                      pointerEvents: "auto",
+                      height: 32,
+                      minHeight: 32,
+                      padding: "0 14px",
+                      borderRadius: 999,
+                      border: "0.5px solid rgba(194, 122, 18, 0.36)",
+                      background: "var(--m-floating-tab-bg)",
+                      backdropFilter: "blur(20px) saturate(180%)",
+                      WebkitBackdropFilter: "blur(20px) saturate(180%)",
+                      boxShadow: "0 6px 18px rgba(0, 0, 0, 0.10)",
+                      color: "var(--status-warning, #c27a12)",
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                    }
+                  : {
+                      pointerEvents: "auto",
+                      height: 32,
+                      minHeight: 32,
+                      padding: "0 14px",
+                      borderRadius: 999,
+                      border: "0.5px solid var(--m-floating-tab-border)",
+                      background: "var(--m-floating-tab-bg)",
+                      backdropFilter: "blur(20px) saturate(180%)",
+                      WebkitBackdropFilter: "blur(20px) saturate(180%)",
+                      boxShadow: "0 6px 18px rgba(0, 0, 0, 0.09)",
+                      color: "var(--m-ink)",
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                    }
+              }
+            >
+              {liveBrowserBanner.driver === "human" ? (
+                <span>🖐 浏览器等待接管 · 点击操作</span>
+              ) : (
+                <>
+                  <span className="tp-m-live-dot" style={{ width: 6, height: 6 }} />
+                  <span>🌐 浏览器执行中 · 观看直播</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Pure Airy Message Stream (glides smoothly beneath floating top nav) */}
@@ -3410,11 +3554,11 @@ export function ChatDetailScreen({
           })}
 
           {standaloneThinkingBots.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 2 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 2 }}>
               {standaloneThinkingBots.map((bot) => {
                 const ink = botInk(bot.avatarColor ?? bot);
                 const isWaitingApproval = bot.turnPhase === "waiting_approval";
-                const haloColor = isWaitingApproval ? "#D97706" : ink;
+                const dotColor = isWaitingApproval ? "#71717A" : ink;
                 const statusText = formatBotPhaseWithActivity(bot);
                 const taskLineInfo = activeTaskLineByBotId.get(bot.id) ?? (standaloneThinkingBots.length === 1 ? activeTaskLineByBotId.get("*") : undefined);
                 const startedAt = taskLineInfo?.startedAt ?? botBusySinceRef.current.get(bot.id) ?? liveNow;
@@ -3448,83 +3592,112 @@ export function ChatDetailScreen({
                         </span>
                       </div>
                       <div
-                        className="tp-msg-bubble-bot-live-wrap"
-                        style={{ "--m-bot-ink": haloColor } as React.CSSProperties}
+                        role="status"
+                        aria-live="polite"
+                        aria-busy="true"
+                        style={{
+                          display: "inline-flex",
+                          flexDirection: "column",
+                          gap: 6,
+                          width: taskLineInfo && taskLineInfo.steps.length > 0 ? "100%" : "fit-content",
+                          maxWidth: "100%",
+                          padding: "7px 11px",
+                          borderRadius: "6px 16px 16px 16px",
+                          background: "#FFFFFF",
+                          border: "0.5px solid rgba(15, 23, 42, 0.08)",
+                          boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
+                        }}
                       >
-                        <div className="tp-msg-bubble-bot-live-inner">
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            minHeight: 20,
+                          }}
+                        >
                           <div
                             style={{
-                              display: "flex",
+                              display: "inline-flex",
                               alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
+                              gap: 7,
+                              minWidth: 0,
+                              flex: 1,
                             }}
                           >
-                            <div
+                            <span
+                              aria-hidden="true"
                               style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                                minWidth: 0,
-                                flex: 1,
+                                width: 6.5,
+                                height: 6.5,
+                                borderRadius: 999,
+                                background: dotColor,
+                                animation: "tp-m-live-pulse 2.2s ease-in-out infinite",
+                                flexShrink: 0,
+                              }}
+                            />
+                            <span
+                              style={{
+                                fontSize: 13,
+                                fontWeight: 500,
+                                lineHeight: 1.25,
+                                color: "#18181B",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
                               }}
                             >
+                              {statusText}
+                            </span>
+                            {elapsedText && (
                               <span
-                                className="tp-m-live-dot"
-                                style={{
-                                  background: haloColor,
-                                  boxShadow: `0 0 6px color-mix(in srgb, ${haloColor} 55%, transparent)`,
-                                  flexShrink: 0,
-                                }}
-                              />
-                              <span
+                                className="tp-tabular"
                                 style={{
                                   fontSize: 11.5,
-                                  fontWeight: 550,
-                                  color: isWaitingApproval ? "#B45309" : "var(--m-ink-2)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
+                                  color: "#A1A1AA",
+                                  flexShrink: 0,
                                   whiteSpace: "nowrap",
                                 }}
                               >
-                                {statusText}
-                                {elapsedText
-                                  ? elapsedMs >= 20_000
-                                    ? ` · 已静默 ${elapsedText} 无新动作`
-                                    : `（${elapsedText}）`
-                                  : ""}
+                                {elapsedMs >= 20_000 ? `· 已静默 ${elapsedText}` : `· ${elapsedText}`}
                               </span>
-                            </div>
-                            {!isWaitingApproval && (
-                              <button
-                                type="button"
-                                disabled={stopping}
-                                onClick={() => void handleStopGeneration(bot.id)}
-                                className="tp-tap"
-                                style={{
-                                  height: 22,
-                                  minHeight: 22,
-                                  minWidth: 0,
-                                  padding: "0 8px",
-                                  borderRadius: 999,
-                                  border: "0.5px solid var(--m-border)",
-                                  background: "transparent",
-                                  color: "var(--m-ink-2)",
-                                  fontSize: 11,
-                                  fontWeight: 550,
-                                  flexShrink: 0,
-                                  opacity: stopping ? 0.55 : 1,
-                                  cursor: "pointer",
-                                }}
-                              >
-                                {stopping ? "停止中…" : "停止"}
-                              </button>
                             )}
                           </div>
-                          {taskLineInfo && taskLineInfo.steps.length > 0 && (
-                            <MobileLiveStepsChecklist steps={taskLineInfo.steps} accentColor={haloColor} />
+                          {!isWaitingApproval && (
+                            <button
+                              type="button"
+                              disabled={stopping}
+                              onClick={() => void handleStopGeneration(bot.id)}
+                              aria-label="停止当前任务"
+                              className="tp-tap"
+                              style={{
+                                height: 22,
+                                minHeight: 22,
+                                minWidth: 0,
+                                padding: "0 8px",
+                                borderRadius: 999,
+                                border: "0.5px solid rgba(15, 23, 42, 0.12)",
+                                background: "transparent",
+                                color: "#71717A",
+                                fontSize: 11,
+                                fontWeight: 500,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 3.5,
+                                flexShrink: 0,
+                                opacity: stopping ? 0.55 : 1,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <Square size={8} fill="currentColor" aria-hidden="true" />
+                              <span>{stopping ? "停止中" : "停止"}</span>
+                            </button>
                           )}
                         </div>
+                        {taskLineInfo && taskLineInfo.steps.length > 0 && (
+                          <MobileLiveStepsChecklist steps={taskLineInfo.steps} accentColor={dotColor} />
+                        )}
                       </div>
                     </div>
                   </div>
@@ -4327,7 +4500,7 @@ export function ChatDetailScreen({
                       ]
                     : []),
                   ...(snapshot.skills ?? []).map((sk) => {
-                    const slug = (sk.slug || sk.name).replace(/^\/+/, "").trim();
+                    const slug = (sk.slug || sk.name || "").replace(/^\/+/, "").trim();
                     return {
                       cmd: `/${slug}`,
                       title: sk.name,
@@ -4889,6 +5062,23 @@ export function ChatDetailScreen({
           onClose={() => setForwardSource(null)}
         />
       )}
+
+      <MobileBrowserScreenSheet
+        open={browserSheetOpen}
+        roomId={thread.id}
+        roomTitle={thread.title}
+        api={api}
+        onClose={() => setBrowserSheetOpen(false)}
+        onDriverChange={(nextDriver) => {
+          setLiveBrowserBanner((prev) =>
+            prev
+              ? { ...prev, driver: nextDriver }
+              : nextDriver === "human" || nextDriver === "ai"
+                ? { active: true, driver: nextDriver }
+                : null,
+          );
+        }}
+      />
 
       {batchForwardMode && (
         <div

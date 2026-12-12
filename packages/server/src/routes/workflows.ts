@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { LiveTaskCardPayload, LiveTaskCardPhase, Message, ModuleRoutingRule } from "@3pace/shared";
 import { saveModelDomainPrefs, syncArtificialAnalysisScoreboard } from "../ai/aa-sync.ts";
+import { resolveThreadExecutionWorkspace } from "../ai/mcp-bridge.ts";
 import { resolveRequestActor } from "../vault/doc-access.ts";
 import { saveAaApiKey } from "../ai/engines.ts";
 import { type ModelLabArenaInput, runModelLabArena, activeRunRequester } from "../ai/runner.ts";
@@ -9,6 +10,7 @@ import { executeGreenlightedPlanForBot, pushMessageToP2pIfRegistered, stopThread
 import { handleEntityMutations } from "../crud-handlers.ts";
 import { type ThreePaceStore } from "../db.ts";
 import { type ExportSelectionOptions, buildSelectiveRedactedExport } from "../fs-ops.ts";
+import { buildRealWorkflowAgentExecutorForStore } from "../routes-ext.ts";
 import { composioToolkitsApiBase, getComposioStatus, loadComposioConfig, relayComposioMcp } from "../runtime/composio.ts";
 import { buildHtmlEmailWithSignature, resolveEffectiveMailSignature } from "../runtime/mail-hub.ts";
 import { registerP2pAndMiniAppRoutes } from "../routes-p2p-miniapp.ts";
@@ -18,6 +20,8 @@ import { MCP_SESSION_HEADER, resolveToolInvokeCaller } from "../runtime/mcp-sess
 import { executeRoutineNow } from "../runtime/scheduler.ts";
 import { controlThreadLoop } from "../runtime/loop-engine.ts";
 import { cancelWakeup, createWakeup, fireWakeupNow, listWakeups } from "../runtime/wakeups.ts";
+import { resolveWorkflowApprovalGate } from "../runtime/workflow-compiler.ts";
+import { getWorkflowNetRun, listWorkflowNetRuns, resolveWorkflowNetGate } from "../runtime/workflow-net.ts";
 import { requestMacPermission } from "../system-permissions.ts";
 import { type ToolInvokeInput, findActiveBubbleAnchorMessage, invokeBrowserToolAsync, invokeRegisteredTool, invokeRenderPdfTemplateAsync, invokeShellExecAsync } from "../tool-registry.ts";
 import { matchPath, sendJson } from "./http.ts";
@@ -625,6 +629,134 @@ export async function handleInternalNotifyWorkflowRoutes(
   const { store, p2pMiniApp } = ctx;
   void req;
   void url;
+
+  const actionCardResolveParams =
+    method === "POST" ? matchPath(pathname, "/api/action-cards/:cardId/resolve") : null;
+  if (actionCardResolveParams?.cardId) {
+    const cardId = decodeURIComponent(actionCardResolveParams.cardId);
+    const snapRO = store.getSnapshotReadOnly();
+    let cardMessage: Message | null = null;
+    for (const msgs of Object.values(snapRO.messagesByThread)) {
+      const found = msgs.find((m) => m.actionCard?.id === cardId);
+      if (found) {
+        cardMessage = found;
+        break;
+      }
+    }
+
+    const cardObj = cardMessage?.actionCard as Record<string, unknown> | undefined;
+    const cardMeta =
+      cardObj?.metadata && typeof cardObj.metadata === "object"
+        ? (cardObj.metadata as Record<string, unknown>)
+        : undefined;
+    const msgObj = cardMessage as unknown as Record<string, unknown> | undefined;
+
+    const pickNonEmptyString = (...vals: unknown[]): string => {
+      for (const v of vals) {
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+      return "";
+    };
+
+    const liveCardObj = cardMessage?.liveTaskCard as Record<string, unknown> | undefined;
+    const explicitWorkflowRunId = pickNonEmptyString(
+      body.workflowRunId,
+      cardObj?.workflowRunId,
+      cardMeta?.workflowRunId,
+      msgObj?.workflowRunId,
+      liveCardObj?.workflowRunId,
+    );
+    const explicitTaskLineId = pickNonEmptyString(
+      body.taskLineId,
+      cardObj?.taskLineId,
+      cardMeta?.taskLineId,
+      cardMessage?.liveTaskCard?.taskLineId,
+    );
+    const isApprovalGateCard =
+      typeof cardObj?.kind === "string" && cardObj.kind.trim().toLowerCase() === "approval_gate";
+
+    const allRuns = listWorkflowNetRuns(store);
+    const targetRun =
+      allRuns.find((r) => r.status === "waiting_gate" && r.pendingGateCardId === cardId) ??
+      (explicitWorkflowRunId ? getWorkflowNetRun(store, explicitWorkflowRunId) : null) ??
+      (isApprovalGateCard && cardMessage?.threadId
+        ? allRuns.find((r) => r.status === "waiting_gate" && r.threadId === cardMessage!.threadId) ?? null
+        : null);
+
+    if (targetRun || explicitWorkflowRunId || isApprovalGateCard) {
+      const rawResolution = String(body.resolution ?? body.decision ?? body.status ?? "approved_once")
+        .trim()
+        .toLowerCase();
+      const isDenied =
+        rawResolution === "denied" ||
+        rawResolution === "reject" ||
+        rawResolution === "rejected" ||
+        rawResolution === "cancel" ||
+        rawResolution === "cancelled";
+      const gateDecision: "approve" | "reject" = isDenied ? "reject" : "approve";
+      const cardFinalStatus: "approved_once" | "denied" = isDenied ? "denied" : "approved_once";
+      const comment = typeof body.comment === "string" ? body.comment : undefined;
+
+      const markCardResolvedInStore = () => {
+        store.mutate("workflow_approval_gate_card_resolved", (draft) => {
+          const now = Date.now();
+          for (const msgs of Object.values(draft.messagesByThread)) {
+            for (const m of msgs) {
+              if (m.actionCard?.id === cardId && m.actionCard.status === "pending") {
+                m.actionCard.status = cardFinalStatus;
+                m.actionCard.resolvedAt = now;
+              }
+            }
+          }
+          if (Array.isArray(draft.needsYou)) {
+            draft.needsYou = draft.needsYou.filter((n) => n.actionCardId !== cardId);
+          }
+        });
+      };
+
+      if (targetRun) {
+        const ws = resolveThreadExecutionWorkspace(store.getSnapshot(), targetRun.threadId ?? undefined);
+        const executor = buildRealWorkflowAgentExecutorForStore(store, body.dryRun === true);
+        const gateRes = await resolveWorkflowNetGate(store, targetRun.id, {
+          decision: gateDecision,
+          ...(comment !== undefined ? { comment } : {}),
+          ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
+          ...(ws.cwd ? { cwd: ws.cwd } : {}),
+          ...(executor ? { executeAgentNode: executor } : {}),
+        });
+        if (gateRes.ok) {
+          markCardResolvedInStore();
+        }
+        sendJson(res, gateRes.status ?? (gateRes.ok ? 200 : 400), {
+          ok: gateRes.ok,
+          workflowRunId: targetRun.id,
+          workflowNetRun: gateRes.run,
+          ...(gateRes.error ? { error: gateRes.error } : {}),
+        });
+        return true;
+      }
+
+      if (explicitTaskLineId) {
+        const tlGateRes = resolveWorkflowApprovalGate(store, explicitTaskLineId, {
+          decision: isDenied ? "rework" : "approve",
+          ...(comment ? { feedback: comment } : {}),
+        });
+        if (tlGateRes.ok) {
+          markCardResolvedInStore();
+        }
+        sendJson(res, tlGateRes.status ?? (tlGateRes.ok ? 200 : 400), tlGateRes);
+        return true;
+      }
+
+      sendJson(res, 404, {
+        ok: false,
+        error: explicitWorkflowRunId
+          ? `Workflow Net run not found: ${explicitWorkflowRunId}`
+          : `Workflow approval gate target not found for action card: ${cardId}`,
+      });
+      return true;
+    }
+  }
 
   if (method === "POST" && (pathname === "/api/internal/notify" || pathname === "/api/notifiers/send")) {
     const rawText = typeof body.text === "string" ? body.text : "";

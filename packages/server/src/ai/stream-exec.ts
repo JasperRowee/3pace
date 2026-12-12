@@ -67,8 +67,16 @@ export interface LlmTokenUsage {
   cacheHitRatio: number;
 }
 
+export const MAX_STREAM_EVENT_CHARS = 32_768;
+
+function capEventText(text: string, maxChars = MAX_STREAM_EVENT_CHARS): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n…[truncated ${text.length - maxChars} chars]`;
+}
+
 export type CliStreamEvent =
   | { kind: "text"; text: string; isFullMessage?: boolean }
+  | { kind: "thinking"; text: string }
   | { kind: "status"; statusText: string }
   | { kind: "session"; sessionId: string }
   | { kind: "tool_event"; tool: CliToolEvent }
@@ -92,6 +100,7 @@ export interface RunCliEngineOptions {
   codexConfigOverrides?: string[];
   systemPrompt?: string;
   onStatus?: (statusText: string) => void;
+  onThinking?: (thinkingText: string) => void;
   onToolEvent?: (tool: CliToolEvent) => void;
   onSessionId?: (sessionId: string) => void;
   onUsage?: (usage: LlmTokenUsage) => void;
@@ -173,10 +182,14 @@ function extractToolUseId(rec: Record<string, unknown>, toolInfo?: Record<string
 }
 
 function extractToolResultPayload(rec: Record<string, unknown>): unknown {
-  if (rec.result !== undefined) return rec.result;
-  if (rec.output !== undefined) return rec.output;
-  if (rec.data !== undefined) return rec.data;
-  if (typeof rec.content === "string") return rec.content;
+  const capIfString = (val: unknown): unknown =>
+    typeof val === "string" ? capEventText(val) : val;
+  if (rec.result !== undefined) return capIfString(rec.result);
+  if (rec.output !== undefined) return capIfString(rec.output);
+  if (rec.aggregated_output !== undefined) return capIfString(rec.aggregated_output);
+  if (rec.tool_output !== undefined) return capIfString(rec.tool_output);
+  if (rec.data !== undefined) return capIfString(rec.data);
+  if (typeof rec.content === "string") return capEventText(rec.content);
   if (Array.isArray(rec.content)) {
     const texts: string[] = [];
     for (const block of rec.content) {
@@ -186,7 +199,7 @@ function extractToolResultPayload(rec: Record<string, unknown>): unknown {
         texts.push((block as Record<string, unknown>).text as string);
       }
     }
-    if (texts.length > 0) return texts.join("\n");
+    if (texts.length > 0) return capEventText(texts.join("\n"));
     return rec.content;
   }
   if (rec.content && typeof rec.content === "object") return rec.content;
@@ -201,10 +214,12 @@ function extractToolResultEvent(rec: Record<string, unknown>): CliToolEvent | nu
   const rawResult = extractToolResultPayload(rec);
   const rawSummary =
     typeof rec.summary === "string" && rec.summary.trim()
-      ? rec.summary.trim()
+      ? capEventText(rec.summary.trim())
       : typeof rec.content === "string" && rec.content.trim()
-        ? rec.content.trim().slice(0, 120)
-        : undefined;
+        ? capEventText(rec.content.trim())
+        : typeof rawResult === "string" && rawResult.trim()
+          ? capEventText(rawResult.trim())
+          : undefined;
   const statusRaw = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
   const isError =
     rec.is_error === true ||
@@ -219,6 +234,29 @@ function extractToolResultEvent(rec: Record<string, unknown>): CliToolEvent | nu
     ...(rawSummary ? { summary: rawSummary } : {}),
     ...(rawResult !== undefined ? { result: rawResult } : {}),
   };
+}
+
+function extractReasoningText(rec: Record<string, unknown>): string | null {
+  for (const key of ["thinking", "thought", "thinking_delta", "thought_delta", "reasoning", "reasoning_content", "text"] as const) {
+    const val = rec[key];
+    if (typeof val === "string" && val.length > 0) {
+      return capEventText(val);
+    }
+  }
+  if (typeof rec.summary === "string" && rec.summary.length > 0) {
+    return capEventText(rec.summary);
+  }
+  if (Array.isArray(rec.summary)) {
+    const parts: string[] = [];
+    for (const part of rec.summary) {
+      if (typeof part === "string" && part) parts.push(part);
+      else if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+        parts.push((part as Record<string, unknown>).text as string);
+      }
+    }
+    if (parts.length > 0) return capEventText(parts.join("\n"));
+  }
+  return null;
 }
 
 function extractToolEventFromRecord(
@@ -255,7 +293,8 @@ function extractToolEventFromRecord(
     rawState === "DONE" || rawState === "COMPLETED" || rawState === "SUCCESS" || rawState === "FINISHED"
       ? "done"
       : fallbackState ?? "running";
-  const summary = typeof rec.summary === "string" && rec.summary.trim() ? rec.summary.trim() : undefined;
+  const summary = typeof rec.summary === "string" && rec.summary.trim() ? capEventText(rec.summary.trim()) : undefined;
+  const result = extractToolResultPayload(rec);
   const toolUseId = extractToolUseId(rec, toolInfo);
   return {
     name: rawName.trim(),
@@ -263,6 +302,7 @@ function extractToolEventFromRecord(
     ...(toolUseId ? { toolUseId } : {}),
     ...(input ? { input } : {}),
     ...(summary ? { summary } : {}),
+    ...(result !== undefined ? { result } : {}),
   };
 }
 
@@ -279,32 +319,32 @@ function extractToolTarget(input?: Record<string, unknown>): string | null {
   if (filePath) {
     const clean = filePath.replace(/\/+$/, "");
     const seg = clean.split(/[\\/]/).filter(Boolean).pop() ?? clean;
-    return seg.slice(0, 48);
+    return capEventText(seg, MAX_STREAM_EVENT_CHARS);
   }
   const cmd = pickStr("command", "CommandLine", "cmd");
   if (cmd) {
-    return cmd.replace(/\s+/g, " ").slice(0, 48);
+    return capEventText(cmd.replace(/\s+/g, " "), MAX_STREAM_EVENT_CHARS);
   }
   const url = pickStr("url", "Url");
   if (url) {
     try {
       const parsed = new URL(url);
       const compact = `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
-      return compact.slice(0, 48);
+      return capEventText(compact, MAX_STREAM_EVENT_CHARS);
     } catch {
-      return url.slice(0, 48);
+      return capEventText(url, MAX_STREAM_EVENT_CHARS);
     }
   }
   const query = pickStr("query", "Query", "pattern", "Pattern", "appId", "miniAppId", "appName", "name", "title", "Role", "role");
   if (query) {
-    return query.replace(/\s+/g, " ").slice(0, 40);
+    return capEventText(query.replace(/\s+/g, " "), MAX_STREAM_EVENT_CHARS);
   }
   return null;
 }
 
 function formatToolStatus(name: unknown, input?: Record<string, unknown>, fallback = "正在调用工具…"): string {
   if (typeof name === "string" && name.trim()) {
-    const cleanName = name.trim().slice(0, 40);
+    const cleanName = name.trim();
     const target = extractToolTarget(input);
     return target ? `正在调用工具: ${cleanName} · ${target}` : `正在调用工具: ${cleanName}`;
   }
@@ -541,7 +581,7 @@ export function mergeStreamTextChunk(
 function formatCommandStatus(command: unknown): string {
   if (typeof command === "string" && command.trim()) {
     const compact = command.trim().replace(/\s+/g, " ");
-    return `正在执行命令: ${compact.slice(0, 36)}`;
+    return `正在执行命令: ${capEventText(compact, MAX_STREAM_EVENT_CHARS)}`;
   }
   return "正在执行命令…";
 }
@@ -672,12 +712,12 @@ function extractSessionId(evt: Record<string, unknown>): string | null {
 
 function formatStepStatus(step: unknown): string {
   if (typeof step === "string" && step.trim()) {
-    return `正在执行：${step.trim().replace(/\s+/g, " ").slice(0, 40)}`;
+    return `正在执行：${capEventText(step.trim().replace(/\s+/g, " "), MAX_STREAM_EVENT_CHARS)}`;
   }
   const rec = asRecord(step);
   const label = rec?.title ?? rec?.name ?? rec?.label ?? rec?.step;
   if (typeof label === "string" && label.trim()) {
-    return `正在执行：${label.trim().replace(/\s+/g, " ").slice(0, 40)}`;
+    return `正在执行：${capEventText(label.trim().replace(/\s+/g, " "), MAX_STREAM_EVENT_CHARS)}`;
   }
   return "正在执行步骤…";
 }
@@ -696,7 +736,7 @@ function formatGenericStatus(raw: unknown): string | null {
   if (lower === "in_progress" || lower === "running" || lower === "working" || lower === "processing") {
     return "正在处理…";
   }
-  return trimmed.slice(0, 60);
+  return capEventText(trimmed, MAX_STREAM_EVENT_CHARS);
 }
 
 function extractBlockStatus(block: Record<string, unknown>): string | null {
@@ -749,6 +789,11 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
   const pushText = (text: string, isFullMessage = false) => {
     if (text) events.push({ kind: "text", text, ...(isFullMessage ? { isFullMessage: true } : {}) });
   };
+  const pushThinking = (text: string | null | undefined) => {
+    if (typeof text === "string" && text.length > 0) {
+      events.push({ kind: "thinking", text: capEventText(text) });
+    }
+  };
 
   try {
     const evt = JSON.parse(trimmed) as Record<string, unknown>;
@@ -794,6 +839,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         } else {
           const delta = asRecord(inner?.delta);
           if (delta?.type === "thinking_delta" || typeof delta?.thinking === "string") {
+            pushThinking(typeof delta?.thinking === "string" ? delta.thinking : null);
             pushStatus("正在思考…");
           } else if (typeof delta?.text === "string") {
             pushText(delta.text);
@@ -805,6 +851,9 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         const cb = asRecord(evt.content_block);
         if (cb) {
           pushStatus(extractBlockStatus(cb));
+          if (cb.type === "thinking") {
+            pushThinking(extractReasoningText(cb));
+          }
           if (cb.type === "tool_use" || cb.type === "tool_call" || cb.type === "function_call") {
             const te = extractToolEventFromRecord(cb, "running");
             if (te && !(isNestedSubagent && isTaskListOverwritingTool(te.name))) {
@@ -817,6 +866,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
       if (evt.type === "content_block_delta") {
         const delta = asRecord(evt.delta);
         if (delta?.type === "thinking_delta" || typeof delta?.thinking === "string") {
+          pushThinking(typeof delta?.thinking === "string" ? delta.thinking : null);
           pushStatus("正在思考…");
         } else if (typeof delta?.text === "string") {
           pushText(delta.text);
@@ -830,6 +880,9 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           for (const part of content) {
             const block = asRecord(part);
             if (block) {
+              if (block.type === "thinking") {
+                pushThinking(extractReasoningText(block));
+              }
               if (block.type === "tool_use" || block.type === "tool_call" || block.type === "function_call") {
                 const te = extractToolEventFromRecord(block, "running");
                 if (te && !(isNestedSubagent && isTaskListOverwritingTool(te.name))) {
@@ -885,16 +938,86 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           pushText(item.text);
           return events;
         }
+        if (item.type === "reasoning") {
+          pushThinking(extractReasoningText(item));
+          pushStatus("正在思考…");
+          return events;
+        }
+        const doneFallback = evt.type === "item.completed" ? "done" : "running";
+        const itemStatusStr = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+        const itemState: "running" | "done" | "error" =
+          itemStatusStr === "failed" || itemStatusStr === "error" || (typeof item.exit_code === "number" && item.exit_code !== 0)
+            ? "error"
+            : itemStatusStr === "completed" || itemStatusStr === "done" || itemStatusStr === "success"
+              ? "done"
+              : doneFallback;
+        if (item.type === "command_execution") {
+          const cmd = typeof item.command === "string" ? capEventText(item.command) : undefined;
+          const out = extractToolResultPayload(item);
+          const toolUseId = extractToolUseId(item);
+          events.push({
+            kind: "tool_event",
+            tool: {
+              name: "command_execution",
+              state: itemState,
+              ...(toolUseId ? { toolUseId } : {}),
+              ...(cmd ? { input: { command: cmd }, summary: cmd } : {}),
+              ...(out !== undefined ? { result: out } : {}),
+            },
+          });
+          pushStatus(formatCommandStatus(item.command));
+          return events;
+        }
+        if (item.type === "file_change") {
+          const toolUseId = extractToolUseId(item);
+          const changes = item.changes ?? item.files ?? item.path;
+          const out = extractToolResultPayload(item);
+          events.push({
+            kind: "tool_event",
+            tool: {
+              name: "file_change",
+              state: itemState,
+              ...(toolUseId ? { toolUseId } : {}),
+              ...(changes !== undefined ? { input: { changes } } : {}),
+              ...(out !== undefined ? { result: out } : {}),
+            },
+          });
+          pushStatus("正在修改文件…");
+          return events;
+        }
+        if (item.type === "mcp_tool_call") {
+          const te = extractToolEventFromRecord(item, doneFallback);
+          if (te) {
+            events.push({ kind: "tool_event", tool: { ...te, state: itemState } });
+          } else {
+            const rawToolName = item.tool ?? item.name ?? item.server;
+            const mcpName = typeof rawToolName === "string" && rawToolName.trim() ? rawToolName.trim() : "mcp_tool_call";
+            const input = asRecord(item.arguments) ?? asRecord(item.input) ?? asRecord(item.params);
+            const out = extractToolResultPayload(item);
+            const toolUseId = extractToolUseId(item);
+            events.push({
+              kind: "tool_event",
+              tool: {
+                name: mcpName,
+                state: itemState,
+                ...(toolUseId ? { toolUseId } : {}),
+                ...(input ? { input } : {}),
+                ...(out !== undefined ? { result: out } : {}),
+              },
+            });
+          }
+          const itemStatus = extractBlockStatus(item);
+          if (itemStatus) pushStatus(itemStatus);
+          return events;
+        }
         const itemStatus = extractBlockStatus(item);
         if (
           item.type === "tool_call" ||
-          item.type === "mcp_tool_call" ||
           item.type === "function_call" ||
           item.type === "tool_use" ||
           item.type === "collab_tool_call" ||
           item.type === "todo_list"
         ) {
-          const doneFallback = evt.type === "item.completed" ? "done" : "running";
           const te = extractToolEventFromRecord(item, doneFallback);
           if (te) events.push({ kind: "tool_event", tool: te });
         }
@@ -996,6 +1119,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           typeof su.thinking_delta === "string" ||
           typeof su.thought_delta === "string"
         ) {
+          pushThinking(extractReasoningText(su));
           pushStatus("正在思考…");
         } else if (stepType === "agent_response") {
           if (typeof su.text_delta === "string" && su.text_delta) {
@@ -1043,6 +1167,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
             typeof delta?.thinking === "string" ||
             typeof delta?.thought === "string"
           ) {
+            pushThinking(extractReasoningText(delta));
             pushStatus("正在思考…");
           } else if (typeof delta?.text === "string") {
             pushText(delta.text);
@@ -1069,6 +1194,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           typeof delta?.thinking === "string" ||
           typeof delta?.thought === "string"
         ) {
+          pushThinking(extractReasoningText(delta));
           pushStatus("正在思考…");
         } else if (typeof delta?.text === "string") {
           pushText(delta.text);
@@ -1123,7 +1249,7 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
         const content = msgRec.content;
         if (typeof content === "string") {
           if (evt.role === "status" || msgRec.role === "status" || evt.subtype === "status") {
-            pushStatus(formatGenericStatus(content) ?? content.slice(0, 60));
+            pushStatus(formatGenericStatus(content) ?? capEventText(content));
           } else {
             pushText(content, true);
           }
@@ -1142,10 +1268,10 @@ export function parseCliEvent(engine: AiEngineId, line: string): CliStreamEvent[
           if (textParts) pushText(textParts, true);
         } else if (evt.type === "message") {
           if (typeof evt.message === "string" && evt.message.trim()) {
-            pushStatus(formatGenericStatus(evt.message) ?? evt.message.trim().slice(0, 60));
+            pushStatus(formatGenericStatus(evt.message) ?? capEventText(evt.message.trim()));
           } else if (typeof evt.text === "string" && evt.text) {
             if (evt.role === "status" || evt.subtype === "status") {
-              pushStatus(formatGenericStatus(evt.text) ?? evt.text.slice(0, 60));
+              pushStatus(formatGenericStatus(evt.text) ?? capEventText(evt.text));
             } else {
               pushText(evt.text, true);
             }
@@ -1530,6 +1656,8 @@ export async function runCliEngine(
             lastSessionId = evt.sessionId;
             options?.onSessionId?.(evt.sessionId);
           }
+        } else if (evt.kind === "thinking") {
+          options?.onThinking?.(evt.text);
         } else if (evt.kind === "status") {
           if (/^(?:调用|执行|读取|编辑|运行|搜索|查看|检查)/.test(evt.statusText.trim())) {
             flushPreToolSegment();
@@ -1844,6 +1972,7 @@ export interface RunOpenAiStreamOptions {
   toolExecutor?: OpenAiToolExecutor;
   maxToolIterations?: number;
   onStatus?: (statusText: string) => void;
+  onThinking?: (thinkingText: string) => void;
   onToolEvent?: (tool: CliToolEvent) => void;
   onUsage?: (usage: LlmTokenUsage) => void;
 }
@@ -1863,7 +1992,7 @@ type OpenAiChatMessage =
   | { role: "assistant"; content: string | null; tool_calls?: ChatCompletionToolCall[] }
   | { role: "tool"; tool_call_id: string; content: string };
 
-const MAX_TOOL_OUTPUT_CHARS = 24_000;
+const MAX_TOOL_OUTPUT_CHARS = MAX_STREAM_EVENT_CHARS;
 
 async function executeSingleOpenAiTurn(
   endpointUrl: string,
@@ -1874,6 +2003,7 @@ async function executeSingleOpenAiTurn(
   onDelta: (chunk: string) => void,
   onActivity?: () => void,
   onUsage?: (usage: LlmTokenUsage) => void,
+  onThinking?: (thinkingText: string) => void,
 ): Promise<{ text: string; toolCalls: ChatCompletionToolCall[]; status: number }> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (apiKey && apiKey.trim()) {
@@ -1898,6 +2028,8 @@ async function executeSingleOpenAiTurn(
       choices?: Array<{
         message?: {
           content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
           tool_calls?: Array<{
             id?: string;
             type?: string;
@@ -1907,6 +2039,12 @@ async function executeSingleOpenAiTurn(
       }>;
     };
     const msg = json.choices?.[0]?.message;
+    const reasoning = typeof msg?.reasoning_content === "string"
+      ? msg.reasoning_content
+      : typeof msg?.reasoning === "string"
+        ? msg.reasoning
+        : "";
+    if (reasoning) onThinking?.(capEventText(reasoning));
     const text = typeof msg?.content === "string" ? msg.content : "";
     if (text) onDelta(text);
     const jsonUsage = extractTokenUsageFromRecord(json as unknown as Record<string, unknown>);
@@ -1938,6 +2076,8 @@ async function executeSingleOpenAiTurn(
         choices?: Array<{
           delta?: {
             content?: string | null;
+            reasoning_content?: string | null;
+            reasoning?: string | null;
             tool_calls?: Array<{
               index?: number;
               id?: string;
@@ -1950,6 +2090,15 @@ async function executeSingleOpenAiTurn(
       const delta = json.choices?.[0]?.delta;
       const chunkUsage = extractTokenUsageFromRecord(json as unknown as Record<string, unknown>);
       if (chunkUsage) onUsage?.(chunkUsage);
+      const reasoningDelta =
+        typeof delta?.reasoning_content === "string" && delta.reasoning_content.length > 0
+          ? delta.reasoning_content
+          : typeof delta?.reasoning === "string" && delta.reasoning.length > 0
+            ? delta.reasoning
+            : "";
+      if (reasoningDelta) {
+        onThinking?.(capEventText(reasoningDelta));
+      }
       if (typeof delta?.content === "string" && delta.content.length > 0) {
         turnText += delta.content;
         onDelta(delta.content);
@@ -2065,6 +2214,7 @@ export async function runOpenAiStream(
         onDelta,
         onActivity,
         options?.onUsage,
+        options?.onThinking,
       );
     } catch (err) {
       const status = (err as { status?: number })?.status;
@@ -2080,6 +2230,7 @@ export async function runOpenAiStream(
           onDelta,
           onActivity,
           options?.onUsage,
+          options?.onThinking,
         );
       } else {
         throw err;

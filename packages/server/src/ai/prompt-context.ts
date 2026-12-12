@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -30,6 +31,11 @@ import { hasConnectedComposioEmailSync } from "../runtime/composio.ts";
 import { getActiveLanguagePack } from "../runtime/i18n-packs.ts";
 import { listImPlugins } from "../runtime/im-plugins.ts";
 import { renderPdfCapsuleForBot } from "../runtime/pdf-ai-context.ts";
+import {
+  type PendingItem,
+  getPendingLedger,
+  renderPendingLedgerTail,
+} from "../runtime/pending-ledger.ts";
 import { listVaultKeys, loadUserSettings } from "../runtime/settings-store.ts";
 import { authorizeCapsuleRead, renderDocSelectionForBot, renderSheetSelectionForBot } from "../tool-doc-ops.ts";
 import { evaluateDocAccess, resolveVaultActor, type VaultActor } from "../vault/doc-access.ts";
@@ -349,6 +355,10 @@ export function buildDynamicTurnContext(
     /** Optional store/bridge for injecting active learning rules & privacy-bounded session recall */
     store?: ThreePaceStore;
     kernelBridge?: KernelBridge | null;
+    /** Per-turn policy override when userPrompt changes the turn policy relative to the static prefix */
+    turnPolicyOverride?: string | null;
+    /** Open/waiting pending ledger items rendered as the last dynamic section */
+    pendingLedgerItems?: PendingItem[];
   },
 ): string {
   const includeHistory = options?.includeHistory !== false;
@@ -494,6 +504,11 @@ export function buildDynamicTurnContext(
     if (mandatoryWfDirective) {
       parts.push(mandatoryWfDirective);
     }
+  }
+
+  // 5b. Per-turn policy override (only when user-text-dependent policy differs from static prefix policy)
+  if (options?.turnPolicyOverride && options.turnPolicyOverride.trim()) {
+    parts.push(`[Turn Policy Override]\n${options.turnPolicyOverride.trim()}`);
   }
 
   // 6. Current turn timestamp (strictly in dynamicContext, NEVER in static prefix)
@@ -644,6 +659,14 @@ export function buildDynamicTurnContext(
       } catch {
         // Recall injection must never disrupt prompt construction
       }
+    }
+  }
+
+  // 10. Pending Ledger tail (strictly the LAST dynamic section, after front-desk snapshot & recall)
+  if (options?.pendingLedgerItems && options.pendingLedgerItems.length > 0) {
+    const ledgerTail = renderPendingLedgerTail(options.pendingLedgerItems, nowDate.getTime());
+    if (ledgerTail) {
+      parts.push(ledgerTail);
     }
   }
 
@@ -930,82 +953,54 @@ function buildSuperpowersActiveGuidance(userPrompt: string): string | null {
   return `[Superpowers Active Guidance] Before editing, invoke read_skill for ${unique.join(" / ")} to follow the structured engineering checklist.`;
 }
 
-export function buildSplitPromptContext(
+export interface StaticPrefixInputs {
+  snap: AppBootstrapSnapshot;
+  threadId: string;
+  bot: Bot;
+  isGroup: boolean;
+  store?: ThreePaceStore;
+  workflowSnapshot?: TurnWorkflowSnapshot;
+  locale?: string;
+  sessionRole?: "worker" | "front";
+  readOnly?: boolean;
+  permissionMode?: TurnPermissionMode;
+  emailConnected?: boolean;
+  serverPort?: number | string | null;
+}
+
+/** Exposed for tests: sha256 of the static prefix. */
+export function hashStaticPromptPrefix(prefix: string): string {
+  return crypto.createHash("sha256").update(prefix, "utf8").digest("hex");
+}
+
+const DISCUSS_INTENT_DIRECTIVE_MARKER = "\n【本轮讨论产出要求";
+
+function splitDiscussPolicyDirective(directive: string): {
+  invariantPrefix: string;
+  intentDirective: string | null;
+} {
+  const idx = directive.indexOf(DISCUSS_INTENT_DIRECTIVE_MARKER);
+  if (idx < 0) {
+    return { invariantPrefix: directive, intentDirective: null };
+  }
+  return {
+    invariantPrefix: directive.slice(0, idx).trimEnd(),
+    intentDirective: directive.slice(idx + 1).trim(),
+  };
+}
+
+function resolveTurnPolicyInputsForContext(
   snap: AppBootstrapSnapshot,
   threadId: string,
   bot: Bot,
-  isGroup: boolean,
-  contextCapsule?: FileContextCapsule | null,
-  store?: ThreePaceStore,
-  workflowSnapshot?: TurnWorkflowSnapshot,
-  userPrompt?: string,
-  options?: {
+  workflowSnapshot: TurnWorkflowSnapshot | undefined,
+  options: {
     sessionRole?: "worker" | "front";
-    workerSnapshot?: ActiveWorkerSnapshot | null;
-    steeringQueuedForWorker?: boolean;
     readOnly?: boolean;
     permissionMode?: TurnPermissionMode;
-    emailConnected?: boolean;
-    serverPort?: number | string | null;
-    /** sender of the message carrying `contextCapsule` */
-    requesterUserId?: string | null;
-  },
-): SplitPromptContext {
-  const settings = store ? loadUserSettings(store) : null;
-  const activePack = store ? getActiveLanguagePack(store.dataDir) : null;
-  const activeLocale = activePack?.locale ?? snap.locale ?? "en-US";
-  const localizeSkillMeta = (skill: { id: string; slug: string; name: string; description?: string }) => {
-    const packSkill = activePack?.skills?.[skill.slug] ?? activePack?.skills?.[skill.id];
-    if (packSkill) {
-      return {
-        name: packSkill.name || skill.name,
-        description: packSkill.description || skill.description || "",
-      };
-    }
-    const entry = BUILTIN_SKILL_I18N[skill.id] ?? BUILTIN_SKILL_I18N[skill.slug];
-    if (activeLocale === "en-US" && entry) {
-      return { name: entry.enName, description: entry.enDesc };
-    }
-    return { name: skill.name, description: skill.description ?? "" };
-  };
-  const parts: string[] = [
-    `You are ${bot.name} (${bot.title}).`,
-    bot.systemPrompt,
-    THREEPACE_PLATFORM_HANDBOOK,
-    bot.memoryGeneral ? `[General Memory]\n${bot.memoryGeneral}` : "",
-  ];
-
-  if (activePack?.systemPrompt) {
-    parts.push(activePack.systemPrompt);
-  } else if (activeLocale === "en-US") {
-    parts.push(
-      "[Workspace Language: English (en-US) — Respond, plan, and summarize in clear, concise English unless the user explicitly writes in another language.]",
-    );
-  } else if (activeLocale) {
-    const matchedPack = (snap.languagePacks ?? []).find((p) => p.locale === activeLocale);
-    const nativeName = activePack?.nativeName || matchedPack?.nativeName || matchedPack?.name || activeLocale;
-    parts.push(`[Workspace Language: ${nativeName} (${activeLocale})]`);
-  }
-
-  const shieldPrivateInGroup = settings ? settings.security.shieldPrivateMem : false;
-  const allowPrivateMem = !isGroup || (!shieldPrivateInGroup && bot.callPolicy.exposeOwnerPrivateMemoryInGroups);
-  if (allowPrivateMem && bot.memoryOwnerPrivate) {
-    parts.push(`[Owner Private Memory]\n${bot.memoryOwnerPrivate}`);
-  }
-
-  const aboutMe = settings?.profile.aboutMe?.trim();
-  if (aboutMe) {
-    parts.push(`[About the User (${snap.me.name || "User"})]\n${aboutMe}`);
-  }
-
-  const enabledMcpNames = (snap.mcpServers ?? [])
-    .filter((m) => m.enabled)
-    .map((m) => m.name)
-    .sort((a, b) => a.localeCompare(b));
-  if (enabledMcpNames.length > 0) {
-    parts.push(`[Connected Apps & MCP]\n${enabledMcpNames.join(", ")}`);
-  }
-
+  } | undefined,
+  userText: string,
+) {
   const thread = snap.threads.find((t) => t.id === threadId);
   const group = snap.groups.find(
     (g) => g.threadId === threadId || (thread?.kind === "group" && g.id === thread.targetId),
@@ -1026,8 +1021,8 @@ export function buildSplitPromptContext(
   const isRealMembersOnlyForCtx = Boolean(
     snap.me.assistantBotId && bot.id === snap.me.assistantBotId && bot.dispatchScope === "real_members_only",
   );
-  const ctxTurnPolicy = resolveTurnPolicy({
-    userText: extractRawUserRequest(userPrompt ?? "", userPrompt ?? ""),
+  const turnPolicy = resolveTurnPolicy({
+    userText,
     permissionMode: options?.permissionMode,
     workflowTopMode: effectiveTopMode,
     groupWorkflowTopMode: group?.workflowTopMode ?? null,
@@ -1041,13 +1036,102 @@ export function buildSplitPromptContext(
     realMembersOnly: isRealMembersOnlyForCtx,
     botId: bot.id,
   });
+  return { thread, group, effectiveWf, effectiveTopMode, turnPolicy };
+}
+
+/** Byte-identical for identical inputs, independent of userPrompt, contextCapsule, and wall-clock time. */
+export function buildStaticPromptPrefix(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  bot: Bot,
+  isGroup: boolean,
+  store?: ThreePaceStore,
+  workflowSnapshot?: TurnWorkflowSnapshot,
+  options?: {
+    locale?: string;
+    sessionRole?: "worker" | "front";
+    readOnly?: boolean;
+    permissionMode?: TurnPermissionMode;
+    emailConnected?: boolean;
+    serverPort?: number | string | null;
+  },
+): string {
+  const settings = store ? loadUserSettings(store) : null;
+  const activePack = store ? getActiveLanguagePack(store.dataDir) : null;
+  const activeLocale = options?.locale ?? activePack?.locale ?? snap.locale ?? "en-US";
+  const localizeSkillMeta = (skill: { id: string; slug: string; name: string; description?: string }) => {
+    const packSkill = activePack?.skills?.[skill.slug] ?? activePack?.skills?.[skill.id];
+    if (packSkill) {
+      return {
+        name: packSkill.name || skill.name,
+        description: packSkill.description || skill.description || "",
+      };
+    }
+    const entry = BUILTIN_SKILL_I18N[skill.id] ?? BUILTIN_SKILL_I18N[skill.slug];
+    if (activeLocale === "en-US" && entry) {
+      return { name: entry.enName, description: entry.enDesc };
+    }
+    return { name: skill.name, description: skill.description ?? "" };
+  };
+
+  // 1. Identity, bot.systemPrompt, handbook, language
+  const parts: string[] = [
+    `You are ${bot.name} (${bot.title}).`,
+    bot.systemPrompt,
+    THREEPACE_PLATFORM_HANDBOOK,
+  ];
+
+  if (activePack?.systemPrompt) {
+    parts.push(activePack.systemPrompt);
+  } else if (activeLocale === "en-US") {
+    parts.push(
+      "[Workspace Language: English (en-US) — Respond, plan, and summarize in clear, concise English unless the user explicitly writes in another language.]",
+    );
+  } else if (activeLocale) {
+    const matchedPack = (snap.languagePacks ?? []).find((p) => p.locale === activeLocale);
+    const nativeName = activePack?.nativeName || matchedPack?.nativeName || matchedPack?.name || activeLocale;
+    parts.push(`[Workspace Language: ${nativeName} (${activeLocale})]`);
+  }
+
+  // 2. Memory and profile
+  if (bot.memoryGeneral) {
+    parts.push(`[General Memory]\n${bot.memoryGeneral}`);
+  }
+
+  const shieldPrivateInGroup = settings ? settings.security.shieldPrivateMem : false;
+  const allowPrivateMem = !isGroup || (!shieldPrivateInGroup && bot.callPolicy.exposeOwnerPrivateMemoryInGroups);
+  if (allowPrivateMem && bot.memoryOwnerPrivate) {
+    parts.push(`[Owner Private Memory]\n${bot.memoryOwnerPrivate}`);
+  }
+
+  const aboutMe = settings?.profile.aboutMe?.trim();
+  if (aboutMe) {
+    parts.push(`[About the User (${snap.me.name || "User"})]\n${aboutMe}`);
+  }
+
+  // 3. Turn-policy directive computed WITHOUT user text (user-text-dependent overrides live in dynamicContext)
+  const { thread, group, effectiveWf, effectiveTopMode, turnPolicy: ctxTurnPolicy } =
+    resolveTurnPolicyInputsForContext(snap, threadId, bot, workflowSnapshot, options, "");
   const isEphemeralReadOnly = ctxTurnPolicy.ephemeral;
   const isReadOnlyDiscussion = ctxTurnPolicy.collaborationMode === "discuss";
   const isWorkflowNone = effectiveTopMode === "none" && !isReadOnlyDiscussion;
 
-  const turnPolicyDirective = buildTurnPolicyDirective(ctxTurnPolicy);
+  const rawTurnPolicyDirective = buildTurnPolicyDirective(ctxTurnPolicy);
+  const turnPolicyDirective =
+    isReadOnlyDiscussion && !isEphemeralReadOnly
+      ? splitDiscussPolicyDirective(rawTurnPolicyDirective).invariantPrefix
+      : rawTurnPolicyDirective;
   if (turnPolicyDirective) {
     parts.push(turnPolicyDirective);
+  }
+
+  // 4. Connected apps / MCP / vault key names (sorted)
+  const enabledMcpNames = (snap.mcpServers ?? [])
+    .filter((m) => m.enabled)
+    .map((m) => m.name)
+    .sort((a, b) => a.localeCompare(b));
+  if (enabledMcpNames.length > 0) {
+    parts.push(`[Connected Apps & MCP]\n${enabledMcpNames.join(", ")}`);
   }
 
   if (!isReadOnlyDiscussion && !isEphemeralReadOnly && store) {
@@ -1698,13 +1782,99 @@ export function buildSplitPromptContext(
     parts.push(CODEX_EXECUTION_IRON_RULE);
   }
 
+  return parts.filter(Boolean).join("\n\n");
+}
+
+export function buildSplitPromptContext(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  bot: Bot,
+  isGroup: boolean,
+  contextCapsule?: FileContextCapsule | null,
+  store?: ThreePaceStore,
+  workflowSnapshot?: TurnWorkflowSnapshot,
+  userPrompt?: string,
+  options?: {
+    sessionRole?: "worker" | "front";
+    workerSnapshot?: ActiveWorkerSnapshot | null;
+    steeringQueuedForWorker?: boolean;
+    readOnly?: boolean;
+    permissionMode?: TurnPermissionMode;
+    emailConnected?: boolean;
+    serverPort?: number | string | null;
+    /** sender of the message carrying `contextCapsule` */
+    requesterUserId?: string | null;
+  },
+): SplitPromptContext {
+  const systemPrompt = buildStaticPromptPrefix(
+    snap,
+    threadId,
+    bot,
+    isGroup,
+    store,
+    workflowSnapshot,
+    {
+      sessionRole: options?.sessionRole,
+      readOnly: options?.readOnly,
+      permissionMode: options?.permissionMode,
+      emailConnected: options?.emailConnected,
+      serverPort: options?.serverPort,
+    },
+  );
+
+  // Compute per-turn policy override:
+  // - In discuss mode, emit ONLY the single intent-dependent directive in the dynamic tail so the
+  //   static prefix stays byte-identical and never contradicts actionable dev requests.
+  // - Otherwise, emit only when userPrompt changes policy relative to the static prefix.
+  const rawUserText = extractRawUserRequest(userPrompt ?? "", userPrompt ?? "");
+  let turnPolicyOverride: string | null = null;
+  const { turnPolicy: staticPolicy } = resolveTurnPolicyInputsForContext(
+    snap,
+    threadId,
+    bot,
+    workflowSnapshot,
+    options,
+    "",
+  );
+  const { turnPolicy: turnPolicyForTurn } = rawUserText
+    ? resolveTurnPolicyInputsForContext(
+        snap,
+        threadId,
+        bot,
+        workflowSnapshot,
+        options,
+        rawUserText,
+      )
+    : { turnPolicy: staticPolicy };
+  if (turnPolicyForTurn.collaborationMode === "discuss" && !turnPolicyForTurn.ephemeral) {
+    const turnDirective = buildTurnPolicyDirective(turnPolicyForTurn);
+    const { intentDirective } = splitDiscussPolicyDirective(turnDirective);
+    if (intentDirective) {
+      turnPolicyOverride = intentDirective;
+    }
+  } else if (rawUserText) {
+    const staticDirective = buildTurnPolicyDirective(staticPolicy);
+    const turnDirective = buildTurnPolicyDirective(turnPolicyForTurn);
+    if (turnDirective && turnDirective !== staticDirective) {
+      turnPolicyOverride = turnDirective;
+    }
+  }
+
+  const allInstalledSkills = (snap.skills ?? [])
+    .filter((s) => s.installed)
+    .sort((a, b) => a.id.localeCompare(b.id));
   const autoMatchedSkills =
     userPrompt && options?.sessionRole !== "front"
       ? autoMatchRelevantSkills(userPrompt, allInstalledSkills, 2)
       : [];
 
+  const pendingLedgerItems = store
+    ? getPendingLedger(store.dataDir)
+        .list({ threadId, botId: bot.id, statuses: ["open", "waiting"] })
+        .slice(0, 8)
+    : undefined;
+
   const now = new Date();
-  const systemPrompt = parts.filter(Boolean).join("\n\n");
   const dynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: true,
     requesterUserId: options?.requesterUserId ?? null,
@@ -1715,6 +1885,8 @@ export function buildSplitPromptContext(
     steeringQueuedForWorker: options?.steeringQueuedForWorker,
     autoMatchedSkills,
     store,
+    turnPolicyOverride,
+    pendingLedgerItems,
   });
   const resumeDynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: false,
@@ -1726,6 +1898,8 @@ export function buildSplitPromptContext(
     steeringQueuedForWorker: options?.steeringQueuedForWorker,
     autoMatchedSkills,
     store,
+    turnPolicyOverride,
+    pendingLedgerItems,
   });
 
   return {

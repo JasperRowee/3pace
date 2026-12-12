@@ -4124,6 +4124,15 @@ export function registerP2pAndMiniAppRoutes(
     };
   };
 
+  const onP2pRemoteControlRtcSignal = async (body: Record<string, unknown>): Promise<ExtRouteResult> => {
+    const result = await sync.handleIncomingRemoteControlRtcSignal(body);
+    return {
+      handled: true,
+      status: resolveRcHttpStatus(result, 403),
+      payload: result,
+    };
+  };
+
   const onRemoteControlIncomingList = async (): Promise<ExtRouteResult> => ({
     handled: true,
     status: 200,
@@ -4321,6 +4330,7 @@ export function registerP2pAndMiniAppRoutes(
     app.post("/api/p2p/remote-control/screen", (req) => onP2pRemoteControlScreen(req.body ?? {}));
     app.post("/api/p2p/remote-control/action", (req) => onP2pRemoteControlAction(req.body ?? {}));
     app.post("/api/p2p/remote-control/end", (req) => onP2pRemoteControlEnd(req.body ?? {}));
+    app.post("/api/p2p/remote-control/rtc-signal", (req) => onP2pRemoteControlRtcSignal(req.body ?? {}));
     app.post("/api/p2p/debug/bot-runtime", (req) => onP2pDebugBotRuntime(req.body ?? {}));
     app.post("/api/p2p/debug/bot-stop", (req) => onP2pDebugBotStop(req.body ?? {}));
     app.post("/api/p2p/debug/exec", (req) => onP2pDebugExec(req.body ?? {}));
@@ -4512,6 +4522,7 @@ export function registerP2pAndMiniAppRoutes(
     if (pathname === "/api/p2p/remote-control/screen") return onP2pRemoteControlScreen(body);
     if (pathname === "/api/p2p/remote-control/action") return onP2pRemoteControlAction(body);
     if (pathname === "/api/p2p/remote-control/end") return onP2pRemoteControlEnd(body);
+    if (pathname === "/api/p2p/remote-control/rtc-signal") return onP2pRemoteControlRtcSignal(body);
     if (pathname === "/api/p2p/debug/bot-runtime") return onP2pDebugBotRuntime(body);
     if (pathname === "/api/p2p/debug/bot-stop") return onP2pDebugBotStop(body);
     if (pathname === "/api/p2p/debug/exec") return onP2pDebugExec(body);

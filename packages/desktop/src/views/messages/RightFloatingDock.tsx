@@ -4688,11 +4688,13 @@ export function RightFloatingDock({
       ? 1
       : 0;
 
+  const snapExtra = snapshot as unknown as Record<string, unknown>;
   const tasksDrawerSummary = useMemo(() => {
     const adapted = adaptSnapshotToDrawerTasks({
+      workflowRuns: snapExtra.workflowRuns,
+      assignments: snapExtra.assignments,
       taskLines: snapshot.taskLines,
       messagesByThread: snapshot.messagesByThread,
-      needsYou: snapshot.needsYou,
       artifacts: snapshot.artifacts,
     });
     return buildDrawerModel({
@@ -4700,7 +4702,14 @@ export function RightFloatingDock({
       scope: thread?.id ? "thread" : "all",
       threadId: thread?.id ?? null,
     });
-  }, [snapshot.taskLines, snapshot.messagesByThread, snapshot.needsYou, snapshot.artifacts, thread?.id]);
+  }, [
+    snapExtra.workflowRuns,
+    snapExtra.assignments,
+    snapshot.taskLines,
+    snapshot.messagesByThread,
+    snapshot.artifacts,
+    thread?.id,
+  ]);
 
   const runningProcCount = useMemo(
     () => snapshot.processes.filter((p) => p.status === "running").length,
@@ -4847,17 +4856,6 @@ export function RightFloatingDock({
                 <span className="tp-tabular truncate text-[12px] font-medium leading-none">
                   {displayLabel}
                 </span>
-                {isTasksBtn && taskSignal === "needs_you" ? (
-                  <span
-                    className="tp-tabular inline-flex h-[16px] min-w-[16px] shrink-0 items-center justify-center rounded-full px-1 text-[10px] font-medium leading-none"
-                    style={{
-                      background: "var(--status-warning)",
-                      color: "var(--bg-canvas)",
-                    }}
-                  >
-                    {tasksDrawerSummary.counts.needsYou}
-                  </span>
-                ) : null}
                 {showScreenDot ? (
                   <span
                     className="absolute top-1.5 right-2 h-1.5 w-1.5 rounded-full animate-pulse"

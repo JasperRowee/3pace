@@ -12,6 +12,7 @@ import {
   Check,
   CheckCircle2,
   Compass,
+  Cpu,
   GitBranch,
   GitMerge,
   Loader2,
@@ -23,34 +24,42 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Undo2,
   User,
   UserCheck,
   UserPlus,
+  Waves,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
+import { buildLiveModelOptions } from "./modelHelpers.ts";
 
 /* -------------------------------------------------------------------------- */
 /* Types & Constants                                                          */
 /* -------------------------------------------------------------------------- */
 
+export type WorkflowKind = "fixed" | "fluid";
+
 type BlockKind = "start" | "spec" | "execute" | "verify" | "converge" | "rollback";
-type DispatchMode = "parallel" | "blind" | "self_claim" | "solo";
-type WorkerType = "member" | "temp";
-type VerifyWorkerType = "self" | "temp" | "member";
+type DispatchMode = "parallel" | "claim" | "blind" | "auto";
+type WorkerType = "auto" | "member" | "temp";
+type VerifyWorkerType = "auto" | "self" | "temp" | "member";
 type VerifyExitMode = "single" | "dual";
 
-type SpecOption = "自我规划" | "自我追问" | "契约拆解" | "采访调研";
-type ExecuteOption = "直出" | "TDD" | "边走边验" | "只读调研";
-type VerifyOption = "全量测试" | "定向快验" | "逐条对标" | "盲审 Diff";
+type DesignStrategy = "arch" | "align" | "research";
+type ExecuteStrategy = "tdd" | "direct" | "verify_as_you_go";
+type VerifyStrategy = "independent" | "blind_pick" | "ai_blind" | "cross_review";
+type ApprovalStrategy = "plan" | "delivery" | "sensitive";
+
 type VerifyFailAction = "retry" | "human" | "stop";
 type RollbackCondition = "until_pass" | "count_2" | "count_3" | "infinite";
 type ConvergeOption = "全部汇总" | "盲选拍板" | "AI 盲评" | "最快通过";
+type EffortLevel = "low" | "medium" | "high";
 
 interface AllowedMember {
   id: string;
@@ -77,14 +86,21 @@ interface FlowNode {
   parentIds: string[];
 
   needsConfirm: boolean;
+  approvalStrategy?: ApprovalStrategy;
   workerType: WorkerType;
   memberName: string;
 
-  specOption: SpecOption;
-  executeOption: ExecuteOption;
+  /** Optional locked model / effort; undefined means AI 动态选型 in fluid mode (or member default in fixed mode) */
+  model?: string;
+  engine?: string;
+  reasoningEffort?: EffortLevel;
+
+  /** Rich strategy per block; undefined in fluid mode means AI 动态决定 */
+  designStrategy?: DesignStrategy;
+  executeStrategy?: ExecuteStrategy;
+  verifyStrategy?: VerifyStrategy;
 
   verifyWorkerType: VerifyWorkerType;
-  verifyOption: VerifyOption;
   verifyExitMode: VerifyExitMode;
   verifyFailAction: VerifyFailAction;
 
@@ -95,33 +111,124 @@ interface FlowNode {
 
   blindConvergeForScopeId?: string;
   lockedByBlindScopeId?: string;
+
+  readOnly?: boolean;
+  originalNode?: WorkflowNetNode;
 }
 
-const SPEC_OPTIONS: readonly SpecOption[] = ["自我规划", "自我追问", "契约拆解", "采访调研"];
-const EXECUTE_OPTIONS: readonly ExecuteOption[] = ["直出", "TDD", "边走边验", "只读调研"];
-const VERIFY_OPTIONS: readonly VerifyOption[] = ["全量测试", "定向快验", "逐条对标"];
+const DESIGN_STRATEGY_OPTIONS: ReadonlyArray<{ id: DesignStrategy; label: string }> = [
+  { id: "arch", label: "架构设计" },
+  { id: "align", label: "需求对齐" },
+  { id: "research", label: "调研拆解" },
+];
+
+const EXECUTE_STRATEGY_OPTIONS: ReadonlyArray<{ id: ExecuteStrategy; label: string }> = [
+  { id: "tdd", label: "TDD 驱动" },
+  { id: "direct", label: "直出落地" },
+  { id: "verify_as_you_go", label: "边走边验" },
+];
+
+const VERIFY_STRATEGY_OPTIONS: ReadonlyArray<{ id: VerifyStrategy; label: string }> = [
+  { id: "independent", label: "独立验收" },
+  { id: "blind_pick", label: "盲选拍板" },
+  { id: "ai_blind", label: "AI 盲评" },
+  { id: "cross_review", label: "交叉复审" },
+];
+
+const APPROVAL_STRATEGY_OPTIONS: ReadonlyArray<{ id: ApprovalStrategy; label: string }> = [
+  { id: "plan", label: "方案审批" },
+  { id: "delivery", label: "交付审批" },
+  { id: "sensitive", label: "敏感审批" },
+];
+
 const CONVERGE_OPTIONS: readonly ConvergeOption[] = ["全部汇总", "盲选拍板", "AI 盲评", "最快通过"];
 
+const EFFORT_OPTIONS: ReadonlyArray<{ id: EffortLevel; label: string }> = [
+  { id: "low", label: "低思考" },
+  { id: "medium", label: "中思考" },
+  { id: "high", label: "高思考" },
+];
+
 const DISPATCH_LABELS: Record<DispatchMode, string> = {
-  parallel: "并行",
-  blind: "盲选",
-  self_claim: "自领",
-  solo: "单路",
+  parallel: "并行派单",
+  claim: "自由认领",
+  blind: "盲选竞标",
+  auto: "AI 动态分叉",
 };
+
+const DESIGN_STRATEGY_LABEL: Record<DesignStrategy, string> = {
+  arch: "架构设计",
+  align: "需求对齐",
+  research: "调研拆解",
+};
+
+const EXECUTE_STRATEGY_LABEL: Record<ExecuteStrategy, string> = {
+  tdd: "TDD 驱动",
+  direct: "直出落地",
+  verify_as_you_go: "边走边验",
+};
+
+const VERIFY_STRATEGY_LABEL: Record<VerifyStrategy, string> = {
+  independent: "独立验收",
+  blind_pick: "盲选拍板",
+  ai_blind: "AI 盲评",
+  cross_review: "交叉复审",
+};
+
+const APPROVAL_STRATEGY_LABEL: Record<ApprovalStrategy, string> = {
+  plan: "方案审批",
+  delivery: "交付审批",
+  sensitive: "敏感审批",
+};
+
+function normalizeDispatchMode(raw: unknown): DispatchMode {
+  if (raw === "parallel" || raw === "claim" || raw === "blind" || raw === "auto") return raw;
+  if (raw === "self_claim" || raw === "pool") return "claim";
+  return "parallel";
+}
+
+function normalizeDesignStrategy(raw: unknown): DesignStrategy | undefined {
+  if (raw === "arch" || raw === "align" || raw === "research") return raw;
+  if (raw === "自我规划" || raw === "契约拆解") return "arch";
+  if (raw === "自我追问") return "align";
+  if (raw === "采访调研") return "research";
+  return undefined;
+}
+
+function normalizeExecuteStrategy(raw: unknown): ExecuteStrategy | undefined {
+  if (raw === "tdd" || raw === "direct" || raw === "verify_as_you_go") return raw;
+  if (raw === "TDD") return "tdd";
+  if (raw === "直出" || raw === "只读调研") return "direct";
+  if (raw === "边走边验") return "verify_as_you_go";
+  return undefined;
+}
+
+function normalizeVerifyStrategy(raw: unknown): VerifyStrategy | undefined {
+  if (raw === "independent" || raw === "blind_pick" || raw === "ai_blind" || raw === "cross_review") return raw;
+  if (raw === "盲审 Diff") return "blind_pick";
+  if (raw === "逐条对标") return "cross_review";
+  if (raw === "全量测试" || raw === "定向快验") return "independent";
+  return undefined;
+}
+
+function normalizeApprovalStrategy(raw: unknown): ApprovalStrategy | undefined {
+  if (raw === "plan" || raw === "delivery" || raw === "sensitive") return raw;
+  return undefined;
+}
 
 const KIND_META: Record<BlockKind, { label: string; dot: string }> = {
   start: { label: "起点", dot: "#18181B" },
-  spec: { label: "规格", dot: "#71717A" },
+  spec: { label: "设计", dot: "#6366F1" },
   execute: { label: "执行", dot: "#18181B" },
   verify: { label: "验收", dot: "#059669" },
   converge: { label: "收拢", dot: "#059669" },
   rollback: { label: "回退", dot: "#DC2626" },
 };
 
-const BASE_W = 194;
-const BASE_H = 58;
-const VERIFY_W = 232;
-const VERIFY_H = 114;
+const BASE_W = 204;
+const BASE_H = 62;
+const VERIFY_W = 240;
+const VERIFY_H = 118;
 const GAP_X = 52;
 const GAP_Y = 46;
 
@@ -136,10 +243,10 @@ function makeNode(
     needsConfirm: false,
     workerType: "temp",
     memberName: "Luna",
-    specOption: "自我追问",
-    executeOption: "TDD",
+    designStrategy: "arch",
+    executeStrategy: "tdd",
     verifyWorkerType: "temp",
-    verifyOption: "全量测试",
+    verifyStrategy: "independent",
     verifyExitMode: "single",
     verifyFailAction: "retry",
     convergeOption: "全部汇总",
@@ -148,8 +255,14 @@ function makeNode(
   };
 }
 
-function makeInitialNodes(defaultMemberName: string, forbidSelf: boolean): FlowNode[] {
-  const defaultWorker: WorkerType = forbidSelf ? "member" : "temp";
+function makeInitialNodes(
+  defaultMemberName: string,
+  forbidSelf: boolean,
+  workflowKind: WorkflowKind = "fixed",
+): FlowNode[] {
+  const isFluid = workflowKind === "fluid";
+  const defaultWorker: WorkerType = isFluid ? "auto" : forbidSelf ? "member" : "temp";
+  const defaultVerifyWorker: VerifyWorkerType = isFluid ? "auto" : forbidSelf ? "member" : "temp";
   return [
     makeNode({
       id: "n_start",
@@ -164,12 +277,12 @@ function makeInitialNodes(defaultMemberName: string, forbidSelf: boolean): FlowN
     makeNode({
       id: "n_spec_1",
       kind: "spec",
-      title: "规格",
+      title: "设计",
       scopeId: "root",
       parentScopeId: "root",
       parentIds: ["n_start"],
-      specOption: "自我追问",
-      workerType: "member",
+      designStrategy: isFluid ? undefined : "arch",
+      workerType: isFluid ? "auto" : "member",
       memberName: defaultMemberName,
     }),
     makeNode({
@@ -179,7 +292,7 @@ function makeInitialNodes(defaultMemberName: string, forbidSelf: boolean): FlowN
       scopeId: "root",
       parentScopeId: "root",
       parentIds: ["n_spec_1"],
-      executeOption: "TDD",
+      executeStrategy: isFluid ? undefined : "tdd",
       workerType: defaultWorker,
       memberName: defaultMemberName,
     }),
@@ -190,13 +303,14 @@ function makeInitialNodes(defaultMemberName: string, forbidSelf: boolean): FlowN
       scopeId: "root",
       parentScopeId: "root",
       parentIds: ["n_exec_1"],
-      verifyOption: "全量测试",
-      verifyWorkerType: forbidSelf ? "member" : "temp",
+      verifyStrategy: isFluid ? undefined : "independent",
+      verifyWorkerType: defaultVerifyWorker,
       memberName: defaultMemberName,
       verifyExitMode: "single",
       verifyFailAction: "retry",
       rollbackToId: "n_exec_1",
       needsConfirm: true,
+      approvalStrategy: isFluid ? undefined : "delivery",
     }),
   ];
 }
@@ -506,9 +620,35 @@ const STUDIO_CSS = `
 
 const BLOCK_STUDIO_MARKER = "/*block-studio:";
 
-function extractSavedBlockStudio(
-  description?: string,
-): { nodes: FlowNode[]; scopeDispatch: Record<string, DispatchMode> } | null {
+interface SavedBlockStudioData {
+  nodes: FlowNode[];
+  scopeDispatch: Record<string, DispatchMode>;
+  preservedEdges?: WorkflowNetEdge[];
+  workflowKind?: WorkflowKind;
+  fixedLaneCount?: number;
+}
+
+function hydrateLegacyFlowNode(raw: FlowNode & Record<string, unknown>, isFluid: boolean): FlowNode {
+  const designStrategy =
+    normalizeDesignStrategy(raw.designStrategy ?? raw.specOption) ?? (isFluid ? undefined : "arch");
+  const executeStrategy =
+    normalizeExecuteStrategy(raw.executeStrategy ?? raw.executeOption) ?? (isFluid ? undefined : "tdd");
+  const verifyStrategy =
+    normalizeVerifyStrategy(raw.verifyStrategy ?? raw.verifyOption) ?? (isFluid ? undefined : "independent");
+  const approvalStrategy =
+    normalizeApprovalStrategy(raw.approvalStrategy) ??
+    (raw.needsConfirm && !isFluid ? (raw.kind === "spec" ? "plan" : "delivery") : undefined);
+  return {
+    ...raw,
+    designStrategy,
+    executeStrategy,
+    verifyStrategy,
+    approvalStrategy,
+    readOnly: raw.readOnly ?? raw.executeOption === "只读调研",
+  };
+}
+
+function extractSavedBlockStudio(description?: string): SavedBlockStudioData | null {
   if (!description) return null;
   const idx = description.indexOf(BLOCK_STUDIO_MARKER);
   if (idx < 0) return null;
@@ -516,11 +656,38 @@ function extractSavedBlockStudio(
   if (endIdx < 0) return null;
   try {
     const raw = description.slice(idx + BLOCK_STUDIO_MARKER.length, endIdx);
-    const parsed = JSON.parse(raw) as { nodes?: FlowNode[]; scopeDispatch?: Record<string, DispatchMode> };
+    const parsed = JSON.parse(raw) as {
+      nodes?: Array<FlowNode & Record<string, unknown>>;
+      scopeDispatch?: Record<string, unknown>;
+      preservedEdges?: WorkflowNetEdge[];
+      workflowKind?: unknown;
+      fixedLaneCount?: unknown;
+    };
+    const workflowKind: WorkflowKind | undefined =
+      parsed.workflowKind === "fluid"
+        ? "fluid"
+        : parsed.workflowKind === "fixed"
+          ? "fixed"
+          : undefined;
+    const fixedLaneCount =
+      typeof parsed.fixedLaneCount === "number" &&
+      Number.isInteger(parsed.fixedLaneCount) &&
+      parsed.fixedLaneCount >= 1 &&
+      parsed.fixedLaneCount <= 8
+        ? parsed.fixedLaneCount
+        : undefined;
     if (Array.isArray(parsed.nodes) && parsed.nodes.length > 0) {
+      const normalizedDispatch: Record<string, DispatchMode> = {};
+      for (const [k, v] of Object.entries(parsed.scopeDispatch ?? {})) {
+        normalizedDispatch[k] = normalizeDispatchMode(v);
+      }
+      const isFluid = workflowKind === "fluid";
       return {
-        nodes: parsed.nodes,
-        scopeDispatch: parsed.scopeDispatch ?? {},
+        nodes: parsed.nodes.map((n) => hydrateLegacyFlowNode(n, isFluid)),
+        scopeDispatch: normalizedDispatch,
+        ...(Array.isArray(parsed.preservedEdges) ? { preservedEdges: parsed.preservedEdges } : {}),
+        ...(workflowKind ? { workflowKind } : {}),
+        ...(fixedLaneCount !== undefined ? { fixedLaneCount } : {}),
       };
     }
   } catch {
@@ -529,35 +696,94 @@ function extractSavedBlockStudio(
   return null;
 }
 
-function parseWorkflowNetToBlocks(
+export function inferWorkflowKindFromNet(net?: WorkflowNetDefinition | null): WorkflowKind {
+  if (!net) return "fixed";
+  const saved = extractSavedBlockStudio(net.description);
+  if (saved?.workflowKind) return saved.workflowKind;
+  const triggerNode = (net.nodes ?? []).find((n) => n.type === "trigger");
+  const triggerCfg = (triggerNode?.config ?? {}) as Record<string, unknown>;
+  if (triggerCfg.workflowKind === "fluid") return "fluid";
+  if (triggerCfg.workflowKind === "fixed") return "fixed";
+  const modSpec = triggerCfg.modularSourceSpec as Record<string, unknown> | undefined;
+  if (modSpec?.workflowKind === "fluid") return "fluid";
+  if (modSpec?.workflowKind === "fixed") return "fixed";
+  return "fixed";
+}
+
+function inferFixedLaneCountFromNet(net?: WorkflowNetDefinition | null): number | undefined {
+  if (!net) return undefined;
+  const saved = extractSavedBlockStudio(net.description);
+  if (saved?.fixedLaneCount !== undefined) return saved.fixedLaneCount;
+  const triggerNode = (net.nodes ?? []).find((n) => n.type === "trigger");
+  const triggerCfg = (triggerNode?.config ?? {}) as Record<string, unknown>;
+  const raw =
+    typeof triggerCfg.fixedLaneCount === "number"
+      ? triggerCfg.fixedLaneCount
+      : typeof (triggerCfg.modularSourceSpec as Record<string, unknown> | undefined)?.fixedLaneCount === "number"
+        ? ((triggerCfg.modularSourceSpec as Record<string, unknown>).fixedLaneCount as number)
+        : undefined;
+  if (raw !== undefined && Number.isInteger(raw) && raw >= 1 && raw <= 8) return raw;
+  return undefined;
+}
+
+export function parseWorkflowNetToBlocks(
   net: WorkflowNetDefinition | null | undefined,
   defaultMemberName: string,
   forbidSelf: boolean,
-): { nodes: FlowNode[]; scopeDispatch: Record<string, DispatchMode> } {
+): {
+  nodes: FlowNode[];
+  scopeDispatch: Record<string, DispatchMode>;
+  preservedEdges?: WorkflowNetEdge[];
+  workflowKind: WorkflowKind;
+  fixedLaneCount?: number;
+} {
   if (!net) {
-    return { nodes: makeInitialNodes(defaultMemberName, forbidSelf), scopeDispatch: {} };
+    return {
+      nodes: makeInitialNodes(defaultMemberName, forbidSelf, "fixed"),
+      scopeDispatch: {},
+      workflowKind: "fixed",
+    };
   }
 
-  const saved = extractSavedBlockStudio(net.description);
-  if (saved) return saved;
+  const inferredKind = inferWorkflowKindFromNet(net);
+  const inferredFixedLanes = inferFixedLaneCountFromNet(net);
 
-  const w: WorkerType = forbidSelf ? "member" : "temp";
-  const vw: VerifyWorkerType = forbidSelf ? "member" : "temp";
+  const saved = extractSavedBlockStudio(net.description);
+  if (saved) {
+    return {
+      ...saved,
+      workflowKind: saved.workflowKind ?? inferredKind,
+      ...(saved.fixedLaneCount !== undefined
+        ? { fixedLaneCount: saved.fixedLaneCount }
+        : inferredFixedLanes !== undefined
+          ? { fixedLaneCount: inferredFixedLanes }
+          : {}),
+    };
+  }
+
+  const isFluid = inferredKind === "fluid";
+  const w: WorkerType = isFluid ? "auto" : forbidSelf ? "member" : "temp";
+  const vw: VerifyWorkerType = isFluid ? "auto" : forbidSelf ? "member" : "temp";
   const name = net.name || "";
 
+  const triggerNode = (net.nodes ?? []).find((n) => n.type === "trigger");
   const start = makeNode({
     id: "n_start",
     kind: "start",
-    title: "任务起点",
+    title: triggerNode?.label || "任务起点",
     scopeId: "root",
     parentScopeId: "root",
     parentIds: [],
     workerType: "member",
     memberName: defaultMemberName,
+    ...(triggerNode ? { originalNode: triggerNode } : {}),
   });
 
+  // Only match hardcoded name-based preset templates for built-in nets (or nets without explicit nodes).
+  const useBuiltInPresetHeuristics = Boolean(net.builtIn) || (net.nodes ?? []).filter((n) => n.type !== "trigger").length === 0;
+
   // 1. 盲选设计 → 直出 (or any blind-selection preset)
-  if (/盲选/.test(name)) {
+  if (useBuiltInPresetHeuristics && /盲选/.test(name)) {
     const scopeId = "scope_n_start";
     const s1 = makeNode({
       id: "n_b_1",
@@ -566,7 +792,7 @@ function parseWorkflowNetToBlocks(
       scopeId,
       parentScopeId: "root",
       parentIds: ["n_start"],
-      specOption: "自我规划",
+      designStrategy: "arch",
       workerType: "member",
       memberName: defaultMemberName,
     });
@@ -577,7 +803,7 @@ function parseWorkflowNetToBlocks(
       scopeId,
       parentScopeId: "root",
       parentIds: ["n_start"],
-      specOption: "自我追问",
+      designStrategy: "align",
       workerType: w,
       memberName: defaultMemberName,
     });
@@ -600,10 +826,11 @@ function parseWorkflowNetToBlocks(
       scopeId: "root",
       parentScopeId: "root",
       parentIds: ["n_b_conv"],
-      verifyOption: "盲审 Diff",
+      verifyStrategy: "blind_pick",
       verifyWorkerType: vw,
       memberName: defaultMemberName,
       needsConfirm: true,
+      approvalStrategy: "delivery",
       lockedByBlindScopeId: scopeId,
     });
     const nodes: FlowNode[] = [start, s1, s2, conv, ver];
@@ -616,17 +843,17 @@ function parseWorkflowNetToBlocks(
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_b_ver"],
-          executeOption: "直出",
+          executeStrategy: "direct",
           workerType: w,
           memberName: defaultMemberName,
         }),
       );
     }
-    return { nodes, scopeDispatch: { [scopeId]: "blind" } };
+    return { nodes, scopeDispatch: { [scopeId]: "blind" }, workflowKind: inferredKind };
   }
 
-  // 2. 并行 presets (e.g. "设计 → 并行 TDD → 验收循环", "设计 → 审批 → 并行 TDD → 验收", "并行直出 → 跨模型终审")
-  if (/并行/.test(name)) {
+  // 2. 并行 presets
+  if (useBuiltInPresetHeuristics && /并行/.test(name)) {
     const hasSpec = /设计|规格/.test(name);
     const hasConfirm = /审批|确认/.test(name);
     const isTdd = /TDD/i.test(name);
@@ -638,14 +865,15 @@ function parseWorkflowNetToBlocks(
         makeNode({
           id: "n_spec_1",
           kind: "spec",
-          title: "规格",
+          title: "设计",
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_start"],
-          specOption: "契约拆解",
+          designStrategy: "arch",
           workerType: "member",
           memberName: defaultMemberName,
           needsConfirm: hasConfirm,
+          approvalStrategy: hasConfirm ? "plan" : undefined,
         }),
       );
       forkId = "n_spec_1";
@@ -658,7 +886,7 @@ function parseWorkflowNetToBlocks(
       scopeId,
       parentScopeId: "root",
       parentIds: [forkId],
-      executeOption: isTdd ? "TDD" : "直出",
+      executeStrategy: isTdd ? "tdd" : "direct",
       workerType: "member",
       memberName: defaultMemberName,
     });
@@ -669,7 +897,7 @@ function parseWorkflowNetToBlocks(
       scopeId,
       parentScopeId: "root",
       parentIds: [forkId],
-      executeOption: isTdd ? "TDD" : "直出",
+      executeStrategy: isTdd ? "tdd" : "direct",
       workerType: w,
       memberName: defaultMemberName,
     });
@@ -691,7 +919,7 @@ function parseWorkflowNetToBlocks(
       scopeId: "root",
       parentScopeId: "root",
       parentIds: ["n_p_conv"],
-      verifyOption: /终审/.test(name) ? "逐条对标" : "全量测试",
+      verifyStrategy: /终审/.test(name) ? "cross_review" : "independent",
       verifyWorkerType: vw,
       memberName: defaultMemberName,
       verifyExitMode: hasLoop ? "dual" : "single",
@@ -699,26 +927,28 @@ function parseWorkflowNetToBlocks(
       rollbackToId: "n_p_1",
       rollbackCondition: "count_3",
       needsConfirm: true,
+      approvalStrategy: "delivery",
     });
     nodes.push(e1, e2, conv, ver);
-    return { nodes, scopeDispatch: { [scopeId]: "parallel" } };
+    return { nodes, scopeDispatch: { [scopeId]: "parallel" }, workflowKind: inferredKind };
   }
 
   // 3. 排查诊断 → 定点修复 → 回归验收
-  if (/排查|诊断/.test(name)) {
+  if (useBuiltInPresetHeuristics && /排查|诊断/.test(name)) {
     return {
       nodes: [
         start,
         makeNode({
           id: "n_diag",
-          kind: "execute",
+          kind: "spec",
           title: "排查诊断",
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_start"],
-          executeOption: "只读调研",
+          designStrategy: "research",
           workerType: "member",
           memberName: defaultMemberName,
+          readOnly: true,
         }),
         makeNode({
           id: "n_fix",
@@ -727,7 +957,7 @@ function parseWorkflowNetToBlocks(
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_diag"],
-          executeOption: "直出",
+          executeStrategy: "direct",
           workerType: w,
           memberName: defaultMemberName,
         }),
@@ -738,7 +968,7 @@ function parseWorkflowNetToBlocks(
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_fix"],
-          verifyOption: "定向快验",
+          verifyStrategy: "independent",
           verifyWorkerType: vw,
           memberName: defaultMemberName,
           verifyExitMode: "dual",
@@ -748,11 +978,12 @@ function parseWorkflowNetToBlocks(
         }),
       ],
       scopeDispatch: {},
+      workflowKind: inferredKind,
     };
   }
 
   // 4. 多端联调直出 → 双端实测验收
-  if (/联调|双端/.test(name)) {
+  if (useBuiltInPresetHeuristics && /联调|双端/.test(name)) {
     return {
       nodes: [
         start,
@@ -763,7 +994,7 @@ function parseWorkflowNetToBlocks(
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_start"],
-          executeOption: "直出",
+          executeStrategy: "verify_as_you_go",
           workerType: w,
           memberName: defaultMemberName,
         }),
@@ -774,29 +1005,31 @@ function parseWorkflowNetToBlocks(
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_e1"],
-          verifyOption: "全量测试",
+          verifyStrategy: "independent",
           verifyWorkerType: vw,
           memberName: defaultMemberName,
           needsConfirm: true,
+          approvalStrategy: "delivery",
         }),
       ],
       scopeDispatch: {},
+      workflowKind: inferredKind,
     };
   }
 
   // 5. 设计 + 直出
-  if (/设计\s*\+\s*直出/.test(name)) {
+  if (useBuiltInPresetHeuristics && /设计\s*\+\s*直出/.test(name)) {
     return {
       nodes: [
         start,
         makeNode({
           id: "n_s1",
           kind: "spec",
-          title: "规格",
+          title: "设计",
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_start"],
-          specOption: "自我追问",
+          designStrategy: "align",
           workerType: "member",
           memberName: defaultMemberName,
         }),
@@ -807,72 +1040,173 @@ function parseWorkflowNetToBlocks(
           scopeId: "root",
           parentScopeId: "root",
           parentIds: ["n_s1"],
-          executeOption: "直出",
+          executeStrategy: "direct",
           workerType: w,
           memberName: defaultMemberName,
         }),
       ],
       scopeDispatch: {},
+      workflowKind: inferredKind,
     };
   }
 
-  // 6. Generic fallback from existing net.nodes
+  // 6. Lossless generic mapper from existing net.nodes + net.edges
   const rawSteps = (net.nodes ?? []).filter((n) => n.type !== "trigger");
   if (rawSteps.length > 0) {
+    const triggerId = triggerNode?.id ?? "n_trigger";
+    const idMap = new Map<string, string>([[triggerId, "n_start"]]);
+    const usedIds = new Set<string>(["n_start"]);
+    rawSteps.forEach((step, idx) => {
+      const baseId = step.id?.trim() || `n_step_${idx + 1}`;
+      const mappedId = usedIds.has(baseId) ? `n_step_${idx + 1}` : baseId;
+      usedIds.add(mappedId);
+      idMap.set(step.id, mappedId);
+    });
+
+    const incomingParents = new Map<string, string[]>();
+    for (const edge of net.edges ?? []) {
+      const fromMapped = idMap.get(edge.from);
+      const toMapped = idMap.get(edge.to);
+      if (!fromMapped || !toMapped || fromMapped === toMapped) continue;
+      if (edge.condition === "reject") continue;
+      const list = incomingParents.get(toMapped) ?? [];
+      if (!list.includes(fromMapped)) list.push(fromMapped);
+      incomingParents.set(toMapped, list);
+    }
+
     const out: FlowNode[] = [start];
+    const scopeDispatchOut: Record<string, DispatchMode> = {};
     let prevId = "n_start";
-    rawSteps.slice(0, 6).forEach((step, idx) => {
+    rawSteps.forEach((step, idx) => {
       const label = step.label || `步骤 ${idx + 1}`;
+      const cfgExtra = (step.config ?? {}) as Record<string, unknown>;
       const blockKind = step.config?.blockKind;
-      const isVerify = blockKind === "test" || /验收|复审|审查|测试|终审/.test(label);
-      const isSpec = blockKind === "design" || blockKind === "interview" || /设计|规格|方案|拆解|调研/.test(label);
+      const isGate = step.type === "gate";
+      const isReadOnly =
+        isGate ||
+        cfgExtra.readOnly === true ||
+        cfgExtra.access === "read" ||
+        cfgExtra.permissionMode === "read_only" ||
+        step.config?.executeMode === "readonly";
+      const isVerify = !isGate && (blockKind === "test" || /验收|复审|审查|测试|终审/.test(label));
+      const isSpec = !isGate && !isVerify && (blockKind === "design" || blockKind === "interview" || /设计|规格|方案|拆解|调研/.test(label));
       const restoredMemberName =
         (isVerify ? step.config?.reviewerBotName || step.config?.botName : step.config?.botName) ||
         defaultMemberName;
-      const id = `n_step_${idx + 1}`;
+      const id = idMap.get(step.id) ?? `n_step_${idx + 1}`;
+      const mappedParents = incomingParents.get(id);
+      const parentIds = mappedParents && mappedParents.length > 0 ? mappedParents : [prevId];
+
+      const explicitStrategy = typeof cfgExtra.stageStrategy === "string" ? cfgExtra.stageStrategy : undefined;
+      const restoredModel = typeof cfgExtra.model === "string" && cfgExtra.model.trim() ? cfgExtra.model.trim() : undefined;
+      const restoredEngine = typeof cfgExtra.engine === "string" && cfgExtra.engine.trim() ? cfgExtra.engine.trim() : undefined;
+      const restoredEffort =
+        cfgExtra.reasoningEffort === "low" || cfgExtra.reasoningEffort === "medium" || cfgExtra.reasoningEffort === "high"
+          ? cfgExtra.reasoningEffort
+          : step.config?.effort;
+
+      const designStrategy: DesignStrategy | undefined =
+        normalizeDesignStrategy(explicitStrategy) ??
+        (isFluid ? undefined : step.config?.interviewFirst ? "research" : "arch");
+      const executeStrategy: ExecuteStrategy | undefined =
+        normalizeExecuteStrategy(explicitStrategy) ??
+        (isFluid
+          ? undefined
+          : step.config?.tddMode || step.config?.executeMode === "tdd"
+            ? "tdd"
+            : "direct");
+      const verifyStrategy: VerifyStrategy | undefined =
+        normalizeVerifyStrategy(explicitStrategy) ??
+        (isFluid ? undefined : step.config?.blindMode ? "blind_pick" : "independent");
+      const approvalStrategy: ApprovalStrategy | undefined =
+        normalizeApprovalStrategy(explicitStrategy) ??
+        (isGate || step.config?.requireApproval ? (isFluid ? undefined : "delivery") : undefined);
+
       out.push(
         makeNode({
           id,
           kind: isVerify ? "verify" : isSpec ? "spec" : "execute",
-          title: label.slice(0, 10),
+          title: label,
           scopeId: "root",
           parentScopeId: "root",
-          parentIds: [prevId],
-          workerType: w,
-          verifyWorkerType: vw,
+          parentIds,
+          designStrategy,
+          executeStrategy,
+          verifyStrategy,
+          approvalStrategy,
+          model: restoredModel,
+          engine: restoredEngine,
+          reasoningEffort: restoredEffort,
+          workerType: step.config?.botName ? "member" : w,
+          verifyWorkerType: step.config?.reviewerBotName || step.config?.botName ? "member" : vw,
           memberName: restoredMemberName,
-          needsConfirm: step.type === "gate" || Boolean(step.config?.requireApproval),
+          needsConfirm: isGate || Boolean(step.config?.requireApproval),
+          readOnly: isReadOnly,
           rollbackToId: isVerify && prevId !== "n_start" ? prevId : undefined,
+          originalNode: step,
         }),
       );
       prevId = id;
     });
-    return { nodes: out, scopeDispatch: {} };
+
+    const mappedPreservedEdges: WorkflowNetEdge[] = (net.edges ?? []).map((e) => ({
+      ...e,
+      from: idMap.get(e.from) ?? e.from,
+      to: idMap.get(e.to) ?? e.to,
+    }));
+    return {
+      nodes: out,
+      scopeDispatch: scopeDispatchOut,
+      preservedEdges: mappedPreservedEdges,
+      workflowKind: inferredKind,
+      ...(inferredFixedLanes !== undefined ? { fixedLaneCount: inferredFixedLanes } : {}),
+    };
   }
 
-  return { nodes: makeInitialNodes(defaultMemberName, forbidSelf), scopeDispatch: {} };
+  return {
+    nodes: makeInitialNodes(defaultMemberName, forbidSelf, inferredKind),
+    scopeDispatch: {},
+    workflowKind: inferredKind,
+    ...(inferredFixedLanes !== undefined ? { fixedLaneCount: inferredFixedLanes } : {}),
+  };
 }
 
-function compileBlocksToWorkflowNet(
+export function compileBlocksToWorkflowNet(
   name: string,
   nodes: FlowNode[],
   scopeDispatch: Record<string, DispatchMode>,
-): { name: string; description: string; nodes: WorkflowNetNode[]; edges: WorkflowNetEdge[] } {
+  preservedEdges?: WorkflowNetEdge[],
+  options?: { workflowKind?: WorkflowKind; fixedLaneCount?: number },
+): {
+  name: string;
+  description: string;
+  nodes: WorkflowNetNode[];
+  edges: WorkflowNetEdge[];
+  workflowKind: WorkflowKind;
+  fixedLaneCount?: number;
+  summary: string;
+} {
+  const workflowKind: WorkflowKind = options?.workflowKind ?? "fixed";
+  const fixedLaneCount = options?.fixedLaneCount;
+
   const netNodes: WorkflowNetNode[] = nodes.map((n, idx) => {
+    const orig = n.originalNode;
     const type: WorkflowNetNodeType =
       n.kind === "start"
         ? "trigger"
-        : n.kind === "rollback"
-          ? "loop"
-          : n.needsConfirm
-            ? "gate"
-            : "agent";
+        : orig && (orig.type === "gate" || orig.type === "parallel" || orig.type === "action" || orig.type === "loop")
+          ? orig.type
+          : n.kind === "rollback"
+            ? "loop"
+            : n.needsConfirm && n.kind !== "verify" && n.kind !== "spec" && n.kind !== "execute"
+              ? "gate"
+              : "agent";
 
     const blockKind: WorkflowBlockKind | undefined =
       n.kind === "start"
         ? undefined
         : n.kind === "spec"
-          ? n.specOption === "采访调研"
+          ? n.designStrategy === "research"
             ? "interview"
             : "design"
           : n.kind === "execute"
@@ -883,44 +1217,96 @@ function compileBlocksToWorkflowNet(
                 ? "converge"
                 : "return";
 
-    const config: WorkflowNetNodeConfig =
+    const isReadOnlyExecute = n.kind === "execute" && n.readOnly === true && n.executeStrategy !== "tdd" && n.executeStrategy !== "verify_as_you_go";
+    const modelMeta: Record<string, unknown> = {
+      ...(n.model ? { model: n.model } : {}),
+      ...(n.engine ? { engine: n.engine } : {}),
+      ...(n.reasoningEffort ? { effort: n.reasoningEffort, reasoningEffort: n.reasoningEffort } : {}),
+    };
+
+    const scopeDispatchForNode = n.scopeId !== "root" ? scopeDispatch[n.scopeId] : undefined;
+    const dispatchCategoryMeta: Record<string, unknown> =
+      scopeDispatchForNode && scopeDispatchForNode !== "auto"
+        ? {
+            dispatchCategory:
+              scopeDispatchForNode === "blind"
+                ? "blind"
+                : scopeDispatchForNode === "claim"
+                  ? "pool"
+                  : "parallel",
+            forkStrategy: scopeDispatchForNode,
+          }
+        : {};
+
+    const derivedConfig: WorkflowNetNodeConfig =
       n.kind === "start"
-        ? { triggerKind: "manual" }
-        : {
-            ...(blockKind ? { blockKind } : {}),
-            requireApproval: Boolean(n.needsConfirm),
-            ...(n.kind === "spec"
+        ? ({
+            ...(orig?.config ?? {}),
+            triggerKind: orig?.config?.triggerKind ?? "manual",
+            workflowKind,
+            ...(fixedLaneCount !== undefined ? { fixedLaneCount } : {}),
+          } as WorkflowNetNodeConfig)
+        : ({
+            ...(orig?.config ?? {}),
+            ...(blockKind && !orig?.config?.blockKind ? { blockKind } : {}),
+            requireApproval: Boolean(n.needsConfirm || type === "gate"),
+            ...(n.needsConfirm && n.approvalStrategy ? { approvalStrategy: n.approvalStrategy } : {}),
+            ...modelMeta,
+            ...dispatchCategoryMeta,
+            ...(type === "gate"
               ? {
-                  botName: n.workerType === "member" ? n.memberName || null : null,
-                  interviewFirst: n.specOption === "采访调研",
-                  instruction: n.specOption,
+                  approverKind: orig?.config?.approverKind ?? "requester",
+                  readOnly: true,
+                  permissionMode: "read_only",
+                  ...(n.approvalStrategy ? { stageStrategy: n.approvalStrategy } : {}),
                 }
               : {}),
-            ...(n.kind === "execute"
+            ...(n.kind === "spec" && type === "agent"
+              ? {
+                  botName: n.workerType === "member" ? n.memberName || null : null,
+                  interviewFirst: n.designStrategy === "research",
+                  access: "read",
+                  readOnly: true,
+                  permissionMode: "read_only",
+                  ...(n.designStrategy ? { stageStrategy: n.designStrategy } : {}),
+                  instruction:
+                    orig?.config?.instruction ||
+                    (n.designStrategy ? DESIGN_STRATEGY_LABEL[n.designStrategy] : "AI 动态决定"),
+                }
+              : {}),
+            ...(n.kind === "execute" && type === "agent"
               ? {
                   botName: n.workerType === "member" ? n.memberName || null : null,
                   executeMode:
-                    n.executeOption === "TDD"
+                    n.executeStrategy === "tdd"
                       ? "tdd"
-                      : n.executeOption === "只读调研"
+                      : isReadOnlyExecute
                         ? "readonly"
                         : "direct",
-                  tddMode: n.executeOption === "TDD",
-                  access: n.executeOption === "只读调研" ? "read" : "write",
-                  instruction: n.executeOption,
+                  tddMode: n.executeStrategy === "tdd",
+                  access: isReadOnlyExecute ? "read" : "write",
+                  readOnly: isReadOnlyExecute,
+                  permissionMode: isReadOnlyExecute ? "read_only" : "general",
+                  ...(n.executeStrategy ? { stageStrategy: n.executeStrategy } : {}),
+                  instruction:
+                    orig?.config?.instruction ||
+                    (n.executeStrategy ? EXECUTE_STRATEGY_LABEL[n.executeStrategy] : "AI 动态决定"),
                 }
               : {}),
-            ...(n.kind === "verify"
+            ...(n.kind === "verify" && type === "agent"
               ? {
                   botName: n.verifyWorkerType === "member" ? n.memberName || null : null,
                   reviewerBotName: n.verifyWorkerType === "member" ? n.memberName || null : null,
                   independentReview: n.verifyWorkerType !== "self",
-                  blindMode: n.verifyOption === "盲审 Diff",
+                  blindMode: n.verifyStrategy === "blind_pick" || n.verifyStrategy === "ai_blind",
+                  ...(n.verifyStrategy ? { stageStrategy: n.verifyStrategy } : {}),
                   ...(n.rollbackToId ? { returnTargetNodeId: n.rollbackToId } : {}),
-                  instruction: n.verifyOption,
+                  instruction:
+                    orig?.config?.instruction ||
+                    (n.verifyStrategy ? VERIFY_STRATEGY_LABEL[n.verifyStrategy] : "AI 动态决定"),
                 }
               : {}),
-            ...(n.kind === "converge"
+            ...(n.kind === "converge" && type === "agent"
               ? {
                   botName: n.workerType === "member" ? n.memberName || null : null,
                   convergeMode:
@@ -929,7 +1315,7 @@ function compileBlocksToWorkflowNet(
                       : n.convergeOption === "最快通过"
                         ? "merge"
                         : "present_all",
-                  instruction: n.convergeOption,
+                  instruction: orig?.config?.instruction || n.convergeOption,
                 }
               : {}),
             ...(n.kind === "rollback"
@@ -943,25 +1329,34 @@ function compileBlocksToWorkflowNet(
                   returnCondition: n.rollbackCondition === "infinite" ? "always" : "on_fail",
                 }
               : {}),
-          };
+          } as WorkflowNetNodeConfig);
 
     return {
       id: n.id,
       type,
       label: n.title,
-      x: 200,
-      y: idx * 120,
-      config,
+      x: orig?.x ?? 200,
+      y: orig?.y ?? idx * 120,
+      config: derivedConfig,
     };
   });
+
+  const preservedConditionByPair = new Map<string, string>();
+  for (const pe of preservedEdges ?? []) {
+    if (pe.condition) {
+      preservedConditionByPair.set(`${pe.from}->${pe.to}`, pe.condition);
+    }
+  }
 
   const netEdges: WorkflowNetEdge[] = [];
   for (const n of nodes) {
     for (const pid of n.parentIds) {
+      const cond = preservedConditionByPair.get(`${pid}->${n.id}`);
       netEdges.push({
         id: `e_${pid}_${n.id}`,
         from: pid,
         to: n.id,
+        ...(cond ? { condition: cond } : {}),
       });
     }
     if (
@@ -977,12 +1372,36 @@ function compileBlocksToWorkflowNet(
     }
   }
 
-  const serialized = `${BLOCK_STUDIO_MARKER}${JSON.stringify({ nodes, scopeDispatch })}*/`;
+  const serializedPayload: SavedBlockStudioData = {
+    workflowKind,
+    ...(fixedLaneCount !== undefined ? { fixedLaneCount } : {}),
+    nodes,
+    scopeDispatch,
+    ...(preservedEdges && preservedEdges.length > 0 ? { preservedEdges } : {}),
+  };
+  const serialized = `${BLOCK_STUDIO_MARKER}${JSON.stringify(serializedPayload)}*/`;
+
+  const stepLabels = nodes
+    .filter((n) => n.kind !== "start")
+    .slice(0, 5)
+    .map((n) => n.title);
+  const kindLabel = workflowKind === "fluid" ? "流动" : "固定";
+  const laneLabel =
+    fixedLaneCount !== undefined
+      ? `固定 ${fixedLaneCount} 路`
+      : workflowKind === "fluid"
+        ? "AI 动态拆路"
+        : undefined;
+  const summary = [kindLabel, laneLabel, stepLabels.join(" → ")].filter(Boolean).join(" · ");
+
   return {
-    name: name.trim() || "新工作流",
+    name: name.trim() || (workflowKind === "fluid" ? "流动工作流" : "固定工作流"),
     description: serialized,
     nodes: netNodes,
     edges: netEdges,
+    workflowKind,
+    ...(fixedLaneCount !== undefined ? { fixedLaneCount } : {}),
+    summary,
   };
 }
 
@@ -990,11 +1409,22 @@ function compileBlocksToWorkflowNet(
 /* Modal Component                                                            */
 /* -------------------------------------------------------------------------- */
 
+export interface TurnOverrideDraft {
+  netName: string;
+  workflowKind: "fixed" | "fluid";
+  nodes: unknown[];
+  edges: unknown[];
+  fixedLaneCount?: number;
+  summary?: string;
+}
+
 export interface WorkflowBlockStudioModalProps {
   open: boolean;
   onClose: () => void;
   net?: WorkflowNetDefinition | null;
   ephemeralMode?: boolean;
+  turnOverrideMode?: boolean;
+  onApplyTurnOverride?: (draft: TurnOverrideDraft) => void;
   roomName?: string;
   roomBots?: Bot[];
   threadId?: string;
@@ -1008,6 +1438,8 @@ export function WorkflowBlockStudioModal({
   onClose,
   net = null,
   ephemeralMode = false,
+  turnOverrideMode = false,
+  onApplyTurnOverride,
   roomName,
   roomBots,
   threadId,
@@ -1075,30 +1507,51 @@ export function WorkflowBlockStudioModal({
     [allowedMembers],
   );
 
+  const composerModelOptions = useMemo(
+    () =>
+      buildLiveModelOptions([], snapshot?.models ?? []).map((opt) => ({
+        model: opt.model,
+        label: opt.label,
+        engine: opt.engine,
+      })),
+    [snapshot?.models],
+  );
+
   const [forbidSelfExecute, setForbidSelfExecute] = useState(false);
   const [memberSourceTab, setMemberSourceTab] = useState<"本群" | "其他群" | "好友">("本群");
-  const [workflowName, setWorkflowName] = useState<string>(() => net?.name ?? (ephemeralMode ? "临时拼装工作流" : "新工作流"));
+  const [workflowKind, setWorkflowKind] = useState<WorkflowKind>(() => inferWorkflowKindFromNet(net));
+  const [fixedLaneCount, setFixedLaneCount] = useState<number | undefined>(() => inferFixedLaneCountFromNet(net));
+  const [workflowName, setWorkflowName] = useState<string>(() => (net?.name ? net.name : ""));
   const [saving, setSaving] = useState(false);
   const [nodes, setNodes] = useState<FlowNode[]>(() => parseWorkflowNetToBlocks(net, defaultMemberName, false).nodes);
   const [scopeDispatch, setScopeDispatch] = useState<Record<string, DispatchMode>>(
     () => parseWorkflowNetToBlocks(net, defaultMemberName, false).scopeDispatch,
   );
+  const [preservedEdges, setPreservedEdges] = useState<WorkflowNetEdge[]>(
+    () => parseWorkflowNetToBlocks(net, defaultMemberName, false).preservedEdges ?? [],
+  );
   const [selectedIds, setSelectedIds] = useState<string[]>(["n_start"]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
+  const forbidSelfRef = useRef(forbidSelfExecute);
+  forbidSelfRef.current = forbidSelfExecute;
+
   useEffect(() => {
     if (!open) return;
-    const parsed = parseWorkflowNetToBlocks(net, defaultMemberName, forbidSelfExecute);
-    setWorkflowName(net?.name ?? (ephemeralMode ? "临时拼装工作流" : "新工作流"));
+    const parsed = parseWorkflowNetToBlocks(net, defaultMemberName, forbidSelfRef.current);
+    setWorkflowKind(parsed.workflowKind);
+    setFixedLaneCount(parsed.fixedLaneCount);
+    setWorkflowName(net?.name ? net.name : "");
     setNodes(parsed.nodes);
     setScopeDispatch(parsed.scopeDispatch);
+    setPreservedEdges(parsed.preservedEdges ?? []);
     setSelectedIds([parsed.nodes[Math.min(1, parsed.nodes.length - 1)]?.id ?? "n_start"]);
     setFocusedId(null);
     setConvergeMode(false);
     setConvergePickedIds([]);
     setPan({ x: 0, y: 0 });
     setZoom(1);
-  }, [open, net, ephemeralMode, defaultMemberName, forbidSelfExecute]);
+  }, [open, net, defaultMemberName]);
 
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
@@ -1152,10 +1605,42 @@ export function WorkflowBlockStudioModal({
     });
   }, [flash]);
 
+  const handleSwitchWorkflowKind = useCallback(
+    (nextKind: WorkflowKind) => {
+      if (nextKind === workflowKind) return;
+      setWorkflowKind(nextKind);
+      if (nextKind === "fixed") {
+        setNodes((prev) =>
+          prev.map((n) => ({
+            ...n,
+            workerType: n.workerType === "auto" ? (forbidSelfExecute ? "member" : "temp") : n.workerType,
+            verifyWorkerType: n.verifyWorkerType === "auto" ? (forbidSelfExecute ? "member" : "temp") : n.verifyWorkerType,
+            designStrategy: n.designStrategy ?? "arch",
+            executeStrategy: n.executeStrategy ?? "tdd",
+            verifyStrategy: n.verifyStrategy ?? "independent",
+            approvalStrategy: n.needsConfirm ? (n.approvalStrategy ?? "delivery") : n.approvalStrategy,
+          })),
+        );
+        setScopeDispatch((prev) => {
+          const next: Record<string, DispatchMode> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            next[k] = v === "auto" ? "parallel" : v;
+          }
+          return next;
+        });
+        flash("已切换为「固定工作流」：所有步骤、策略与模型均已锁定");
+      } else {
+        flash("已切换为「流动工作流」：未锁定参数将在运行时由 AI 动态决定");
+      }
+    },
+    [workflowKind, forbidSelfExecute, flash],
+  );
+
   const handleCycleScopeDispatch = useCallback(
     (scopeId: string) => {
-      const order: DispatchMode[] = ["parallel", "blind", "self_claim", "solo"];
-      const current = scopeDispatch[scopeId] ?? "parallel";
+      const order: DispatchMode[] =
+        workflowKind === "fluid" ? ["auto", "parallel", "claim", "blind"] : ["parallel", "claim", "blind"];
+      const current = scopeDispatch[scopeId] ?? (workflowKind === "fluid" ? "auto" : "parallel");
       const nextMode = order[(order.indexOf(current) + 1) % order.length]!;
       setScopeDispatch((prev) => ({ ...prev, [scopeId]: nextMode }));
 
@@ -1171,7 +1656,7 @@ export function WorkflowBlockStudioModal({
               n.id === existingConv.id
                 ? { ...n, convergeOption: "盲选拍板" }
                 : n.parentIds.includes(existingConv.id) && n.kind === "verify"
-                  ? { ...n, verifyOption: "盲审 Diff", lockedByBlindScopeId: scopeId }
+                  ? { ...n, verifyStrategy: "blind_pick", lockedByBlindScopeId: scopeId }
                   : n,
             );
           }
@@ -1197,7 +1682,7 @@ export function WorkflowBlockStudioModal({
                 n.id === existingOrdinaryConv.id
                   ? { ...n, convergeOption: "盲选拍板", blindConvergeForScopeId: scopeId }
                   : n.id === existingVerifyChild.id
-                    ? { ...n, verifyOption: "盲审 Diff", lockedByBlindScopeId: scopeId }
+                    ? { ...n, verifyStrategy: "blind_pick", lockedByBlindScopeId: scopeId }
                     : n,
               );
             }
@@ -1215,10 +1700,11 @@ export function WorkflowBlockStudioModal({
                 scopeId: existingOrdinaryConv.scopeId,
                 parentScopeId: existingOrdinaryConv.parentScopeId,
                 parentIds: [existingOrdinaryConv.id],
-                verifyOption: "盲审 Diff",
+                verifyStrategy: "blind_pick",
                 verifyWorkerType: forbidSelfExecute ? "member" : "temp",
                 memberName: defaultMemberName,
                 needsConfirm: true,
+                approvalStrategy: "delivery",
                 lockedByBlindScopeId: scopeId,
               }),
             ];
@@ -1247,20 +1733,25 @@ export function WorkflowBlockStudioModal({
               scopeId: parentScopeId,
               parentScopeId: "root",
               parentIds: [convId],
-              verifyOption: "盲审 Diff",
+              verifyStrategy: "blind_pick",
               verifyWorkerType: forbidSelfExecute ? "member" : "temp",
               memberName: defaultMemberName,
               needsConfirm: true,
+              approvalStrategy: "delivery",
               lockedByBlindScopeId: scopeId,
             }),
           ];
         });
-        flash("已切换为「盲选」：自动绑定末端「收拢 → 盲审 Diff 验收」（取消盲选后才可删除）");
+        flash("已切换为「盲选竞标」：自动绑定末端「收拢 → 盲选拍板验收」");
       } else if (current === "blind") {
         setNodes((prev) =>
           prev.map((n) => {
             if (n.lockedByBlindScopeId === scopeId) {
-              return { ...n, lockedByBlindScopeId: undefined, verifyOption: "全量测试" };
+              return {
+                ...n,
+                lockedByBlindScopeId: undefined,
+                verifyStrategy: workflowKind === "fluid" ? undefined : "independent",
+              };
             }
             if (n.blindConvergeForScopeId === scopeId) {
               return { ...n, blindConvergeForScopeId: undefined };
@@ -1268,10 +1759,10 @@ export function WorkflowBlockStudioModal({
             return n;
           }),
         );
-        flash("已退出「盲选」：末端验收已解锁，可自由编辑或删除");
+        flash("已退出「盲选竞标」：末端验收已解锁，可自由编辑或删除");
       }
     },
-    [scopeDispatch, forbidSelfExecute, defaultMemberName, flash],
+    [scopeDispatch, workflowKind, forbidSelfExecute, defaultMemberName, flash],
   );
 
   const handleAddBlock = useCallback(
@@ -1281,7 +1772,8 @@ export function WorkflowBlockStudioModal({
       const anchor = nodeMap.get(selectedId) ?? nodes[nodes.length - 1];
       if (!anchor) return;
       const id = uid(kind);
-      const defaultWorker: WorkerType = forbidSelfExecute ? "member" : "temp";
+      const isFluid = workflowKind === "fluid";
+      const defaultWorker: WorkerType = isFluid ? "auto" : forbidSelfExecute ? "member" : "temp";
       const next = makeNode({
         id,
         kind,
@@ -1289,8 +1781,11 @@ export function WorkflowBlockStudioModal({
         scopeId: anchor.scopeId,
         parentScopeId: anchor.parentScopeId,
         parentIds: [anchor.id],
+        designStrategy: isFluid ? undefined : "arch",
+        executeStrategy: isFluid ? undefined : "tdd",
+        verifyStrategy: isFluid ? undefined : "independent",
         workerType: defaultWorker,
-        verifyWorkerType: forbidSelfExecute ? "member" : "temp",
+        verifyWorkerType: isFluid ? "auto" : forbidSelfExecute ? "member" : "temp",
         memberName: defaultMemberName,
         rollbackToId: kind === "rollback" || kind === "verify" ? (anchor.kind === "start" ? undefined : anchor.id) : undefined,
       });
@@ -1602,7 +2097,28 @@ export function WorkflowBlockStudioModal({
     if (saving) return;
     setSaving(true);
     try {
-      const compiled = compileBlocksToWorkflowNet(workflowName, nodes, scopeDispatch);
+      const compiled = compileBlocksToWorkflowNet(
+        workflowName,
+        nodes,
+        scopeDispatch,
+        preservedEdges,
+        { workflowKind, fixedLaneCount },
+      );
+
+      if (turnOverrideMode) {
+        onApplyTurnOverride?.({
+          netName: compiled.name,
+          workflowKind: compiled.workflowKind,
+          nodes: compiled.nodes,
+          edges: compiled.edges,
+          ...(compiled.fixedLaneCount !== undefined ? { fixedLaneCount: compiled.fixedLaneCount } : {}),
+          summary: compiled.summary,
+        });
+        onClose();
+        return;
+      }
+
+      const existingTargetId = net?.id ?? null;
       if (ephemeralMode) {
         if (!threadId) {
           flash("缺少会话上下文，无法直接启动");
@@ -1624,8 +2140,8 @@ export function WorkflowBlockStudioModal({
         return;
       }
 
-      if (net?.id) {
-        const res = await desktopApi.updateWorkflowNet(net.id, {
+      if (existingTargetId) {
+        const res = await desktopApi.updateWorkflowNet(existingTargetId, {
           name: compiled.name,
           description: compiled.description,
           nodes: compiled.nodes,
@@ -1635,6 +2151,7 @@ export function WorkflowBlockStudioModal({
           await refreshSnapshot();
           onSaved?.(res.net);
           flash(`已保存「${res.net.name}」`);
+          if (!net?.id) onClose();
         } else {
           flash(res.error ?? "保存失败");
         }
@@ -1659,13 +2176,35 @@ export function WorkflowBlockStudioModal({
     } finally {
       setSaving(false);
     }
-  }, [saving, workflowName, nodes, scopeDispatch, ephemeralMode, threadId, projectId, net, onRunStarted, onSaved, refreshSnapshot, onClose, flash]);
+  }, [
+    saving,
+    workflowName,
+    nodes,
+    scopeDispatch,
+    preservedEdges,
+    workflowKind,
+    fixedLaneCount,
+    turnOverrideMode,
+    onApplyTurnOverride,
+    ephemeralMode,
+    threadId,
+    projectId,
+    net,
+    onRunStarted,
+    onSaved,
+    refreshSnapshot,
+    onClose,
+    flash,
+  ]);
 
   const handleReset = () => {
     counterRef.current = 2;
     const parsed = parseWorkflowNetToBlocks(net, defaultMemberName, forbidSelfExecute);
+    setWorkflowKind(parsed.workflowKind);
+    setFixedLaneCount(parsed.fixedLaneCount);
     setNodes(parsed.nodes);
     setScopeDispatch(parsed.scopeDispatch);
+    setPreservedEdges(parsed.preservedEdges ?? []);
     setSelectedIds([parsed.nodes[Math.min(1, parsed.nodes.length - 1)]?.id ?? "n_start"]);
     setFocusedId(null);
     setConvergeMode(false);
@@ -1684,20 +2223,53 @@ export function WorkflowBlockStudioModal({
     return { minX, maxX };
   }, [positions]);
 
-  const renderCardValue = (node: FlowNode): string => {
-    if (node.kind === "start") return "流程入口";
-    if (node.kind === "spec") return node.specOption;
-    if (node.kind === "execute") return node.executeOption;
-    if (node.kind === "verify") {
-      const who =
-        node.verifyWorkerType === "self"
-          ? "自验"
-          : node.verifyWorkerType === "temp"
-            ? "临时工"
-            : memberDisplayLabel(node.memberName);
-      return `${node.verifyOption} · ${who}`;
+  const renderCardValue = (node: FlowNode): { text: string; isDynamic: boolean } => {
+    const isFluid = workflowKind === "fluid";
+    const modelTag = node.model ? ` · ${node.model.split("/").pop()?.slice(0, 14) ?? node.model}` : "";
+    if (node.kind === "start") {
+      if (isFluid) {
+        return {
+          text: fixedLaneCount ? `流动入口 · 固定 ${fixedLaneCount} 路` : "流动入口 · AI 动态拆路",
+          isDynamic: fixedLaneCount === undefined,
+        };
+      }
+      return { text: "固定流程入口", isDynamic: false };
     }
-    if (node.kind === "converge") return node.convergeOption;
+    if (node.kind === "spec") {
+      if (isFluid && !node.designStrategy) {
+        return { text: `AI 动态决定${modelTag}`, isDynamic: true };
+      }
+      const label = node.designStrategy ? DESIGN_STRATEGY_LABEL[node.designStrategy] : "架构设计";
+      return { text: `${label}${modelTag}`, isDynamic: false };
+    }
+    if (node.kind === "execute") {
+      if (isFluid && !node.executeStrategy) {
+        return { text: `AI 动态决定${modelTag}`, isDynamic: true };
+      }
+      const label = node.executeStrategy ? EXECUTE_STRATEGY_LABEL[node.executeStrategy] : "TDD 驱动";
+      return { text: `${label}${modelTag}`, isDynamic: false };
+    }
+    if (node.kind === "verify") {
+      const strategyText =
+        isFluid && !node.verifyStrategy
+          ? "AI 动态决定"
+          : node.verifyStrategy
+            ? VERIFY_STRATEGY_LABEL[node.verifyStrategy]
+            : "独立验收";
+      const who =
+        node.verifyWorkerType === "auto"
+          ? "AI 动态"
+          : node.verifyWorkerType === "self"
+            ? "自验"
+            : node.verifyWorkerType === "temp"
+              ? "临时工"
+              : memberDisplayLabel(node.memberName);
+      return {
+        text: `${strategyText} · ${who}`,
+        isDynamic: isFluid && (!node.verifyStrategy || node.verifyWorkerType === "auto"),
+      };
+    }
+    if (node.kind === "converge") return { text: `${node.convergeOption}${modelTag}`, isDynamic: false };
     if (node.kind === "rollback") {
       const t = node.rollbackToId ? nodeMap.get(node.rollbackToId)?.title ?? "上游" : "上游";
       const c =
@@ -1708,9 +2280,9 @@ export function WorkflowBlockStudioModal({
             : node.rollbackCondition === "count_2"
               ? "最多 2 次"
               : "最多 3 次";
-      return `→ ${t} · ${c}`;
+      return { text: `→ ${t} · ${c}`, isDynamic: false };
     }
-    return "";
+    return { text: "", isDynamic: false };
   };
 
   type SegOption = {
@@ -1718,8 +2290,9 @@ export function WorkflowBlockStudioModal({
     label: string;
     active: boolean;
     danger?: boolean;
+    fluid?: boolean;
     disabled?: boolean;
-    icon?: "confirm" | "member" | "temp" | "self" | "lock";
+    icon?: "confirm" | "member" | "temp" | "self" | "lock" | "auto";
     onClick: () => void;
   };
 
@@ -1737,10 +2310,23 @@ export function WorkflowBlockStudioModal({
           }}
           className="inline-flex h-6.5 items-center gap-1 whitespace-nowrap rounded-full border-0 px-2.5 text-[11px] font-medium transition-colors disabled:opacity-45 cursor-pointer"
           style={{
-            background: item.active ? (item.danger ? "#DC2626" : "#0D0D0D") : "transparent",
-            color: item.active ? "#FFFFFF" : item.danger ? "#B91C1C" : "#52525B",
+            background: item.active
+              ? item.danger
+                ? "#DC2626"
+                : item.fluid
+                  ? "#059669"
+                  : "#0D0D0D"
+              : "transparent",
+            color: item.active
+              ? "#FFFFFF"
+              : item.danger
+                ? "#B91C1C"
+                : item.fluid
+                  ? "#047857"
+                  : "#52525B",
           }}
         >
+          {item.icon === "auto" ? <Sparkles size={10} /> : null}
           {item.icon === "temp" ? <UserPlus size={10.5} /> : null}
           {item.icon === "member" ? <User size={10.5} /> : null}
           {item.icon === "self" ? <UserCheck size={10.5} /> : null}
@@ -1756,28 +2342,59 @@ export function WorkflowBlockStudioModal({
 
   const focusedConfig = useMemo(() => {
     if (!focusedNode || focusedNode.kind === "start") return null;
+    const isFluid = workflowKind === "fluid";
 
     const confirmGroup: SegOption[] = [
       {
         key: "confirm-off",
-        label: "免确认",
+        label: "免审批",
         active: !focusedNode.needsConfirm,
         onClick: () => updateNode(focusedNode.id, { needsConfirm: false }),
       },
       {
         key: "confirm-on",
-        label: "需确认",
+        label: "需审批",
         active: focusedNode.needsConfirm,
         icon: "confirm",
-        onClick: () => updateNode(focusedNode.id, { needsConfirm: true }),
+        onClick: () =>
+          updateNode(focusedNode.id, {
+            needsConfirm: true,
+            approvalStrategy:
+              focusedNode.approvalStrategy ??
+              (isFluid ? undefined : focusedNode.kind === "spec" ? "plan" : "delivery"),
+          }),
       },
     ];
+
+    const approvalStrategyGroup: SegOption[] | null = focusedNode.needsConfirm
+      ? [
+          ...(isFluid
+            ? [
+                {
+                  key: "ap-auto",
+                  label: "AI 动态决定",
+                  active: !focusedNode.approvalStrategy,
+                  fluid: true,
+                  icon: "auto" as const,
+                  onClick: () => updateNode(focusedNode.id, { approvalStrategy: undefined }),
+                },
+              ]
+            : []),
+          ...APPROVAL_STRATEGY_OPTIONS.map((opt) => ({
+            key: `ap-${opt.id}`,
+            label: opt.label,
+            active: focusedNode.approvalStrategy === opt.id,
+            onClick: () => updateNode(focusedNode.id, { approvalStrategy: opt.id }),
+          })),
+        ]
+      : null;
 
     if (focusedNode.kind === "rollback") {
       const targets = getUpstreamAncestors(nodes, focusedNode.id);
       return {
         workerGroup: null as SegOption[] | null,
         showMemberPicker: false,
+        showModelRow: false,
         primaryGroup: targets.map((t) => ({
           key: `t-${t.id}`,
           label: `→ ${t.title}`,
@@ -1792,6 +2409,7 @@ export function WorkflowBlockStudioModal({
           { key: "infinite", label: "无限 ∞", active: focusedNode.rollbackCondition === "infinite", danger: true, onClick: () => updateNode(focusedNode.id, { rollbackCondition: "infinite" }) },
         ] as SegOption[],
         confirmGroup,
+        approvalStrategyGroup,
         verifyDualGroups: null,
       };
     }
@@ -1801,6 +2419,18 @@ export function WorkflowBlockStudioModal({
         focusedNode.lockedByBlindScopeId && scopeDispatch[focusedNode.lockedByBlindScopeId] === "blind",
       );
       const workerGroup: SegOption[] = [
+        ...(isFluid
+          ? [
+              {
+                key: "v-auto",
+                label: "AI 动态指派",
+                active: focusedNode.verifyWorkerType === "auto",
+                fluid: true,
+                icon: "auto" as const,
+                onClick: () => updateNode(focusedNode.id, { verifyWorkerType: "auto" }),
+              },
+            ]
+          : []),
         {
           key: "v-self",
           label: "自验",
@@ -1831,19 +2461,33 @@ export function WorkflowBlockStudioModal({
       const primaryGroup: SegOption[] = isBlindLocked
         ? [
             {
-              key: "v-blind-diff",
-              label: "盲审 Diff（盲选锁定）",
+              key: "v-blind-locked",
+              label: "盲选拍板（盲选锁定）",
               active: true,
               icon: "lock",
-              onClick: () => flash("「盲选」模式固定使用盲审 Diff，取消盲选后可修改"),
+              onClick: () => flash("「盲选竞标」模式固定使用盲选拍板，取消盲选后可修改"),
             },
           ]
-        : VERIFY_OPTIONS.map((o) => ({
-            key: o,
-            label: o,
-            active: focusedNode.verifyOption === o,
-            onClick: () => updateNode(focusedNode.id, { verifyOption: o }),
-          }));
+        : [
+            ...(isFluid
+              ? [
+                  {
+                    key: "v-strategy-auto",
+                    label: "AI 动态决定",
+                    active: !focusedNode.verifyStrategy,
+                    fluid: true,
+                    icon: "auto" as const,
+                    onClick: () => updateNode(focusedNode.id, { verifyStrategy: undefined }),
+                  },
+                ]
+              : []),
+            ...VERIFY_STRATEGY_OPTIONS.map((opt) => ({
+              key: `v-${opt.id}`,
+              label: opt.label,
+              active: focusedNode.verifyStrategy === opt.id,
+              onClick: () => updateNode(focusedNode.id, { verifyStrategy: opt.id }),
+            })),
+          ];
 
       const targets = getUpstreamAncestors(nodes, focusedNode.id);
       const verifyDualGroups =
@@ -1899,14 +2543,28 @@ export function WorkflowBlockStudioModal({
       return {
         workerGroup,
         showMemberPicker: focusedNode.verifyWorkerType === "member",
+        showModelRow: true,
         primaryGroup,
         secondaryGroup: null,
         confirmGroup,
+        approvalStrategyGroup,
         verifyDualGroups,
       };
     }
 
     const workerGroup: SegOption[] = [
+      ...(isFluid
+        ? [
+            {
+              key: "w-auto",
+              label: "AI 动态指派",
+              active: focusedNode.workerType === "auto",
+              fluid: true,
+              icon: "auto" as const,
+              onClick: () => updateNode(focusedNode.id, { workerType: "auto" }),
+            },
+          ]
+        : []),
       ...(!forbidSelfExecute
         ? [
             {
@@ -1929,19 +2587,47 @@ export function WorkflowBlockStudioModal({
 
     const primaryGroup: SegOption[] =
       focusedNode.kind === "spec"
-        ? SPEC_OPTIONS.map((o) => ({
-            key: o,
-            label: o,
-            active: focusedNode.specOption === o,
-            onClick: () => updateNode(focusedNode.id, { specOption: o }),
-          }))
+        ? [
+            ...(isFluid
+              ? [
+                  {
+                    key: "d-auto",
+                    label: "AI 动态决定",
+                    active: !focusedNode.designStrategy,
+                    fluid: true,
+                    icon: "auto" as const,
+                    onClick: () => updateNode(focusedNode.id, { designStrategy: undefined }),
+                  },
+                ]
+              : []),
+            ...DESIGN_STRATEGY_OPTIONS.map((opt) => ({
+              key: `d-${opt.id}`,
+              label: opt.label,
+              active: focusedNode.designStrategy === opt.id,
+              onClick: () => updateNode(focusedNode.id, { designStrategy: opt.id }),
+            })),
+          ]
         : focusedNode.kind === "execute"
-          ? EXECUTE_OPTIONS.map((o) => ({
-              key: o,
-              label: o,
-              active: focusedNode.executeOption === o,
-              onClick: () => updateNode(focusedNode.id, { executeOption: o }),
-            }))
+          ? [
+              ...(isFluid
+                ? [
+                    {
+                      key: "e-auto",
+                      label: "AI 动态决定",
+                      active: !focusedNode.executeStrategy,
+                      fluid: true,
+                      icon: "auto" as const,
+                      onClick: () => updateNode(focusedNode.id, { executeStrategy: undefined }),
+                    },
+                  ]
+                : []),
+              ...EXECUTE_STRATEGY_OPTIONS.map((opt) => ({
+                key: `e-${opt.id}`,
+                label: opt.label,
+                active: focusedNode.executeStrategy === opt.id,
+                onClick: () => updateNode(focusedNode.id, { executeStrategy: opt.id }),
+              })),
+            ]
           : CONVERGE_OPTIONS.map((o) => ({
               key: o,
               label: o,
@@ -1952,12 +2638,14 @@ export function WorkflowBlockStudioModal({
     return {
       workerGroup,
       showMemberPicker: focusedNode.workerType === "member",
+      showModelRow: true,
       primaryGroup,
       secondaryGroup: null,
       confirmGroup,
+      approvalStrategyGroup,
       verifyDualGroups: null,
     };
-  }, [focusedNode, nodes, forbidSelfExecute, scopeDispatch, updateNode, flash]);
+  }, [focusedNode, nodes, workflowKind, forbidSelfExecute, scopeDispatch, updateNode, flash]);
 
   if (!open) return null;
 
@@ -2006,19 +2694,91 @@ export function WorkflowBlockStudioModal({
         {/* Top-Left Editable Workflow Title Badge */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute left-4 top-4 z-30 inline-flex h-8 max-w-[260px] items-center gap-2 rounded-full border border-zinc-200/90 bg-white/92 px-3 text-[12px] font-medium text-zinc-800 shadow-2xs backdrop-blur-md"
+          className="absolute left-4 top-4 z-30 inline-flex h-8 max-w-[300px] items-center gap-2 rounded-full border border-zinc-200/90 bg-white/92 px-3 text-[12px] font-medium text-zinc-800 shadow-2xs backdrop-blur-md"
         >
-          <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-900" />
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{ backgroundColor: workflowKind === "fluid" ? "#059669" : "#4338CA" }}
+          />
           <input
             value={workflowName}
             onChange={(e) => setWorkflowName(e.target.value)}
-            placeholder="工作流名称…"
-            className="w-full min-w-[80px] border-0 bg-transparent text-[12px] font-medium text-zinc-900 outline-none placeholder:text-zinc-400"
+            placeholder="输入工作流名称"
+            className="w-full min-w-[100px] border-0 bg-transparent text-[12px] font-medium text-zinc-900 outline-none placeholder:text-zinc-400"
           />
-          {roomName ? <span className="shrink-0 text-[10.5px] text-zinc-400">· {roomName}</span> : null}
+          {turnOverrideMode ? (
+            <span className="shrink-0 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700">
+              本轮调整
+            </span>
+          ) : roomName ? (
+            <span className="shrink-0 text-[10.5px] text-zinc-400">· {roomName}</span>
+          ) : null}
         </div>
 
-        {/* Top-Right Policy Toggle + Save/Run + Close Modal Button */}
+        {/* Top-Center Fixed vs Fluid Switch (+ Optional Fluid Lane Lock) */}
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-2"
+        >
+          <div
+            className="inline-flex h-8 items-center rounded-full border p-0.5 shadow-2xs backdrop-blur-md"
+            style={{
+              backgroundColor: "rgba(255,255,255,0.94)",
+              borderColor: "rgba(13,13,13,0.12)",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => handleSwitchWorkflowKind("fixed")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-full border-0 px-3 text-[11.5px] font-medium transition-colors cursor-pointer"
+              style={{
+                backgroundColor: workflowKind === "fixed" ? "#1E293B" : "transparent",
+                color: workflowKind === "fixed" ? "#FFFFFF" : "#52525B",
+              }}
+            >
+              <Lock size={11} />
+              <span>固定工作流</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchWorkflowKind("fluid")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-full border-0 px-3 text-[11.5px] font-medium transition-colors cursor-pointer"
+              style={{
+                backgroundColor: workflowKind === "fluid" ? "#059669" : "transparent",
+                color: workflowKind === "fluid" ? "#FFFFFF" : "#52525B",
+              }}
+            >
+              <Waves size={11.5} />
+              <span>流动工作流</span>
+            </button>
+          </div>
+
+          {workflowKind === "fluid" ? (
+            <div
+              className="inline-flex h-8 items-center gap-1 rounded-full border border-emerald-200/90 bg-white/94 px-2.5 text-[11px] font-medium text-emerald-800 shadow-2xs backdrop-blur-md"
+              title="流动工作流支持 AI 动态拆路，也可在此锁定固定路数"
+            >
+              <GitBranch size={11} className="shrink-0 text-emerald-600" />
+              <select
+                value={fixedLaneCount === undefined ? "auto" : String(fixedLaneCount)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setFixedLaneCount(v === "auto" ? undefined : Number(v));
+                }}
+                className="cursor-pointer border-0 bg-transparent text-[11px] font-medium text-emerald-800 outline-none"
+              >
+                <option value="auto">AI 动态拆路</option>
+                <option value="2">固定 2 路</option>
+                <option value="3">固定 3 路</option>
+                <option value="4">固定 4 路</option>
+                <option value="5">固定 5 路</option>
+                <option value="6">固定 6 路</option>
+              </select>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Top-Right Policy Toggle + Save/Run/Apply + Close Modal Button */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
           className="absolute right-4 top-4 z-30 flex items-center gap-2"
@@ -2046,12 +2806,14 @@ export function WorkflowBlockStudioModal({
           >
             {saving ? (
               <Loader2 size={12} className="animate-spin" />
+            ) : turnOverrideMode ? (
+              <Check size={12} />
             ) : ephemeralMode ? (
               <Play size={11.5} />
             ) : (
               <Save size={11.5} />
             )}
-            <span>{ephemeralMode ? "立即运行" : "保存"}</span>
+            <span>{turnOverrideMode ? "应用到本轮" : ephemeralMode ? "立即运行" : "保存"}</span>
           </button>
 
           <button
@@ -2064,13 +2826,19 @@ export function WorkflowBlockStudioModal({
           </button>
         </div>
 
+        {notice ? (
+          <div className="pointer-events-none absolute bottom-20 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-full bg-zinc-900/92 px-3.5 py-1.5 text-[12px] text-white shadow-md">
+            {notice}
+          </div>
+        ) : null}
+
         {/* Top Dynamic Island: Context Config Dock (positioned cleanly below top bar) */}
         {focusedNode && focusedConfig ? (
           <div className="pointer-events-none absolute inset-x-0 top-14 z-40 flex justify-center px-4">
             <div
               key={`island-${focusedNode.id}`}
               onPointerDown={(e) => e.stopPropagation()}
-              className="tp-wf-island-anim pointer-events-auto flex w-auto max-w-[min(760px,92%)] flex-col items-center gap-1.5 overflow-hidden rounded-2xl border border-zinc-200/90 bg-white/96 px-3 py-2 shadow-xl backdrop-blur-md"
+              className="tp-wf-island-anim pointer-events-auto flex w-auto max-w-[min(820px,94%)] flex-col items-center gap-1.5 overflow-hidden rounded-2xl border border-zinc-200/90 bg-white/96 px-3 py-2 shadow-xl backdrop-blur-md"
             >
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <div className="flex shrink-0 items-center gap-1.5 pr-0.5 text-[12px] font-semibold text-zinc-900">
@@ -2092,6 +2860,73 @@ export function WorkflowBlockStudioModal({
                   <X size={12} />
                 </button>
               </div>
+
+              {focusedConfig.approvalStrategyGroup ? (
+                <div className="flex w-full flex-wrap items-center justify-center gap-2 border-t border-zinc-100 pt-1.5">
+                  <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-zinc-500">
+                    <ShieldCheck size={11} />
+                    审批策略
+                  </span>
+                  {renderSegStrip(focusedConfig.approvalStrategyGroup)}
+                </div>
+              ) : null}
+
+              {focusedConfig.showModelRow ? (
+                <div className="flex w-full flex-wrap items-center justify-center gap-2 border-t border-zinc-100 pt-1.5">
+                  <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-zinc-500">
+                    <Cpu size={11} />
+                    模型与思考
+                  </span>
+                  <select
+                    value={focusedNode.model ?? ""}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) {
+                        updateNode(focusedNode.id, { model: undefined, engine: undefined });
+                        return;
+                      }
+                      const found = composerModelOptions.find((m) => m.model === val);
+                      updateNode(focusedNode.id, { model: val, engine: found?.engine });
+                    }}
+                    className="h-6.5 max-w-[200px] cursor-pointer rounded-full border border-zinc-200 bg-zinc-50 px-2.5 text-[11px] font-medium text-zinc-800 outline-none"
+                  >
+                    <option value="">{workflowKind === "fluid" ? "AI 动态选型" : "跟随成员默认"}</option>
+                    {composerModelOptions.map((opt) => (
+                      <option key={`${opt.engine}:${opt.model}`} value={opt.model}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  {renderSegStrip([
+                    ...(workflowKind === "fluid"
+                      ? [
+                          {
+                            key: "eff-auto",
+                            label: "AI 动态",
+                            active: !focusedNode.reasoningEffort,
+                            fluid: true,
+                            icon: "auto" as const,
+                            onClick: () => updateNode(focusedNode.id, { reasoningEffort: undefined }),
+                          },
+                        ]
+                      : [
+                          {
+                            key: "eff-default",
+                            label: "默认思考",
+                            active: !focusedNode.reasoningEffort,
+                            onClick: () => updateNode(focusedNode.id, { reasoningEffort: undefined }),
+                          },
+                        ]),
+                    ...EFFORT_OPTIONS.map((eff) => ({
+                      key: `eff-${eff.id}`,
+                      label: eff.label,
+                      active: focusedNode.reasoningEffort === eff.id,
+                      onClick: () => updateNode(focusedNode.id, { reasoningEffort: eff.id }),
+                    })),
+                  ])}
+                </div>
+              ) : null}
 
               {focusedConfig.showMemberPicker ? (
                 <div className="flex w-full min-w-0 items-center gap-2 border-t border-zinc-100 pt-1.5">
@@ -2201,12 +3036,6 @@ export function WorkflowBlockStudioModal({
           </div>
         ) : null}
 
-        {notice ? (
-          <div className="pointer-events-none absolute bottom-20 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-full bg-zinc-900/92 px-3.5 py-1.5 text-[12px] text-white shadow-md">
-            {notice}
-          </div>
-        ) : null}
-
         {/* World Layer */}
         <div
           className="pointer-events-none absolute left-1/2 top-0 h-full w-0"
@@ -2244,17 +3073,22 @@ export function WorkflowBlockStudioModal({
                   type="button"
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={() => handleCycleScopeDispatch(box.scopeId)}
-                  title="点击切换派单模式（切到盲选会自动锁定末端盲审 Diff 验收）"
+                  title="点击切换分叉策略（并行派单 / 自由认领 / 盲选竞标）"
                   className="pointer-events-auto absolute -top-3 left-3 inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium shadow-2xs transition-colors cursor-pointer"
                   style={{
-                    background: isBlind ? "#FFFBEB" : "#FFFFFF",
-                    borderColor: isBlind ? "#F59E0B" : "#E4E4E7",
-                    color: isBlind ? "#B45309" : "#52525B",
+                    background: isBlind ? "#FFFBEB" : mode === "auto" ? "#ECFDF5" : "#FFFFFF",
+                    borderColor: isBlind ? "#F59E0B" : mode === "auto" ? "#10B981" : "#E4E4E7",
+                    color: isBlind ? "#B45309" : mode === "auto" ? "#047857" : "#52525B",
                   }}
                 >
                   <GitBranch size={10} />
                   <span>
-                    {DISPATCH_LABELS[mode]} · {box.branchCount} 路
+                    {DISPATCH_LABELS[mode]} ·{" "}
+                    {workflowKind === "fluid"
+                      ? fixedLaneCount !== undefined
+                        ? `固定 ${fixedLaneCount} 路`
+                        : "AI 动态拆路"
+                      : `${box.branchCount} 路`}
                   </span>
                 </button>
 
@@ -2582,8 +3416,12 @@ export function WorkflowBlockStudioModal({
                         </span>
                       ) : null}
                     </div>
-                    <div className="mt-0.5 max-w-[138px] truncate text-[10.5px] text-zinc-500">
-                      {renderCardValue(node)}
+                    <div
+                      className={`mt-0.5 max-w-[144px] truncate text-[10.5px] ${
+                        renderCardValue(node).isDynamic ? "font-medium text-emerald-700" : "text-zinc-500"
+                      }`}
+                    >
+                      {renderCardValue(node).text}
                     </div>
                     {!convergeMode && !isMultiSelected ? (
                       <button
@@ -2660,12 +3498,20 @@ export function WorkflowBlockStudioModal({
                   <div className="flex items-center gap-1">
                     {node.needsConfirm ? (
                       <span className="inline-flex h-4 items-center rounded-full bg-zinc-100 px-1.5 text-[9.5px] font-medium text-zinc-700">
-                        需确认
+                        {node.approvalStrategy ? APPROVAL_STRATEGY_LABEL[node.approvalStrategy] : "需审批"}
                       </span>
                     ) : null}
                     {node.kind !== "start" && node.kind !== "rollback" ? (
-                      <span className="max-w-[76px] truncate text-[10px] text-zinc-400">
-                        {node.workerType === "temp" ? "临时工" : memberDisplayLabel(node.memberName)}
+                      <span
+                        className={`max-w-[76px] truncate text-[10px] ${
+                          node.workerType === "auto" ? "font-medium text-emerald-600" : "text-zinc-400"
+                        }`}
+                      >
+                        {node.workerType === "auto"
+                          ? "AI 动态"
+                          : node.workerType === "temp"
+                            ? "临时工"
+                            : memberDisplayLabel(node.memberName)}
                       </span>
                     ) : null}
                     {isInf ? (
@@ -2684,7 +3530,13 @@ export function WorkflowBlockStudioModal({
                 </div>
 
                 <div className="mt-1 flex items-center justify-between gap-1.5">
-                  <div className="min-w-0 truncate text-[11px] text-zinc-500">{renderCardValue(node)}</div>
+                  <div
+                    className={`min-w-0 truncate text-[11px] ${
+                      renderCardValue(node).isDynamic ? "font-medium text-emerald-700" : "text-zinc-500"
+                    }`}
+                  >
+                    {renderCardValue(node).text}
+                  </div>
                   {!convergeMode && !isMultiSelected && node.kind !== "start" ? (
                     <button
                       type="button"
@@ -2746,7 +3598,7 @@ export function WorkflowBlockStudioModal({
               onClick={() => handleAddBlock("spec")}
               className="inline-flex h-8 items-center gap-1.5 rounded-full border-0 bg-transparent px-2.5 text-[12px] font-medium text-zinc-800 hover:bg-zinc-100 cursor-pointer"
             >
-              <Compass size={13} className="text-zinc-600" /> 规格
+              <Compass size={13} className="text-indigo-600" /> 设计
             </button>
 
             <button

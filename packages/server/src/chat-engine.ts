@@ -22,6 +22,7 @@ import { detectPromptScoreboardDomain } from "./ai/aa-sync.ts";
 import {
   type TurnPermissionMode,
   type TurnWorkflowSnapshot,
+  isThreadAiRunActive,
   isWorkflowOrchestratedTurn,
   recordSkillUsage,
   resolveEffectiveWorkflowTopMode,
@@ -45,6 +46,7 @@ import {
   findActiveLiveTaskCardForThread,
   recordMidFlightSteeringNote,
 } from "./runtime/assignments.ts";
+import { notifyAssistantChatActivity } from "./runtime/assistant-heartbeat.ts";
 import { startThreadLoop } from "./runtime/loop-engine.ts";
 import { attachEditorCapsule } from "./runtime/pdf-ai-context.ts";
 import {
@@ -63,11 +65,18 @@ import {
 import {
   type TurnPolicy,
   buildTurnPolicyDirective,
+  clearActiveTurnPermission,
   isApprovalTierPermissionMode,
   isNaturalWorkflowGreenlight,
   isNonDiscussPermissionMode,
+  registerActiveTurnPermission,
   resolveTurnPolicy,
 } from "./chat/turn-policy.ts";
+import {
+  beginFrontDeskTurn,
+  endFrontDeskTurn,
+  getFrontDeskTurnState,
+} from "./chat/front-desk-guard.ts";
 import {
   type PostThreadExecOptions,
   setP2pDispatchHooks,
@@ -87,10 +96,13 @@ import {
   pushMessageToP2pIfRegistered,
 } from "./chat/p2p-bridge.ts";
 import {
+  ackInterruptionApplied,
   finalizeCompletedBotTurn,
   getBotMaxConcurrency,
   isBotAtConcurrencyCapacity,
   isPrimaryAssistantBot,
+  routeUserInterruption,
+  runQueuedBotAiTurn,
 } from "./chat/turn-queue.ts";
 import {
   type ScopedDiscussionChannelState,
@@ -99,10 +111,12 @@ import {
   getThreadKvDiscussionState,
   isBotGreenlightUnlocked,
   isExplicitExecutionGreenlight,
+  relockThreadOneShotGreenlight,
   setThreadKvDiscussionState,
 } from "./chat/discussion.ts";
 import {
   detectExplicitWorkflowDirective,
+  handleBotTurnCompleteHandoff,
   scheduleBotTurnWithHandoff,
 } from "./chat/handoff.ts";
 import { isLocalUserEligibleApprover } from "./chat/review-actions.ts";
@@ -1231,6 +1245,12 @@ export function postThreadMessage(
     };
   });
 
+  try {
+    notifyAssistantChatActivity(store, threadId, "user");
+  } catch {
+    // Non-fatal quiet-review activity notification
+  }
+
   if ("botMessages" in tx.response && Array.isArray(tx.response.botMessages) && tx.response.botMessages.length > 0) {
     for (const syncBotMsg of tx.response.botMessages) {
       pushMessageToP2pIfRegistered(store, threadId, syncBotMsg);
@@ -1322,35 +1342,48 @@ export function postThreadMessage(
           onSpawnPid?: (pid: number | null) => void;
         }) => execOpts.customRunner!({ ...ctx, bot: front.bot, threadId })
       : undefined;
-    const frontPlaceholder = startThreadAiRun(store, {
-      threadId,
-      bot: front.bot,
-      userMsg: front.userMsg,
-      promptText: front.effectivePrompt,
-      isGroup: front.isGroup,
-      contextCapsule: body.contextCapsule ?? null,
-      allowConcurrentInThread: true,
-      sessionRole: "front",
-      deliveryKind: "ack",
-      readOnly: true,
-      trackTaskLine: false,
-      steeringQueuedForWorker: front.steeringQueuedForWorker,
-      workflowSnapshot: front.workflowSnapshot,
-      customRunner: boundFrontRunner,
-      onTurnComplete: (info) => {
-        const cleanup = finalizeCompletedBotTurn(store, {
-          threadId: info.threadId,
-          botId: info.bot.id,
-          botMessageId: info.botMessageId,
-          checkDuplicate: true,
-        });
-        if (!cleanup.removed) {
-          pushCompletedBotMessageToP2p(store, info);
-        }
-      },
-    });
-    tx.response.botMessages.push(frontPlaceholder);
-    return tx.response;
+    beginFrontDeskTurn(threadId, front.bot.id);
+    let frontStarted = false;
+    try {
+      const frontPlaceholder = startThreadAiRun(store, {
+        threadId,
+        bot: front.bot,
+        userMsg: front.userMsg,
+        promptText: front.effectivePrompt,
+        isGroup: front.isGroup,
+        contextCapsule: body.contextCapsule ?? null,
+        allowConcurrentInThread: true,
+        sessionRole: "front",
+        deliveryKind: "ack",
+        readOnly: true,
+        trackTaskLine: false,
+        steeringQueuedForWorker: front.steeringQueuedForWorker,
+        workflowSnapshot: front.workflowSnapshot,
+        customRunner: boundFrontRunner,
+        onTurnComplete: (info) => {
+          try {
+            const cleanup = finalizeCompletedBotTurn(store, {
+              threadId: info.threadId,
+              botId: info.bot.id,
+              botMessageId: info.botMessageId,
+              checkDuplicate: true,
+            });
+            if (!cleanup.removed) {
+              pushCompletedBotMessageToP2p(store, info);
+            }
+          } finally {
+            endFrontDeskTurn(info.threadId, info.bot.id);
+          }
+        },
+      });
+      frontStarted = true;
+      tx.response.botMessages.push(frontPlaceholder);
+      return tx.response;
+    } finally {
+      if (!frontStarted) {
+        endFrontDeskTurn(threadId, front.bot.id);
+      }
+    }
   }
 
   for (const deferred of tx.deferredAiList) {
@@ -1370,6 +1403,127 @@ export function postThreadMessage(
     const isAssistantBot = isPrimaryAssistantBot(store, deferred.bot.id);
     const botMaxConcurrency = getBotMaxConcurrency(store, deferred.bot.id);
     const canAcceptConcurrentInDm = isAssistantBot || botMaxConcurrency > 1;
+    const hasActiveTurnInThread =
+      isThreadAiRunActive(threadId, deferred.bot.id) ||
+      Boolean(getFrontDeskTurnState(threadId, deferred.bot.id));
+
+    if (hasActiveTurnInThread) {
+      const chainCtx = {
+        handoffDepth: 0,
+        visitedBotIds: new Set(deferred.initialVisitedIds),
+        senderUserId: deferred.senderUserId,
+        contextCapsule: body.contextCapsule ?? null,
+        isDispatchMode: deferred.isDispatchMode,
+        isWorkflowOrchestrated: deferred.isWorkflowOrchestrated,
+        legacyWorkflowId: deferred.legacyWorkflowId ?? null,
+        legacyWorkflowStepIndex: deferred.legacyWorkflowStepIndex,
+        dispatchStrategy: deferred.dispatchStrategy,
+        leadBotId: deferred.leadBotId,
+        parentTaskLineId: runTaskLineId,
+        customRunner: execOpts?.customRunner,
+      };
+      const boundInterruptRunner = execOpts?.customRunner
+        ? (ctx: {
+            signal: AbortSignal;
+            onDelta: (delta: string) => void;
+            userPrompt: string;
+            systemContext: string;
+            dynamicContext?: string;
+            readOnly?: boolean;
+            autoApprove?: boolean;
+            permissionMode?: TurnPermissionMode;
+            sessionRole?: "worker" | "front";
+            onSpawnPid?: (pid: number | null) => void;
+          }) => execOpts.customRunner!({ ...ctx, bot: deferred.bot, threadId })
+        : undefined;
+      routeUserInterruption(store, {
+        botId: deferred.bot.id,
+        threadId,
+        userMsg: deferred.userMsg,
+        promptText: runPrompt,
+        run: async (mergedPrompt, latestUserMsg) => {
+          ackInterruptionApplied(threadId, deferred.bot.id, latestUserMsg.id);
+          registerActiveTurnPermission(
+            threadId,
+            deferred.bot.id,
+            deferred.permissionMode ?? (deferred.readOnly ? "discuss" : undefined),
+          );
+          try {
+            await runQueuedBotAiTurn(store, {
+              threadId,
+              bot: deferred.bot,
+              userMsg: latestUserMsg,
+              promptText: mergedPrompt ?? runPrompt,
+              isGroup: deferred.isGroup,
+              contextCapsule: body.contextCapsule ?? null,
+              allowConcurrentInThread: deferred.allowConcurrentInThread || deferred.isGroup || canAcceptConcurrentInDm,
+              taskLineId: runTaskLineId,
+              taskStepId: deferred.taskStepId,
+              ...(deferred.trackTaskLine !== undefined ? { trackTaskLine: deferred.trackTaskLine } : {}),
+              workflowSnapshot: deferred.workflowSnapshot,
+              readOnly: deferred.readOnly,
+              permissionMode: deferred.permissionMode,
+              autoApprove: deferred.autoApprove,
+              needsStartApproval: deferred.needsStartApproval,
+              triggeredByUserId: deferred.triggeredByUserId,
+              ...(body.reuseMessageId ? { reuseMessageId: body.reuseMessageId } : {}),
+              ...(body.resumeMode ? { resumeMode: body.resumeMode } : {}),
+              customRunner: boundInterruptRunner,
+              onTurnComplete: (info) => {
+                handleBotTurnCompleteHandoff(store, info, chainCtx);
+              },
+            });
+          } finally {
+            clearActiveTurnPermission(threadId, deferred.bot.id);
+            if (deferred.relockGreenlightAfterTurn) {
+              relockThreadOneShotGreenlight(store, threadId);
+            }
+          }
+        },
+        answerStatus: async (msg) => {
+          beginFrontDeskTurn(threadId, deferred.bot.id);
+          let statusStarted = false;
+          try {
+            startThreadAiRun(store, {
+              threadId,
+              bot: deferred.bot,
+              userMsg: msg,
+              promptText: runPrompt,
+              isGroup: deferred.isGroup,
+              contextCapsule: body.contextCapsule ?? null,
+              allowConcurrentInThread: true,
+              sessionRole: "front",
+              deliveryKind: "ack",
+              readOnly: true,
+              trackTaskLine: false,
+              workflowSnapshot: deferred.workflowSnapshot,
+              customRunner: boundInterruptRunner,
+              onTurnComplete: (info) => {
+                try {
+                  const cleanup = finalizeCompletedBotTurn(store, {
+                    threadId: info.threadId,
+                    botId: info.bot.id,
+                    botMessageId: info.botMessageId,
+                    checkDuplicate: true,
+                  });
+                  if (!cleanup.removed) {
+                    pushCompletedBotMessageToP2p(store, info);
+                  }
+                } finally {
+                  endFrontDeskTurn(info.threadId, info.bot.id);
+                }
+              },
+            });
+            statusStarted = true;
+          } finally {
+            if (!statusStarted) {
+              endFrontDeskTurn(threadId, deferred.bot.id);
+            }
+          }
+        },
+      });
+      continue;
+    }
 
     const immediatePlaceholder = scheduleBotTurnWithHandoff(
       store,

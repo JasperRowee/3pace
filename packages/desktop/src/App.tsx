@@ -9,6 +9,7 @@ import { ProfileModal, type OpenProfileEventDetail } from "./components/ProfileM
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { BotProfileModal, type OpenBotProfileEventDetail } from "./views/contacts/BotProfileModal.tsx";
 import { desktopApi } from "./lib/api.ts";
+import { useRemoteRtcHost } from "./lib/remoteRtcHost.ts";
 import { useAppState } from "./state/AppStateContext.tsx";
 import { I18nProvider } from "./state/I18nContext.tsx";
 import { InboxView } from "./views/InboxView.tsx";
@@ -20,7 +21,7 @@ import {
   RemoteScreenControlModal,
   type RemoteScreenControlTarget,
 } from "./views/RemoteScreenControlModal.tsx";
-import FilesPlaceholderView from "./views/docs/FilesPlaceholderView.tsx";
+const loadFilesWorkspace = () => import("./views/docs/LazyFilesWorkspace.tsx");
 
 const loadContactsView = () =>
   import("./views/ContactsView.tsx").then((m) => ({ default: m.ContactsView }));
@@ -35,6 +36,7 @@ const ContactsView = lazy(loadContactsView);
 const MiniAppsView = lazy(loadMiniAppsView);
 const RoutinesView = lazy(loadRoutinesView);
 const StudioView = lazy(loadStudioView);
+const LazyFilesWorkspace = lazy(loadFilesWorkspace);
 
 const tabSuspenseFallback = (
   <div className="flex flex-1 items-center justify-center" style={{ background: "var(--bg-canvas)" }}>
@@ -407,6 +409,8 @@ function AppShell() {
     [incomingRemoteSessions],
   );
 
+  useRemoteRtcHost({ triggerKey: activeIncomingSession?.sessionId ?? null });
+
   if (isStandaloneMobile) {
     return (
       <div className="h-full w-full overflow-hidden" style={{ background: "var(--bg-canvas)" }}>
@@ -503,7 +507,9 @@ function AppShell() {
 
         {activeSection === "docs" ? (
           <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-            <FilesPlaceholderView />
+            <Suspense fallback={tabSuspenseFallback}>
+              <LazyFilesWorkspace />
+            </Suspense>
           </div>
         ) : null}
 

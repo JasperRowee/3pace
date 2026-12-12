@@ -13,8 +13,26 @@ import {
 } from "../ai/runner.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { KERNEL_TURNS_KV_KEY, getActiveKernelBridge } from "../kernel-bridge.ts";
-import { registerAssignmentTurnScheduler } from "../runtime/assignments.ts";
-import { pushCompletedBotMessageToP2p } from "./p2p-bridge.ts";
+import {
+  type AssignmentTurnScheduler,
+  registerAssignmentTurnScheduler,
+} from "../runtime/assignments.ts";
+import { getPendingLedger } from "../runtime/pending-ledger.ts";
+import {
+  type FrontDeskBudget,
+  beginFrontDeskTurn,
+  endFrontDeskTurn,
+  scheduleFrontDeskLatencyTimer,
+} from "./front-desk-guard.ts";
+import { pushCompletedBotMessageToP2p, pushMessageToP2pIfRegistered } from "./p2p-bridge.ts";
+import {
+  COALESCE_WINDOW_MS,
+  ResultCoalescer,
+  classifyResultUrgency,
+  type BackgroundResult,
+  type ResultUrgency,
+  type UrgentReason,
+} from "./result-coalescer.ts";
 import { sanitizeGroupNonMemberMentions } from "./routing.ts";
 import { getPickMessageForBotImpl } from "./types.ts";
 
@@ -375,6 +393,210 @@ export function stopThreadAndClearQueues(
   };
 }
 
+export type InterruptionKind = "append_param" | "retarget" | "status_query";
+
+export interface InterruptionClassification {
+  kind: InterruptionKind;
+  confidence: number;
+  matched: string | null;
+}
+
+export type InterruptionDeliveryState = "delivered" | "applied";
+
+export interface InterruptionRouteResult {
+  kind: InterruptionKind;
+  delivery?: InterruptionDeliveryState;
+  cancelled?: { stopped: boolean; clearedQueued: number };
+  queued?: boolean;
+}
+
+const STATUS_QUERY_RE =
+  /(?:进度|到哪了|好了吗|还要多久|在干嘛|\bstatus\b|\bprogress\b|\beta\b|\bhow long\b|\bdone yet\b)/i;
+const RETARGET_RE =
+  /(?:不要了|算了|换成|改成|别做|停下|重新|取消|\binstead\b|\bcancel\b|\bstop\b|\bscratch that\b|\bactually,?\s+(?:do|make)\b)/i;
+const APPEND_PARAM_BOOST_RE =
+  /(?:另外|还有|顺便|加上|\band also\b|\balso\b|\bplus\b)/i;
+
+export function classifyUserInterruption(text: string): InterruptionClassification {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed) {
+    return { kind: "append_param", confidence: 0.5, matched: null };
+  }
+
+  const isShortOrQuestion = trimmed.length <= 40 || /[?？]$/.test(trimmed);
+  if (isShortOrQuestion) {
+    const statusMatch = STATUS_QUERY_RE.exec(trimmed);
+    if (statusMatch) {
+      return { kind: "status_query", confidence: 0.9, matched: statusMatch[0] };
+    }
+  }
+
+  const retargetMatch = RETARGET_RE.exec(trimmed);
+  if (retargetMatch) {
+    return { kind: "retarget", confidence: 0.85, matched: retargetMatch[0] };
+  }
+
+  const appendMatch = APPEND_PARAM_BOOST_RE.exec(trimmed);
+  if (appendMatch) {
+    return { kind: "append_param", confidence: 0.85, matched: appendMatch[0] };
+  }
+
+  return { kind: "append_param", confidence: 0.5, matched: null };
+}
+
+interface InterruptionDeliveryRecord {
+  threadId: string;
+  botId: string;
+  state: InterruptionDeliveryState;
+}
+
+const interruptionDeliveryStates = new Map<string, InterruptionDeliveryRecord>();
+
+export function ackInterruptionApplied(
+  threadId: string,
+  botId: string,
+  userMsgId: string,
+): boolean {
+  const rec = interruptionDeliveryStates.get(userMsgId);
+  if (!rec || rec.threadId !== threadId || rec.botId !== botId) {
+    return false;
+  }
+  rec.state = "applied";
+  return true;
+}
+
+export function getInterruptionDeliveryState(
+  userMsgId: string,
+): InterruptionDeliveryState | null {
+  return interruptionDeliveryStates.get(userMsgId)?.state ?? null;
+}
+
+function recordPendingFactsForInterruption(
+  store: ThreePaceStore,
+  threadId: string,
+  botId: string,
+  factText: string,
+): void {
+  if (!factText.trim()) return;
+  try {
+    const ledger = getPendingLedger(store.dataDir);
+    const waitingItems = ledger.list({ threadId, botId, statuses: ["waiting"] });
+    for (const item of waitingItems) {
+      ledger.recordFact(item.id, factText);
+    }
+  } catch {
+    // Non-fatal pending ledger hook
+  }
+}
+
+export function routeUserInterruption(
+  store: ThreePaceStore,
+  params: {
+    botId: string;
+    threadId: string;
+    userMsg: Message;
+    promptText?: string;
+    run: (mergedPrompt: string | undefined, latestUserMsg: Message) => Promise<void>;
+    answerStatus?: (userMsg: Message) => Promise<void>;
+  },
+): InterruptionRouteResult {
+  const { botId, threadId, userMsg, promptText, run, answerStatus } = params;
+  const hasActiveRun = isThreadAiRunActive(threadId, botId) || getActiveBotTurnCount(botId) > 0;
+
+  if (!hasActiveRun) {
+    const enq = enqueueBotTurn(
+      store,
+      botId,
+      threadId,
+      () => run(promptText, userMsg),
+      {
+        coalesceFollowup: {
+          promptText,
+          userMsg,
+          run,
+        },
+      },
+    );
+    return {
+      kind: "append_param",
+      queued: enq.queued,
+    };
+  }
+
+  const textToClassify = (promptText ?? userMsg.text ?? "").trim();
+  const classification = classifyUserInterruption(textToClassify);
+
+  if (classification.kind === "status_query") {
+    const defaultFrontStatus = async (msg: Message): Promise<void> => {
+      const snap = store.getSnapshotReadOnly();
+      const bot = snap.bots.find((b) => b.id === botId);
+      if (!bot) return;
+      const isGroup = snap.groups.some((g) => g.threadId === threadId);
+      startThreadAiRun(store, {
+        threadId,
+        bot,
+        userMsg: msg,
+        promptText,
+        isGroup,
+        allowConcurrentInThread: true,
+        sessionRole: "front",
+        deliveryKind: "ack",
+        readOnly: true,
+      });
+    };
+    const handler = answerStatus ?? defaultFrontStatus;
+    void Promise.resolve()
+      .then(() => handler(userMsg))
+      .catch(() => {
+        // Isolate front-desk status query errors
+      });
+    return {
+      kind: "status_query",
+      queued: false,
+    };
+  }
+
+  if (classification.kind === "retarget") {
+    recordPendingFactsForInterruption(store, threadId, botId, userMsg.text || promptText || "");
+    const stopRes = stopThreadAndClearQueues(store, threadId, botId);
+    const enq = enqueueBotTurn(store, botId, threadId, () => run(promptText, userMsg));
+    return {
+      kind: "retarget",
+      cancelled: {
+        stopped: stopRes.stopped,
+        clearedQueued: stopRes.clearedQueued,
+      },
+      queued: enq.queued,
+    };
+  }
+
+  // append_param
+  recordPendingFactsForInterruption(store, threadId, botId, userMsg.text || promptText || "");
+  const enq = enqueueBotTurn(
+    store,
+    botId,
+    threadId,
+    () => run(promptText, userMsg),
+    {
+      coalesceFollowup: {
+        promptText,
+        userMsg,
+        run,
+      },
+    },
+  );
+  interruptionDeliveryStates.set(userMsg.id, {
+    threadId,
+    botId,
+    state: "delivered",
+  });
+  return {
+    kind: "append_param",
+    delivery: "delivered",
+    queued: enq.queued,
+  };
+}
+
 const KERNEL_TRACKED_TURN_STATES = new Set<string>([
   "queued",
   "running",
@@ -722,8 +944,17 @@ export function finalizeCompletedBotTurn(
     }
   };
 
+  const sweepPendingLedgerSafe = (): void => {
+    try {
+      getPendingLedger(store.dataDir).sweepExpired();
+    } catch {
+      // Pending ledger sweep must never fail turn finalization
+    }
+  };
+
   if (!shouldRemoveGhost && !shouldRemoveDup && !shouldResetBot && !shouldSanitizeMentions) {
     runPostFinalizeKernelHooks(targetMsg);
+    sweepPendingLedgerSafe();
     return { removed: false };
   }
 
@@ -779,6 +1010,7 @@ export function finalizeCompletedBotTurn(
   } else {
     runPostFinalizeKernelHooks(committedMsg);
   }
+  sweepPendingLedgerSafe();
   return { removed: Boolean(removedMessageId) };
 }
 
@@ -867,68 +1099,317 @@ export function runQueuedBotAiTurn(
   });
 }
 
-registerAssignmentTurnScheduler((store, params) => {
+let frontDeskTurnSeq = 0;
+
+export function scheduleAssignmentTurn(
+  store: ThreePaceStore,
+  params: Parameters<AssignmentTurnScheduler>[1],
+  options?: { frontDeskBudget?: Partial<FrontDeskBudget>; turnId?: string },
+): void {
+  let completionCalled = false;
+  const completeOnce: typeof params.onTurnComplete = params.onTurnComplete
+    ? (info) => {
+        if (completionCalled) return;
+        completionCalled = true;
+        params.onTurnComplete?.(info);
+      }
+    : undefined;
+
+  const enqueueWorkerPath = (override?: { sessionRole?: "worker" | "front"; readOnly?: boolean }) => {
+    enqueueBotTurn(
+      store,
+      params.bot.id,
+      params.threadId,
+      () =>
+        runQueuedBotAiTurn(store, {
+          threadId: params.threadId,
+          bot: params.bot,
+          userMsg: params.userMsg,
+          promptText: params.promptText,
+          isGroup: params.isGroup,
+          allowConcurrentInThread: params.allowConcurrentInThread ?? true,
+          sessionRole: override?.sessionRole ?? params.sessionRole ?? "worker",
+          readOnly: override?.readOnly !== undefined ? override.readOnly : params.readOnly,
+          taskLineId: params.taskLineId,
+          omitReplyTo: params.omitReplyTo,
+          isWorkflowDeliveryTurn: params.isWorkflowDeliveryTurn,
+          blindResult: params.blindResult,
+          customRunner: params.customRunner,
+          onTurnComplete: completeOnce
+            ? (info) =>
+                completeOnce({
+                  threadId: info.threadId,
+                  bot: info.bot,
+                  finalText: info.finalText,
+                  botMessageId: info.botMessageId,
+                  aborted: info.aborted,
+                })
+            : undefined,
+        }),
+      params.isWorkflowDeliveryTurn ? { bypassStoreBusyCheck: true } : undefined,
+    );
+  };
+
   if (params.sessionRole === "front") {
     // Front-Desk consultation: bypass worker queue so it never blocks or waits behind busy worker
-    startThreadAiRun(store, {
-      threadId: params.threadId,
-      bot: params.bot,
-      userMsg: params.userMsg,
-      promptText: params.promptText,
-      isGroup: params.isGroup,
-      allowConcurrentInThread: true,
-      sessionRole: "front",
-      deliveryKind: "ack",
-      readOnly: params.readOnly ?? true,
-      taskLineId: params.taskLineId,
-      omitReplyTo: params.omitReplyTo,
-      isWorkflowDeliveryTurn: params.isWorkflowDeliveryTurn,
-      blindResult: params.blindResult,
-      customRunner: params.customRunner,
-      onTurnComplete: params.onTurnComplete
-        ? (info) =>
-            params.onTurnComplete?.({
-              threadId: info.threadId,
-              bot: info.bot,
-              finalText: info.finalText,
-              botMessageId: info.botMessageId,
-              aborted: info.aborted,
-            })
-        : undefined,
+    const turnId = options?.turnId?.trim() || `fd_${Date.now().toString(36)}_${++frontDeskTurnSeq}`;
+    const originalReadOnly = params.readOnly ?? true;
+    beginFrontDeskTurn(params.threadId, params.bot.id, {
+      ...options?.frontDeskBudget,
+      turnId,
     });
-    return;
-  }
-  enqueueBotTurn(
-    store,
-    params.bot.id,
-    params.threadId,
-    () =>
-      runQueuedBotAiTurn(store, {
+    scheduleFrontDeskLatencyTimer(params.threadId, params.bot.id, turnId);
+
+    try {
+      startThreadAiRun(store, {
         threadId: params.threadId,
         bot: params.bot,
         userMsg: params.userMsg,
         promptText: params.promptText,
         isGroup: params.isGroup,
-        allowConcurrentInThread: params.allowConcurrentInThread ?? true,
-        sessionRole: params.sessionRole ?? "worker",
-        readOnly: params.readOnly,
+        allowConcurrentInThread: true,
+        sessionRole: "front",
+        deliveryKind: "ack",
+        readOnly: originalReadOnly,
         taskLineId: params.taskLineId,
         omitReplyTo: params.omitReplyTo,
         isWorkflowDeliveryTurn: params.isWorkflowDeliveryTurn,
         blindResult: params.blindResult,
         customRunner: params.customRunner,
-        onTurnComplete: params.onTurnComplete
-          ? (info) =>
-              params.onTurnComplete?.({
-                threadId: info.threadId,
-                bot: info.bot,
-                finalText: info.finalText,
-                botMessageId: info.botMessageId,
-                aborted: info.aborted,
-              })
-          : undefined,
-      }),
-    params.isWorkflowDeliveryTurn ? { bypassStoreBusyCheck: true } : undefined,
-  );
+        onTurnComplete: (info) => {
+          const finalFdState = endFrontDeskTurn(params.threadId, params.bot.id, turnId);
+          if (
+            finalFdState &&
+            (finalFdState.escalated || finalFdState.softLatencyExceeded) &&
+            params.userMsg &&
+            !info.aborted
+          ) {
+            // Preserve the original permission ceiling during escalation; never widen readOnly: true -> false.
+            enqueueWorkerPath({ sessionRole: "worker", readOnly: originalReadOnly });
+            return;
+          }
+          completeOnce?.({
+            threadId: info.threadId,
+            bot: info.bot,
+            finalText: info.finalText,
+            botMessageId: info.botMessageId,
+            aborted: info.aborted,
+          });
+        },
+      });
+    } catch (err) {
+      endFrontDeskTurn(params.threadId, params.bot.id, turnId);
+      throw err;
+    }
+    return;
+  }
+  enqueueWorkerPath();
+}
+
+registerAssignmentTurnScheduler((store, params) => {
+  scheduleAssignmentTurn(store, params);
 });
+
+export interface BackgroundResultEmitMeta {
+  reason: "urgent" | "watching" | "window_flush" | "manual_flush";
+}
+
+export type BackgroundResultEmitListener = (
+  threadId: string,
+  batch: BackgroundResult[],
+  meta: BackgroundResultEmitMeta,
+  message: Message,
+) => void;
+
+export interface PublishBackgroundTaskResultOptions {
+  store: ThreePaceStore;
+  threadId: string;
+  botId: string;
+  /** Latest-wins dedupe key (defaults to `${botId}:${id}`) */
+  dedupeKey?: string;
+  id?: string;
+  summary: string;
+  phase?: string;
+  stuckMs?: number;
+  needsApproval?: boolean;
+  urgency?: ResultUrgency;
+  urgentReason?: UrgentReason;
+  createdAt?: number;
+  windowMs?: number;
+  onEmit?: BackgroundResultEmitListener;
+}
+
+interface StoreBackgroundCoalescerEntry {
+  coalescer: ResultCoalescer;
+  listeners: Set<BackgroundResultEmitListener>;
+}
+
+const activeThreadViewers = new Set<string>();
+const backgroundResultCoalescers = new Map<ThreePaceStore, StoreBackgroundCoalescerEntry>();
+let backgroundResultSeq = 0;
+
+function formatCoalescedBackgroundBatch(batch: BackgroundResult[]): string {
+  if (batch.length === 1) {
+    return batch[0]!.summary;
+  }
+  const lines = batch.map((item, idx) => `${idx + 1}. ${item.summary}`);
+  return `[后台任务汇总 · 共 ${batch.length} 项已完成]\n${lines.join("\n")}`;
+}
+
+function getOrCreateBackgroundCoalescer(
+  store: ThreePaceStore,
+  windowMs?: number,
+): StoreBackgroundCoalescerEntry {
+  const existing = backgroundResultCoalescers.get(store);
+  if (existing) return existing;
+
+  const listeners = new Set<BackgroundResultEmitListener>();
+  const coalescer = new ResultCoalescer({
+    windowMs: windowMs ?? COALESCE_WINDOW_MS,
+    isUserActivelyWatching: (threadId) => activeThreadViewers.has(threadId),
+    setTimer: ((fn: (...args: unknown[]) => void, ms?: number) => {
+      const timer = globalThis.setTimeout(fn, ms);
+      timer.unref?.();
+      return timer;
+    }) as typeof setTimeout,
+    clearTimer: ((timer: ReturnType<typeof setTimeout>) => {
+      globalThis.clearTimeout(timer);
+    }) as typeof clearTimeout,
+    emit: (threadId, batch, meta) => {
+      if (batch.length === 0) return;
+      const now = Date.now();
+      const text = formatCoalescedBackgroundBatch(batch);
+      const lastItem = batch[batch.length - 1]!;
+      const senderBotId = lastItem.botId;
+
+      let emittedMsg: Message | null = null;
+      store.mutate("background_result_coalesced", (draft, helpers) => {
+        const bot = draft.bots.find((b) => b.id === senderBotId);
+        const msg: Message = {
+          id: `msg_bg_${now.toString(36)}_${++backgroundResultSeq}`,
+          threadId,
+          role: "bot",
+          senderBotId,
+          senderName: bot?.name ?? senderBotId,
+          kind: "text",
+          text,
+          deliveryKind: "final",
+          createdAt: now,
+        };
+        (draft.messagesByThread[threadId] ??= []).push(msg);
+        const thread = draft.threads.find((t) => t.id === threadId);
+        if (thread) {
+          thread.lastMessagePreview = text.slice(0, 120);
+          thread.lastMessageAt = now;
+          if (!activeThreadViewers.has(threadId)) {
+            thread.unreadCount = (thread.unreadCount || 0) + 1;
+          }
+        }
+        helpers.emitMessage(msg);
+        emittedMsg = msg;
+      });
+
+      if (emittedMsg) {
+        try {
+          pushMessageToP2pIfRegistered(store, threadId, emittedMsg);
+        } catch {
+          // Best-effort P2P sync must never block local background result delivery
+        }
+        for (const listener of listeners) {
+          try {
+            listener(threadId, batch, meta, emittedMsg);
+          } catch {
+            // Isolate observer errors
+          }
+        }
+      }
+    },
+  });
+
+  const entry: StoreBackgroundCoalescerEntry = { coalescer, listeners };
+  backgroundResultCoalescers.set(store, entry);
+  return entry;
+}
+
+export function setThreadActiveViewer(threadId: string, active: boolean): void {
+  const tid = threadId.trim();
+  if (!tid) return;
+  if (active) {
+    activeThreadViewers.add(tid);
+    for (const entry of backgroundResultCoalescers.values()) {
+      entry.coalescer.flush(tid, "manual_flush");
+    }
+  } else {
+    activeThreadViewers.delete(tid);
+  }
+}
+
+export function isThreadActiveViewer(threadId: string): boolean {
+  return activeThreadViewers.has(threadId.trim());
+}
+
+export function publishBackgroundTaskResult(
+  opts: PublishBackgroundTaskResultOptions,
+): "emitted_now" | "buffered" | "dropped_obsolete" {
+  const entry = getOrCreateBackgroundCoalescer(opts.store, opts.windowMs);
+  if (opts.onEmit) {
+    entry.listeners.add(opts.onEmit);
+  }
+
+  const classified = classifyResultUrgency({
+    phase: opts.phase,
+    stuckMs: opts.stuckMs,
+    needsApproval: opts.needsApproval,
+  });
+  const urgency: ResultUrgency = opts.urgency ?? classified.urgency;
+  const urgentReason: UrgentReason | undefined =
+    urgency === "urgent" ? (opts.urgentReason ?? classified.urgentReason) : undefined;
+
+  const id = opts.id?.trim() || `bgres_${Date.now().toString(36)}_${++backgroundResultSeq}`;
+  const dedupeKey = opts.dedupeKey?.trim() || `${opts.botId}:${id}`;
+
+  const result: BackgroundResult = {
+    id,
+    threadId: opts.threadId,
+    botId: opts.botId,
+    dedupeKey,
+    urgency,
+    ...(urgentReason ? { urgentReason } : {}),
+    summary: opts.summary,
+    createdAt: opts.createdAt ?? Date.now(),
+  };
+
+  return entry.coalescer.submit(result);
+}
+
+export function flushBackgroundTaskResults(store?: ThreePaceStore, threadId?: string): number {
+  if (store) {
+    const entry = backgroundResultCoalescers.get(store);
+    if (!entry) return 0;
+    return threadId ? entry.coalescer.flush(threadId, "manual_flush") : entry.coalescer.flushAll();
+  }
+  let total = 0;
+  for (const entry of backgroundResultCoalescers.values()) {
+    total += threadId ? entry.coalescer.flush(threadId, "manual_flush") : entry.coalescer.flushAll();
+  }
+  return total;
+}
+
+export function disposeBackgroundResultCoalescer(store?: ThreePaceStore): void {
+  if (store) {
+    const entry = backgroundResultCoalescers.get(store);
+    if (entry) {
+      entry.coalescer.dispose();
+      entry.listeners.clear();
+      backgroundResultCoalescers.delete(store);
+    }
+    return;
+  }
+  for (const entry of backgroundResultCoalescers.values()) {
+    entry.coalescer.dispose();
+    entry.listeners.clear();
+  }
+  backgroundResultCoalescers.clear();
+  activeThreadViewers.clear();
+}
 

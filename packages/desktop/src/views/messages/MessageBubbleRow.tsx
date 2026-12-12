@@ -96,7 +96,7 @@ import { BlindResultFooter, isUnifiedWorkflowCard, LiveTaskCard } from "./LiveTa
 import {
   filterDeliverableBotAttachments,
   OfficeArtifactDeliveryCard,
-} from "./UnifiedWorkflowBubbleCard.tsx";
+} from "./workflowBubbleHelpers.ts";
 import type { QuickModelOption } from "./modelHelpers.ts";
 import {
   StreamingMarkdown,
@@ -286,27 +286,173 @@ const STOPPED_GENERATION_MARKER = "（已手动停止生成）";
 const STOPPED_MARKER_LINE_RE =
   /(?:\r?\n)*\s*(?:>\s*)?(?:[⏹■▪]\s*)?(?:[（(\[]\s*)?已手动停止(?:生成|该任务)?(?:[（(][^）)\r\n]*[）)])?(?:\s*[）)\]])?\s*$/;
 
-function detectStoppedMarker(trimmed: string): { isStopped: boolean; cleaned: string } {
-  if (!trimmed) return { isStopped: false, cleaned: trimmed };
-  if (STOPPED_MARKER_LINE_RE.test(trimmed)) {
+function formatReadableStoppedStatus(rawMarker: string): string {
+  let text = rawMarker.trim();
+  text = text.replace(/^(?:>\s*)+/, "").replace(/^[⏹■▪]\s*/, "").trim();
+  if (
+    (text.startsWith("（") && text.endsWith("）")) ||
+    (text.startsWith("(") && text.endsWith(")")) ||
+    (text.startsWith("[") && text.endsWith("]"))
+  ) {
+    const inner = text.slice(1, -1).trim();
+    if (inner) text = inner;
+  }
+  return text || "已手动停止";
+}
+
+function isCancelledOrStoppedPhase(phase: string | null | undefined): boolean {
+  const norm = typeof phase === "string" ? phase.trim().toLowerCase() : "";
+  return (
+    norm === "cancelled" ||
+    norm === "canceled" ||
+    norm === "stopped" ||
+    norm === "interrupted"
+  );
+}
+
+function detectStoppedMarker(trimmed: string): {
+  isStopped: boolean;
+  cleaned: string;
+  stoppedStatusText: string | null;
+} {
+  if (!trimmed) return { isStopped: false, cleaned: trimmed, stoppedStatusText: null };
+  const lineMatch = trimmed.match(STOPPED_MARKER_LINE_RE);
+  if (lineMatch) {
+    const idx = lineMatch.index ?? trimmed.length;
     return {
       isStopped: true,
-      cleaned: trimmed.replace(STOPPED_MARKER_LINE_RE, "").trimEnd(),
+      cleaned: trimmed.slice(0, idx).trimEnd(),
+      stoppedStatusText: formatReadableStoppedStatus(lineMatch[0]),
     };
   }
   if (trimmed.endsWith(STOPPED_GENERATION_MARKER)) {
     return {
       isStopped: true,
       cleaned: trimmed.slice(0, -STOPPED_GENERATION_MARKER.length).trimEnd(),
+      stoppedStatusText: formatReadableStoppedStatus(STOPPED_GENERATION_MARKER),
     };
   }
   if (trimmed.length <= 80 && trimmed.includes("已手动停止")) {
+    const inlineMatch = trimmed.match(
+      /(?:^|\r?\n)\s*(?:>\s*)?(?:[⏹■▪]\s*)?(?:[（(\[]\s*)?已手动停止[^\r\n]*/,
+    );
     const cleaned = trimmed
       .replace(/(?:^|\r?\n)\s*(?:>\s*)?(?:[⏹■▪]\s*)?(?:[（(\[]\s*)?已手动停止[^\r\n]*/g, "")
       .trim();
-    return { isStopped: true, cleaned };
+    return {
+      isStopped: true,
+      cleaned,
+      stoppedStatusText: formatReadableStoppedStatus(inlineMatch?.[0] ?? trimmed),
+    };
   }
-  return { isStopped: false, cleaned: trimmed };
+  return { isStopped: false, cleaned: trimmed, stoppedStatusText: null };
+}
+
+function hasNonEmptyStringField(obj: unknown, key: string): boolean {
+  if (!obj || typeof obj !== "object") return false;
+  const val = (obj as Record<string, unknown>)[key];
+  return typeof val === "string" && val.trim().length > 0;
+}
+
+function hasTrueFlagField(obj: unknown, key: string): boolean {
+  if (!obj || typeof obj !== "object") return false;
+  return (obj as Record<string, unknown>)[key] === true;
+}
+
+/**
+ * True ONLY when a message / liveTaskCard is linked to a real dispatched assignment or workflow run
+ * (matching the right-side Tasks drawer filter: `workflowRunId`, `isWorkflow`, `workers?.length > 0`,
+ * `assignmentId`, or `delegated`). Ordinary front-desk chat turns — including cancelled ones with
+ * `steps: [...]` — MUST return false.
+ */
+function isRealDispatchedOrWorkflowCard(
+  card: LiveTaskCardPayload | null | undefined,
+  msg?: Message | null,
+): boolean {
+  if (card) {
+    if (hasNonEmptyStringField(card, "workflowRunId")) return true;
+    if (hasNonEmptyStringField(card, "workflowNetId")) return true;
+    if (hasTrueFlagField(card, "isWorkflow")) return true;
+    if (hasNonEmptyStringField(card, "assignmentId")) return true;
+    if (hasTrueFlagField(card, "delegated")) return true;
+    if (Array.isArray(card.workers) && card.workers.length > 0) return true;
+    if (card.claimPool?.tasks && card.claimPool.tasks.length > 0) return true;
+    if (card.blindResult) return true;
+    if (card.proposedWorkflow) return true;
+    if (card.loopState) return true;
+    const cardMode = card.mode as string | undefined;
+    if (
+      cardMode === "parallel" ||
+      cardMode === "self_claim" ||
+      cardMode === "blind" ||
+      cardMode === "pipeline"
+    ) {
+      return true;
+    }
+    if (
+      typeof card.taskLineId === "string" &&
+      (card.taskLineId.startsWith("wfrun_") || card.taskLineId.startsWith("wf_"))
+    ) {
+      return true;
+    }
+    const leadBotId = card.leadBotId || msg?.senderBotId || undefined;
+    if (Array.isArray(card.steps)) {
+      for (const step of card.steps) {
+        if (!step) continue;
+        if (step.assigneeKind === "temp_worker") return true;
+        if (step.assigneeBotId && leadBotId && step.assigneeBotId !== leadBotId) return true;
+      }
+    }
+  }
+  if (msg) {
+    if (hasNonEmptyStringField(msg, "workflowRunId")) return true;
+    if (hasNonEmptyStringField(msg, "workflowNetId")) return true;
+    if (hasTrueFlagField(msg, "isWorkflow")) return true;
+    if (hasNonEmptyStringField(msg, "assignmentId")) return true;
+    if (hasTrueFlagField(msg, "delegated")) return true;
+    if (typeof msg.id === "string" && msg.id.startsWith("msg_wfcard_")) return true;
+  }
+  return false;
+}
+
+function isRealDispatchedOrWorkflowTaskLine(
+  taskLine: TaskLineItem | null | undefined,
+  card: LiveTaskCardPayload | null | undefined,
+  msg?: Message | null,
+): boolean {
+  if (isRealDispatchedOrWorkflowCard(card, msg)) return true;
+  if (!taskLine) return false;
+  if (hasNonEmptyStringField(taskLine, "workflowRunId")) return true;
+  if (hasNonEmptyStringField(taskLine, "workflowNetId")) return true;
+  if (hasTrueFlagField(taskLine, "isWorkflow")) return true;
+  if (hasNonEmptyStringField(taskLine, "assignmentId")) return true;
+  if (hasTrueFlagField(taskLine, "delegated")) return true;
+  const subagents = (taskLine as unknown as Record<string, unknown>).subagents;
+  if (Array.isArray(subagents) && subagents.length > 0) return true;
+  if (
+    typeof taskLine.id === "string" &&
+    (taskLine.id.startsWith("wfrun_") || taskLine.id.startsWith("wf_"))
+  ) {
+    return true;
+  }
+  if (
+    typeof taskLine.cardMessageId === "string" &&
+    taskLine.cardMessageId.startsWith("msg_wfcard_")
+  ) {
+    return true;
+  }
+  const leadBotId = taskLine.leadBotId || card?.leadBotId || msg?.senderBotId || undefined;
+  if (Array.isArray(taskLine.steps)) {
+    for (const step of taskLine.steps) {
+      if (!step) continue;
+      const stepRec = step as unknown as Record<string, unknown>;
+      if (stepRec.assigneeKind === "temp_worker") return true;
+      const stepBotId =
+        typeof stepRec.assigneeBotId === "string" ? stepRec.assigneeBotId.trim() : "";
+      if (stepBotId && leadBotId && stepBotId !== leadBotId) return true;
+    }
+  }
+  return false;
 }
 
 function areAllTaskCardItemsDone(card: LiveTaskCardPayload | null | undefined): boolean {
@@ -590,6 +736,8 @@ function parseBotMessagePresentation(msg: Message): {
   narrationSegments: string[];
   bodyText: string;
   isStopped: boolean;
+  stoppedStatusText: string | null;
+  isStoppedStatusOnlyBody: boolean;
 } {
   const rawText = msg.text ?? "";
   const extMsg = msg as MessageWithToolCalls;
@@ -683,14 +831,42 @@ function parseBotMessagePresentation(msg: Message): {
 
   const trimmed = strippedText.trim();
   const stoppedMatch = detectStoppedMarker(trimmed);
-  const isStopped = stoppedMatch.isStopped;
-  const bodyText = isStopped ? stoppedMatch.cleaned : strippedText;
+  const cardCancelled = isCancelledOrStoppedPhase(msg.liveTaskCard?.phase);
+  const isStopped = stoppedMatch.isStopped || cardCancelled;
+  const fallbackCancelledLabel =
+    typeof msg.liveTaskCard?.phase === "string" &&
+    msg.liveTaskCard.phase.trim().toLowerCase() === "interrupted"
+      ? "已中断"
+      : "已手动停止";
+  const stoppedStatusText =
+    stoppedMatch.stoppedStatusText ?? (cardCancelled ? fallbackCancelledLabel : null);
+
+  let bodyText: string;
+  let isStoppedStatusOnlyBody = false;
+  if (stoppedMatch.isStopped) {
+    if (stoppedMatch.cleaned.trim().length > 0) {
+      bodyText = stoppedMatch.cleaned;
+    } else {
+      bodyText = stoppedStatusText ?? fallbackCancelledLabel;
+      isStoppedStatusOnlyBody = true;
+    }
+  } else if (
+    cardCancelled &&
+    (!trimmed || isAutoGeneratedTaskCardFallbackText(trimmed, msg.liveTaskCard))
+  ) {
+    bodyText = stoppedStatusText ?? fallbackCancelledLabel;
+    isStoppedStatusOnlyBody = true;
+  } else {
+    bodyText = strippedText;
+  }
 
   return {
     toolCalls: recorded.length > 0 ? recorded : digestToolCalls,
     narrationSegments,
     bodyText,
     isStopped,
+    stoppedStatusText,
+    isStoppedStatusOnlyBody,
   };
 }
 
@@ -1672,6 +1848,8 @@ function SettledScaffoldingFooter({
   toolCalls,
   narrationSegments = [],
   isStopped,
+  stoppedStatusText = null,
+  isStoppedStatusOnlyBody = false,
   hasBodyText = true,
   stepCount = 0,
   elapsedMs,
@@ -1681,6 +1859,8 @@ function SettledScaffoldingFooter({
   toolCalls: RecordedToolCall[];
   narrationSegments?: string[];
   isStopped: boolean;
+  stoppedStatusText?: string | null;
+  isStoppedStatusOnlyBody?: boolean;
   hasBodyText?: boolean;
   stepCount?: number;
   elapsedMs?: number | null;
@@ -1694,7 +1874,12 @@ function SettledScaffoldingFooter({
   const totalToolCount = toolCalls.length;
   const hasFoldedWorkflow = Boolean(foldedWorkflowNode);
 
-  if (totalToolCount === 0 && narrationCount === 0 && !hasFoldedWorkflow && !isStopped) {
+  if (
+    totalToolCount === 0 &&
+    narrationCount === 0 &&
+    !hasFoldedWorkflow &&
+    (!isStopped || (isStoppedStatusOnlyBody && !onContinue))
+  ) {
     return null;
   }
 
@@ -1742,9 +1927,12 @@ function SettledScaffoldingFooter({
       {isStopped ? (
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="text-[11.5px] font-normal text-[var(--ink-tertiary)]">
-              {totalToolCount > 0 && durationLabel ? `已停止 · 耗时 ${durationLabel}` : "已停止"}
-            </span>
+            {!isStoppedStatusOnlyBody ? (
+              <span className="text-[11.5px] font-normal text-[var(--ink-tertiary)]">
+                {stoppedStatusText ||
+                  (totalToolCount > 0 && durationLabel ? `已停止 · 耗时 ${durationLabel}` : "已停止")}
+              </span>
+            ) : null}
             {canExpand ? (
               <button
                 type="button"
@@ -4428,7 +4616,14 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     msg.senderName ?? (isRemoteHuman ? matchedFriend?.name ?? "好友" : resolvedBot?.name ?? bot?.name ?? "AI");
   const remoteAvatarUrl = rawMsg.senderAvatarUrl || matchedFriend?.avatarUrl || undefined;
   const remoteFriendId = matchedFriend?.id ?? rawMsg.senderFriendId ?? null;
-  const { toolCalls, narrationSegments, bodyText, isStopped } = parseBotMessagePresentation(msg);
+  const {
+    toolCalls,
+    narrationSegments,
+    bodyText,
+    isStopped,
+    stoppedStatusText,
+    isStoppedStatusOnlyBody,
+  } = parseBotMessagePresentation(msg);
   const isRedundantTaskCardTitle = isAutoGeneratedTaskCardFallbackText(
     bodyText,
     msg.liveTaskCard,
@@ -4699,8 +4894,14 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     ? filterDeliverableBotAttachments(attachments)
     : [];
   const topAttachments = !isRemoteHuman ? [] : attachments;
+  const isRealDispatchedWorkflow = isRealDispatchedOrWorkflowTaskLine(
+    matchedTaskLine,
+    renderableLiveTaskCard,
+    msg,
+  );
   const hasUnifiedWorkflowBar = Boolean(
     !isRemoteHuman &&
+      isRealDispatchedWorkflow &&
       renderableLiveTaskCard &&
       !shouldFoldLiveTaskCard &&
       isUnifiedWorkflowCard(renderableLiveTaskCard),
@@ -4965,6 +5166,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
 
   const coldWorkflowStepCount = (() => {
     if (
+      !isRealDispatchedWorkflow ||
       isMinimalFrontDeskHot ||
       hasInteractiveInlineCard ||
       showInlineFailedTaskLine ||
@@ -5323,6 +5525,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           toolCalls={toolCalls}
           narrationSegments={narrationSegments}
           isStopped={isStopped}
+          stoppedStatusText={stoppedStatusText}
+          isStoppedStatusOnlyBody={isStoppedStatusOnlyBody}
           hasBodyText={hasTextBody}
           stepCount={settledStepCount}
           elapsedMs={settledElapsedMs}

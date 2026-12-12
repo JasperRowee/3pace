@@ -24,21 +24,14 @@ function makeTask(overrides: Partial<DrawerTask> = {}): DrawerTask {
   };
 }
 
-describe("Track B — TasksDrawerModel", () => {
-  it("1. classifies each status into the right section and pending approval wins over running", () => {
+describe("Track B — TasksDrawerModel (2-section & strict dispatch/workflow filter)", () => {
+  it("1. classifies every task strictly into running or completed only (no needs_you bucket)", () => {
     expect(classifyTask(makeTask({ status: "running" }))).toBe("running");
-    expect(classifyTask(makeTask({ status: "awaiting_human" }))).toBe("needs_you");
-    expect(classifyTask(makeTask({ status: "paused" }))).toBe("needs_you");
+    expect(classifyTask(makeTask({ status: "awaiting_human" }))).toBe("running");
+    expect(classifyTask(makeTask({ status: "paused" }))).toBe("running");
     expect(classifyTask(makeTask({ status: "done" }))).toBe("completed");
     expect(classifyTask(makeTask({ status: "failed", error: "boom" }))).toBe("completed");
     expect(classifyTask(makeTask({ status: "cancelled" }))).toBe("completed");
-
-    // Pending approval (needsYou) wins even when status is "running"
-    const runningWithApproval = makeTask({
-      status: "running",
-      needsYou: { kind: "approval", cardId: "card_1", msgId: "msg_1" },
-    });
-    expect(classifyTask(runningWithApproval)).toBe("needs_you");
   });
 
   it("2. surfaces failed tasks first in completed and preserves error", () => {
@@ -69,6 +62,7 @@ describe("Track B — TasksDrawerModel", () => {
 
     expect(model.completed.map((t) => t.id)).toEqual(["failed_old", "done_new", "cancel_mid"]);
     expect(model.completed[0]?.error).toBe("命令退出码 1");
+    expect("needsYou" in model).toBe(false);
   });
 
   it("3. filters by thread vs all scope while keeping runningAllThreads independent of scope", () => {
@@ -92,7 +86,7 @@ describe("Track B — TasksDrawerModel", () => {
     expect(allModel.counts.runningAllThreads).toBe(3);
   });
 
-  it("4. computes headerSignal with priority needs_you > running > idle", () => {
+  it("4. computes headerSignal as running or idle only", () => {
     const idle = buildDrawerModel({
       tasks: [makeTask({ status: "done" })],
       scope: "all",
@@ -104,19 +98,6 @@ describe("Track B — TasksDrawerModel", () => {
       scope: "all",
     });
     expect(running.headerSignal).toBe("running");
-
-    const needsYou = buildDrawerModel({
-      tasks: [
-        makeTask({ id: "r1", status: "running" }),
-        makeTask({
-          id: "n1",
-          status: "awaiting_human",
-          needsYou: { kind: "approval", cardId: "ac_1" },
-        }),
-      ],
-      scope: "all",
-    });
-    expect(needsYou.headerSignal).toBe("needs_you");
   });
 
   it("5. matchesFocusTarget handles id, runId, msgId, and msg_wfcard_<runId>", () => {
@@ -176,7 +157,7 @@ describe("Track B — TasksDrawerModel", () => {
     expect(formatCompletedSummary(shortNoFiles)).toBe("快速检查 · 1 步 · 15s");
   });
 
-  it("8. adaptSnapshotToDrawerTasks tolerates missing/malformed fields and adapts real slices", () => {
+  it("8. strictly excludes ordinary 1-step front-desk chat messages and standalone needsYou/actionCards", () => {
     expect(adaptSnapshotToDrawerTasks(null)).toEqual([]);
     expect(adaptSnapshotToDrawerTasks(undefined)).toEqual([]);
     expect(adaptSnapshotToDrawerTasks({})).toEqual([]);
@@ -187,25 +168,59 @@ describe("Track B — TasksDrawerModel", () => {
     const adapted = adaptSnapshotToDrawerTasks({
       taskLines: [
         {
-          id: "tl_1",
+          id: "tl_chat_1",
           threadId: "th_1",
-          title: "重构抽屉",
-          status: "running",
+          title: "继续",
+          status: "done",
           leadBotId: "bot_1",
           createdAt: 1_000,
-          updatedAt: 2_000,
-          steps: [{ id: "st_1", title: "写模型", status: "done" }],
-          subagents: [{ id: "sub_1", role: "Coder", botId: "bot_2", status: "running", summary: "rg -n" }],
+          updatedAt: 14_000,
+          steps: [{ id: "st_1", title: "Nova · 继续", status: "done" }],
+          subagents: [],
+          liveTaskCard: {
+            taskLineId: "tl_chat_1",
+            mode: "solo",
+            phase: "completed",
+            title: "继续",
+            startedAt: 1_000,
+            updatedAt: 14_000,
+            steps: [{ id: "st_1", title: "Nova · 继续", status: "done" }],
+          },
+        },
+        {
+          id: "tl_chat_2",
+          threadId: "th_1",
+          title: "接着讲",
+          status: "running",
+          leadBotId: "bot_1",
+          createdAt: 2_000,
+          updatedAt: 3_000,
+          steps: [{ id: "st_2", title: "Nova · 接着讲", status: "running" }],
+          subagents: [],
         },
       ],
       messagesByThread: {
         th_1: [
           {
+            id: "msg_chat_3",
+            threadId: "th_1",
+            createdAt: 4_000,
+            senderBotId: "bot_1",
+            liveTaskCard: {
+              taskLineId: "tl_chat_3",
+              mode: "solo",
+              phase: "completed",
+              title: "理解了，继续吧",
+              startedAt: 4_000,
+              updatedAt: 17_000,
+              steps: [{ id: "st_3", title: "Nova · 理解了，继续吧", status: "done" }],
+            },
+          },
+          {
             id: "msg_ac_1",
             threadId: "th_1",
-            createdAt: 2_500,
+            createdAt: 5_000,
             senderBotId: "bot_1",
-            senderName: "Nova",
             actionCard: {
               id: "ac_1",
               kind: "permission_confirm",
@@ -222,14 +237,111 @@ describe("Track B — TasksDrawerModel", () => {
           id: "ny_1",
           threadId: "th_1",
           actionCardId: "ac_1",
-          taskLineId: "tl_1",
           kind: "permission",
           botId: "bot_1",
-          botName: "Nova",
           summary: "执行 git push",
-          createdAt: 2_500,
+          createdAt: 5_000,
         },
       ],
+    });
+
+    expect(adapted).toEqual([]);
+  });
+
+  it("9. includes real dispatched assignments and workflow runs and splits cleanly into running vs completed", () => {
+    const adapted = adaptSnapshotToDrawerTasks({
+      workflowRuns: [
+        {
+          id: "wfrun_1",
+          threadId: "th_1",
+          netName: "周报汇总工作流",
+          status: "running",
+          initiatorBotId: "bot_1",
+          startedAt: 10_000,
+          steps: [
+            { id: "n1", title: "拉取数据", status: "done" },
+            { id: "n2", title: "生成总结", status: "running" },
+          ],
+        },
+      ],
+      assignments: [
+        {
+          id: "asgn_1",
+          parentThreadId: "th_1",
+          targetThreadId: "th_dm_2",
+          fromBotId: "bot_1",
+          toBotId: "bot_2",
+          toBotName: "Coder",
+          message: "修复登录鉴权单测",
+          status: "done",
+          resultSummary: "已修复 3 个失败用例",
+          createdAt: 8_000,
+          updatedAt: 9_500,
+          completedAt: 9_500,
+        },
+      ],
+      taskLines: [
+        {
+          id: "tl_subagent",
+          threadId: "th_1",
+          title: "重构抽屉",
+          status: "running",
+          leadBotId: "bot_1",
+          createdAt: 11_000,
+          updatedAt: 12_000,
+          steps: [{ id: "st_1", title: "写模型", status: "running" }],
+          subagents: [
+            { id: "sub_1", role: "Coder", botId: "bot_2", status: "running", summary: "rg -n" },
+          ],
+        },
+      ],
+      messagesByThread: {
+        th_1: [
+          {
+            id: "msg_wf_card",
+            threadId: "th_1",
+            createdAt: 6_000,
+            senderBotId: "bot_1",
+            liveTaskCard: {
+              workflowRunId: "wfrun_msg_done",
+              phase: "completed",
+              title: "代码审查流水线",
+              startedAt: 6_000,
+              updatedAt: 7_200,
+              steps: [{ id: "s1", title: "静态检查", status: "done" }],
+            },
+          },
+          {
+            id: "msg_delegated_card",
+            threadId: "th_1",
+            createdAt: 13_000,
+            senderBotId: "bot_1",
+            liveTaskCard: {
+              assignmentId: "asgn_msg_run",
+              delegated: true,
+              phase: "running",
+              title: "竞品调研委派",
+              startedAt: 13_000,
+              workers: [{ botId: "bot_3", role: "Researcher", status: "running" }],
+            },
+          },
+          {
+            id: "msg_ordinary_chat",
+            threadId: "th_1",
+            createdAt: 14_000,
+            senderBotId: "bot_1",
+            liveTaskCard: {
+              taskLineId: "tl_ordinary",
+              mode: "solo",
+              phase: "completed",
+              title: "继续",
+              startedAt: 14_000,
+              updatedAt: 15_000,
+              steps: [{ id: "s_ord", title: "继续", status: "done" }],
+            },
+          },
+        ],
+      },
       artifacts: [
         {
           id: "art_1",
@@ -237,23 +349,20 @@ describe("Track B — TasksDrawerModel", () => {
           title: "summary.md",
           kind: "doc",
           createdByBotId: "bot_1",
-          pinnedAt: 2_200,
+          pinnedAt: 11_500,
         },
       ],
     });
 
-    expect(adapted).toHaveLength(1);
-    const task = adapted[0]!;
-    expect(task.id).toBe("tl_1");
-    expect(task.needsYou?.kind).toBe("approval");
-    expect(task.needsYou?.cardId).toBe("ac_1");
-    expect(task.needsYou?.msgId).toBe("msg_ac_1");
-    expect(task.fileCount).toBe(1);
-    expect(task.files[0]?.name).toBe("summary.md");
-    expect(classifyTask(task)).toBe("needs_you");
+    const model = buildDrawerModel({ tasks: adapted, scope: "thread", threadId: "th_1" });
+    expect(model.running.map((t) => t.id)).toEqual(["asgn_msg_run", "tl_subagent", "wfrun_1"]);
+    expect(model.completed.map((t) => t.id)).toEqual(["asgn_1", "wfrun_msg_done"]);
+    expect(adapted.find((t) => t.id === "tl_ordinary")).toBeUndefined();
+    expect(adapted.find((t) => t.id === "tl_subagent")?.fileCount).toBe(1);
+    expect(model.headerSignal).toBe("running");
   });
 
-  it("9. keeps failed and cancelled status ahead of generic liveTaskCard completed phase", () => {
+  it("10. keeps failed and cancelled status ahead of generic liveTaskCard completed phase", () => {
     const adapted = adaptSnapshotToDrawerTasks({
       taskLines: [
         {
@@ -266,6 +375,7 @@ describe("Track B — TasksDrawerModel", () => {
           updatedAt: 2_000,
           liveTaskCard: {
             taskLineId: "tl_failed",
+            isWorkflow: true,
             phase: "completed",
             title: "部署脚本",
           },
@@ -279,6 +389,7 @@ describe("Track B — TasksDrawerModel", () => {
           updatedAt: 2_500,
           liveTaskCard: {
             taskLineId: "tl_cancelled",
+            workflowRunId: "wfrun_cancel",
             phase: "completed",
             title: "已取消构建",
           },
@@ -292,6 +403,7 @@ describe("Track B — TasksDrawerModel", () => {
           updatedAt: 4_000,
           liveTaskCard: {
             taskLineId: "tl_done",
+            isWorkflow: true,
             phase: "completed",
             title: "成功构建",
           },
@@ -309,66 +421,19 @@ describe("Track B — TasksDrawerModel", () => {
     expect(model.completed.map((t) => t.id)).toEqual(["tl_failed", "tl_done", "tl_cancelled"]);
   });
 
-  it("10. distinguishes workflow taskLineId approvals from genuine actionCardId approvals", () => {
-    const adapted = adaptSnapshotToDrawerTasks({
-      taskLines: [
-        {
-          id: "tl_wf_approve",
-          threadId: "th_1",
-          title: "发布工作流",
-          status: "waiting_user",
-          createdAt: 1_000,
-          liveTaskCard: {
-            taskLineId: "tl_wf_approve",
-            phase: "awaiting_approval",
-            title: "发布工作流",
-          },
-        },
-      ],
-      needsYou: [
-        {
-          id: "ny_wf_1",
-          threadId: "th_1",
-          taskLineId: "tl_wf_approve",
-          kind: "approval",
-          summary: "请确认执行发布工作流",
-          createdAt: 1_200,
-        },
-        {
-          id: "ny_ac_1",
-          threadId: "th_1",
-          actionCardId: "ac_real_1",
-          kind: "permission",
-          summary: "允许写入文件",
-          createdAt: 1_300,
-        },
-      ],
-    });
-
-    const wfTask = adapted.find((t) => t.id === "tl_wf_approve");
-    expect(wfTask?.needsYou?.kind).toBe("approval");
-    expect(wfTask?.needsYou?.taskLineId).toBe("tl_wf_approve");
-    expect(wfTask?.needsYou?.cardId).toBeUndefined();
-    expect(matchesFocusTarget(wfTask!, "tl_wf_approve")).toBe(true);
-
-    const acTask = adapted.find((t) => t.needsYou?.cardId === "ac_real_1");
-    expect(acTask?.needsYou?.kind).toBe("approval");
-    expect(acTask?.needsYou?.cardId).toBe("ac_real_1");
-    expect(acTask?.needsYou?.taskLineId).toBeUndefined();
-  });
-
   it("11. does not trust or copy raw att.localPath on message attachments", () => {
     const adapted = adaptSnapshotToDrawerTasks({
       messagesByThread: {
         th_1: [
           {
-            id: "msg_p2p_1",
+            id: "msg_wfcard_p2p_1",
             threadId: "th_1",
             createdAt: 5_000,
             liveTaskCard: {
               taskLineId: "tl_p2p_1",
+              isWorkflow: true,
               phase: "completed",
-              title: "远程同步任务",
+              title: "远程同步工作流",
             },
             attachments: [
               {

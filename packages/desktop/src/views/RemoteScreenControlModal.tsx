@@ -21,6 +21,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { desktopApi } from "../lib/api.ts";
+import { RemoteRtcViewerClient, type RemoteRtcViewerState } from "../lib/remoteRtcViewer.ts";
 
 export type RemoteScreenControlTarget =
   | { mode: "local"; title?: string }
@@ -132,8 +133,14 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const [cursorPulse, setCursorPulse] = useState<{ x: number; y: number } | null>(null);
   const [viewportFocused, setViewportFocused] = useState(false);
+  const [rtcState, setRtcState] = useState<RemoteRtcViewerState>("connecting");
+  const [rtcStream, setRtcStream] = useState<MediaStream | null>(null);
+  const [rtcVideoReady, setRtcVideoReady] = useState(false);
+  const [rtcFps, setRtcFps] = useState(0);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const rtcClientRef = useRef<RemoteRtcViewerClient | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -142,6 +149,10 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
   const activeBlobUrlRef = useRef<string | null>(null);
   const revokeQueueRef = useRef<string[]>([]);
   const activeSessionRef = useRef<{ friendId: string; sessionId: string } | null>(null);
+  const sessionGenRef = useRef(0);
+  const actionRefreshTimersRef = useRef<Set<number>>(new Set());
+  const singleClickTimerRef = useRef<number | null>(null);
+  const cursorPulseTimerRef = useRef<number | null>(null);
   const wheelAccumRef = useRef<{
     dx: number;
     dy: number;
@@ -155,6 +166,9 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
 
   const isPeer = target?.mode === "peer";
   const peerFriendId = target?.mode === "peer" ? target.friendId : null;
+  const isRtcVideoActive = rtcState === "connected" && rtcStream !== null && rtcVideoReady;
+  const isRtcVideoActiveRef = useRef(isRtcVideoActive);
+  isRtcVideoActiveRef.current = isRtcVideoActive;
   const headerTitle = target
     ? target.mode === "peer"
       ? `远程控制 · ${target.friendName} 的电脑`
@@ -208,16 +222,41 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
     onClose();
   }, [endPeerSessionIfAny, onClose]);
 
+  const clearSessionTimers = useCallback(() => {
+    for (const timerId of actionRefreshTimersRef.current) {
+      window.clearTimeout(timerId);
+    }
+    actionRefreshTimersRef.current.clear();
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+      singleClickTimerRef.current = null;
+    }
+    if (cursorPulseTimerRef.current !== null) {
+      window.clearTimeout(cursorPulseTimerRef.current);
+      cursorPulseTimerRef.current = null;
+    }
+    if (wheelAccumRef.current.timer !== null) {
+      window.clearTimeout(wheelAccumRef.current.timer);
+      wheelAccumRef.current.timer = null;
+    }
+    wheelAccumRef.current.dx = 0;
+    wheelAccumRef.current.dy = 0;
+  }, []);
+
   useEffect(() => {
     return () => {
+      sessionGenRef.current += 1;
+      clearSessionTimers();
       clearBlobUrls();
     };
-  }, [clearBlobUrls]);
+  }, [clearBlobUrls, clearSessionTimers]);
 
   // Initialize session when target opens
   useEffect(() => {
     if (!target) return;
     let cancelled = false;
+    sessionGenRef.current += 1;
+    clearSessionTimers();
 
     clearBlobUrls();
     setScreenUrl(null);
@@ -227,18 +266,31 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
     setWsConnected(false);
     setImeOpen(false);
     setTextDraft("");
+    setSendingAction(false);
     setLastUpdatedAt(null);
+    setCursorPulse(null);
+    setRtcState("connecting");
+    setRtcStream(null);
+    setRtcVideoReady(false);
+    setRtcFps(0);
 
     if (target.mode === "local") {
       setPhase("active");
       return () => {
         cancelled = true;
+        sessionGenRef.current += 1;
+        clearSessionTimers();
       };
     }
 
     setPhase("connecting");
     void desktopApi.requestPeerRemoteControl(target.friendId).then((res) => {
-      if (cancelled) return;
+      if (cancelled) {
+        if (res.sessionId) {
+          void desktopApi.endPeerRemoteControl(target.friendId, res.sessionId).catch(() => {});
+        }
+        return;
+      }
       if (!res.ok || !res.sessionId) {
         setPhase("error");
         setErrorMsg(res.error || "无法发起远程控制请求，请确认对方在线且允许连接");
@@ -258,22 +310,103 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
 
     return () => {
       cancelled = true;
-      if (wheelAccumRef.current.timer !== null) {
-        window.clearTimeout(wheelAccumRef.current.timer);
-        wheelAccumRef.current.timer = null;
-      }
-      wheelAccumRef.current.dx = 0;
-      wheelAccumRef.current.dy = 0;
+      sessionGenRef.current += 1;
+      clearSessionTimers();
       endPeerSessionIfAny();
     };
-  }, [target, clearBlobUrls, endPeerSessionIfAny]);
+  }, [target, clearBlobUrls, clearSessionTimers, endPeerSessionIfAny]);
 
   // Focus viewport automatically when session becomes active so direct keyboard pass-through works immediately
   useEffect(() => {
     if (phase === "active" && !imeOpen) {
       viewportRef.current?.focus();
     }
-  }, [phase, imeOpen, screenUrl !== null]);
+  }, [phase, imeOpen, screenUrl !== null, isRtcVideoActive]);
+
+  // WebRTC hardware H.264 stream + DataChannel input (auto-fallback to JPEG WS after 4.5s)
+  useEffect(() => {
+    if (!target || phase !== "active") {
+      setRtcStream(null);
+      setRtcVideoReady(false);
+      setRtcFps(0);
+      return;
+    }
+    const rtcSessionId =
+      target.mode === "peer"
+        ? sessionId
+        : `local-rtc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    if (!rtcSessionId) return;
+
+    setRtcState("connecting");
+    setRtcStream(null);
+    setRtcVideoReady(false);
+    setRtcFps(0);
+
+    const client = new RemoteRtcViewerClient({
+      target: target.mode,
+      sessionId: rtcSessionId,
+      friendId: target.mode === "peer" ? target.friendId : undefined,
+      onStream: (stream) => {
+        setRtcStream(stream);
+        setErrorMsg(null);
+        setLastUpdatedAt(Date.now());
+      },
+      onStateChange: (nextState) => {
+        setRtcState(nextState);
+        if (nextState === "fallback" || nextState === "closed") {
+          setRtcStream(null);
+          setRtcVideoReady(false);
+          setRtcFps(0);
+        }
+      },
+      onStats: (stats) => {
+        setRtcFps(stats.fps);
+        setLastUpdatedAt(Date.now());
+      },
+    });
+    rtcClientRef.current = client;
+    void client.start();
+
+    return () => {
+      if (rtcClientRef.current === client) {
+        rtcClientRef.current = null;
+      }
+      client.close();
+      setRtcStream(null);
+      setRtcVideoReady(false);
+      setRtcFps(0);
+    };
+  }, [target, phase, sessionId]);
+
+  const handleRtcVideoReady = useCallback(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
+    setRtcVideoReady(true);
+    rtcClientRef.current?.notifyVideoFrameReady();
+  }, []);
+
+  const handleRtcVideoError = useCallback(() => {
+    setRtcVideoReady(false);
+    rtcClientRef.current?.fallbackToJpeg();
+  }, []);
+
+  // Attach MediaStream to <video> element as soon as stream arrives (decode first frame before pausing JPEG)
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !rtcStream) return;
+    if (videoEl.srcObject !== rtcStream) {
+      videoEl.srcObject = rtcStream;
+    }
+    if (autoRefresh || !rtcVideoReady) {
+      void videoEl.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setRtcVideoReady(false);
+        rtcClientRef.current?.fallbackToJpeg();
+      });
+    } else {
+      videoEl.pause();
+    }
+  }, [rtcStream, autoRefresh, rtcVideoReady]);
 
   // Poll peer approval status while pending
   useEffect(() => {
@@ -330,8 +463,8 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           }
           setWsConnected(true);
           setErrorMsg(null);
-          if (!autoRefreshRef.current) {
-            ws.send(JSON.stringify({ type: "config", paused: true }));
+          if (!autoRefreshRef.current || isRtcVideoActiveRef.current) {
+            ws.send(JSON.stringify({ type: "pause" }));
           }
         };
 
@@ -416,16 +549,20 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
     };
   }, [target, phase, sessionId, pushFrameUrl]);
 
-  // Sync paused state to active WS stream
+  // Sync paused state to active WS stream (pause JPEG loop whenever WebRTC video is live)
   useEffect(() => {
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "config", paused: !autoRefresh }));
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (isRtcVideoActive || !autoRefresh) {
+      ws.send(JSON.stringify({ type: "pause" }));
+    } else {
+      ws.send(JSON.stringify({ type: "resume" }));
     }
-  }, [autoRefresh]);
+  }, [autoRefresh, isRtcVideoActive, wsConnected]);
 
   const fetchFrame = useCallback(async () => {
     if (!target || phase !== "active") return;
+    const gen = sessionGenRef.current;
     try {
       if (target.mode === "local") {
         const res = await fetch(
@@ -437,6 +574,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
           error?: string;
           message?: string;
         } | null;
+        if (gen !== sessionGenRef.current) return;
         if (!res.ok || !data?.ok || !data.dataUrl) {
           setErrorMsg(data?.message || data?.error || "获取本机屏幕失败，请检查屏幕录制权限");
           return;
@@ -444,6 +582,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
         pushFrameUrl(data.dataUrl);
       } else if (sessionId) {
         const res = await desktopApi.fetchPeerRemoteControlScreen(target.friendId, sessionId, 1120);
+        if (gen !== sessionGenRef.current) return;
         if (!res.ok || !res.base64) {
           if (res.error === "session_ended" || res.error === "session_not_found") {
             setPhase("ended");
@@ -458,13 +597,14 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
         pushFrameUrl(`data:${mime};base64,${res.base64}`);
       }
     } catch {
+      if (gen !== sessionGenRef.current) return;
       setErrorMsg("拉取屏幕画面时发生网络异常");
     }
   }, [target, phase, sessionId, pushFrameUrl]);
 
-  // Automatic HTTP fallback polling when WS is not connected
+  // Automatic HTTP fallback polling when WS is not connected and WebRTC is not active
   useEffect(() => {
-    if (!target || phase !== "active" || wsConnected) return;
+    if (!target || phase !== "active" || wsConnected || isRtcVideoActive) return;
     void fetchFrame();
     if (!autoRefresh) return;
     const intervalMs = target.mode === "peer" ? 1300 : 1000;
@@ -472,7 +612,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
       void fetchFrame();
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [target, phase, wsConnected, autoRefresh, fetchFrame]);
+  }, [target, phase, wsConnected, isRtcVideoActive, autoRefresh, fetchFrame]);
 
   // Global Shift+Esc always closes modal; plain Esc closes modal when viewport is not focused
   useEffect(() => {
@@ -501,6 +641,11 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
     async (payload: { action: string; [key: string]: unknown }) => {
       if (!target || phase !== "active") return;
 
+      // Ultra-fast path: send directly over WebRTC DataChannel (sub-15ms)
+      if (rtcClientRef.current?.sendInput(payload)) {
+        return;
+      }
+
       // Fast path: send directly over open WebSocket (sub-50ms)
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -512,6 +657,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
         }
       }
 
+      const gen = sessionGenRef.current;
       setSendingAction(true);
       try {
         if (target.mode === "local") {
@@ -525,6 +671,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
             error?: string;
             message?: string;
           } | null;
+          if (gen !== sessionGenRef.current) return;
           if (!res.ok || data?.ok === false) {
             setErrorMsg(data?.message || data?.error || "操作未能执行");
           }
@@ -533,6 +680,7 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
             sessionId,
             ...payload,
           });
+          if (gen !== sessionGenRef.current) return;
           if (!res.ok) {
             if (res.error === "session_ended" || res.error === "session_not_found") {
               setPhase("ended");
@@ -543,11 +691,16 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
             }
           }
         }
-        window.setTimeout(() => {
+        const refreshTimer = window.setTimeout(() => {
+          actionRefreshTimersRef.current.delete(refreshTimer);
+          if (gen !== sessionGenRef.current) return;
           void fetchFrame();
         }, 260);
+        actionRefreshTimersRef.current.add(refreshTimer);
       } finally {
-        setSendingAction(false);
+        if (gen === sessionGenRef.current) {
+          setSendingAction(false);
+        }
       }
     },
     [target, phase, sessionId, fetchFrame],
@@ -555,45 +708,99 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
 
   sendActionRef.current = sendAction;
 
-  const computeNormalizedCoords = (e: ReactMouseEvent<HTMLElement> | ReactWheelEvent<HTMLElement>) => {
-    const imgEl = imgRef.current;
-    if (!imgEl) return null;
-    const rect = imgEl.getBoundingClientRect();
+  const triggerCursorPulse = useCallback((uiX: number, uiY: number) => {
+    setCursorPulse({ x: uiX, y: uiY });
+    if (cursorPulseTimerRef.current !== null) {
+      window.clearTimeout(cursorPulseTimerRef.current);
+    }
+    cursorPulseTimerRef.current = window.setTimeout(() => {
+      cursorPulseTimerRef.current = null;
+      setCursorPulse(null);
+    }, 320);
+  }, []);
+
+  const computeNormalizedCoords = (
+    e: ReactMouseEvent<HTMLElement> | ReactWheelEvent<HTMLElement>,
+  ): { x: number; y: number; uiX: number; uiY: number } | null => {
+    const mediaEl = isRtcVideoActive ? videoRef.current : imgRef.current;
+    if (!mediaEl) return null;
+    const rect = mediaEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    return { x, y };
+
+    const mediaW =
+      mediaEl instanceof HTMLVideoElement ? mediaEl.videoWidth : mediaEl.naturalWidth;
+    const mediaH =
+      mediaEl instanceof HTMLVideoElement ? mediaEl.videoHeight : mediaEl.naturalHeight;
+    if (mediaW <= 0 || mediaH <= 0) return null;
+
+    const scale = Math.min(rect.width / mediaW, rect.height / mediaH);
+    const renderedW = mediaW * scale;
+    const renderedH = mediaH * scale;
+    const offsetX = (rect.width - renderedW) / 2;
+    const offsetY = (rect.height - renderedH) / 2;
+
+    const relX = e.clientX - (rect.left + offsetX);
+    const relY = e.clientY - (rect.top + offsetY);
+    if (relX < 0 || relX > renderedW || relY < 0 || relY > renderedH) {
+      return null;
+    }
+
+    const x = Math.max(0, Math.min(1, relX / renderedW));
+    const y = Math.max(0, Math.min(1, relY / renderedH));
+    const uiX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const uiY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return { x, y, uiX, uiY };
   };
 
-  const handleScreenClick = (e: ReactMouseEvent<HTMLImageElement>) => {
+  const handleScreenClick = (e: ReactMouseEvent<HTMLElement>) => {
+    viewportRef.current?.focus();
+    if (e.detail >= 2) {
+      if (singleClickTimerRef.current !== null) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+      return;
+    }
+    const coords = computeNormalizedCoords(e);
+    if (!coords) return;
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+    }
+    const gen = sessionGenRef.current;
+    singleClickTimerRef.current = window.setTimeout(() => {
+      singleClickTimerRef.current = null;
+      if (gen !== sessionGenRef.current) return;
+      triggerCursorPulse(coords.uiX, coords.uiY);
+      void sendActionRef.current({ action: "click", x: coords.x, y: coords.y, button: "left" });
+    }, 220);
+  };
+
+  const handleScreenDoubleClick = (e: ReactMouseEvent<HTMLElement>) => {
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+      singleClickTimerRef.current = null;
+    }
     viewportRef.current?.focus();
     const coords = computeNormalizedCoords(e);
     if (!coords) return;
-    setCursorPulse(coords);
-    window.setTimeout(() => setCursorPulse(null), 320);
-    void sendAction({ action: "click", x: coords.x, y: coords.y, button: "left" });
-  };
-
-  const handleScreenDoubleClick = (e: ReactMouseEvent<HTMLImageElement>) => {
-    viewportRef.current?.focus();
-    const coords = computeNormalizedCoords(e);
-    if (!coords) return;
-    setCursorPulse(coords);
-    window.setTimeout(() => setCursorPulse(null), 320);
+    triggerCursorPulse(coords.uiX, coords.uiY);
     void sendAction({ action: "click", x: coords.x, y: coords.y, button: "double" });
   };
 
-  const handleScreenContextMenu = (e: ReactMouseEvent<HTMLImageElement>) => {
+  const handleScreenContextMenu = (e: ReactMouseEvent<HTMLElement>) => {
     e.preventDefault();
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+      singleClickTimerRef.current = null;
+    }
     viewportRef.current?.focus();
     const coords = computeNormalizedCoords(e);
     if (!coords) return;
-    setCursorPulse(coords);
-    window.setTimeout(() => setCursorPulse(null), 320);
+    triggerCursorPulse(coords.uiX, coords.uiY);
     void sendAction({ action: "click", x: coords.x, y: coords.y, button: "right" });
   };
 
-  const handleScreenWheel = (e: ReactWheelEvent<HTMLImageElement>) => {
+  const handleScreenWheel = (e: ReactWheelEvent<HTMLElement>) => {
     const coords = computeNormalizedCoords(e);
     if (!coords) return;
     const acc = wheelAccumRef.current;
@@ -702,11 +909,15 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
                         : "var(--ink-muted)",
                 }}
               />
-              <span>
+              <span className="tabular-nums">
                 {phase === "active"
-                  ? wsConnected
-                    ? "极速直连"
-                    : "已连接"
+                  ? isRtcVideoActive
+                    ? `WebRTC · ${rtcFps}fps`
+                    : rtcState === "fallback"
+                      ? "JPEG 兜底"
+                      : wsConnected
+                        ? "极速直连"
+                        : "已连接"
                   : phase === "pending"
                     ? "等待对方同意"
                     : phase === "connecting"
@@ -810,50 +1021,98 @@ export function RemoteScreenControlModal({ target, onClose }: RemoteScreenContro
                 </div>
               ) : null}
             </div>
-          ) : screenUrl ? (
-            <div className="relative flex max-h-full max-w-full items-center justify-center">
-              <img
-                ref={imgRef}
-                src={screenUrl}
-                alt={headerTitle}
-                draggable={false}
-                onLoad={handleImgLoad}
-                onClick={handleScreenClick}
-                onDoubleClick={handleScreenDoubleClick}
-                onContextMenu={handleScreenContextMenu}
-                onWheel={handleScreenWheel}
-                className="block max-h-[calc(90vh-140px)] max-w-full select-none rounded-[10px] object-contain cursor-default"
-                style={{
-                  border: viewportFocused
-                    ? "1px solid color-mix(in srgb, var(--ink-primary) 32%, transparent)"
-                    : "0.5px solid var(--edge-strong)",
-                  boxShadow: "var(--shadow-float)",
-                }}
-              />
-              {cursorPulse ? (
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--ink-primary)] opacity-80 animate-ping"
-                  style={{
-                    left: `${cursorPulse.x * 100}%`,
-                    top: `${cursorPulse.y * 100}%`,
-                  }}
-                />
-              ) : null}
-            </div>
           ) : (
-            <div className="flex flex-col items-center gap-2.5 text-[12.5px] text-[var(--ink-tertiary)]">
-              <Loader2 size={18} className="animate-spin text-[var(--ink-muted)]" />
-              <span>正在加载屏幕画面…</span>
-              {errorMsg ? (
-                <span className="max-w-[420px] text-center text-[11.5px] text-[var(--status-danger)]">
-                  {errorMsg}
-                </span>
+            <>
+              {rtcStream ? (
+                <div
+                  aria-hidden={!isRtcVideoActive}
+                  className={
+                    isRtcVideoActive
+                      ? "relative flex max-h-full max-w-full items-center justify-center"
+                      : "pointer-events-none absolute h-px w-px overflow-hidden opacity-0"
+                  }
+                >
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    onLoadedData={handleRtcVideoReady}
+                    onPlaying={handleRtcVideoReady}
+                    onError={handleRtcVideoError}
+                    onClick={handleScreenClick}
+                    onDoubleClick={handleScreenDoubleClick}
+                    onContextMenu={handleScreenContextMenu}
+                    onWheel={handleScreenWheel}
+                    className="block max-h-[calc(90vh-140px)] max-w-full select-none rounded-[10px] object-contain cursor-default"
+                    style={{
+                      border: viewportFocused
+                        ? "1px solid color-mix(in srgb, var(--ink-primary) 32%, transparent)"
+                        : "0.5px solid var(--edge-strong)",
+                      boxShadow: "var(--shadow-float)",
+                    }}
+                  />
+                  {isRtcVideoActive && cursorPulse ? (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--ink-primary)] opacity-80 animate-ping"
+                      style={{
+                        left: `${cursorPulse.x * 100}%`,
+                        top: `${cursorPulse.y * 100}%`,
+                      }}
+                    />
+                  ) : null}
+                </div>
               ) : null}
-            </div>
+
+              {!isRtcVideoActive ? (
+                screenUrl ? (
+                  <div className="relative flex max-h-full max-w-full items-center justify-center">
+                    <img
+                      ref={imgRef}
+                      src={screenUrl}
+                      alt={headerTitle}
+                      draggable={false}
+                      onLoad={handleImgLoad}
+                      onClick={handleScreenClick}
+                      onDoubleClick={handleScreenDoubleClick}
+                      onContextMenu={handleScreenContextMenu}
+                      onWheel={handleScreenWheel}
+                      className="block max-h-[calc(90vh-140px)] max-w-full select-none rounded-[10px] object-contain cursor-default"
+                      style={{
+                        border: viewportFocused
+                          ? "1px solid color-mix(in srgb, var(--ink-primary) 32%, transparent)"
+                          : "0.5px solid var(--edge-strong)",
+                        boxShadow: "var(--shadow-float)",
+                      }}
+                    />
+                    {cursorPulse ? (
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--ink-primary)] opacity-80 animate-ping"
+                        style={{
+                          left: `${cursorPulse.x * 100}%`,
+                          top: `${cursorPulse.y * 100}%`,
+                        }}
+                      />
+                    ) : null}
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-2.5 text-[12.5px] text-[var(--ink-tertiary)]">
+                    <Loader2 size={18} className="animate-spin text-[var(--ink-muted)]" />
+                    <span>正在加载屏幕画面…</span>
+                    {errorMsg ? (
+                      <span className="max-w-[420px] text-center text-[11.5px] text-[var(--status-danger)]">
+                        {errorMsg}
+                      </span>
+                    ) : null}
+                  </div>
+                )
+              ) : null}
+            </>
           )}
 
-          {errorMsg && phase === "active" && screenUrl ? (
+          {errorMsg && phase === "active" && (screenUrl || isRtcVideoActive) ? (
             <div
               className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full px-3 py-1 text-[11.5px]"
               style={{

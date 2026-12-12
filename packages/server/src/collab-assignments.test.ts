@@ -339,6 +339,8 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "create_workflow_net",
       "run_workflow_net",
       "list_workflow_nets",
+      "update_workflow_net",
+      "delete_workflow_net",
       "run_ephemeral_workflow",
       "dispatch_parallel_tasks",
       "start_blind_review",

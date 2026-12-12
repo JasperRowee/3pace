@@ -389,6 +389,16 @@ class RemoteControlWsSession {
       return;
     }
 
+    if (msgType === "pause") {
+      this.handleConfigMessage({ ...msg, paused: true });
+      return;
+    }
+
+    if (msgType === "resume") {
+      this.handleConfigMessage({ ...msg, paused: false });
+      return;
+    }
+
     if (msgType === "action") {
       void this.handleActionMessage(msg);
       return;

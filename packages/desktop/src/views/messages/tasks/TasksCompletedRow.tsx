@@ -11,6 +11,7 @@ import {
   Eye,
   FileText,
   Forward,
+  Maximize2,
   RotateCcw,
   Slash,
   X,
@@ -33,8 +34,10 @@ export interface TasksCompletedRowProps {
   expanded: boolean;
   isFocused?: boolean;
   isRetrying?: boolean;
+  workflowName?: string;
   threadTitle?: string;
   onToggleExpand: () => void;
+  onOpenDetail?: (task: DrawerTask) => void;
   onRetry?: (task: DrawerTask) => void;
   onJumpToMessage?: (threadId: string, msgId?: string) => void;
   onPreviewFile?: (file: DrawerFile, task: DrawerTask) => void;
@@ -79,8 +82,10 @@ export function TasksCompletedRow({
   expanded,
   isFocused,
   isRetrying,
+  workflowName,
   threadTitle,
   onToggleExpand,
+  onOpenDetail,
   onRetry,
   onJumpToMessage,
   onPreviewFile,
@@ -94,7 +99,10 @@ export function TasksCompletedRow({
   const inflightMaterializeRef = useRef<Map<string, Promise<string | null>>>(new Map());
   const isFailed = task.status === "failed";
   const isCancelled = task.status === "cancelled";
-  const summaryLine = formatCompletedSummary(task);
+  const displayTitle = workflowName?.trim();
+  const summaryLine = formatCompletedSummary(
+    displayTitle && displayTitle !== task.title ? { ...task, title: displayTitle } : task,
+  );
   const hasDetails = task.steps.length > 0 || task.files.length > 0 || Boolean(task.error);
 
   const prewarmDocPath = useCallback(async (docId: string): Promise<string | null> => {
@@ -192,11 +200,16 @@ export function TasksCompletedRow({
         <button
           type="button"
           onClick={() => {
-            if (hasDetails) onToggleExpand();
+            if (onOpenDetail) {
+              onOpenDetail(task);
+            } else if (hasDetails) {
+              onToggleExpand();
+            }
           }}
+          title={onOpenDetail ? `查看详情：${summaryLine}` : summaryLine}
           className={cn(
-            "flex min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent p-0 text-left outline-none",
-            hasDetails ? "cursor-pointer" : "cursor-default",
+            "group flex min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent p-0 text-left outline-none",
+            onOpenDetail || hasDetails ? "cursor-pointer" : "cursor-default",
           )}
         >
           {isFailed ? (
@@ -223,7 +236,7 @@ export function TasksCompletedRow({
           )}
 
           <span
-            className="tp-tabular min-w-0 flex-1 truncate text-[11.5px] leading-[1.4] text-[var(--ink-primary)]"
+            className="tp-tabular min-w-0 flex-1 truncate text-[11.5px] leading-[1.4] text-[var(--ink-primary)] group-hover:underline"
             title={summaryLine}
           >
             {summaryLine}
@@ -235,6 +248,24 @@ export function TasksCompletedRow({
             <span className="max-w-[68px] truncate text-[10px] text-[var(--ink-muted)]">
               {threadTitle}
             </span>
+          ) : null}
+
+          {onOpenDetail ? (
+            <button
+              type="button"
+              onClick={() => onOpenDetail(task)}
+              title="查看详情"
+              aria-label="查看工作流详情"
+              className="tp-press inline-flex h-[20px] cursor-pointer items-center gap-1 rounded-[6px] px-1.5 text-[10px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+              style={{
+                background: "var(--bg-subtle)",
+                color: "var(--ink-secondary)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <Maximize2 size={9.5} strokeWidth={1.9} />
+              <span>详情</span>
+            </button>
           ) : null}
 
           {isFailed && onRetry ? (

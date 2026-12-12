@@ -22,12 +22,28 @@ import { pushMessageToP2pIfRegistered } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { assertNotProtectedAppBundle } from "../fs-ops.ts";
 import { createActionCardAndNeedsYou, makeId } from "../permissions.ts";
+import {
+  compileModularLanesWorkflow,
+  isModularLanesEnvelope,
+  type CompiledModularWorkflow,
+  type ModularLanesWorkflowSpec,
+} from "./workflow-lanes-compiler.ts";
 
 export const WORKFLOW_NETS_KV_KEY = "workflow_nets";
 export const WORKFLOW_NET_RUNS_KV_KEY = "workflow_net_runs";
 export const MAX_WORKFLOW_NET_RUNS = 50;
 export const MAX_WORKFLOW_NET_STEPS = 40;
 export const MAX_WORKFLOW_REWORK_ROUNDS = 2;
+
+type WorkflowRemoteBotStopper = (botId: string) => Promise<unknown> | unknown;
+const workflowRemoteBotStoppers = new WeakMap<ThreePaceStore, WorkflowRemoteBotStopper>();
+
+export function registerWorkflowRemoteBotStopper(
+  store: ThreePaceStore,
+  stopper: WorkflowRemoteBotStopper,
+): void {
+  workflowRemoteBotStoppers.set(store, stopper);
+}
 
 const VALID_NODE_TYPES = new Set<WorkflowNetNodeType>([
   "trigger",
@@ -1043,13 +1059,39 @@ function sanitizeParallelBranch(
   raw: unknown,
   nodeId: string,
   idx: number,
-): (WorkflowNetParallelBranch & { model?: string; role?: string; workMode?: string }) | null {
+): (WorkflowNetParallelBranch & {
+  model?: string;
+  role?: string;
+  workMode?: string;
+  laneId?: string;
+  engine?: string;
+  reasoningEffort?: "low" | "medium" | "high";
+  allowedFiles?: string[];
+  acceptanceCriteria?: string[];
+}) | null {
   if (!raw || typeof raw !== "object") return null;
   const item = raw as Record<string, unknown>;
   const id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : `${nodeId}_b${idx + 1}`;
   const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : undefined;
   const model = typeof item.model === "string" && item.model.trim() ? item.model.trim() : undefined;
   const workMode = typeof item.workMode === "string" && item.workMode.trim() ? item.workMode.trim().toLowerCase() : undefined;
+  const laneId = typeof item.laneId === "string" && item.laneId.trim() ? item.laneId.trim() : undefined;
+  const engine = typeof item.engine === "string" && item.engine.trim() ? item.engine.trim() : undefined;
+  const rawEffort = typeof item.reasoningEffort === "string" ? item.reasoningEffort.trim().toLowerCase() : "";
+  const reasoningEffort: "low" | "medium" | "high" | undefined =
+    rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" ? rawEffort : undefined;
+  const allowedFiles = Array.isArray(item.allowedFiles)
+    ? item.allowedFiles
+        .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+        .map((f) => f.trim())
+        .slice(0, 50)
+    : undefined;
+  const acceptanceCriteria = Array.isArray(item.acceptanceCriteria)
+    ? item.acceptanceCriteria
+        .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+        .map((c) => c.trim())
+        .slice(0, 20)
+    : undefined;
   const label =
     (typeof item.label === "string" && item.label.trim()) ||
     role ||
@@ -1077,6 +1119,11 @@ function sanitizeParallelBranch(
     ...(model ? { model } : {}),
     ...(role ? { role } : {}),
     ...(workMode ? { workMode } : {}),
+    ...(laneId ? { laneId } : {}),
+    ...(engine ? { engine } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(allowedFiles && allowedFiles.length > 0 ? { allowedFiles } : {}),
+    ...(acceptanceCriteria && acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
   };
 }
 
@@ -1135,10 +1182,56 @@ function sanitizeNodes(rawNodes: unknown): WorkflowNetNode[] {
       "dispatchCategory",
       "convergeMode",
       "effort",
+      "engine",
+      "reasoningEffort",
+      "allowedFiles",
+      "acceptanceCriteria",
+      "modularStage",
+      "readOnly",
+      "permissionMode",
+      "modularSourceSpec",
     ];
     for (const key of liftKeys) {
       if (config[key] === undefined && rawItem[key] !== undefined) {
         config[key] = rawItem[key];
+      }
+    }
+    if (typeof config.engine === "string") {
+      const trimmedEngine = config.engine.trim();
+      if (trimmedEngine) {
+        config.engine = trimmedEngine;
+      } else {
+        delete config.engine;
+      }
+    }
+    if (typeof config.reasoningEffort === "string") {
+      const normalizedEffort = config.reasoningEffort.trim().toLowerCase();
+      if (normalizedEffort === "low" || normalizedEffort === "medium" || normalizedEffort === "high") {
+        config.reasoningEffort = normalizedEffort;
+      } else {
+        delete config.reasoningEffort;
+      }
+    }
+    if (Array.isArray(config.allowedFiles)) {
+      const normalizedAllowed = config.allowedFiles
+        .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+        .map((f) => f.trim())
+        .slice(0, 50);
+      if (normalizedAllowed.length > 0) {
+        config.allowedFiles = normalizedAllowed;
+      } else {
+        delete config.allowedFiles;
+      }
+    }
+    if (Array.isArray(config.acceptanceCriteria)) {
+      const normalizedCriteria = config.acceptanceCriteria
+        .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+        .map((c) => c.trim())
+        .slice(0, 20);
+      if (normalizedCriteria.length > 0) {
+        config.acceptanceCriteria = normalizedCriteria;
+      } else {
+        delete config.acceptanceCriteria;
       }
     }
     if (config.instruction === undefined && typeof rawItem.task === "string" && rawItem.task.trim()) {
@@ -1231,16 +1324,58 @@ export function getWorkflowNet(store: ThreePaceStore, id: string): WorkflowNetDe
   );
 }
 
+export function expandModularLanesInput(
+  nodesRaw: unknown,
+  edgesRaw: unknown,
+  nameRaw?: unknown,
+): {
+  nodes: unknown;
+  edges: unknown;
+  name?: string;
+  compiled?: CompiledModularWorkflow;
+  error?: string;
+} {
+  if (!isModularLanesEnvelope(nodesRaw)) {
+    return {
+      nodes: nodesRaw,
+      edges: edgesRaw,
+      ...(typeof nameRaw === "string" ? { name: nameRaw } : {}),
+    };
+  }
+  try {
+    const compiled = compileModularLanesWorkflow(nodesRaw.spec);
+    const resolvedName =
+      typeof nameRaw === "string" && nameRaw.trim() ? nameRaw.trim() : compiled.name;
+    return {
+      nodes: compiled.nodes,
+      edges: compiled.edges,
+      name: resolvedName,
+      compiled,
+    };
+  } catch (err) {
+    return {
+      nodes: nodesRaw,
+      edges: edgesRaw,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export function createWorkflowNet(
   store: ThreePaceStore,
   body: Partial<WorkflowNetDefinition>,
 ): { ok: boolean; status?: number; error?: string; net?: WorkflowNetDefinition } {
-  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const expanded = expandModularLanesInput(body.nodes, body.edges, body.name);
+  if (expanded.error) {
+    return { ok: false, status: 400, error: expanded.error };
+  }
+  const name =
+    (typeof expanded.name === "string" ? expanded.name : typeof body.name === "string" ? body.name : "").trim();
   if (!name) return { ok: false, status: 400, error: "Workflow Net name is required" };
   const now = Date.now();
   const kind: WorkflowNetKind = body.kind === "standing" ? "standing" : "run";
-  const nodes = sanitizeNodes(body.nodes);
-  const edges = sanitizeEdges(body.edges);
+  const nodes = sanitizeNodes(expanded.nodes);
+  const edges = sanitizeEdges(expanded.edges);
   const net: WorkflowNetDefinition = {
     id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : makeId("wfnet"),
     name,
@@ -1282,6 +1417,10 @@ export function updateWorkflowNet(
   id: string,
   body: Partial<WorkflowNetDefinition>,
 ): { ok: boolean; status?: number; error?: string; net?: WorkflowNetDefinition } {
+  const expanded = expandModularLanesInput(body.nodes, body.edges, body.name);
+  if (expanded.error) {
+    return { ok: false, status: 400, error: expanded.error };
+  }
   const existing = getWorkflowNet(store, id);
   if (!existing) return { ok: false, status: 404, error: `Workflow Net not found: ${id}` };
   const updated: WorkflowNetDefinition = {
@@ -1309,8 +1448,12 @@ export function updateWorkflowNet(
             typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null,
         }
       : {}),
-    ...(Array.isArray(body.nodes) ? { nodes: sanitizeNodes(body.nodes) } : {}),
-    ...(Array.isArray(body.edges) ? { edges: sanitizeEdges(body.edges) } : {}),
+    ...(expanded.compiled
+      ? { nodes: sanitizeNodes(expanded.nodes), edges: sanitizeEdges(expanded.edges) }
+      : {
+          ...(Array.isArray(body.nodes) ? { nodes: sanitizeNodes(body.nodes) } : {}),
+          ...(Array.isArray(body.edges) ? { edges: sanitizeEdges(body.edges) } : {}),
+        }),
     updatedAt: Date.now(),
   };
   const stored = loadStoredWorkflowNets(store);
@@ -1412,6 +1555,7 @@ export function generateWorkflowNetFromPrompt(
     projectId?: string | null;
     createdBy?: "user" | "bot";
     initiatorBotId?: string | null;
+    persist?: boolean;
   },
 ): { ok: boolean; status?: number; error?: string; net?: WorkflowNetDefinition } {
   const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
@@ -1420,7 +1564,8 @@ export function generateWorkflowNetFromPrompt(
   }
 
   const snap = store.getSnapshot();
-  const matchedBots = matchBotsInPrompt(prompt, snap.bots);
+  const localBotsForPrompt = snap.bots.filter((b) => isLocalOwnedBot(b, snap.me?.id));
+  const matchedBots = matchBotsInPrompt(prompt, localBotsForPrompt);
   const primaryBot = matchedBots[0] ?? null;
 
   const isStanding =
@@ -1536,8 +1681,9 @@ export function generateWorkflowNetFromPrompt(
         botId: primaryBot?.id ?? null,
         botName: primaryBot?.name ?? null,
         access: wantsWrite ? "write" : "read",
+        ...(!wantsWrite ? { readOnly: true, permissionMode: "read_only" } : {}),
         instruction: prompt,
-      },
+      } as WorkflowNetNode["config"],
     });
   } else if (hasParallel) {
     if (/设计|规划|梳理/i.test(prompt)) {
@@ -1599,8 +1745,9 @@ export function generateWorkflowNetFromPrompt(
         botId: primaryBot?.id ?? null,
         botName: primaryBot?.name ?? null,
         access: wantsWrite ? "write" : "read",
+        ...(!wantsWrite ? { readOnly: true, permissionMode: "read_only" } : {}),
         instruction: prompt,
-      },
+      } as WorkflowNetNode["config"],
     });
   }
 
@@ -1613,7 +1760,12 @@ export function generateWorkflowNetFromPrompt(
       label: approverKind === "owner" ? "Owner 安全审批" : "派单人审批",
       x: 0,
       y: 140,
-      config: { approverKind },
+      config: {
+        approverKind,
+        requireApproval: true,
+        readOnly: true,
+        permissionMode: "read_only",
+      } as WorkflowNetNode["config"],
     });
   }
 
@@ -1677,6 +1829,26 @@ export function generateWorkflowNetFromPrompt(
   }
 
   const conciseName = prompt.length > 36 ? `${prompt.slice(0, 36).trim()}…` : prompt;
+  if (input.persist === false) {
+    const now = Date.now();
+    const draftNet: WorkflowNetDefinition = {
+      id: makeId("wfdraft"),
+      name: conciseName,
+      description: prompt,
+      kind,
+      enabled: kind === "run",
+      builtIn: false,
+      threadId: input.threadId ?? null,
+      projectId: input.projectId ?? null,
+      nodes: sanitizeNodes(nodes),
+      edges: sanitizeEdges(edges),
+      createdBy: input.createdBy === "bot" ? "bot" : "user",
+      initiatorBotId: input.initiatorBotId ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    return { ok: true, net: draftNet };
+  }
   return createWorkflowNet(store, {
     name: conciseName,
     description: prompt,
@@ -1698,6 +1870,9 @@ export interface WorkflowNetAgentExecContext {
   botId?: string | null;
   botName?: string | null;
   model?: string | null;
+  engine?: string | null;
+  reasoningEffort?: "low" | "medium" | "high" | null;
+  allowedFiles?: string[];
   role?: string | null;
   access: "read" | "write";
   readOnly: boolean;
@@ -1957,12 +2132,25 @@ function collectLabeledUpstreamOutputs(
   net: WorkflowNetDefinition,
   run: WorkflowNetRun,
   currentNodeId: string,
+  scopedLaneBranchId?: string,
 ): string {
   const sections: string[] = [];
   for (const n of net.nodes) {
     if (n.type === "trigger" || n.id === currentNodeId) continue;
     const st = run.nodeStates[n.id];
     if (!st || st.status !== "done") continue;
+    if (
+      scopedLaneBranchId &&
+      n.type === "parallel" &&
+      Array.isArray(n.config.branches) &&
+      n.config.branches.some((b) => b.id === scopedLaneBranchId)
+    ) {
+      const laneOut = (run.outputs?.[`__branchOut:${n.id}:${scopedLaneBranchId}`] ?? "").trim();
+      if (laneOut) {
+        sections.push(`### ${n.label} (${n.id})\n${laneOut}`);
+      }
+      continue;
+    }
     const out = (st.output ?? run.outputs?.[n.id] ?? "").trim();
     if (!out) continue;
     sections.push(`### ${n.label} (${n.id})\n${out}`);
@@ -1980,6 +2168,8 @@ function buildWorkflowNodePrompt(params: {
   modeHints?: string[];
   reworkFeedback?: string;
   reworkRound?: number;
+  scopedLaneBranchId?: string;
+  allowedFiles?: string[];
 }): string {
   const parts: string[] = [];
 
@@ -1994,7 +2184,12 @@ function buildWorkflowNodePrompt(params: {
     parts.push(`[原始用户任务 / Original Task]\n${cleanTaskPrompt}`);
   }
 
-  const upstreamBlock = collectLabeledUpstreamOutputs(params.net, params.run, params.node.id);
+  const upstreamBlock = collectLabeledUpstreamOutputs(
+    params.net,
+    params.run,
+    params.node.id,
+    params.scopedLaneBranchId,
+  );
   if (upstreamBlock) {
     parts.push(`[上游节点产出 / Upstream Outputs]\n${upstreamBlock}`);
   }
@@ -2010,6 +2205,12 @@ function buildWorkflowNodePrompt(params: {
 
   if (params.modeHints && params.modeHints.length > 0) {
     parts.push(params.modeHints.join("\n"));
+  }
+
+  if (params.allowedFiles && params.allowedFiles.length > 0) {
+    parts.push(
+      `[允许修改的文件范围 / Allowed Files Scope]\n严格限制：仅允许修改以下文件或路径范围，禁止修改范围外的任何文件：\n${params.allowedFiles.map((f) => `- ${f}`).join("\n")}`,
+    );
   }
 
   const effectiveInstruction =
@@ -2091,6 +2292,52 @@ async function execShellCommandBounded(
   });
 }
 
+function isRemotePeerBot(bot: Bot | null | undefined, meId?: string): boolean {
+  if (!bot) return false;
+  if (bot.isRemoteFriendBot === true) return true;
+  if ((bot as { isRemote?: boolean }).isRemote === true) return true;
+  const ownerId = typeof bot.ownerId === "string" ? bot.ownerId.trim() : "";
+  if (!ownerId) return false;
+  if (ownerId === "me") return false;
+  if (meId && ownerId === meId) return false;
+  return true;
+}
+
+function isLocalOwnedBot(bot: Bot | null | undefined, meId?: string): bot is Bot {
+  return Boolean(bot && !isRemotePeerBot(bot, meId));
+}
+
+function safeLocalFallbackRef(
+  store: ThreePaceStore,
+  bot: Bot | null,
+  rawBotId?: string | null,
+  rawBotName?: string | null,
+): { botId: string | null; botName: string | null } {
+  if (bot) return { botId: bot.id, botName: bot.name };
+  const snap = store.getSnapshot();
+  const meId = snap.me?.id;
+  if (rawBotId) {
+    const matchedById = snap.bots.find((b) => b.id === rawBotId);
+    if (matchedById && isRemotePeerBot(matchedById, meId)) {
+      return { botId: null, botName: null };
+    }
+  }
+  if (rawBotName) {
+    const lower = rawBotName.trim().toLowerCase();
+    const matchedByName = snap.bots.find((b) => b.name.toLowerCase() === lower);
+    if (matchedByName && isRemotePeerBot(matchedByName, meId)) {
+      return { botId: null, botName: null };
+    }
+  }
+  return { botId: rawBotId ?? null, botName: rawBotName ?? null };
+}
+
+function isRemoteDispatchPlaceholderOutput(output: string | null | undefined): boolean {
+  if (!output) return false;
+  const trimmed = output.trim();
+  return /^已派单给\s*@.+等待对方接单执行/.test(trimmed) || /^已派单给\s*@/.test(trimmed);
+}
+
 function resolveTargetBot(
   store: ThreePaceStore,
   threadId: string,
@@ -2099,33 +2346,35 @@ function resolveTargetBot(
   fallbackBotIds?: Array<string | null | undefined>,
 ): Bot | null {
   const snap = store.getSnapshot();
+  const meId = snap.me?.id;
+  const localBots = snap.bots.filter((b) => isLocalOwnedBot(b, meId));
   if (botId) {
-    const byId = snap.bots.find((b) => b.id === botId);
+    const byId = localBots.find((b) => b.id === botId);
     if (byId) return byId;
   }
   if (botName) {
     const lower = botName.trim().toLowerCase();
-    const byName = snap.bots.find((b) => b.name.toLowerCase() === lower);
+    const byName = localBots.find((b) => b.name.toLowerCase() === lower);
     if (byName) return byName;
   }
   if (fallbackBotIds?.length) {
     for (const fbId of fallbackBotIds) {
       if (!fbId) continue;
-      const byFallback = snap.bots.find((b) => b.id === fbId);
+      const byFallback = localBots.find((b) => b.id === fbId);
       if (byFallback) return byFallback;
     }
   }
   const group = snap.groups.find((g) => g.threadId === threadId);
   const defResp = group?.defaultResponder;
   if (defResp?.kind === "bot" && defResp.botId) {
-    const defBot = snap.bots.find((b) => b.id === defResp.botId);
+    const defBot = localBots.find((b) => b.id === defResp.botId);
     if (defBot) return defBot;
   }
-  if (group?.memberBotIds?.[0]) {
-    const gBot = snap.bots.find((b) => b.id === group.memberBotIds[0]);
+  if (group?.memberBotIds?.length) {
+    const gBot = localBots.find((b) => group.memberBotIds.includes(b.id));
     if (gBot) return gBot;
   }
-  return snap.bots[0] ?? null;
+  return localBots[0] ?? null;
 }
 
 function resolveActionCardStatusInStore(
@@ -2311,11 +2560,29 @@ async function runStopVerificationHook(params: {
   node: WorkflowNetNode;
   botId?: string | null;
   botName?: string | null;
+  model?: string | null;
+  engine?: string | null;
+  reasoningEffort?: "low" | "medium" | "high" | null;
+  allowedFiles?: string[];
   access: "read" | "write";
   cwd?: string;
   executeAgentNode?: WorkflowNetAgentExecutor;
 }): Promise<{ ok: true; output: string } | { ok: false; output: string; error: string }> {
-  const { verifyCmd, maxVerifyRetries, run, node, botId, botName, access, cwd, executeAgentNode } = params;
+  const {
+    verifyCmd,
+    maxVerifyRetries,
+    run,
+    node,
+    botId,
+    botName,
+    model,
+    engine,
+    reasoningEffort,
+    allowedFiles,
+    access,
+    cwd,
+    executeAgentNode,
+  } = params;
   let currentOutput = params.initialOutput;
 
   let res = await execShellCommandBounded(verifyCmd, 15_000, {
@@ -2340,6 +2607,13 @@ async function runStopVerificationHook(params: {
         "",
         "[上一轮产出]",
         currentOutput,
+        ...(allowedFiles && allowedFiles.length > 0
+          ? [
+              "",
+              "[允许修改的文件范围 / Allowed Files Scope]",
+              ...allowedFiles.map((f) => `- ${f}`),
+            ]
+          : []),
         "",
         "请根据上述失败输出修复问题，使验收命令退出码为 0。",
       ].join("\n");
@@ -2347,6 +2621,10 @@ async function runStopVerificationHook(params: {
         threadId: run.threadId,
         botId,
         botName,
+        ...(model ? { model } : {}),
+        ...(engine ? { engine } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(allowedFiles && allowedFiles.length > 0 ? { allowedFiles } : {}),
         access,
         readOnly: access === "read",
         permissionMode: access === "read" ? "read_only" : "general",
@@ -2511,6 +2789,13 @@ async function executeDagFromQueueInner(
         );
         const nodeConfigExtra = node.config as Record<string, unknown>;
         const nodeModel = typeof nodeConfigExtra.model === "string" && nodeConfigExtra.model.trim() ? nodeConfigExtra.model.trim() : null;
+        const nodeEngine = typeof nodeConfigExtra.engine === "string" && nodeConfigExtra.engine.trim() ? nodeConfigExtra.engine.trim() : null;
+        const rawNodeEffort = typeof nodeConfigExtra.reasoningEffort === "string" ? nodeConfigExtra.reasoningEffort.trim().toLowerCase() : "";
+        const nodeReasoningEffort: "low" | "medium" | "high" | null =
+          rawNodeEffort === "low" || rawNodeEffort === "medium" || rawNodeEffort === "high" ? rawNodeEffort : null;
+        const nodeAllowedFiles = Array.isArray(nodeConfigExtra.allowedFiles)
+          ? nodeConfigExtra.allowedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+          : undefined;
         const nodeRole = typeof nodeConfigExtra.role === "string" && nodeConfigExtra.role.trim() ? nodeConfigExtra.role.trim() : null;
         const modeHints: string[] = [];
         if (nodeRole) {
@@ -2540,17 +2825,22 @@ async function executeDagFromQueueInner(
           modeHints,
           reworkFeedback,
           reworkRound: reworkRoundNum,
+          allowedFiles: nodeAllowedFiles,
         });
         delete run.outputs[`__rework_feedback:${node.id}`];
         delete run.outputs[`__rework_round_for:${node.id}`];
 
+        const agentBotRef = safeLocalFallbackRef(store, bot, resolvedBotId, resolvedBotName);
         let output: string;
         if (ctx.executeAgentNode) {
           const execRes = await ctx.executeAgentNode({
             threadId: run.threadId,
-            botId: bot?.id ?? resolvedBotId ?? null,
-            botName: bot?.name ?? resolvedBotName ?? null,
+            botId: agentBotRef.botId,
+            botName: agentBotRef.botName,
             model: nodeModel,
+            engine: nodeEngine,
+            reasoningEffort: nodeReasoningEffort,
+            ...(nodeAllowedFiles && nodeAllowedFiles.length > 0 ? { allowedFiles: nodeAllowedFiles } : {}),
             role: nodeRole,
             access,
             readOnly: execAccess.readOnly,
@@ -2562,12 +2852,30 @@ async function executeDagFromQueueInner(
             node,
           });
           output = execRes.output;
+          if (isRemoteDispatchPlaceholderOutput(output)) {
+            const errMsg = `节点「${node.label}」返回了远程派单占位文本，不能作为完成产出：${output.trim().slice(0, 120)}`;
+            run.outputs[node.id] = errMsg;
+            ctx.prevOutput = errMsg;
+            run.nodeStates[node.id] = {
+              status: "failed",
+              output: errMsg,
+              error: errMsg,
+              startedAt,
+              finishedAt: Date.now(),
+            };
+            run.status = "failed";
+            run.currentNodeId = null;
+            run.finishedAt = Date.now();
+            run.contextSummary = errMsg;
+            upsertWorkflowNetRun(store, run, net);
+            return run;
+          }
           if (execRes.botName) run.outputs[`__botName:${node.id}`] = execRes.botName;
-          if (bot?.id ?? resolvedBotId) run.outputs[`__botId:${node.id}`] = (bot?.id ?? resolvedBotId)!;
+          if (agentBotRef.botId) run.outputs[`__botId:${node.id}`] = agentBotRef.botId;
         } else {
-          const botLabel = bot?.name ?? resolvedBotName ?? "AI";
+          const botLabel = bot?.name ?? agentBotRef.botName ?? "AI";
           run.outputs[`__botName:${node.id}`] = botLabel;
-          if (bot?.id ?? resolvedBotId) run.outputs[`__botId:${node.id}`] = (bot?.id ?? resolvedBotId)!;
+          if (agentBotRef.botId) run.outputs[`__botId:${node.id}`] = agentBotRef.botId;
           output = `[${botLabel} · ${access}] 完成「${node.label}」：${interpolated.slice(0, 200)}`;
         }
 
@@ -2583,8 +2891,12 @@ async function executeDagFromQueueInner(
             initialOutput: output,
             run,
             node,
-            botId: bot?.id ?? resolvedBotId ?? null,
-            botName: bot?.name ?? resolvedBotName ?? null,
+            botId: agentBotRef.botId,
+            botName: agentBotRef.botName,
+            model: nodeModel,
+            engine: nodeEngine,
+            reasoningEffort: nodeReasoningEffort,
+            ...(nodeAllowedFiles && nodeAllowedFiles.length > 0 ? { allowedFiles: nodeAllowedFiles } : {}),
             access,
             cwd: ctx.cwd,
             executeAgentNode: ctx.executeAgentNode,
@@ -2716,13 +3028,13 @@ async function executeDagFromQueueInner(
         const parallelOwnerBot = resolveTargetBot(store, run.threadId, node.config.botId, node.config.botName, [
           run.initiatorBotId,
           net.initiatorBotId,
-          ...branches.map((b) => b.botId),
         ]);
-        if (parallelOwnerBot?.id ?? node.config.botId) {
-          runOutputs[`__botId:${node.id}`] = (parallelOwnerBot?.id ?? node.config.botId)!;
+        const parallelOwnerRef = safeLocalFallbackRef(store, parallelOwnerBot, node.config.botId, node.config.botName);
+        if (parallelOwnerRef.botId) {
+          runOutputs[`__botId:${node.id}`] = parallelOwnerRef.botId;
         }
-        if (parallelOwnerBot?.name ?? node.config.botName) {
-          runOutputs[`__botName:${node.id}`] = (parallelOwnerBot?.name ?? node.config.botName)!;
+        if (parallelOwnerRef.botName) {
+          runOutputs[`__botName:${node.id}`] = parallelOwnerRef.botName;
         }
         if (branches.length === 0) {
           const emptyErr = "并行节点未配置任何可执行分支，无法完成";
@@ -2754,18 +3066,74 @@ async function executeDagFromQueueInner(
               run.initiatorBotId,
               net.initiatorBotId,
             ]);
+            const brBotRef = safeLocalFallbackRef(store, bot, br.botId, br.botName);
             const brExecAccess = resolveWorkflowNodeExecutionAccess(node, br);
             const access = brExecAccess.access;
-            const botLabel = bot?.name ?? br.botName ?? `Worker-${idx + 1}`;
-            const rawInstr = br.instruction?.trim() || node.config.instruction?.trim() || synthesizedNodeInstr || br.label;
+            const botLabel = bot?.name ?? brBotRef.botName ?? `Worker-${idx + 1}`;
+            const rawInstrBase = br.instruction?.trim() || node.config.instruction?.trim() || synthesizedNodeInstr || br.label;
+            const rawInstr = rawInstrBase.replace(/\{\{lane:([a-zA-Z0-9_-]+)\.prev\}\}/g, (_match, refLaneId: string) => {
+              const targetBranchId = `lane_${refLaneId}`;
+              const visited = new Set<string>([node.id]);
+              const queue: string[] = [];
+              for (const edge of net.edges) {
+                if (edge.to === node.id && !visited.has(edge.from)) {
+                  visited.add(edge.from);
+                  queue.push(edge.from);
+                }
+              }
+              while (queue.length > 0) {
+                const curId = queue.shift()!;
+                const curNode = net.nodes.find((n) => n.id === curId);
+                if (
+                  curNode &&
+                  curNode.type === "parallel" &&
+                  Array.isArray(curNode.config.branches) &&
+                  curNode.config.branches.some((b) => b.id === targetBranchId)
+                ) {
+                  return runOutputs[`__branchOut:${curNode.id}:${targetBranchId}`] ?? "";
+                }
+                for (const edge of net.edges) {
+                  if (edge.to === curId && !visited.has(edge.from)) {
+                    visited.add(edge.from);
+                    queue.push(edge.from);
+                  }
+                }
+              }
+              return "";
+            });
             const interpolated = interpolateWorkflowTemplate(
               rawInstr,
               runOutputs,
               ctx.prevOutput,
               run.contextSummary,
             );
+            const nodeCfgExtra = node.config as Record<string, unknown>;
             const brExtra = br as unknown as Record<string, unknown>;
-            const brModel = typeof brExtra.model === "string" && brExtra.model.trim() ? brExtra.model.trim() : null;
+            const brModel =
+              typeof brExtra.model === "string" && brExtra.model.trim()
+                ? brExtra.model.trim()
+                : typeof nodeCfgExtra.model === "string" && nodeCfgExtra.model.trim()
+                  ? nodeCfgExtra.model.trim()
+                  : null;
+            const brEngine =
+              typeof brExtra.engine === "string" && brExtra.engine.trim()
+                ? brExtra.engine.trim()
+                : typeof nodeCfgExtra.engine === "string" && nodeCfgExtra.engine.trim()
+                  ? nodeCfgExtra.engine.trim()
+                  : null;
+            const rawBrEffort =
+              typeof brExtra.reasoningEffort === "string"
+                ? brExtra.reasoningEffort.trim().toLowerCase()
+                : typeof nodeCfgExtra.reasoningEffort === "string"
+                  ? nodeCfgExtra.reasoningEffort.trim().toLowerCase()
+                  : "";
+            const brReasoningEffort: "low" | "medium" | "high" | null =
+              rawBrEffort === "low" || rawBrEffort === "medium" || rawBrEffort === "high" ? rawBrEffort : null;
+            const brAllowedFiles = Array.isArray(brExtra.allowedFiles)
+              ? brExtra.allowedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+              : Array.isArray(nodeCfgExtra.allowedFiles)
+                ? nodeCfgExtra.allowedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+                : undefined;
             const brRole = typeof brExtra.role === "string" && brExtra.role.trim() ? brExtra.role.trim() : null;
             const brWorkMode = typeof brExtra.workMode === "string" ? brExtra.workMode.trim().toLowerCase() : "";
             if (brModel) {
@@ -2774,7 +3142,12 @@ async function executeDagFromQueueInner(
             // Idempotent restart recovery: skip branches that already finished before restart
             const existingBranchStatus = runOutputs[`__branchStatus:${node.id}:${br.id}`];
             const existingBranchOut = runOutputs[`__branchOut:${node.id}:${br.id}`];
-            if (existingBranchStatus === "done" && typeof existingBranchOut === "string" && existingBranchOut.length > 0) {
+            if (
+              existingBranchStatus === "done" &&
+              typeof existingBranchOut === "string" &&
+              existingBranchOut.length > 0 &&
+              !isRemoteDispatchPlaceholderOutput(existingBranchOut)
+            ) {
               const savedBot = runOutputs[`__branchBot:${node.id}:${br.id}`] || botLabel;
               return `- [${savedBot} · ${access}] ${br.label}: ${existingBranchOut}`;
             }
@@ -2810,19 +3183,25 @@ async function executeDagFromQueueInner(
               modeHints: branchHints,
               reworkFeedback: parallelReworkFeedback,
               reworkRound: parallelReworkRound,
+              scopedLaneBranchId:
+                typeof brExtra.laneId === "string" && brExtra.laneId.trim() ? br.id : undefined,
+              allowedFiles: brAllowedFiles,
             });
 
             if (ctx.executeAgentNode) {
               runOutputs[`__branchStatus:${node.id}:${br.id}`] = "running";
-              if (bot?.id ?? br.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = (bot?.id ?? br.botId)!;
+              if (brBotRef.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = brBotRef.botId;
               runOutputs[`__branchBot:${node.id}:${br.id}`] = botLabel;
               upsertWorkflowNetRun(store, run, net);
               try {
                 const execRes = await ctx.executeAgentNode({
                   threadId: run.threadId,
-                  botId: bot?.id ?? br.botId ?? null,
-                  botName: bot?.name ?? br.botName ?? null,
+                  botId: brBotRef.botId,
+                  botName: brBotRef.botName,
                   model: brModel,
+                  engine: brEngine,
+                  reasoningEffort: brReasoningEffort,
+                  ...(brAllowedFiles && brAllowedFiles.length > 0 ? { allowedFiles: brAllowedFiles } : {}),
                   role: brRole,
                   access,
                   readOnly: brExecAccess.readOnly,
@@ -2834,10 +3213,15 @@ async function executeDagFromQueueInner(
                   node,
                   branch: br,
                 });
+                if (isRemoteDispatchPlaceholderOutput(execRes.output)) {
+                  throw new Error(
+                    `分支「${br.label}」返回了远程派单占位文本，不能作为完成产出：${execRes.output.trim().slice(0, 120)}`,
+                  );
+                }
                 const resolvedName = execRes.botName || botLabel;
                 runOutputs[`__branchOut:${node.id}:${br.id}`] = execRes.output;
                 runOutputs[`__branchBot:${node.id}:${br.id}`] = resolvedName;
-                if (bot?.id ?? br.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = (bot?.id ?? br.botId)!;
+                if (brBotRef.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = brBotRef.botId;
                 runOutputs[`__branchStatus:${node.id}:${br.id}`] = "done";
                 upsertWorkflowNetRun(store, run, net);
                 return `- [${resolvedName} · ${access}] ${br.label}: ${execRes.output}`;
@@ -2852,7 +3236,7 @@ async function executeDagFromQueueInner(
             const dryOut = interpolated.slice(0, 120);
             runOutputs[`__branchOut:${node.id}:${br.id}`] = dryOut;
             runOutputs[`__branchBot:${node.id}:${br.id}`] = botLabel;
-            if (bot?.id ?? br.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = (bot?.id ?? br.botId)!;
+            if (brBotRef.botId) runOutputs[`__branchBotId:${node.id}:${br.id}`] = brBotRef.botId;
             runOutputs[`__branchStatus:${node.id}:${br.id}`] = "done";
             return `- [${botLabel} · ${access}] ${br.label}: ${dryOut}`;
           }),
@@ -2892,7 +3276,9 @@ async function executeDagFromQueueInner(
         }
         if (!runOutputs[`__botId:${node.id}`]) {
           for (const br of branches) {
-            const brBid = runOutputs[`__branchBotId:${node.id}:${br.id}`] || br.botId;
+            const brBid =
+              runOutputs[`__branchBotId:${node.id}:${br.id}`] ||
+              safeLocalFallbackRef(store, null, br.botId, br.botName).botId;
             if (brBid) {
               runOutputs[`__botId:${node.id}`] = brBid;
               break;
@@ -2901,7 +3287,9 @@ async function executeDagFromQueueInner(
         }
         if (!runOutputs[`__botName:${node.id}`]) {
           for (const br of branches) {
-            const brBname = runOutputs[`__branchBot:${node.id}:${br.id}`] || br.botName;
+            const brBname =
+              runOutputs[`__branchBot:${node.id}:${br.id}`] ||
+              safeLocalFallbackRef(store, null, br.botId, br.botName).botName;
             if (brBname) {
               runOutputs[`__botName:${node.id}`] = brBname;
               break;
@@ -2978,6 +3366,26 @@ async function executeDagFromQueueInner(
         let passed = false;
 
         const loopExecAccess = resolveWorkflowNodeExecutionAccess(node);
+        const loopConfigExtra = node.config as Record<string, unknown>;
+        const loopModel =
+          typeof loopConfigExtra.model === "string" && loopConfigExtra.model.trim()
+            ? loopConfigExtra.model.trim()
+            : null;
+        const loopEngine =
+          typeof loopConfigExtra.engine === "string" && loopConfigExtra.engine.trim()
+            ? loopConfigExtra.engine.trim()
+            : null;
+        const rawLoopEffort =
+          typeof loopConfigExtra.reasoningEffort === "string"
+            ? loopConfigExtra.reasoningEffort.trim().toLowerCase()
+            : "";
+        const loopReasoningEffort: "low" | "medium" | "high" | null =
+          rawLoopEffort === "low" || rawLoopEffort === "medium" || rawLoopEffort === "high"
+            ? rawLoopEffort
+            : null;
+        const loopAllowedFiles = Array.isArray(loopConfigExtra.allowedFiles)
+          ? loopConfigExtra.allowedFiles.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+          : undefined;
         const loopReworkFeedback = run.outputs[`__rework_feedback:${node.id}`];
         const loopReworkRound = Number(run.outputs[`__rework_round_for:${node.id}`] ?? "0") || undefined;
         delete run.outputs[`__rework_feedback:${node.id}`];
@@ -3005,11 +3413,17 @@ async function executeDagFromQueueInner(
                 taskPrompt: ctx.taskPrompt,
                 reworkFeedback: loopReworkFeedback,
                 reworkRound: loopReworkRound,
+                allowedFiles: loopAllowedFiles,
               });
+              const loopBotRef = safeLocalFallbackRef(store, bot, node.config.botId, node.config.botName);
               const stepRes = await ctx.executeAgentNode({
                 threadId: run.threadId,
-                botId: bot?.id ?? node.config.botId ?? null,
-                botName: bot?.name ?? node.config.botName ?? null,
+                botId: loopBotRef.botId,
+                botName: loopBotRef.botName,
+                model: loopModel,
+                engine: loopEngine,
+                reasoningEffort: loopReasoningEffort,
+                ...(loopAllowedFiles && loopAllowedFiles.length > 0 ? { allowedFiles: loopAllowedFiles } : {}),
                 access: loopExecAccess.access,
                 readOnly: loopExecAccess.readOnly,
                 permissionMode: loopExecAccess.permissionMode,
@@ -3063,11 +3477,17 @@ async function executeDagFromQueueInner(
                 taskPrompt: ctx.taskPrompt,
                 reworkFeedback: loopReworkFeedback,
                 reworkRound: loopReworkRound,
+                allowedFiles: loopAllowedFiles,
               });
+              const loopBotRef = safeLocalFallbackRef(store, bot, node.config.botId, node.config.botName);
               const stepRes = await ctx.executeAgentNode({
                 threadId: run.threadId,
-                botId: bot?.id ?? node.config.botId ?? null,
-                botName: bot?.name ?? node.config.botName ?? null,
+                botId: loopBotRef.botId,
+                botName: loopBotRef.botName,
+                model: loopModel,
+                engine: loopEngine,
+                reasoningEffort: loopReasoningEffort,
+                ...(loopAllowedFiles && loopAllowedFiles.length > 0 ? { allowedFiles: loopAllowedFiles } : {}),
                 access: loopExecAccess.access,
                 readOnly: loopExecAccess.readOnly,
                 permissionMode: loopExecAccess.permissionMode,
@@ -3106,7 +3526,29 @@ async function executeDagFromQueueInner(
         }
       } else if (node.type === "gate") {
         const approverKind = node.config.approverKind === "owner" ? "owner" : "requester";
-        const bot = resolveTargetBot(store, run.threadId, null, null);
+        const snapForGate = store.getSnapshot();
+        const meIdForGate = snapForGate.me?.id;
+        const initiatorCandidates = [run.initiatorBotId, net.initiatorBotId].filter(
+          (id): id is string => typeof id === "string" && id.trim().length > 0,
+        );
+        let bot: Bot | null = null;
+        for (const candId of initiatorCandidates) {
+          const found = snapForGate.bots.find((b) => b.id === candId && isLocalOwnedBot(b, meIdForGate));
+          if (found) {
+            bot = found;
+            break;
+          }
+        }
+        if (!bot) {
+          const localBots = snapForGate.bots.filter((b) => isLocalOwnedBot(b, meIdForGate));
+          const groupForGate = snapForGate.groups.find((g) => g.threadId === run.threadId);
+          bot =
+            (groupForGate
+              ? localBots.find((b) => groupForGate.memberBotIds.includes(b.id))
+              : undefined) ??
+            localBots[0] ??
+            null;
+        }
         const effectiveBot: Bot = bot ?? {
           id: "bot_workflow",
           name: "Workflow Net",
@@ -3535,6 +3977,7 @@ export function resolveOrCreateDynamicWorkflowNet(
     netId?: string | null;
     netName?: string | null;
     triggerInput?: string;
+    modularLanes?: ModularLanesWorkflowSpec;
     dynamicBlocks?: DynamicLegoBlockSpec[];
     initiatorBotId?: string | null;
   },
@@ -3553,6 +3996,29 @@ export function resolveOrCreateDynamicWorkflowNet(
     if (exact) return { ok: true, net: exact };
     const partial = all.find((n) => n.name.trim().toLowerCase().includes(lower));
     if (partial) return { ok: true, net: partial };
+  }
+
+  if (input.modularLanes) {
+    try {
+      const compiled = compileModularLanesWorkflow(input.modularLanes);
+      return createWorkflowNet(store, {
+        name: netName || compiled.name,
+        kind: "run",
+        enabled: true,
+        threadId: input.threadId ?? null,
+        projectId: input.projectId ?? null,
+        createdBy: "bot",
+        initiatorBotId: input.initiatorBotId ?? null,
+        nodes: compiled.nodes,
+        edges: compiled.edges,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   const dynamicBlocks = Array.isArray(input.dynamicBlocks) ? input.dynamicBlocks : [];
@@ -3895,7 +4361,11 @@ export async function startEphemeralWorkflowNetRun(
   netName?: string;
   run?: WorkflowNetRun;
 }> {
-  const sanitizedNodes = sanitizeNodes(input.nodes);
+  const expanded = expandModularLanesInput(input.nodes, input.edges, input.name);
+  if (expanded.error) {
+    return { ok: false, status: 400, error: expanded.error };
+  }
+  const sanitizedNodes = sanitizeNodes(expanded.nodes);
   if (sanitizedNodes.length === 0) {
     return { ok: false, status: 400, error: "Ephemeral Workflow Net requires at least one node" };
   }
@@ -3913,7 +4383,7 @@ export async function startEphemeralWorkflowNetRun(
         },
         ...sanitizedNodes,
       ];
-  let edges = sanitizeEdges(input.edges);
+  let edges = sanitizeEdges(expanded.edges);
   if (edges.length === 0 && nodes.length >= 2) {
     edges = [];
     for (let i = 1; i < nodes.length; i += 1) {
@@ -3933,6 +4403,7 @@ export async function startEphemeralWorkflowNetRun(
   }
   const now = Date.now();
   const netName =
+    (typeof expanded.name === "string" && expanded.name.trim()) ||
     (typeof input.name === "string" && input.name.trim()) ||
     nodes
       .filter((n) => n.type !== "trigger")
@@ -4109,12 +4580,83 @@ export async function resumeWorkflowNetRun(
   });
 }
 
+function collectRemotePeerBotIdsForRun(store: ThreePaceStore, run: WorkflowNetRun): string[] {
+  const snap = store.getSnapshot();
+  const meId = snap.me?.id;
+  const remoteBotIds = new Set<string>();
+  const addIfRemote = (bot: Bot | null | undefined) => {
+    if (bot && isRemotePeerBot(bot, meId)) {
+      remoteBotIds.add(bot.id);
+    }
+  };
+  const addByIdOrName = (botId?: string | null, botName?: string | null) => {
+    if (botId) {
+      addIfRemote(snap.bots.find((b) => b.id === botId));
+    }
+    if (botName) {
+      const lower = botName.trim().toLowerCase();
+      if (lower) {
+        addIfRemote(snap.bots.find((b) => b.name.trim().toLowerCase() === lower));
+      }
+    }
+  };
+
+  if (run.initiatorBotId) {
+    addByIdOrName(run.initiatorBotId, null);
+  }
+
+  const net = getWorkflowNet(store, run.netId);
+  if (net) {
+    for (const node of net.nodes) {
+      const nodeState = run.nodeStates?.[node.id];
+      const wasWoken =
+        nodeState?.status === "running" ||
+        nodeState?.status === "waiting_gate" ||
+        (run.currentNodeId !== null && run.currentNodeId === node.id);
+      if (!wasWoken && nodeState?.status !== "done") continue;
+      addByIdOrName(node.config.botId, node.config.botName);
+      if (Array.isArray(node.config.branches)) {
+        for (const branch of node.config.branches) {
+          addByIdOrName(branch.botId, branch.botName);
+        }
+      }
+    }
+  }
+
+  if (run.threadId) {
+    const wfCardMsg = (snap.messagesByThread[run.threadId] ?? []).find(
+      (m) => m.id === `msg_wfcard_${run.id}`,
+    );
+    if (wfCardMsg?.liveTaskCard) {
+      addByIdOrName(wfCardMsg.liveTaskCard.leadBotId, null);
+      for (const step of wfCardMsg.liveTaskCard.steps ?? []) {
+        addByIdOrName(null, step.assigneeName);
+      }
+    }
+    for (const bot of snap.bots) {
+      if (!isRemotePeerBot(bot, meId)) continue;
+      const isBusyInRunThread =
+        bot.activeThreadId === run.threadId &&
+        (bot.busy === true || (bot.turnPhase !== undefined && bot.turnPhase !== "idle"));
+      if (isBusyInRunThread) {
+        remoteBotIds.add(bot.id);
+      }
+    }
+  }
+
+  return Array.from(remoteBotIds);
+}
+
 export function cancelWorkflowNetRun(
   store: ThreePaceStore,
   runId: string,
-): { ok: boolean; status?: number; error?: string; run?: WorkflowNetRun } {
+  opts?: {
+    p2pSync?: { stopRemoteBotTurn: (botId: string) => Promise<unknown> | unknown } | null;
+  },
+): { ok: boolean; status?: number; error?: string; run?: WorkflowNetRun; remoteStoppedBotIds?: string[] } {
   const run = getWorkflowNetRun(store, runId);
   if (!run) return { ok: false, status: 404, error: `Workflow Net run not found: ${runId}` };
+  const remoteBotIds = collectRemotePeerBotIdsForRun(store, run);
   if (run.pendingGateCardId) {
     resolveActionCardStatusInStore(store, run.pendingGateCardId, "denied");
     run.pendingGateCardId = null;
@@ -4123,7 +4665,25 @@ export function cancelWorkflowNetRun(
   run.currentNodeId = null;
   run.finishedAt = Date.now();
   upsertWorkflowNetRun(store, run);
-  return { ok: true, run };
+
+  const stopRemoteBot: WorkflowRemoteBotStopper | undefined = opts?.p2pSync
+    ? (botId: string) => opts.p2pSync!.stopRemoteBotTurn(botId)
+    : workflowRemoteBotStoppers.get(store);
+  if (stopRemoteBot && remoteBotIds.length > 0) {
+    for (const remoteBotId of remoteBotIds) {
+      try {
+        void Promise.resolve(stopRemoteBot(remoteBotId)).catch(() => {});
+      } catch {
+        // Best-effort remote bot stop must never block local cancellation
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    run,
+    ...(remoteBotIds.length > 0 ? { remoteStoppedBotIds: remoteBotIds } : {}),
+  };
 }
 
 export interface ResumeInterruptedWorkflowNetOptions {
@@ -4381,7 +4941,7 @@ export function distillWorkflowNetFromThread(
   const participantBots: Bot[] = [];
   const pushBotById = (botId?: string | null) => {
     if (!botId || seenBotIds.has(botId)) return;
-    const found = snap.bots.find((b) => b.id === botId);
+    const found = snap.bots.find((b) => b.id === botId && isLocalOwnedBot(b, snap.me?.id));
     if (found) {
       seenBotIds.add(found.id);
       participantBots.push(found);
@@ -4397,8 +4957,9 @@ export function distillWorkflowNetFromThread(
   if (group) {
     for (const bid of group.memberBotIds ?? []) pushBotById(bid);
   }
-  if (participantBots.length === 0 && snap.bots[0]) {
-    participantBots.push(snap.bots[0]);
+  const firstLocalBot = snap.bots.find((b) => isLocalOwnedBot(b, snap.me?.id));
+  if (participantBots.length === 0 && firstLocalBot) {
+    participantBots.push(firstLocalBot);
   }
 
   const userGoalSummary =

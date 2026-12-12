@@ -106,6 +106,7 @@ export function checkBotCallPermission(params: {
   surface: BotCallSurface;
   isMultiPersonGroup?: boolean;
   shieldPrivateMem?: boolean;
+  /** @deprecated Legacy group approval policy; owner tool decisions are governed solely by tierVerdict. */
   approvalPolicy?: ApprovalReleasePolicy;
   tierVerdict?: TierVerdict;
 }): PermissionDecision {
@@ -116,11 +117,9 @@ export function checkBotCallPermission(params: {
     surface,
     isMultiPersonGroup = false,
     shieldPrivateMem,
-    approvalPolicy = "auto_internal",
     tierVerdict,
   } = params;
   const isOwner = callerUserId === bot.ownerId;
-  const ownerTierAllow = isOwner && tierVerdict === "allow";
   const policy = bot.callPolicy;
   const allowPrivateInGroup = shieldPrivateMem === true ? false : policy.exposeOwnerPrivateMemoryInGroups;
   const effectiveMemory = {
@@ -138,6 +137,42 @@ export function checkBotCallPermission(params: {
     summary: reason,
   });
 
+  // Always enforce macOS os_control safety guard (cannot be bypassed by tierVerdict).
+  if (surface === "os_control" && !policy.allowOsControl) {
+    const reason = `Bot「${bot.name}」默认禁止直接执行 macOS 系统控制或 AppleScript，需通过 ActionCard 人工审批。`;
+    return deny("BOT_CALL_POLICY", "os_control", reason, effectiveMemory, makeBotOp(reason));
+  }
+
+  // Single-track owner authority: when the unified 4-tier gate supplies tierVerdict for an owner bot,
+  // tierVerdict is the sole authoritative decision path (no legacy approvalPolicy or callPolicy overrides).
+  if (isOwner && tierVerdict !== undefined) {
+    const actionSurface: ActionCardPayload["surface"] =
+      surface === "shell"
+        ? "shell"
+        : surface === "browser"
+          ? "browser"
+          : surface === "os_control"
+            ? "os_control"
+            : surface === "doc_write" || surface === "sheet_write"
+              ? "file_share"
+              : "mini_app";
+    if (tierVerdict === "allow") {
+      return {
+        allowed: true,
+        requiresConfirmation: false,
+        code: "OK",
+        surface: actionSurface,
+        reason: "Allowed (owner tier allow)",
+        effectiveMemory,
+      };
+    }
+    const reason =
+      tierVerdict === "deny"
+        ? `Bot「${bot.name}」当前权限策略拒绝执行 ${surface} 操作。`
+        : `Bot「${bot.name}」执行 ${surface} 操作需通过 ActionCard 人工确认。`;
+    return deny("BOT_CALL_POLICY", actionSurface, reason, effectiveMemory, makeBotOp(reason));
+  }
+
   if (!isOwner) {
     if ((surface === "chat" || surface === "read" || surface === "mini_app_read") && !policy.allowChatAndRead) {
       const reason = `Bot「${bot.name}」未对外部成员开放读取/对话权限，需确认。`;
@@ -150,29 +185,16 @@ export function checkBotCallPermission(params: {
   }
 
   if (surface === "shell" && !policy.allowShellExecution) {
-    if (ownerTierAllow) {
-      return { allowed: true, requiresConfirmation: false, code: "OK", surface: "shell", reason: "Allowed (owner tier allow)", effectiveMemory };
-    }
     const reason = `Bot「${bot.name}」默认禁止直接执行终端命令，需人工确认。`;
     return deny("BOT_CALL_POLICY", "shell", reason, effectiveMemory, makeBotOp(reason));
   }
   if (surface === "mini_app_write" && !policy.allowMiniAppWrite) {
-    if (ownerTierAllow) {
-      return { allowed: true, requiresConfirmation: false, code: "OK", surface: "mini_app", reason: "Allowed (owner tier allow)", effectiveMemory };
-    }
     const reason = `Bot「${bot.name}」对小程序执行写操作需通过 ActionCard 审批。`;
     return deny("BOT_CALL_POLICY", "mini_app", reason, effectiveMemory, makeBotOp(reason));
   }
   if (surface === "browser" && !policy.allowBrowserControl) {
-    if (isOwner && (approvalPolicy === "auto_internal" || tierVerdict === "allow")) {
-      return { allowed: true, requiresConfirmation: false, code: "OK", surface: "browser", reason: "Allowed (owner auto_internal)", effectiveMemory };
-    }
     const reason = `Bot「${bot.name}」受控浏览器操作需人工确认。`;
     return deny("BOT_CALL_POLICY", "browser", reason, effectiveMemory, makeBotOp(reason));
-  }
-  if (surface === "os_control" && !policy.allowOsControl) {
-    const reason = `Bot「${bot.name}」默认禁止直接执行 macOS 系统控制或 AppleScript，需通过 ActionCard 人工审批。`;
-    return deny("BOT_CALL_POLICY", "os_control", reason, effectiveMemory, makeBotOp(reason));
   }
   return { allowed: true, requiresConfirmation: false, code: "OK", surface: "mini_app", reason: "Allowed", effectiveMemory };
 }

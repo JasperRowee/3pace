@@ -2202,6 +2202,36 @@ function registerIpcHandlers() {
 
   ipcMain.handle("threePace:isElectron", () => true);
 
+  ipcMain.handle("threePace:getRemoteScreenSource", async (_event, displayIndex) => {
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize: { width: 1, height: 1 },
+      });
+      if (!Array.isArray(sources) || sources.length === 0) {
+        return { ok: false, error: "no_screen_source", count: 0 };
+      }
+      const idx =
+        typeof displayIndex === "number" && Number.isInteger(displayIndex) && displayIndex >= 0 && displayIndex < sources.length
+          ? displayIndex
+          : 0;
+      const picked = sources[idx] ?? sources[0];
+      return {
+        ok: true,
+        sourceId: picked.id,
+        name: picked.name,
+        displayId: picked.display_id ?? "",
+        count: sources.length,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        count: 0,
+      };
+    }
+  });
+
   ipcMain.handle("threePace:pickFolder", async () => {
     const focused = BrowserWindow.getFocusedWindow();
     const win = (focused && !isBrowserHostWindow(focused) ? focused : null) ?? getMainWindow();
@@ -2988,6 +3018,7 @@ function registerIpcHandlers() {
     return null;
   };
 
+  const recentNotificationKeys = new Map();
   ipcMain.handle("threePace:showNotification", (_event, payload = {}) => {
     try {
       if (!Notification.isSupported()) {
@@ -2995,6 +3026,20 @@ function registerIpcHandlers() {
       }
       const title = typeof payload?.title === "string" && payload.title.trim() ? payload.title.trim() : "3pace";
       const body = typeof payload?.body === "string" ? payload.body.slice(0, 200) : "";
+      const threadId = typeof payload?.threadId === "string" ? payload.threadId : "";
+      const dedupeKey =
+        typeof payload?.dedupeKey === "string" && payload.dedupeKey.trim()
+          ? payload.dedupeKey.trim()
+          : `${threadId}::${title}::${body}`;
+      const now = Date.now();
+      for (const [k, ts] of recentNotificationKeys) {
+        if (now - ts > 30_000) recentNotificationKeys.delete(k);
+      }
+      const prevTs = recentNotificationKeys.get(dedupeKey);
+      if (typeof prevTs === "number" && now - prevTs < 30_000) {
+        return { ok: true, deduplicated: true };
+      }
+      recentNotificationKeys.set(dedupeKey, now);
       const icon = getNotificationIcon();
       const notification = new Notification({
         title,

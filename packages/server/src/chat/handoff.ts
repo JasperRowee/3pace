@@ -50,7 +50,6 @@ import {
   enqueueBotTurn,
   getBotMaxConcurrency,
   isPrimaryAssistantBot,
-  mergeLiveTaskCardPayloads,
   runQueuedBotAiTurn,
 } from "./turn-queue.ts";
 import { type HandoffChainContext, type PostThreadExecOptions } from "./types.ts";
@@ -302,10 +301,6 @@ export function dispatchBotToThread(
     const taskMap =
       wokenBots.length >= 2 ? extractPerBotTaskInstructions(cleanText, wokenBots) : null;
     const isDispatchMode = workMode === "dispatch";
-    const peerBotsInGroup =
-      isGroup && targetGroup
-        ? snap.bots.filter((b) => targetGroup!.memberBotIds.includes(b.id))
-        : [];
 
     const handoffWorkflowSnapshot = handoffWorkflowMode
       ? resolveTurnWorkflowSnapshot(snap, targetThread.id, {
@@ -318,20 +313,15 @@ export function dispatchBotToThread(
 
     const deferred =
       useRealAsyncRun && wokenBots.length > 0
-        ? wokenBots.map((wb, idx) => {
+        ? wokenBots.map((wb) => {
             const subTask = taskMap?.get(wb.id) ?? cleanText;
-            const otherPeers = peerBotsInGroup.filter((p) => p.id !== wb.id && p.id !== fromBot.id);
-            const dispatchHint =
-              isDispatchMode && dispatchStrategy !== "arena" && idx === 0 && wokenBots.length === 1 && otherPeers.length > 0
-                ? `\n\n[可派单群成员与并行委派指令]\n当前群内可协作的成员：${otherPeers.map((p) => `@${p.name}（${p.title}）`).join("、")}\n如任务可拆分，请在回复中按「@成员名 任务说明」逐行指派，系统会自动并行唤醒执行。`
-                : "";
             const modePrefix =
               handoffWorkflowMode === "discuss"
                 ? `${buildDiscussionDirective({ enabled: true, style: "research_first" })}\n\n`
                 : handoffWorkflowMode === "execute"
                   ? "[AI-to-AI Handoff Mode: execute · 可写执行模式]\n上游成员已将此子任务标记为可执行模式，可直接落地实施与验证。\n\n"
                   : "";
-            const promptText = `${modePrefix}[来自 ${fromBot.name} 的跨群${isDispatchMode ? "派单" : "消息"}]${dispatchHint}\n\n[用户消息]\n${subTask}`;
+            const promptText = `${modePrefix}[来自 ${fromBot.name} 的跨群${isDispatchMode ? "派单" : "消息"}]\n\n[用户消息]\n${subTask}`;
             return {
               bot: structuredClone(wb),
               userMsg: dispatchedMsg,
@@ -734,7 +724,9 @@ export function handleBotTurnCompleteHandoff(
     }
   }
 
-  if (chain.isDispatchMode && chain.dispatchStrategy === "arena") return;
+  // Dispatch-mode turns coordinate exclusively via structured MCP tools
+  // (contact_member / coordinate_bots / run_workflow_net), never implicit @Teammate text-regex fan-out.
+  if (chain.isDispatchMode) return;
 
   const snap = store.getSnapshot();
   const thread = snap.threads.find((t) => t.id === info.threadId);
@@ -764,204 +756,6 @@ export function handleBotTurnCompleteHandoff(
   if (eligibleTargets.length === 0) return;
 
   const parentTlId = chain.parentTaskLineId ?? info.taskLineId ?? null;
-  const isParallelOrPoolLeadDispatch =
-    chain.isDispatchMode &&
-    chain.dispatchStrategy !== "arena" &&
-    info.bot.id === chain.leadBotId &&
-    eligibleTargets.length >= 2;
-
-  if (isParallelOrPoolLeadDispatch) {
-    const taskMap = extractPerBotTaskInstructions(info.finalText, eligibleTargets);
-    const stepByBotId = new Map<string, string>();
-    const now = Date.now();
-    let effectiveParentTlId = parentTlId;
-
-    const dispatchedCardMsg = store.mutate("dispatch_subtasks_assigned", (draft, helpers) => {
-      draft.taskLines ??= [];
-      let tl = effectiveParentTlId
-        ? draft.taskLines.find((t) => t.id === effectiveParentTlId)
-        : undefined;
-      if (!tl) {
-        effectiveParentTlId = makeId("tl");
-        tl = {
-          id: effectiveParentTlId,
-          threadId: info.threadId,
-          title: `${info.bot.name} 派单协同`,
-          status: "running",
-          leadBotId: info.bot.id,
-          steps: [
-            {
-              id: makeId("st"),
-              title: `${info.bot.name} 拆解并派发子任务`,
-              status: "done",
-              assigneeName: info.bot.name,
-            },
-          ],
-          subagents: [],
-          progressPct: 0,
-          createdAt: now,
-          completedAt: null,
-          source: "live",
-          updatedAt: now,
-        };
-        draft.taskLines.unshift(tl);
-      }
-
-      for (const target of eligibleTargets) {
-        const subInstruction = taskMap.get(target.id) || info.finalText;
-        const stepId = makeId("st");
-        stepByBotId.set(target.id, stepId);
-        tl.steps.push({
-          id: stepId,
-          title: `${target.name}: ${subInstruction.replace(/\s+/g, " ").slice(0, 44)}`,
-          status: "pending",
-          assigneeName: target.name,
-        });
-        tl.subagents.push({
-          id: makeId("sub"),
-          role: target.title || target.name,
-          botId: target.id,
-          status: "running",
-          summary: subInstruction.replace(/\s+/g, " ").slice(0, 80),
-          startedAt: now,
-        });
-      }
-
-      const doneSteps = tl.steps.filter((s) => s.status === "done").length;
-      const totalSteps = tl.steps.length;
-      tl.status = "running";
-      tl.completedAt = null;
-      tl.progressPct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0;
-      tl.updatedAt = now;
-
-      const existingWorkers = Array.isArray(tl.liveTaskCard?.workers)
-        ? tl.liveTaskCard.workers.map((w) => ({ ...w }))
-        : [];
-      const workerIdxById = new Map<string, number>(existingWorkers.map((w, idx) => [w.id, idx]));
-      for (const sub of tl.subagents) {
-        const subBot = draft.bots.find((b) => b.id === sub.botId);
-        const mappedStatus = sub.status === "done" ? "done" : sub.status === "failed" ? "failed" : "running";
-        const idx = workerIdxById.get(sub.id);
-        if (idx !== undefined) {
-          existingWorkers[idx] = {
-            ...existingWorkers[idx]!,
-            role: sub.role,
-            task: sub.summary,
-            status: mappedStatus,
-            summary: sub.summary,
-          };
-        } else {
-          workerIdxById.set(sub.id, existingWorkers.length);
-          existingWorkers.push({
-            id: sub.id,
-            role: sub.role,
-            engine: subBot?.engine ?? info.bot.engine,
-            model: subBot?.model ?? "subagent",
-            task: sub.summary,
-            status: mappedStatus,
-            summary: sub.summary,
-            startedAt: sub.startedAt,
-          });
-        }
-      }
-
-      tl.liveTaskCard = {
-        taskLineId: tl.id,
-        mode: tl.liveTaskCard?.mode ?? "parallel",
-        specEnabled: tl.liveTaskCard?.specEnabled ?? false,
-        approvalRequired: tl.liveTaskCard?.approvalRequired ?? false,
-        phase: "running",
-        leadBotId: tl.leadBotId,
-        title: tl.title,
-        startedAt: tl.liveTaskCard?.startedAt ?? tl.createdAt ?? now,
-        updatedAt: now,
-        steps: tl.steps.map((s) => ({
-          id: s.id,
-          title: s.title,
-          status: s.status,
-        })),
-        workers: existingWorkers,
-      };
-
-      const threadMsgs = (draft.messagesByThread[info.threadId] ??= []);
-      const existingCard =
-        (tl.cardMessageId ? threadMsgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
-        threadMsgs.find((m) => m.liveTaskCard?.taskLineId === tl.id) ??
-        (info.botMessageId ? threadMsgs.find((m) => m.id === info.botMessageId) : undefined);
-      if (existingCard) {
-        const mergedCard = mergeLiveTaskCardPayloads(existingCard.liveTaskCard, tl.liveTaskCard);
-        tl.liveTaskCard = structuredClone(mergedCard);
-        existingCard.kind = "task_card";
-        if (!existingCard.text?.trim() || existingCard.text.trim() === (existingCard.liveTaskCard?.title ?? "").trim()) {
-          existingCard.text = mergedCard.title;
-        }
-        existingCard.liveTaskCard = structuredClone(mergedCard);
-        tl.cardMessageId = existingCard.id;
-        helpers.emitMessage(existingCard);
-        return structuredClone(existingCard);
-      }
-      const cardMsg: Message = {
-        id: makeId("msg"),
-        threadId: info.threadId,
-        role: "bot",
-        senderBotId: info.bot.id,
-        senderName: info.bot.name,
-        kind: "task_card",
-        text: tl.liveTaskCard.title,
-        liveTaskCard: structuredClone(tl.liveTaskCard),
-        createdAt: now,
-      };
-      threadMsgs.push(cardMsg);
-      tl.cardMessageId = cardMsg.id;
-      helpers.emitMessage(cardMsg);
-      return structuredClone(cardMsg);
-    });
-    if (dispatchedCardMsg) {
-      pushMessageToP2pIfRegistered(store, info.threadId, dispatchedCardMsg);
-    }
-
-    const nextVisited = new Set<string>([
-      ...chain.visitedBotIds,
-      info.bot.id,
-      ...eligibleTargets.map((b) => b.id),
-    ]);
-
-    for (const target of eligibleTargets) {
-      const subInstruction = taskMap.get(target.id) || info.finalText;
-      const stepId = stepByBotId.get(target.id) ?? null;
-      const dispatchMsg: Message = {
-        id: info.botMessageId,
-        threadId: info.threadId,
-        role: "user",
-        senderUserId: chain.senderUserId,
-        senderName: info.bot.name,
-        kind: "text",
-        text: `[来自 @${info.bot.name} 的派单任务]\n你的子任务：${subInstruction}\n\n[主责完整交接]\n${info.finalText.slice(0, 2000)}`,
-        replyToId: info.botMessageId,
-        contextCapsule: chain.contextCapsule ?? null,
-        createdAt: Date.now(),
-      };
-      scheduleBotTurnWithHandoff(
-        store,
-        info.threadId,
-        structuredClone(target),
-        dispatchMsg,
-        {
-          isGroup: true,
-          allowConcurrentInThread: true,
-          taskLineId: effectiveParentTlId,
-          taskStepId: stepId,
-        },
-        {
-          ...chain,
-          handoffDepth: chain.handoffDepth + 1,
-          visitedBotIds: new Set(nextVisited),
-          parentTaskLineId: effectiveParentTlId,
-        },
-      );
-    }
-    return;
-  }
 
   // Standard Bot-to-Bot @Handoff relay to the first unvisited eligible target
   const nextBot = eligibleTargets[0]!;

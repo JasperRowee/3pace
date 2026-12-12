@@ -92,8 +92,9 @@ export interface ThreePaceElectronBridge {
     body: string;
     threadId?: string;
     tag?: string;
+    dedupeKey?: string;
     silent?: boolean;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  }) => Promise<{ ok: boolean; deduplicated?: boolean; error?: string }>;
   setDockBadge?: (count: number) => Promise<boolean>;
   getPathForFile?: (file: File) => string;
   printToPdf?: (payload: PrintToPdfPayload) => Promise<PrintToPdfResult>;

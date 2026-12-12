@@ -22,6 +22,18 @@ import {
   type SentMailSyncRecord,
 } from "./assistant-watchlist.ts";
 import { startThreadAiRun } from "../ai/runner.ts";
+import {
+  ProactiveEngine,
+  emitProactiveEvent,
+  getProactiveEngine,
+  hashProactiveSource,
+  registerProactiveEngine,
+  type ProactiveCandidate,
+  type ProactiveEvent,
+  type ProactiveLayer,
+  type SilenceDropReason,
+  type SourceRecheck,
+} from "./proactive-engine.ts";
 
 export const ASSISTANT_HEARTBEAT_FILENAME = "assistant-heartbeat.json";
 export const EMAIL_WORKFLOW_TRIGGERS_LOG_FILENAME = "email-workflow-triggers.json";
@@ -1130,7 +1142,7 @@ function formatLocalDateYmd(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-export function resolveDueDailyBriefingSlot(
+function resolveMatchingDailyBriefingSlot(
   config: ExtendedAssistantHeartbeatConfig,
   nowDate: Date,
 ): string | null {
@@ -1143,13 +1155,25 @@ export function resolveDueDailyBriefingSlot(
     if (slotMin === null) continue;
     // Match when current time is within [slot, slot + 10 min)
     if (nowMin >= slotMin && nowMin < slotMin + 10) {
-      const slotKey = `${ymd} ${hhmm}`;
-      if (config.lastBriefingSlot !== slotKey) {
-        return slotKey;
-      }
+      return `${ymd} ${hhmm}`;
     }
   }
   return null;
+}
+
+export function resolveDueDailyBriefingSlot(
+  config: ExtendedAssistantHeartbeatConfig,
+  nowDate: Date,
+  engineOrDataDir?: ProactiveEngine | string,
+): string | null {
+  const slotKey = resolveMatchingDailyBriefingSlot(config, nowDate);
+  if (!slotKey) return null;
+  const engine =
+    typeof engineOrDataDir === "string" ? getProactiveEngine(engineOrDataDir) : engineOrDataDir;
+  if (engine) {
+    return engine.hasCheckpointFired(slotKey, nowDate) ? null : slotKey;
+  }
+  return slotKey;
 }
 
 function scanConnectedImHighlights(
@@ -1625,6 +1649,8 @@ export interface AssistantHeartbeatRunResult {
   briefingSlot?: string | null;
   triggeredEmailWorkflows?: EmailWorkflowTriggerEvent[];
   wokeAssistantBot?: boolean;
+  silenceDropReason?: SilenceDropReason;
+  proactiveLayer?: ProactiveLayer;
 }
 
 export interface AssistantEmailWakeupPayload {
@@ -1633,6 +1659,287 @@ export interface AssistantEmailWakeupPayload {
   prompt: string;
   events: EmailWorkflowTriggerEvent[];
   attachmentPaths: string[];
+}
+
+const RESOLVED_INBOX_STATUSES = new Set(["done", "dismissed", "archived"]);
+const pendingDeliverHandlers = new WeakMap<ProactiveCandidate, () => void | Promise<void>>();
+
+function computeInboxItemHash(item: InboxItem): string {
+  const updatedAt = (item as InboxItem & { updatedAt?: number }).updatedAt;
+  return hashProactiveSource([item.status, item.summary ?? null, updatedAt ?? item.createdAt]);
+}
+
+function computeInboxItemsHash(items: InboxItem[]): string {
+  if (items.length === 1) {
+    return computeInboxItemHash(items[0]!);
+  }
+  const sorted = [...items].sort((a, b) => a.id.localeCompare(b.id));
+  return hashProactiveSource(
+    sorted.map((item) => {
+      const updatedAt = (item as InboxItem & { updatedAt?: number }).updatedAt;
+      return [item.id, item.status, item.summary ?? null, updatedAt ?? item.createdAt];
+    }),
+  );
+}
+
+function hasExplicitUserResolution(item: InboxItem): boolean {
+  if (item.read === true) return true;
+  const normalized = item as NormalizedInboxItem;
+  if (typeof normalized.repliedAt === "number" && Number.isFinite(normalized.repliedAt)) {
+    return true;
+  }
+  const meta = item.metadata;
+  if (meta && typeof meta === "object") {
+    if (typeof meta.repliedAt === "number" && Number.isFinite(meta.repliedAt)) return true;
+    if (meta.actedOn === true || meta.userResolved === true) return true;
+  }
+  return false;
+}
+
+function hasUserReplyAfterInThread(
+  messagesByThread: Record<string, Message[] | undefined> | undefined,
+  threadId: string | undefined,
+  createdAt: number,
+  item?: InboxItem,
+): boolean {
+  if (!threadId || !messagesByThread) return false;
+  const msgs = messagesByThread[threadId];
+  if (!Array.isArray(msgs) || msgs.length === 0) return false;
+  const correlatedMsgId =
+    item && typeof item.metadata?.messageId === "string" && item.metadata.messageId.trim()
+      ? item.metadata.messageId.trim()
+      : undefined;
+  return msgs.some((m) => {
+    if (m.role !== "user") return false;
+    if (!m.id || typeof m.createdAt !== "number" || m.createdAt <= createdAt) return false;
+    const replyTarget =
+      typeof m.replyToId === "string" && m.replyToId.trim()
+        ? m.replyToId.trim()
+        : undefined;
+    if (correlatedMsgId && replyTarget && replyTarget !== correlatedMsgId) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function recheckInboxSource(store: ThreePaceStore, c: ProactiveCandidate): SourceRecheck {
+  const snap = store.getSnapshotReadOnly();
+  const inbox = snap.inbox ?? [];
+
+  const exact = inbox.find((i) => i.id === c.sourceId);
+  if (exact) {
+    const statusLower = String(exact.status ?? "").toLowerCase();
+    const resolved = RESOLVED_INBOX_STATUSES.has(statusLower);
+    const itemThreadId =
+      c.threadId ??
+      (typeof exact.metadata?.threadId === "string" ? exact.metadata.threadId : undefined);
+    const actedOn =
+      hasExplicitUserResolution(exact) ||
+      hasUserReplyAfterInThread(snap.messagesByThread, itemThreadId, c.createdAt, exact);
+    const currentHash = computeInboxItemHash(exact);
+    return {
+      exists: true,
+      ...(resolved ? { resolved: true } : {}),
+      ...(actedOn ? { actedOn: true } : {}),
+      currentHash,
+    };
+  }
+
+  if (c.sourceId.includes(",")) {
+    const ids = c.sourceId
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const found = ids
+      .map((id) => inbox.find((i) => i.id === id))
+      .filter((i): i is InboxItem => Boolean(i));
+    if (found.length === 0) {
+      return { exists: false };
+    }
+    const allResolved = found.every((it) =>
+      RESOLVED_INBOX_STATUSES.has(String(it.status ?? "").toLowerCase()),
+    );
+    const allActedOn = found.every((it) => {
+      const itemThreadId =
+        c.threadId ??
+        (typeof it.metadata?.threadId === "string" ? it.metadata.threadId : undefined);
+      return (
+        hasExplicitUserResolution(it) ||
+        hasUserReplyAfterInThread(snap.messagesByThread, itemThreadId, c.createdAt, it)
+      );
+    });
+    const currentHash = computeInboxItemsHash(found);
+    return {
+      exists: true,
+      ...(allResolved ? { resolved: true } : {}),
+      ...(allActedOn ? { actedOn: true } : {}),
+      currentHash,
+    };
+  }
+
+  return { exists: false };
+}
+
+function buildQuietReviewCandidates(
+  store: ThreePaceStore,
+  threadId: string,
+  nowMs: number,
+): ProactiveCandidate[] {
+  const snap = store.getSnapshotReadOnly();
+  const openPending = (snap.inbox ?? []).filter((item) => {
+    if (item.status !== "pending" || item.read) return false;
+    if (item.id.startsWith("hb_rem_card_") || classifyInboxCategory(item) === "approval") {
+      return false;
+    }
+    const itemThreadId =
+      typeof item.metadata?.threadId === "string" ? item.metadata.threadId : undefined;
+    if (itemThreadId && itemThreadId !== threadId) return false;
+    return true;
+  });
+  if (openPending.length === 0) return [];
+  const sorted = [...openPending].sort((a, b) => a.id.localeCompare(b.id));
+  const sourceId = sorted.map((i) => i.id).join(",");
+  const bullets = sorted.slice(0, 6).map((i) => `- ${i.title}`);
+  return [
+    {
+      id: `quiet_review:${sourceId}:`,
+      layer: "quiet_review",
+      sourceId,
+      sourceKind: "quiet_review",
+      threadId,
+      title: `待处理事项汇总（${sorted.length} 项）`,
+      body: bullets.join("\n"),
+      sourceHash: computeInboxItemsHash(sorted),
+      createdAt: nowMs,
+    },
+  ];
+}
+
+export function notifyAssistantChatActivity(
+  store: ThreePaceStore,
+  threadId: string,
+  actorRole: Message["role"] | string,
+  opts?: { dataDir?: string; at?: number },
+): boolean {
+  if (actorRole !== "user") return false;
+  const cleanedThreadId = typeof threadId === "string" ? threadId.trim() : "";
+  if (!cleanedThreadId) return false;
+
+  const dataDir = opts?.dataDir ?? store.dataDir;
+  let engine = getProactiveEngine(dataDir);
+  if (!engine) {
+    engine = createAssistantProactiveEngine(store, dataDir);
+    registerProactiveEngine(dataDir, engine);
+  }
+  engine.noteChatActivity(cleanedThreadId, opts?.at ?? Date.now());
+  return true;
+}
+
+export function createAssistantProactiveEngine(
+  store: ThreePaceStore,
+  dataDir: string,
+  opts?: {
+    deliver?: (c: ProactiveCandidate) => void | Promise<void>;
+    quietReviewIdleMs?: number;
+  },
+): ProactiveEngine {
+  const config = loadAssistantHeartbeatConfig(dataDir);
+  const pollFallbackMs = Math.max(1, config.intervalMinutes) * 60_000;
+
+  return new ProactiveEngine({
+    dataDir,
+    pollFallbackMs,
+    ...(opts?.quietReviewIdleMs !== undefined ? { quietReviewIdleMs: opts.quietReviewIdleMs } : {}),
+    recheck: (c) => recheckInboxSource(store, c),
+    deliver: async (c) => {
+      const customHandler = pendingDeliverHandlers.get(c);
+      if (customHandler) {
+        pendingDeliverHandlers.delete(c);
+        await customHandler();
+        return;
+      }
+
+      if (opts?.deliver) {
+        await opts.deliver(c);
+        return;
+      }
+
+      if (process.env.THREE_PACE_TEST_MODE === "1" || process.env.VITEST) {
+        return;
+      }
+
+      const snap = store.getSnapshotReadOnly();
+      const assistantBot =
+        (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
+        snap.bots.find((b) => !b.isRemoteFriendBot) ??
+        null;
+      const targetThreadId = c.threadId ?? assistantBot?.dmThreadId;
+      if (!assistantBot || !targetThreadId) return;
+
+      const text = c.body ? `${c.title}\n${c.body}` : c.title;
+      store.mutate("proactive_engine_deliver", (s, helpers) => {
+        const thr = s.threads.find((t) => t.id === targetThreadId);
+        if (!thr) return;
+        const msg: Message = {
+          id: `msg_proactive_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          threadId: targetThreadId,
+          role: "bot",
+          senderBotId: assistantBot.id,
+          senderName: assistantBot.name,
+          kind: "text",
+          text,
+          createdAt: Date.now(),
+        };
+        (s.messagesByThread[targetThreadId] ??= []).push(msg);
+        thr.hidden = false;
+        thr.lastMessagePreview = text.slice(0, 120);
+        thr.lastMessageAt = msg.createdAt;
+        thr.unreadCount = (thr.unreadCount || 0) + 1;
+        helpers.emitMessage(msg);
+      });
+    },
+    eventToCandidate: (e: ProactiveEvent): ProactiveCandidate | null => {
+      if (e.payload?.fromHeartbeatPush === true) {
+        return null;
+      }
+      if (e.payload?.category === "approval") {
+        return null;
+      }
+      if (e.payload?.urgent === false) {
+        const latestConfig = loadAssistantHeartbeatConfig(dataDir);
+        if (normalizeProactiveMode(latestConfig.proactiveMode, "balanced") === "balanced") {
+          return null;
+        }
+      }
+      const title =
+        typeof e.payload?.title === "string" && e.payload.title.trim()
+          ? e.payload.title.trim()
+          : `${e.kind}: ${e.sourceId}`;
+      const body =
+        typeof e.payload?.body === "string"
+          ? e.payload.body
+          : typeof e.payload?.summary === "string"
+            ? e.payload.summary
+            : "";
+      const snap = store.getSnapshotReadOnly();
+      const inboxItem = (snap.inbox ?? []).find((i) => i.id === e.sourceId);
+      const sourceHash = inboxItem
+        ? computeInboxItemHash(inboxItem)
+        : hashProactiveSource([e.kind, e.sourceId, e.payload ?? null]);
+      return {
+        id: `event:${e.sourceId}:`,
+        layer: "event",
+        sourceId: e.sourceId,
+        sourceKind: e.kind,
+        ...(e.threadId ? { threadId: e.threadId } : {}),
+        title,
+        body,
+        sourceHash,
+        createdAt: e.at,
+      };
+    },
+  });
 }
 
 export async function runAssistantHeartbeatOnce(
@@ -1649,7 +1956,12 @@ export async function runAssistantHeartbeatOnce(
   const nowMs = nowDate.getTime();
   const config = loadAssistantHeartbeatConfig(dataDir);
   const proactiveMode = normalizeProactiveMode(config.proactiveMode, "balanced");
-  const dueBriefingSlot = resolveDueDailyBriefingSlot(config, nowDate);
+
+  const engine = getProactiveEngine(dataDir) ?? createAssistantProactiveEngine(store, dataDir);
+  registerProactiveEngine(dataDir, engine);
+
+  const matchedBriefingSlot = resolveMatchingDailyBriefingSlot(config, nowDate);
+  const dueBriefingSlot = resolveDueDailyBriefingSlot(config, nowDate, engine);
 
   if (!opts?.force) {
     if (proactiveMode === "reactive") {
@@ -1682,8 +1994,26 @@ export async function runAssistantHeartbeatOnce(
         summary: config.lastSummary ?? "当前处于免打扰时段，已跳过巡检",
       };
     }
+    if (matchedBriefingSlot && !dueBriefingSlot) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: "checkpoint_already_fired",
+        config,
+        createdCount: 0,
+        summary: config.lastSummary ?? "当前时段简报已触发",
+        briefingSlot: matchedBriefingSlot,
+        wokeAssistantBot: false,
+        proactiveLayer: "checkpoint",
+      };
+    }
     const intervalMs = Math.max(1, config.intervalMinutes) * 60_000;
-    if (!dueBriefingSlot && config.lastRunAt && nowMs - config.lastRunAt < intervalMs) {
+    const engineLastPollAt = engine.getState().lastPollAt;
+    const pollIntervalNotElapsed =
+      engineLastPollAt !== null
+        ? !engine.shouldPoll(nowMs)
+        : Boolean(config.lastRunAt && nowMs - config.lastRunAt < intervalMs);
+    if (!dueBriefingSlot && pollIntervalNotElapsed) {
       return {
         ok: true,
         skipped: true,
@@ -1729,6 +2059,8 @@ export async function runAssistantHeartbeatOnce(
     const inbox = snap.inbox;
 
     const existingIds = new Set(inbox.map((i) => i.id));
+    const resolvedExistingSignalIds: string[] = [];
+    const pendingProactiveEvents: ProactiveEvent[] = [];
     let createdReminders = 0;
     let createdMailbox = 0;
     const newlyCreatedItems: Array<{
@@ -1763,7 +2095,19 @@ export async function runAssistantHeartbeatOnce(
     };
 
     const pushUnique = (item: InboxItem, metaOpts?: { urgent?: boolean; fullBody?: string }) => {
-      if (existingIds.has(item.id)) return false;
+      if (existingIds.has(item.id)) {
+        const existingItem = inbox.find((i) => i.id === item.id);
+        if (
+          existingItem &&
+          RESOLVED_INBOX_STATUSES.has(String(existingItem.status ?? "").toLowerCase()) &&
+          !existingItem.id.startsWith("hb_rem_card_") &&
+          classifyInboxCategory(existingItem) !== "approval" &&
+          (proactiveMode !== "balanced" || Boolean(dueBriefingSlot) || (metaOpts?.urgent ?? true))
+        ) {
+          resolvedExistingSignalIds.push(existingItem.id);
+        }
+        return false;
+      }
       const normalized = normalizeInboxItemBucket(item);
       // Enforce excludeRules BEFORE creating inbox items, BEFORE assistant briefing, and BEFORE APNs pushes.
       // Filtered items are 100% silently swallowed with zero user-facing message or unread badge.
@@ -1787,10 +2131,11 @@ export async function runAssistantHeartbeatOnce(
           : !normalized.sourceChannel || normalized.sourceChannel === "internal"
             ? null
             : "im";
+      const normalizedCategory = classifyInboxCategory(normalized);
       newlyCreatedItems.push({
         id: normalized.id,
         bucket: normalized.bucket ?? "reminders",
-        category: classifyInboxCategory(normalized),
+        category: normalizedCategory,
         kind: normalized.kind,
         sourceChannel: normalized.sourceChannel,
         fromName: normalized.fromName,
@@ -1799,6 +2144,26 @@ export async function runAssistantHeartbeatOnce(
         ...(metaOpts?.fullBody ? { fullBody: metaOpts.fullBody } : {}),
         urgent: metaOpts?.urgent ?? true,
         externalSource: detectedExternal,
+      });
+      const eventThreadId =
+        typeof normalized.metadata?.threadId === "string"
+          ? normalized.metadata.threadId
+          : undefined;
+      const isHeartbeatSelfPush =
+        normalizedCategory === "proactive_push" || normalized.fromNodeId === "local_assistant";
+      pendingProactiveEvents.push({
+        kind: detectedExternal === "email" ? "email_received" : "custom",
+        sourceId: normalized.id,
+        ...(eventThreadId ? { threadId: eventThreadId } : {}),
+        payload: {
+          title: normalized.title,
+          summary: (normalized.summary ?? normalized.body ?? "").slice(0, 120),
+          bucket: normalized.bucket ?? "reminders",
+          category: normalizedCategory,
+          urgent: metaOpts?.urgent ?? true,
+          ...(isHeartbeatSelfPush ? { fromHeartbeatPush: true } : {}),
+        },
+        at: nowMs,
       });
       return true;
     };
@@ -2043,7 +2408,10 @@ export async function runAssistantHeartbeatOnce(
     // - On a scheduled dailyBriefingTimes slot, if there is nothing meaningful to report, skip silently!
     const isApprovalCardBriefingItem = (it: (typeof newlyCreatedItems)[number]): boolean =>
       it.id.startsWith("hb_rem_card_") || it.category === "approval";
-    const nonApprovalItems = newlyCreatedItems.filter((it) => !isApprovalCardBriefingItem(it));
+    const triggeredEmailIdSet = new Set(triggeredEmailWorkflows.map((e) => e.emailId));
+    const nonApprovalItems = newlyCreatedItems.filter(
+      (it) => !isApprovalCardBriefingItem(it) && !triggeredEmailIdSet.has(it.id),
+    );
     const dmBriefingItems =
       proactiveMode === "balanced" && !dueBriefingSlot
         ? nonApprovalItems.filter((it) => it.urgent)
@@ -2057,6 +2425,9 @@ export async function runAssistantHeartbeatOnce(
       text: string;
       externalSource: "email" | "im" | null;
     } | null = null;
+    let briefingSourceIds: string[] = [];
+    let briefingSourceHash = "";
+    let briefingTitle = "";
     if (dmBriefingItems.length > 0) {
       const assistantBot =
         (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId) : null) ??
@@ -2065,6 +2436,14 @@ export async function runAssistantHeartbeatOnce(
       const dmThreadId = assistantBot?.dmThreadId;
       const dmThread = dmThreadId ? snap.threads.find((t) => t.id === dmThreadId) : null;
       if (assistantBot && dmThreadId && dmThread) {
+        briefingSourceIds = dmBriefingItems.map((it) => it.id).sort();
+        const briefingInboxItems = briefingSourceIds
+          .map((id) => inbox.find((it) => it.id === id))
+          .filter((it): it is InboxItem => Boolean(it));
+        briefingSourceHash =
+          briefingInboxItems.length > 0
+            ? computeInboxItemsHash(briefingInboxItems)
+            : hashProactiveSource(briefingSourceIds);
         const previewItems = dmBriefingItems.slice(0, 6);
         const previewLines = previewItems.map((it) => {
           if (it.externalSource) {
@@ -2117,6 +2496,7 @@ export async function runAssistantHeartbeatOnce(
         const header = dueBriefingSlot
           ? `早晚简报（${dueBriefingSlot}）：`
           : `重要动态提醒：`;
+        briefingTitle = header;
         const briefingText = `${header}\n${previewLines.join("\n")}${footer}`;
 
         const canTriggerAiTurn =
@@ -2165,23 +2545,13 @@ export async function runAssistantHeartbeatOnce(
             externalSource: briefingExternalSource,
           };
         } else {
-          const briefingMsg: Message = {
-            id: `msg_hb_${nowMs}_${Math.random().toString(36).slice(2, 7)}`,
+          patrolFallbackBriefing = {
             threadId: dmThreadId,
-            role: "bot",
-            senderBotId: assistantBot.id,
-            senderName: assistantBot.name,
-            kind: "text",
+            botId: assistantBot.id,
+            botName: assistantBot.name,
             text: briefingText,
-            ...(briefingExternalSource ? { untrustedExternalSource: briefingExternalSource } : {}),
-            createdAt: nowMs,
+            externalSource: briefingExternalSource,
           };
-          (snap.messagesByThread[dmThreadId] ??= []).push(briefingMsg);
-          dmThread.hidden = false;
-          dmThread.lastMessagePreview = briefingText.slice(0, 120);
-          dmThread.lastMessageAt = nowMs;
-          dmThread.unreadCount = (dmThread.unreadCount || 0) + 1;
-          helpers.emitMessage(briefingMsg);
         }
       }
     }
@@ -2200,7 +2570,6 @@ export async function runAssistantHeartbeatOnce(
     const updatedConfig = saveAssistantHeartbeatConfig(dataDir, {
       lastRunAt: nowMs,
       lastSummary: summary,
-      ...(dueBriefingSlot ? { lastBriefingSlot: dueBriefingSlot } : {}),
     });
     snap.assistantHeartbeat = updatedConfig;
 
@@ -2212,6 +2581,11 @@ export async function runAssistantHeartbeatOnce(
       triggeredEmailWorkflows,
       patrolNaturalPrompt,
       patrolFallbackBriefing,
+      briefingSourceIds,
+      briefingSourceHash,
+      briefingTitle,
+      resolvedExistingSignalIds: Array.from(new Set(resolvedExistingSignalIds)).sort(),
+      pendingProactiveEvents,
       assistantBotId:
         (snap.me.assistantBotId ? snap.bots.find((b) => b.id === snap.me.assistantBotId)?.id : null) ??
         snap.bots.find((b) => !b.isRemoteFriendBot)?.id ??
@@ -2226,52 +2600,57 @@ export async function runAssistantHeartbeatOnce(
     void notifyPairedMobiles({ kind: "inbox" }, { baseDir: dataDir }).catch(() => {});
   }
 
-  // Trigger a natural Personal Assistant AI turn for patrol findings when idle (falling back to clean human bullets on error)
+  // Trigger a natural Personal Assistant AI turn for patrol findings via the mandatory ProactiveEngine silence gate
   let wokeAssistantBot = false;
-  if (
-    runOutcome.patrolNaturalPrompt &&
-    runOutcome.assistantBotId &&
-    runOutcome.assistantDmThreadId
-  ) {
+  let silenceDropReason: SilenceDropReason | undefined;
+  const proactiveLayer: ProactiveLayer = dueBriefingSlot ? "checkpoint" : "poll_fallback";
+
+  const deliverPatrolOutcome = async (): Promise<void> => {
     let patrolTurnDispatched = false;
-    try {
-      if (opts?.triggerBotTurn) {
-        await opts.triggerBotTurn({
-          botId: runOutcome.assistantBotId,
-          threadId: runOutcome.assistantDmThreadId,
-          prompt: runOutcome.patrolNaturalPrompt,
-          events: [],
-          attachmentPaths: [],
-        });
-        patrolTurnDispatched = true;
-        wokeAssistantBot = true;
-      } else {
-        const assistantBot = store.getSnapshotReadOnly().bots.find((b) => b.id === runOutcome.assistantBotId);
-        if (assistantBot) {
-          startThreadAiRun(store, {
+    if (
+      runOutcome.patrolNaturalPrompt &&
+      runOutcome.assistantBotId &&
+      runOutcome.assistantDmThreadId
+    ) {
+      try {
+        if (opts?.triggerBotTurn) {
+          await opts.triggerBotTurn({
+            botId: runOutcome.assistantBotId,
             threadId: runOutcome.assistantDmThreadId,
-            bot: structuredClone(assistantBot),
-            isGroup: false,
-            userMsg: {
-              id: "",
-              threadId: runOutcome.assistantDmThreadId,
-              role: "user",
-              kind: "text",
-              text: "主动巡检汇报",
-              createdAt: nowMs,
-            },
-            promptText: runOutcome.patrolNaturalPrompt,
-            omitReplyTo: true,
-            trackTaskLine: false,
-            allowConcurrentInThread: true,
-            allowSilentSuppression: true,
+            prompt: runOutcome.patrolNaturalPrompt,
+            events: [],
+            attachmentPaths: [],
           });
           patrolTurnDispatched = true;
           wokeAssistantBot = true;
+        } else {
+          const assistantBot = store.getSnapshotReadOnly().bots.find((b) => b.id === runOutcome.assistantBotId);
+          if (assistantBot) {
+            startThreadAiRun(store, {
+              threadId: runOutcome.assistantDmThreadId,
+              bot: structuredClone(assistantBot),
+              isGroup: false,
+              userMsg: {
+                id: "",
+                threadId: runOutcome.assistantDmThreadId,
+                role: "user",
+                kind: "text",
+                text: "主动巡检汇报",
+                createdAt: nowMs,
+              },
+              promptText: runOutcome.patrolNaturalPrompt,
+              omitReplyTo: true,
+              trackTaskLine: false,
+              allowConcurrentInThread: true,
+              allowSilentSuppression: true,
+            });
+            patrolTurnDispatched = true;
+            wokeAssistantBot = true;
+          }
         }
+      } catch {
+        patrolTurnDispatched = false;
       }
-    } catch {
-      patrolTurnDispatched = false;
     }
     if (!patrolTurnDispatched && runOutcome.patrolFallbackBriefing) {
       const fb = runOutcome.patrolFallbackBriefing;
@@ -2298,9 +2677,87 @@ export async function runAssistantHeartbeatOnce(
         helpers.emitMessage(fallbackMsg);
       });
     }
+  };
+
+  let patrolCandidate: ProactiveCandidate | null = null;
+  if (
+    (runOutcome.patrolNaturalPrompt || runOutcome.patrolFallbackBriefing) &&
+    runOutcome.briefingSourceIds.length > 0
+  ) {
+    const sourceId = runOutcome.briefingSourceIds.join(",");
+    patrolCandidate = {
+      id: `${proactiveLayer}:${sourceId}:${dueBriefingSlot ?? ""}`,
+      layer: proactiveLayer,
+      sourceId,
+      sourceKind: dueBriefingSlot ? "briefing" : "custom",
+      ...(runOutcome.assistantDmThreadId ? { threadId: runOutcome.assistantDmThreadId } : {}),
+      title: runOutcome.briefingTitle || "重要动态提醒",
+      body: runOutcome.patrolFallbackBriefing?.text ?? runOutcome.patrolNaturalPrompt ?? "",
+      sourceHash: runOutcome.briefingSourceHash,
+      createdAt: nowMs,
+    };
+    pendingDeliverHandlers.set(patrolCandidate, deliverPatrolOutcome);
+  } else if (runOutcome.resolvedExistingSignalIds.length > 0) {
+    const sourceId = runOutcome.resolvedExistingSignalIds.join(",");
+    patrolCandidate = {
+      id: `${proactiveLayer}:${sourceId}:${dueBriefingSlot ?? ""}`,
+      layer: proactiveLayer,
+      sourceId,
+      sourceKind: dueBriefingSlot ? "briefing" : "custom",
+      ...(runOutcome.assistantDmThreadId ? { threadId: runOutcome.assistantDmThreadId } : {}),
+      title: "重要动态提醒",
+      body: "",
+      sourceHash: hashProactiveSource(runOutcome.resolvedExistingSignalIds),
+      createdAt: nowMs,
+    };
   }
 
-  // Zero-token skip: ONLY wake the assistant bot when important triggered emails actually arrived
+  let finalConfig = runOutcome.config;
+
+  if (dueBriefingSlot) {
+    const checkpointResults = await engine.runCheckpoint(dueBriefingSlot, nowDate, () =>
+      patrolCandidate ? [patrolCandidate] : [],
+    );
+    if (checkpointResults === null) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: "checkpoint_already_fired",
+        config: finalConfig,
+        createdCount: runOutcome.createdCount,
+        summary: runOutcome.summary,
+        briefingSlot: dueBriefingSlot,
+        wokeAssistantBot: false,
+        proactiveLayer: "checkpoint",
+      };
+    }
+    // Mirror the checkpoint fired by ProactiveEngine into config for observability only
+    // (checkpoint dedupe itself is solely owned by ProactiveEngine).
+    finalConfig = saveAssistantHeartbeatConfig(dataDir, { lastBriefingSlot: dueBriefingSlot });
+    store.mutate("assistant_heartbeat_checkpoint_mirror", (snap) => {
+      snap.assistantHeartbeat = finalConfig;
+    });
+    const dropped = checkpointResults.find((r) => !r.send);
+    if (dropped && !dropped.send) {
+      wokeAssistantBot = false;
+      silenceDropReason = dropped.reason;
+    }
+  } else {
+    if (patrolCandidate) {
+      const gateRes = await engine.send(patrolCandidate, nowMs);
+      if (!gateRes.send) {
+        wokeAssistantBot = false;
+        silenceDropReason = gateRes.reason;
+      }
+    }
+    engine.markPolled(nowMs);
+  }
+
+  // Zero-token skip: ONLY wake the assistant bot when important triggered emails actually arrived,
+  // routed through ProactiveEngine's mandatory pre-send silence gate.
+  const triggeredEmailIds = Array.from(
+    new Set(runOutcome.triggeredEmailWorkflows.map((e) => e.emailId)),
+  ).sort();
   if (
     runOutcome.triggeredEmailWorkflows.length > 0 &&
     runOutcome.assistantBotId &&
@@ -2342,46 +2799,82 @@ export async function runAssistantHeartbeatOnce(
       events: runOutcome.triggeredEmailWorkflows,
       attachmentPaths: allAttachmentPaths,
     };
-    if (opts?.triggerBotTurn) {
-      wokeAssistantBot = true;
-      await opts.triggerBotTurn(wakeupPayload);
-    } else if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
-      try {
-        const assistantBot = store.getSnapshotReadOnly().bots.find((b) => b.id === runOutcome.assistantBotId);
-        if (assistantBot) {
-          wokeAssistantBot = true;
-          startThreadAiRun(store, {
-            threadId: runOutcome.assistantDmThreadId,
-            bot: structuredClone(assistantBot),
-            isGroup: false,
-            userMsg: {
-              id: "",
-              threadId: runOutcome.assistantDmThreadId,
-              role: "user",
-              kind: "text",
-              text: "重要邮件实时唤醒",
-              createdAt: nowMs,
-            },
-            promptText: wakeupPrompt,
-            omitReplyTo: true,
-            trackTaskLine: false,
-            allowConcurrentInThread: true,
-            allowSilentSuppression: true,
-          });
+    const deliverEmailWakeup = async (): Promise<void> => {
+      if (opts?.triggerBotTurn) {
+        wokeAssistantBot = true;
+        await opts.triggerBotTurn(wakeupPayload);
+      } else if (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST) {
+        try {
+          const assistantBot = store.getSnapshotReadOnly().bots.find((b) => b.id === runOutcome.assistantBotId);
+          if (assistantBot) {
+            wokeAssistantBot = true;
+            startThreadAiRun(store, {
+              threadId: runOutcome.assistantDmThreadId!,
+              bot: structuredClone(assistantBot),
+              isGroup: false,
+              userMsg: {
+                id: "",
+                threadId: runOutcome.assistantDmThreadId!,
+                role: "user",
+                kind: "text",
+                text: "重要邮件实时唤醒",
+                createdAt: nowMs,
+              },
+              promptText: wakeupPrompt,
+              omitReplyTo: true,
+              trackTaskLine: false,
+              allowConcurrentInThread: true,
+              allowSilentSuppression: true,
+            });
+          }
+        } catch {
+          wokeAssistantBot = false;
         }
-      } catch {
-        wokeAssistantBot = false;
       }
+    };
+
+    const inboxNow = store.getSnapshotReadOnly().inbox ?? [];
+    const triggeredInboxItems = triggeredEmailIds
+      .map((id) => inboxNow.find((it) => it.id === id))
+      .filter((it): it is InboxItem => Boolean(it));
+    const triggerSourceId = triggeredEmailIds.join(",");
+    const emailWakeupCandidate: ProactiveCandidate = {
+      id: `event:${triggerSourceId}:email_trigger`,
+      layer: "event",
+      sourceId: triggerSourceId,
+      sourceKind: "email_received",
+      threadId: runOutcome.assistantDmThreadId,
+      title: `重要邮件实时唤醒 · 共 ${runOutcome.triggeredEmailWorkflows.length} 封`,
+      body: wakeupPrompt,
+      sourceHash:
+        triggeredInboxItems.length > 0
+          ? computeInboxItemsHash(triggeredInboxItems)
+          : hashProactiveSource(triggeredEmailIds),
+      createdAt: nowMs,
+    };
+    pendingDeliverHandlers.set(emailWakeupCandidate, deliverEmailWakeup);
+    const triggerGateRes = await engine.send(emailWakeupCandidate, nowMs);
+    if (!triggerGateRes.send && !silenceDropReason) {
+      silenceDropReason = triggerGateRes.reason;
     }
+  }
+
+  // Emit Layer 1 proactive events for newly discovered items not already bundled into this patrol push or trigger wakeup.
+  const patrolHandledIds = new Set([...runOutcome.briefingSourceIds, ...triggeredEmailIds]);
+  for (const evt of runOutcome.pendingProactiveEvents) {
+    if (patrolHandledIds.has(evt.sourceId)) continue;
+    emitProactiveEvent(evt);
   }
 
   return {
     ok: true,
-    config: runOutcome.config,
+    config: finalConfig,
     createdCount: runOutcome.createdCount,
     summary: runOutcome.summary,
     briefingSlot: runOutcome.briefingSlot,
     wokeAssistantBot,
+    proactiveLayer,
+    ...(silenceDropReason ? { silenceDropReason } : {}),
     ...(runOutcome.triggeredEmailWorkflows.length > 0
       ? { triggeredEmailWorkflows: runOutcome.triggeredEmailWorkflows }
       : {}),
@@ -2665,9 +3158,41 @@ export class AssistantHeartbeatScheduler {
     if (!config.enabled) return;
     if (config.proactiveMode === "reactive") return;
     if (isWithinQuietHours(config, now)) return;
-    const dueBriefingSlot = resolveDueDailyBriefingSlot(config, now);
-    const intervalMs = Math.max(1, config.intervalMinutes) * 60_000;
-    if (!dueBriefingSlot && config.lastRunAt && now.getTime() - config.lastRunAt < intervalMs) return;
+
+    const engine =
+      getProactiveEngine(this.dataDir) ?? createAssistantProactiveEngine(this.store, this.dataDir);
+    registerProactiveEngine(this.dataDir, engine);
+
+    const nowMs = now.getTime();
+    const snap = this.store.getSnapshotReadOnly();
+    const existingActivity = engine.getState().lastChatActivityAt;
+    for (const [threadId, msgs] of Object.entries(snap.messagesByThread ?? {})) {
+      if (!Array.isArray(msgs) || msgs.length === 0) continue;
+      let latestUserAt = 0;
+      for (const m of msgs) {
+        if (
+          m.role === "user" &&
+          Boolean(m.id) &&
+          typeof m.createdAt === "number" &&
+          m.createdAt > latestUserAt
+        ) {
+          latestUserAt = m.createdAt;
+        }
+      }
+      if (latestUserAt > 0 && latestUserAt > (existingActivity[threadId] ?? 0)) {
+        notifyAssistantChatActivity(this.store, threadId, "user", {
+          dataDir: this.dataDir,
+          at: latestUserAt,
+        });
+      }
+    }
+
+    await engine.runQuietReviews(nowMs, (threadId) =>
+      buildQuietReviewCandidates(this.store, threadId, nowMs),
+    );
+
+    const dueBriefingSlot = resolveDueDailyBriefingSlot(config, now, engine);
+    if (!dueBriefingSlot && !engine.shouldPoll(nowMs)) return;
 
     this.running = true;
     try {

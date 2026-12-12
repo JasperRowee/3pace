@@ -1,4 +1,4 @@
-export type DrawerSection = "needs_you" | "running" | "completed";
+export type DrawerSection = "running" | "completed";
 export type NeedsYouKind = "approval" | "login_otp" | "blind_pick" | "paused_loop";
 export type StepStatus = "done" | "running" | "pending" | "failed";
 
@@ -56,11 +56,10 @@ export interface DrawerTask {
 }
 
 export interface DrawerModel {
-  needsYou: DrawerTask[];
   running: DrawerTask[];
   completed: DrawerTask[];
-  counts: { needsYou: number; running: number; runningAllThreads: number };
-  headerSignal: "needs_you" | "running" | "idle";
+  counts: { running: number; runningAllThreads: number };
+  headerSignal: "running" | "idle";
 }
 
 export interface FocusState {
@@ -69,13 +68,10 @@ export interface FocusState {
 }
 
 export function classifyTask(t: DrawerTask): DrawerSection {
-  if (t.needsYou || t.status === "awaiting_human" || t.status === "paused") {
-    return "needs_you";
+  if (t.status === "done" || t.status === "failed" || t.status === "cancelled") {
+    return "completed";
   }
-  if (t.status === "running") {
-    return "running";
-  }
-  return "completed";
+  return "running";
 }
 
 export function buildDrawerModel(input: {
@@ -97,22 +93,18 @@ export function buildDrawerModel(input: {
       ? allTasks.filter((t) => t.threadId === input.threadId)
       : allTasks;
 
-  const needsYou: DrawerTask[] = [];
   const running: DrawerTask[] = [];
   const completed: DrawerTask[] = [];
 
   for (const task of scoped) {
     const section = classifyTask(task);
-    if (section === "needs_you") {
-      needsYou.push(task);
-    } else if (section === "running") {
+    if (section === "running") {
       running.push(task);
     } else {
       completed.push(task);
     }
   }
 
-  needsYou.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
   running.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
   completed.sort((a, b) => {
     const aFailed = a.status === "failed" ? 1 : 0;
@@ -124,20 +116,13 @@ export function buildDrawerModel(input: {
   });
 
   const counts = {
-    needsYou: needsYou.length,
     running: running.length,
     runningAllThreads,
   };
 
-  const headerSignal: DrawerModel["headerSignal"] =
-    counts.needsYou > 0
-      ? "needs_you"
-      : counts.running > 0
-        ? "running"
-        : "idle";
+  const headerSignal: DrawerModel["headerSignal"] = counts.running > 0 ? "running" : "idle";
 
   return {
-    needsYou,
     running,
     completed,
     counts,
@@ -256,20 +241,84 @@ function normalizeTaskStatus(
   if (livePhase === "awaiting_approval" || livePhase === "proposed") return "awaiting_human";
   if (livePhase === "completed") return "done";
 
-  if (rawStatus === "running") return "running";
+  if (rawStatus === "running" || rawStatus === "queued") return "running";
   if (rawStatus === "paused") return "paused";
-  if (rawStatus === "waiting_user" || rawStatus === "awaiting_human") return "awaiting_human";
+  if (rawStatus === "waiting_user" || rawStatus === "awaiting_human" || rawStatus === "waiting_gate") {
+    return "awaiting_human";
+  }
   if (rawStatus === "done" || rawStatus === "completed") return "done";
   return "running";
 }
 
-function mapNeedsYouKind(raw: unknown): NeedsYouKind {
-  if (raw === "login" || raw === "login_required" || raw === "login_challenge" || raw === "login_otp") {
-    return "login_otp";
+function hasDispatchedStep(steps: unknown, leadBotId?: string): boolean {
+  if (!Array.isArray(steps)) return false;
+  if (steps.length >= 2) return true;
+  for (const rawStep of steps) {
+    if (!isRecord(rawStep)) continue;
+    if (rawStep.assigneeKind === "temp_worker") return true;
+    const stepBotId = asString(rawStep.assigneeBotId);
+    if (stepBotId && leadBotId && stepBotId !== leadBotId) return true;
   }
-  if (raw === "blind_pick") return "blind_pick";
-  if (raw === "paused_loop") return "paused_loop";
-  return "approval";
+  return false;
+}
+
+/**
+ * Strict source filter for liveTaskCard payloads:
+ * ONLY real dispatched assignments or workflow runs belong in the Tasks drawer.
+ * Ordinary front-desk 1-step chat replies (e.g. "继续 · 1 步 · 13s") MUST be excluded.
+ */
+function isRealDispatchedOrWorkflowCard(
+  card: Record<string, unknown>,
+  rawMsg?: Record<string, unknown>,
+): boolean {
+  if (asString(card.workflowRunId)) return true;
+  if (asString(card.workflowNetId)) return true;
+  if (card.isWorkflow === true) return true;
+  if (asString(card.assignmentId)) return true;
+  if (card.delegated === true) return true;
+  if (Array.isArray(card.workers) && card.workers.length > 0) return true;
+  if (isRecord(card.claimPool) && Array.isArray(card.claimPool.tasks) && card.claimPool.tasks.length > 0) {
+    return true;
+  }
+  if (isRecord(card.blindResult)) return true;
+  if (isRecord(card.proposedWorkflow)) return true;
+  if (isRecord(card.loopState)) return true;
+  const mode = asString(card.mode);
+  if (mode === "parallel" || mode === "self_claim" || mode === "blind" || mode === "pipeline") {
+    return true;
+  }
+  const msgId = rawMsg ? asString(rawMsg.id) : undefined;
+  if (msgId && msgId.startsWith("msg_wfcard_")) return true;
+  const taskLineId = asString(card.taskLineId);
+  if (taskLineId && (taskLineId.startsWith("wfrun_") || taskLineId.startsWith("wf_"))) return true;
+  const leadBotId = asString(card.leadBotId) ?? (rawMsg ? asString(rawMsg.senderBotId) : undefined);
+  if (hasDispatchedStep(card.steps, leadBotId)) return true;
+  return false;
+}
+
+/**
+ * Strict source filter for snapshot taskLines:
+ * Excludes ordinary single-step front-desk chat turns while keeping real
+ * dispatched assignments, subagent runs, and workflow runs.
+ */
+function isRealDispatchedOrWorkflowTaskLine(
+  raw: Record<string, unknown>,
+  liveCard: Record<string, unknown> | null,
+): boolean {
+  if (asString(raw.workflowRunId)) return true;
+  if (asString(raw.workflowNetId)) return true;
+  if (raw.isWorkflow === true) return true;
+  if (asString(raw.assignmentId)) return true;
+  if (raw.delegated === true) return true;
+  if (Array.isArray(raw.subagents) && raw.subagents.length > 0) return true;
+  const id = asString(raw.id);
+  if (id && (id.startsWith("wfrun_") || id.startsWith("wf_"))) return true;
+  const cardMsgId = asString(raw.cardMessageId);
+  if (cardMsgId && cardMsgId.startsWith("msg_wfcard_")) return true;
+  if (liveCard && isRealDispatchedOrWorkflowCard(liveCard)) return true;
+  const leadBotId = asString(raw.leadBotId) ?? (liveCard ? asString(liveCard.leadBotId) : undefined);
+  if (hasDispatchedStep(raw.steps, leadBotId)) return true;
+  return false;
 }
 
 function extractStepsFromLiveCard(card: Record<string, unknown>): {
@@ -377,11 +426,12 @@ function extractWorkersFromSources(
 export function adaptSnapshotToDrawerTasks(snapshotSlice: unknown): DrawerTask[] {
   if (!isRecord(snapshotSlice)) return [];
 
+  const workflowRuns = Array.isArray(snapshotSlice.workflowRuns) ? snapshotSlice.workflowRuns : [];
+  const assignments = Array.isArray(snapshotSlice.assignments) ? snapshotSlice.assignments : [];
   const taskLines = Array.isArray(snapshotSlice.taskLines) ? snapshotSlice.taskLines : [];
   const messagesByThread = isRecord(snapshotSlice.messagesByThread)
     ? snapshotSlice.messagesByThread
     : {};
-  const needsYouList = Array.isArray(snapshotSlice.needsYou) ? snapshotSlice.needsYou : [];
   const artifacts = Array.isArray(snapshotSlice.artifacts) ? snapshotSlice.artifacts : [];
 
   const tasks: DrawerTask[] = [];
@@ -417,7 +467,146 @@ export function adaptSnapshotToDrawerTasks(snapshotSlice: unknown): DrawerTask[]
     artifactsByThread.set(threadId, list);
   }
 
-  // 1. Adapt taskLines
+  // 1. Adapt explicit workflowRuns
+  for (const raw of workflowRuns) {
+    if (!isRecord(raw)) continue;
+    const id = asString(raw.id) ?? asString(raw.runId);
+    const threadId = asString(raw.threadId);
+    if (!id || !threadId) continue;
+
+    const runId = asString(raw.runId) ?? id;
+    const msgId = asString(raw.cardMessageId) ?? asString(raw.msgId);
+    if (seenIds.has(id) || seenIds.has(runId) || (msgId && seenIds.has(msgId))) continue;
+    seenIds.add(id);
+    seenIds.add(runId);
+    if (msgId) seenIds.add(msgId);
+
+    const status = normalizeTaskStatus(raw.status, raw.phase);
+    const isTerminal = status === "done" || status === "failed" || status === "cancelled";
+    const startedAt = asNumber(raw.startedAt) ?? asNumber(raw.createdAt) ?? asNumber(raw.updatedAt) ?? 0;
+    const endedAt =
+      asNumber(raw.finishedAt) ??
+      asNumber(raw.completedAt) ??
+      (isTerminal ? asNumber(raw.updatedAt) : undefined);
+    const leadBotId = asString(raw.initiatorBotId) ?? asString(raw.leadBotId);
+
+    const steps: DrawerStep[] = [];
+    if (Array.isArray(raw.steps)) {
+      for (const rawStep of raw.steps) {
+        if (!isRecord(rawStep)) continue;
+        steps.push({
+          id: asString(rawStep.id) ?? `step_${steps.length + 1}`,
+          title: asString(rawStep.title) ?? asString(rawStep.name) ?? "执行步骤",
+          status: normalizeStepStatus(rawStep.status),
+          assigneeName: asString(rawStep.assigneeName),
+          botId: asString(rawStep.assigneeBotId) ?? asString(rawStep.botId),
+          model: asString(rawStep.model),
+          startedAt: asNumber(rawStep.startedAt),
+          completedAt: asNumber(rawStep.completedAt),
+        });
+      }
+    }
+
+    const workers = extractWorkersFromSources(raw.subagents, isRecord(raw) ? raw : null, leadBotId);
+
+    tasks.push({
+      id,
+      runId,
+      msgId,
+      threadId,
+      title: asString(raw.title) ?? asString(raw.netName) ?? asString(raw.name) ?? "工作流任务",
+      leadBotId,
+      workers,
+      steps,
+      startedAt,
+      endedAt,
+      fileCount: 0,
+      files: [],
+      status,
+      error: status === "failed" ? asString(raw.error) ?? "工作流执行失败" : undefined,
+    });
+  }
+
+  // 2. Adapt explicit dispatched assignments
+  for (const raw of assignments) {
+    if (!isRecord(raw)) continue;
+    const id = asString(raw.id);
+    const threadId =
+      asString(raw.parentThreadId) ?? asString(raw.threadId) ?? asString(raw.targetThreadId);
+    if (!id || !threadId) continue;
+
+    const msgId = asString(raw.msgId) ?? asString(raw.cardMessageId);
+    if (seenIds.has(id) || (msgId && seenIds.has(msgId))) continue;
+    seenIds.add(id);
+    if (msgId) seenIds.add(msgId);
+
+    const status = normalizeTaskStatus(raw.status);
+    const isTerminal = status === "done" || status === "failed" || status === "cancelled";
+    const startedAt = asNumber(raw.createdAt) ?? asNumber(raw.startedAt) ?? asNumber(raw.updatedAt) ?? 0;
+    const endedAt =
+      asNumber(raw.completedAt) ?? (isTerminal ? asNumber(raw.updatedAt) : undefined);
+    const leadBotId = asString(raw.fromBotId) ?? asString(raw.leadBotId) ?? asString(raw.toBotId);
+    const toBotId = asString(raw.toBotId);
+    const toBotName = asString(raw.toBotName);
+    const messageTitle = asString(raw.title) ?? asString(raw.message);
+
+    const workers: DrawerTask["workers"] = extractWorkersFromSources(
+      raw.subagents,
+      isRecord(raw) ? raw : null,
+      leadBotId,
+    );
+    if (workers.length === 0 && (toBotId || toBotName)) {
+      workers.push({
+        botId: toBotId,
+        role: toBotName,
+        status: normalizeStepStatus(raw.status),
+      });
+    }
+
+    const steps: DrawerStep[] = [];
+    if (Array.isArray(raw.steps)) {
+      for (const rawStep of raw.steps) {
+        if (!isRecord(rawStep)) continue;
+        steps.push({
+          id: asString(rawStep.id) ?? `step_${steps.length + 1}`,
+          title: asString(rawStep.title) ?? "委派步骤",
+          status: normalizeStepStatus(rawStep.status),
+          assigneeName: asString(rawStep.assigneeName) ?? toBotName,
+          botId: asString(rawStep.assigneeBotId) ?? toBotId,
+        });
+      }
+    } else if (messageTitle || toBotName) {
+      steps.push({
+        id: `${id}_step_1`,
+        title: messageTitle ?? `委派给 ${toBotName}`,
+        status: normalizeStepStatus(raw.status),
+        assigneeName: toBotName,
+        botId: toBotId,
+      });
+    }
+
+    const summary = asString(raw.resultSummary);
+
+    tasks.push({
+      id,
+      runId: id,
+      msgId,
+      threadId,
+      title: messageTitle ?? (toBotName ? `委派给 ${toBotName}` : "委派任务"),
+      leadBotId,
+      workers,
+      steps,
+      startedAt,
+      endedAt,
+      fileCount: 0,
+      files: [],
+      status,
+      error: status === "failed" ? asString(raw.error) ?? summary ?? "委派任务失败" : undefined,
+      toolLines: summary ? [summary] : undefined,
+    });
+  }
+
+  // 3. Adapt taskLines (STRICT filter: only real dispatched assignments or workflow runs)
   for (const raw of taskLines) {
     if (!isRecord(raw)) continue;
     const id = asString(raw.id);
@@ -425,11 +614,24 @@ export function adaptSnapshotToDrawerTasks(snapshotSlice: unknown): DrawerTask[]
     if (!id || !threadId) continue;
 
     const liveCard = isRecord(raw.liveTaskCard) ? raw.liveTaskCard : null;
+    if (!isRealDispatchedOrWorkflowTaskLine(raw, liveCard)) {
+      continue;
+    }
+
     const loopState = liveCard && isRecord(liveCard.loopState) ? liveCard.loopState : null;
-    const blindResult = liveCard && isRecord(liveCard.blindResult) ? liveCard.blindResult : null;
     const leadBotId = asString(raw.leadBotId) ?? (liveCard ? asString(liveCard.leadBotId) : undefined);
-    const runId = (liveCard ? asString(liveCard.taskLineId) : undefined) ?? id;
+    const runId =
+      asString(raw.workflowRunId) ??
+      (liveCard ? asString(liveCard.workflowRunId) : undefined) ??
+      asString(raw.assignmentId) ??
+      (liveCard ? asString(liveCard.assignmentId) : undefined) ??
+      (liveCard ? asString(liveCard.taskLineId) : undefined) ??
+      id;
     const msgId = asString(raw.cardMessageId);
+
+    if (seenIds.has(id) || (runId && seenIds.has(runId)) || (msgId && seenIds.has(msgId))) {
+      continue;
+    }
 
     seenIds.add(id);
     if (runId) seenIds.add(runId);
@@ -478,37 +680,6 @@ export function adaptSnapshotToDrawerTasks(snapshotSlice: unknown): DrawerTask[]
 
     const workers = extractWorkersFromSources(raw.subagents, liveCard, leadBotId);
 
-    let needsYou: DrawerTask["needsYou"] | undefined;
-    if (loopState?.status === "paused") {
-      needsYou = {
-        kind: "paused_loop",
-        taskLineId: runId || id,
-        msgId,
-        summary: asString(loopState.pauseReason) ?? "循环任务已暂停，等待继续",
-        botId: leadBotId,
-      };
-    } else if (blindResult && !asString(blindResult.adoptedOptionId) && status === "awaiting_human") {
-      needsYou = {
-        kind: "blind_pick",
-        taskLineId: runId || id,
-        msgId,
-        summary: "盲评方案已就绪，请选择采用版本",
-        botId: leadBotId,
-      };
-    } else if (liveCard?.phase === "awaiting_approval" || liveCard?.phase === "proposed") {
-      needsYou = {
-        kind: "approval",
-        taskLineId: runId || id,
-        msgId,
-        summary:
-          asString(liveCard.scopeSummary) ??
-          asString(raw.title) ??
-          asString(liveCard.title) ??
-          "工作流等待你的审批",
-        botId: leadBotId,
-      };
-    }
-
     const error =
       status === "failed"
         ? asString(raw.error) ??
@@ -532,28 +703,19 @@ export function adaptSnapshotToDrawerTasks(snapshotSlice: unknown): DrawerTask[]
       status,
       error,
       toolLines: toolLines.length > 0 ? toolLines : undefined,
-      needsYou,
     });
   }
 
-  // 2. Merge P2P-synced liveTaskCard messages not in taskLines + collect pending ActionCards
-  const pendingActionCards: Array<{
-    cardId: string;
-    msgId: string;
-    threadId: string;
-    kind: NeedsYouKind;
-    botId?: string;
-    botName?: string;
-    summary: string;
-    createdAt: number;
-  }> = [];
-
+  // 4. Merge P2P-synced liveTaskCard messages not in taskLines (STRICT filter)
   for (const [threadId, rawMsgs] of Object.entries(messagesByThread)) {
     if (!Array.isArray(rawMsgs)) continue;
     for (const rawMsg of rawMsgs) {
       if (!isRecord(rawMsg)) continue;
+      if (!isRecord(rawMsg.liveTaskCard)) continue;
+
       const msgId = asString(rawMsg.id) ?? "";
       const createdAt = asNumber(rawMsg.createdAt) ?? 0;
+      const card = rawMsg.liveTaskCard;
 
       // Attachments on task card message (never trust raw att.localPath for drag-out)
       const msgFiles: DrawerFile[] = [];
@@ -573,189 +735,70 @@ export function adaptSnapshotToDrawerTasks(snapshotSlice: unknown): DrawerTask[]
         }
       }
 
-      if (isRecord(rawMsg.liveTaskCard)) {
-        const card = rawMsg.liveTaskCard;
-        const runId = asString(card.taskLineId) ?? msgId;
-        if (runId && (seenIds.has(runId) || (msgId && seenIds.has(msgId)))) {
-          // Attach any message attachments to existing task
-          if (msgFiles.length > 0) {
-            const existing = tasks.find(
-              (t) => t.id === runId || t.runId === runId || (msgId && t.msgId === msgId),
-            );
-            if (existing) {
-              const existingIds = new Set(existing.files.map((f) => f.id));
-              for (const f of msgFiles) {
-                if (!existingIds.has(f.id)) existing.files.push(f);
-              }
-              existing.fileCount = existing.files.length;
+      const runId =
+        asString(card.workflowRunId) ??
+        asString(card.assignmentId) ??
+        asString(card.taskLineId) ??
+        msgId;
+
+      if (runId && (seenIds.has(runId) || (msgId && seenIds.has(msgId)))) {
+        // Attach any message attachments to existing task
+        if (msgFiles.length > 0) {
+          const existing = tasks.find(
+            (t) => t.id === runId || t.runId === runId || (msgId && t.msgId === msgId),
+          );
+          if (existing) {
+            const existingIds = new Set(existing.files.map((f) => f.id));
+            for (const f of msgFiles) {
+              if (!existingIds.has(f.id)) existing.files.push(f);
             }
+            existing.fileCount = existing.files.length;
           }
-          continue;
         }
-
-        if (runId) seenIds.add(runId);
-        if (msgId) seenIds.add(msgId);
-
-        const loopState = isRecord(card.loopState) ? card.loopState : null;
-        const cardRawStatus = asString(card.status) ?? (asString(card.error) ? "failed" : undefined);
-        const status = normalizeTaskStatus(cardRawStatus, card.phase, loopState?.status);
-        const isTerminal = status === "done" || status === "failed" || status === "cancelled";
-        const startedAt = asNumber(card.startedAt) ?? createdAt;
-        const endedAt = isTerminal ? asNumber(card.updatedAt) ?? createdAt : undefined;
-        const leadBotId = asString(card.leadBotId) ?? asString(rawMsg.senderBotId);
-        const { steps, toolLines } = extractStepsFromLiveCard(card);
-        const workers = extractWorkersFromSources(undefined, card, leadBotId);
-
-        tasks.push({
-          id: runId || msgId,
-          runId: runId || undefined,
-          msgId: msgId || undefined,
-          threadId,
-          title: asString(card.title) ?? "协作任务",
-          leadBotId,
-          workers,
-          steps,
-          startedAt,
-          endedAt,
-          fileCount: msgFiles.length,
-          files: msgFiles,
-          status,
-          error: status === "failed" ? asString(card.scopeSummary) ?? "任务执行失败" : undefined,
-          toolLines: toolLines.length > 0 ? toolLines : undefined,
-        });
+        continue;
       }
 
-      if (isRecord(rawMsg.actionCard) && rawMsg.actionCard.status === "pending") {
-        const ac = rawMsg.actionCard;
-        const cardId = asString(ac.id);
-        if (cardId) {
-          pendingActionCards.push({
-            cardId,
-            msgId,
-            threadId,
-            kind: mapNeedsYouKind(ac.kind),
-            botId: asString(ac.botId) ?? asString(rawMsg.senderBotId),
-            botName: asString(ac.botName) ?? asString(rawMsg.senderName),
-            summary:
-              asString(ac.actionSummary) ??
-              asString(ac.targetName) ??
-              "需要你的确认",
-            createdAt,
-          });
-        }
+      if (!isRealDispatchedOrWorkflowCard(card, rawMsg)) {
+        continue;
       }
+
+      if (runId) seenIds.add(runId);
+      if (msgId) seenIds.add(msgId);
+
+      const loopState = isRecord(card.loopState) ? card.loopState : null;
+      const cardRawStatus = asString(card.status) ?? (asString(card.error) ? "failed" : undefined);
+      const status = normalizeTaskStatus(cardRawStatus, card.phase, loopState?.status);
+      const isTerminal = status === "done" || status === "failed" || status === "cancelled";
+      const startedAt = asNumber(card.startedAt) ?? createdAt;
+      const endedAt = isTerminal ? asNumber(card.updatedAt) ?? createdAt : undefined;
+      const leadBotId = asString(card.leadBotId) ?? asString(rawMsg.senderBotId);
+      const { steps, toolLines } = extractStepsFromLiveCard(card);
+      const workers = extractWorkersFromSources(undefined, card, leadBotId);
+
+      tasks.push({
+        id: runId || msgId,
+        runId: runId || undefined,
+        msgId: msgId || undefined,
+        threadId,
+        title: asString(card.title) ?? "协作任务",
+        leadBotId,
+        workers,
+        steps,
+        startedAt,
+        endedAt,
+        fileCount: msgFiles.length,
+        files: msgFiles,
+        status,
+        error:
+          status === "failed"
+            ? asString(card.error) ?? asString(card.scopeSummary) ?? "任务执行失败"
+            : undefined,
+        toolLines: toolLines.length > 0 ? toolLines : undefined,
+      });
     }
   }
 
-  // 3. Merge snapshot.needsYou items + pendingActionCards
-  const handledNeedsYouKeys = new Set<string>();
-
-  const attachOrSynthesizeNeedsYou = (item: {
-    id: string;
-    cardId?: string;
-    taskLineId?: string;
-    msgId?: string;
-    threadId: string;
-    kind: NeedsYouKind;
-    botId?: string;
-    botName?: string;
-    summary: string;
-    createdAt: number;
-  }) => {
-    const dedupeKey = item.cardId
-      ? `card:${item.cardId}`
-      : item.taskLineId
-        ? `taskline:${item.taskLineId}`
-        : `ny:${item.id}`;
-    if (handledNeedsYouKeys.has(dedupeKey)) return;
-    handledNeedsYouKeys.add(dedupeKey);
-
-    const existing = tasks.find(
-      (t) =>
-        (item.taskLineId && (t.id === item.taskLineId || t.runId === item.taskLineId)) ||
-        (item.msgId && t.msgId === item.msgId),
-    );
-
-    if (existing) {
-      existing.needsYou = {
-        kind: item.kind,
-        ...(item.cardId ? { cardId: item.cardId } : {}),
-        ...(item.taskLineId ?? existing.needsYou?.taskLineId
-          ? { taskLineId: item.taskLineId ?? existing.needsYou?.taskLineId }
-          : {}),
-        msgId: item.msgId ?? existing.msgId,
-        summary: item.summary,
-        botId: item.botId ?? existing.leadBotId,
-        botName: item.botName,
-      };
-      return;
-    }
-
-    tasks.push({
-      id: item.id,
-      runId: item.taskLineId,
-      msgId: item.msgId,
-      threadId: item.threadId,
-      title: item.summary,
-      leadBotId: item.botId,
-      workers: [],
-      steps: [],
-      startedAt: item.createdAt,
-      fileCount: 0,
-      files: [],
-      status: "awaiting_human",
-      needsYou: {
-        kind: item.kind,
-        ...(item.cardId ? { cardId: item.cardId } : {}),
-        ...(item.taskLineId ? { taskLineId: item.taskLineId } : {}),
-        msgId: item.msgId,
-        summary: item.summary,
-        botId: item.botId,
-        botName: item.botName,
-      },
-    });
-  };
-
-  for (const rawNy of needsYouList) {
-    if (!isRecord(rawNy)) continue;
-    const id = asString(rawNy.id);
-    const threadId = asString(rawNy.threadId);
-    if (!id || !threadId) continue;
-    // Strictly distinguish genuine action cards (actionCardId) from workflow task-lines (taskLineId)
-    const actionCardId = asString(rawNy.actionCardId);
-    const taskLineId = asString(rawNy.taskLineId);
-    const matchingCard = actionCardId
-      ? pendingActionCards.find((c) => c.cardId === actionCardId)
-      : undefined;
-    attachOrSynthesizeNeedsYou({
-      id,
-      cardId: actionCardId,
-      taskLineId,
-      msgId: matchingCard?.msgId,
-      threadId,
-      kind: mapNeedsYouKind(rawNy.kind),
-      botId: asString(rawNy.botId) ?? matchingCard?.botId,
-      botName: asString(rawNy.botName) ?? matchingCard?.botName,
-      summary: asString(rawNy.summary) ?? matchingCard?.summary ?? "需要你的确认",
-      createdAt: asNumber(rawNy.createdAt) ?? matchingCard?.createdAt ?? 0,
-    });
-  }
-
-  for (const card of pendingActionCards) {
-    attachOrSynthesizeNeedsYou({
-      id: `card:${card.cardId}`,
-      cardId: card.cardId,
-      msgId: card.msgId || undefined,
-      threadId: card.threadId,
-      kind: card.kind,
-      botId: card.botId,
-      botName: card.botName,
-      summary: card.summary,
-      createdAt: card.createdAt,
-    });
-  }
-
-  // 4. Attach thread artifacts pinned during the task's execution window
+  // 5. Attach thread artifacts pinned during the task's execution window
   for (const task of tasks) {
     const threadArts = artifactsByThread.get(task.threadId);
     if (threadArts && threadArts.length > 0 && task.startedAt > 0) {

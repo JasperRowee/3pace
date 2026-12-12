@@ -202,9 +202,11 @@ import {
 } from "./runtime/credential-vault.ts";
 import {
   AUTO_OTP_PERMISSION_KV_KEY,
+  type OtpChallengeKey,
   createStoreOtpResolverDeps,
+  otpChallengeLedger,
+  resolveBoundOtp,
   resolveOtp,
-  resolveOtpChallenge,
 } from "./runtime/otp-resolver.ts";
 import { resolveRequestActor, type VaultActor } from "./vault/doc-access.ts";
 import type { RemoteAccessConfig } from "./runtime/remote-access.ts";
@@ -5436,6 +5438,7 @@ export async function handleExtendedMutationRoute(
     const res = await navigateLiveBrowser(navUrl, store.dataDir, {
       ...(roomIdArg ? { roomId: roomIdArg } : {}),
       ...(typeof body.tabId === "string" && body.tabId.trim() ? { tabId: body.tabId.trim() } : {}),
+      ...(typeof body.sessionId === "string" && body.sessionId.trim() ? { sessionId: body.sessionId.trim() } : {}),
       ...(botNameArg ? { botName: botNameArg } : {}),
       revealScreen,
     });
@@ -5963,57 +5966,81 @@ export async function handleExtendedMutationRoute(
     let resolvedCanFetchEmailOtp = body.canFetchEmailOtp === true;
 
     if (isOtpChallenge) {
-      const otpResult = await resolveOtpChallenge(
-        store,
+      const otpChallengeKey: OtpChallengeKey = {
+        site: rawUrl.trim() || rawSiteName.trim(),
+        account: (rawEmailHint ?? (typeof body.account === "string" ? body.account : "")).trim(),
+        challengeId:
+          typeof body.challengeId === "string" && body.challengeId.trim()
+            ? body.challengeId.trim()
+            : makeId("otpchal"),
+        challengeStartedAt:
+          typeof body.challengeStartedAt === "number" && Number.isFinite(body.challengeStartedAt)
+            ? body.challengeStartedAt
+            : Date.now(),
+      };
+      const otpDeps = createStoreOtpResolverDeps(store, {
+        hasConnectedGmail: () => hasConnectedComposioEmailSync(store),
+        fetchGmailMessages: (query) =>
+          executeComposioGmailTool(store, "GMAIL_FETCH_EMAILS", {
+            query,
+            max_results: 5,
+            include_payload: true,
+          }),
+      });
+      const otpResult = await resolveBoundOtp(
+        otpChallengeKey,
         {
-          emailHint: rawEmailHint,
-          siteName: rawSiteName || rawUrl,
+          ...(body.allowOnce === true ? { allowOnce: true } : {}),
         },
-        {
-          hasConnectedGmail: () => hasConnectedComposioEmailSync(store),
-          fetchGmailMessages: (query) =>
-            executeComposioGmailTool(store, "GMAIL_FETCH_EMAILS", {
-              query,
-              max_results: 5,
-              include_payload: true,
-            }),
-        },
+        otpDeps,
+        otpChallengeLedger,
       );
-      if (otpResult.status === "auto_filled") {
-        const otpFieldName = rawFields?.find((f) => f.kind === "otp")?.name ?? "otp";
-        const targetOrigin = normalizeCredentialOrigin(rawUrl || rawSiteName);
-        const roomId = rawThreadId?.trim() || "default";
-        const liveOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(roomId));
-        if (targetOrigin && liveOrigin && liveOrigin === targetOrigin) {
-          void dispatchLiveBrowserAction(
-            {
-              action: "type",
-              selector: `input[name="${otpFieldName}"], input[id="${otpFieldName}"], input[autocomplete="one-time-code"]`,
-              text: otpResult.code,
-              roomId,
-              expectedOrigin: targetOrigin,
-              revealScreen: false,
+      if (otpResult.status === "resolved") {
+        const redeemed = otpChallengeLedger.redeemRefWithStatus(otpResult.otpRefId, otpChallengeKey);
+        if (redeemed.ok) {
+          const otpFieldName = rawFields?.find((f) => f.kind === "otp")?.name ?? "otp";
+          const targetOrigin = normalizeCredentialOrigin(rawUrl || rawSiteName);
+          const roomId = rawThreadId?.trim() || "default";
+          const liveOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(roomId));
+          if (targetOrigin && liveOrigin && liveOrigin === targetOrigin) {
+            void dispatchLiveBrowserAction(
+              {
+                action: "type",
+                selector: `input[name="${otpFieldName}"], input[id="${otpFieldName}"], input[autocomplete="one-time-code"]`,
+                text: redeemed.code,
+                roomId,
+                expectedOrigin: targetOrigin,
+                revealScreen: false,
+              },
+              store.dataDir,
+            ).catch(() => {});
+          }
+          return {
+            handled: true,
+            status: 200,
+            payload: {
+              ok: true,
+              status: "executed",
+              otpAutoFilled: true,
+              tier: 1,
+              sourceLabel: otpResult.sourceLabel,
+              filledFields: [otpFieldName],
+              challengeId: otpChallengeKey.challengeId,
             },
-            store.dataDir,
-          ).catch(() => {});
+          };
         }
-        return {
-          handled: true,
-          status: 200,
-          payload: {
-            ok: true,
-            status: "executed",
-            otpAutoFilled: true,
-            tier: 1,
-            sourceLabel: otpResult.sourceLabel,
-            filledFields: [otpFieldName],
-          },
-        };
-      }
-      if (otpResult.status === "permission_required") {
+        resolvedOtpMode = "otp_manual";
+        resolvedCanFetchEmailOtp = false;
+      } else if (otpResult.status === "permission_required") {
         resolvedOtpMode = "otp_permission";
         resolvedOtpSourceHint = otpResult.otpSourceHint;
         resolvedCanFetchEmailOtp = true;
+      } else if (otpResult.status === "ambiguous_ask_human") {
+        resolvedOtpMode = "otp_manual";
+        resolvedOtpSourceHint =
+          resolvedOtpSourceHint ??
+          `检测到 ${otpResult.candidateCount} 个候选验证码，请人工确认后输入`;
+        resolvedCanFetchEmailOtp = false;
       } else {
         resolvedOtpMode = "otp_manual";
         resolvedCanFetchEmailOtp = false;

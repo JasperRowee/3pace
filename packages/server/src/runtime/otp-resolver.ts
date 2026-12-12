@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -37,6 +38,9 @@ export interface OtpResolverDeps {
 export interface ResolveOtpInput {
   emailHint?: string;
   siteName?: string;
+  siteDomain?: string;
+  challengeId?: string;
+  challengeStartedAt?: number;
   /** One-time approval granted via Tier 2 permission card (does not grant permanent permission). */
   allowOnce?: boolean;
 }
@@ -61,7 +65,7 @@ export type OtpResolutionResult =
       tier: 3;
       status: "manual_required";
       otpMode: "otp_manual";
-      reason: "no_mailbox" | "no_code_found";
+      reason: "no_mailbox" | "no_code_found" | "ambiguous_codes";
       mailbox?: DetectedMailbox | null;
     };
 
@@ -251,69 +255,38 @@ export function extractOtpCandidatesFromComposioPayload(payload: unknown): OtpMa
 }
 
 /**
- * 3-Tier OTP Resolution State Machine:
+ * @deprecated prefer resolveBoundOtp
+ * 3-Tier OTP Resolution State Machine (delegates through `resolveBoundOtp` + 4-tuple ledger):
  * - Step 0: Detect a matching mailbox (native mail-hub / inbox OR connected Composio Gmail).
- * - Tier 1: Auto-fill if permission is on (or one-time `allowOnce`) and mailbox exists -> fetch last 10m mail, extract OTP.
+ * - Tier 1: Auto-fill if permission is on (or one-time `allowOnce`) and mailbox exists -> fetch bound mail, extract OTP.
  * - Tier 2: Permission request if mailbox exists but permission is off -> emit `otp_permission`.
- * - Tier 3: Manual input if no mailbox exists or no code was found -> emit `otp_manual`.
+ * - Tier 3: Manual input if no mailbox exists, ambiguous codes exist, or no code was found -> emit `otp_manual`.
  */
 export async function resolveOtp(
   input: ResolveOtpInput,
   deps: OtpResolverDeps,
+  ledger?: OtpChallengeLedger,
 ): Promise<OtpResolutionResult> {
-  const hint = {
-    ...(input.emailHint?.trim() ? { emailHint: input.emailHint.trim() } : {}),
-    ...(input.siteName?.trim() ? { siteName: input.siteName.trim() } : {}),
-  };
-
-  // Step 0: find matching mailbox
-  const mailbox = await deps.findMatchingMailbox(hint);
-  if (!mailbox) {
-    return {
-      tier: 3,
-      status: "manual_required",
-      otpMode: "otp_manual",
-      reason: "no_mailbox",
-      mailbox: null,
-    };
-  }
-
-  const permitted = Boolean(input.allowOnce || deps.isAutoOtpEnabled());
-
-  // Tier 2: mailbox exists but permission is off
-  if (!permitted) {
-    return {
-      tier: 2,
-      status: "permission_required",
-      otpMode: "otp_permission",
-      otpSourceHint: mailbox.label,
-      mailbox,
-    };
-  }
-
-  // Tier 1: auto-fill from last 10 minutes of mail
   const nowMs = deps.now ? deps.now() : Date.now();
-  const candidates = await deps.fetchRecentMessages(mailbox, hint);
-  const extracted = extractOtpFromMessages(candidates, nowMs);
-  if (extracted) {
-    return {
-      tier: 1,
-      status: "auto_filled",
-      code: extracted.code,
-      sourceLabel: mailbox.label,
-      mailbox,
-      ...(extracted.messageId ? { messageId: extracted.messageId } : {}),
-    };
-  }
+  const key = buildBoundKeyFromInput(input, nowMs);
+  const effectiveLedger =
+    ledger ??
+    (input.challengeId?.trim()
+      ? otpChallengeLedger
+      : new OtpChallengeLedger(deps.now ? { now: deps.now } : undefined));
 
-  // Fallback to Tier 3 when no code is found in recent messages
-  return {
-    tier: 3,
-    status: "manual_required",
-    otpMode: "otp_manual",
-    reason: "no_code_found",
-    mailbox,
-  };
+  const bound = await resolveBoundOtp(
+    key,
+    {
+      allowOnce: input.allowOnce,
+      siteDomain: input.siteDomain,
+      challengeId: key.challengeId,
+      challengeStartedAt: key.challengeStartedAt,
+    },
+    deps,
+    effectiveLedger,
+  );
+  return mapBoundOtpResultToResolution(bound, key, effectiveLedger);
 }
 
 export const AUTO_OTP_PERMISSION_KV_KEY = "auto_otp_permission_v1";
@@ -481,15 +454,25 @@ export function createStoreOtpResolverDeps(
 }
 
 /**
+ * @deprecated prefer resolveBoundOtp
  * Synchronous 3-tier OTP resolution at challenge detection time (for synchronous tool dispatch).
- * Supports native mail-hub / store.inbox for Tier 1 auto-fill, and detects connected Composio Gmail for Tier 2.
+ * Delegates through the exact same 4-tuple bound filtering, ambiguity rejection, and ledger as `resolveBoundOtp`.
  */
 export function resolveOtpChallengeSync(
   store: StoreLikeForOtp,
   input: ResolveOtpInput,
-  opts?: { hasConnectedGmail?: () => boolean; now?: () => number },
+  opts?: { hasConnectedGmail?: () => boolean; now?: () => number; ledger?: OtpChallengeLedger },
 ): OtpResolutionResult {
-  const emailHintLower = input.emailHint?.trim().toLowerCase() ?? "";
+  const nowMs = opts?.now ? opts.now() : Date.now();
+  const key = buildBoundKeyFromInput(input, nowMs);
+  const effectiveLedger =
+    opts?.ledger ??
+    (input.challengeId?.trim()
+      ? otpChallengeLedger
+      : new OtpChallengeLedger(opts?.now ? { now: opts.now } : undefined));
+  effectiveLedger.register(key);
+
+  const emailHintLower = key.account.trim().toLowerCase();
   const hub = readNativeMailHubState(store.dataDir);
   const nativeAccounts = Array.isArray(hub.accounts) ? hub.accounts : [];
 
@@ -535,13 +518,7 @@ export function resolveOtpChallengeSync(
   }
 
   if (!mailbox) {
-    return {
-      tier: 3,
-      status: "manual_required",
-      otpMode: "otp_manual",
-      reason: "no_mailbox",
-      mailbox: null,
-    };
+    return mapBoundOtpResultToResolution({ status: "no_mailbox" }, key, effectiveLedger);
   }
 
   let autoOtpEnabled = false;
@@ -554,13 +531,15 @@ export function resolveOtpChallengeSync(
   const permitted = Boolean(input.allowOnce || autoOtpEnabled);
 
   if (!permitted) {
-    return {
-      tier: 2,
-      status: "permission_required",
-      otpMode: "otp_permission",
-      otpSourceHint: mailbox.label,
-      mailbox,
-    };
+    return mapBoundOtpResultToResolution(
+      {
+        status: "permission_required",
+        otpSourceHint: mailbox.label,
+        mailbox,
+      },
+      key,
+      effectiveLedger,
+    );
   }
 
   if (mailbox.kind === "native") {
@@ -591,27 +570,20 @@ export function resolveOtpChallengeSync(
         });
       }
     }
-    const nowMs = opts?.now ? opts.now() : Date.now();
-    const extracted = extractOtpFromMessages(candidates, nowMs);
-    if (extracted) {
-      return {
-        tier: 1,
-        status: "auto_filled",
-        code: extracted.code,
-        sourceLabel: mailbox.label,
-        mailbox,
-        ...(extracted.messageId ? { messageId: extracted.messageId } : {}),
-      };
-    }
+    const bound = resolveBoundOtpFromCandidates(key, mailbox, candidates, effectiveLedger, nowMs);
+    return mapBoundOtpResultToResolution(bound, key, effectiveLedger);
   }
 
-  return {
-    tier: 3,
-    status: "manual_required",
-    otpMode: "otp_manual",
-    reason: "no_code_found",
-    mailbox,
-  };
+  const resendAllowed = effectiveLedger.getResendCount(key.challengeId) < OTP_MAX_RESENDS_PER_CHALLENGE;
+  return mapBoundOtpResultToResolution(
+    {
+      status: "no_code_found",
+      mailbox,
+      resendAllowed,
+    },
+    key,
+    effectiveLedger,
+  );
 }
 
 /**
@@ -621,7 +593,572 @@ export async function resolveOtpChallenge(
   store: StoreLikeForOtp,
   input: ResolveOtpInput,
   composio?: ComposioOtpAdapter,
+  ledger?: OtpChallengeLedger,
 ): Promise<OtpResolutionResult> {
   const deps = createStoreOtpResolverDeps(store, composio);
-  return resolveOtp(input, deps);
+  return resolveOtp(input, deps, ledger);
+}
+
+// ── Track C (Wave 5): 4-tuple bound OTP ledger & server-side opaque ref resolution ──
+
+export interface OtpChallengeKey {
+  site: string;
+  account: string;
+  challengeId: string;
+  challengeStartedAt: number;
+}
+
+export const OTP_CLOCK_SKEW_MS = 30_000;
+export const OTP_MAX_RESENDS_PER_CHALLENGE = 1;
+
+export type BoundOtpResult =
+  | { status: "resolved"; otpRefId: string; sourceLabel: string; messageId?: string; mailbox: DetectedMailbox }
+  | { status: "ambiguous_ask_human"; candidateCount: number; mailbox: DetectedMailbox }
+  | { status: "no_code_found"; mailbox: DetectedMailbox | null; resendAllowed: boolean }
+  | { status: "permission_required"; otpSourceHint: string; mailbox: DetectedMailbox }
+  | { status: "no_mailbox" };
+
+export interface OtpLedgerDeps {
+  now?: () => number;
+  idFactory?: () => string;
+}
+
+const COMMON_SECOND_LEVEL_TLDS = new Set(["co", "com", "org", "net", "gov", "edu", "ac"]);
+const SENDER_LOCAL_PART_RE = /^(no[-_.]?reply|donotreply|support|security|notifications?|mailer|info|help|team|service|account|accounts|auth|verify|verification|admin|postmaster|bounce)$/i;
+const EMAIL_TOKEN_RE = /\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/gi;
+const TO_HEADER_RE = /(?:^|\n)\s*to\s*:\s*([^\n]+)/gi;
+
+function normalizeOtpSite(rawSite: string): { host: string; label: string } {
+  const trimmed = (rawSite || "").trim().toLowerCase();
+  if (!trimmed) return { host: "", label: "" };
+  let host = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      host = new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      host = trimmed.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/:\d+$/, "");
+    }
+  } else {
+    host = trimmed.replace(/\/.*$/, "").replace(/:\d+$/, "");
+  }
+  const parts = host.split(".").filter(Boolean);
+  let label = host;
+  if (parts.length >= 3 && COMMON_SECOND_LEVEL_TLDS.has(parts[parts.length - 2]!)) {
+    label = parts[parts.length - 3]!;
+  } else if (parts.length >= 2) {
+    label = parts[parts.length - 2]!;
+  } else if (parts.length === 1) {
+    label = parts[0]!;
+  }
+  return { host, label };
+}
+
+function normalizeOtpAccount(rawAccount: string): string {
+  return (rawAccount || "").trim().toLowerCase();
+}
+
+function extractEmailsFromString(text: string): string[] {
+  const out: string[] = [];
+  let m: RegExpExecArray | null;
+  EMAIL_TOKEN_RE.lastIndex = 0;
+  while ((m = EMAIL_TOKEN_RE.exec(text)) !== null) {
+    if (m[1]) out.push(m[1].toLowerCase());
+  }
+  return out;
+}
+
+function extractAccountHints(msg: OtpMailCandidate): string[] {
+  const hints = new Set<string>();
+  const msgWithTo = msg as OtpMailCandidate & { to?: string };
+  if (typeof msgWithTo.to === "string" && msgWithTo.to.trim()) {
+    const toEmails = extractEmailsFromString(msgWithTo.to);
+    if (toEmails.length > 0) {
+      for (const e of toEmails) hints.add(e);
+    } else {
+      hints.add(msgWithTo.to.trim().toLowerCase());
+    }
+  }
+
+  const textBody = [msg.snippet, msg.body].filter((v): v is string => typeof v === "string" && v.length > 0).join("\n");
+  if (textBody) {
+    // Explicit "To:" lines
+    let toMatch: RegExpExecArray | null;
+    TO_HEADER_RE.lastIndex = 0;
+    while ((toMatch = TO_HEADER_RE.exec(textBody)) !== null) {
+      const line = toMatch[1] ?? "";
+      for (const e of extractEmailsFromString(line)) {
+        hints.add(e);
+      }
+    }
+
+    // Recipient email addresses mentioned in the body (excluding sender address and generic system addresses)
+    const fromEmails = new Set(typeof msg.from === "string" ? extractEmailsFromString(msg.from) : []);
+    for (const email of extractEmailsFromString(textBody)) {
+      if (fromEmails.has(email)) continue;
+      const localPart = email.split("@")[0] ?? "";
+      if (SENDER_LOCAL_PART_RE.test(localPart)) continue;
+      hints.add(email);
+    }
+  }
+
+  return Array.from(hints);
+}
+
+/**
+ * Checks whether an email candidate matches the 4-tuple OTP challenge binding:
+ * - Requires a finite `timestampMs`
+ * - `timestampMs >= challengeStartedAt - OTP_CLOCK_SKEW_MS` and within `OTP_MAX_AGE_MS` of `nowMs`
+ * - Site host or primary host label appears in `from`, `subject`, `snippet`, or `body`
+ * - If the candidate contains an account hint (`to`, `To:` header, or recipient email in body), it must match `key.account`
+ */
+export function candidateMatchesBinding(
+  msg: OtpMailCandidate,
+  key: OtpChallengeKey,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!msg || typeof msg !== "object") return false;
+  if (typeof msg.timestampMs !== "number" || !Number.isFinite(msg.timestampMs)) {
+    return false;
+  }
+
+  // Must be at or after challengeStartedAt (with clock skew tolerance)
+  if (msg.timestampMs < key.challengeStartedAt - OTP_CLOCK_SKEW_MS) {
+    return false;
+  }
+
+  // Must not be older than OTP_MAX_AGE_MS relative to nowMs, nor far in the future
+  const age = nowMs - msg.timestampMs;
+  if (age > OTP_MAX_AGE_MS || age < -2 * 60 * 1000) {
+    return false;
+  }
+
+  // Site match in from / subject / snippet / body (strict whenever site is a domain/URL or candidate has a sender)
+  const rawSite = (key.site || "").trim();
+  const { host, label } = normalizeOtpSite(rawSite);
+  if (!host || !label) return false;
+  const isDomainOrUrl = /:\/\/|\./.test(rawSite);
+  if (isDomainOrUrl || Boolean(msg.from?.trim())) {
+    const siteCorpus = [msg.from, msg.subject, msg.snippet, msg.body]
+      .filter((v): v is string => typeof v === "string" && v.length > 0)
+      .join(" ")
+      .toLowerCase();
+    if (!siteCorpus.includes(host) && !siteCorpus.includes(label)) {
+      return false;
+    }
+  }
+
+  // Account hint match (when present)
+  const expectedAccount = normalizeOtpAccount(key.account);
+  if (expectedAccount) {
+    const hints = extractAccountHints(msg);
+    if (hints.length > 0 && !hints.includes(expectedAccount)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function buildBoundKeyFromInput(input: ResolveOtpInput, nowMs: number): OtpChallengeKey {
+  const site = (input.siteDomain || input.siteName || "").trim();
+  const account = (input.emailHint || "").trim();
+  const hasChallengeStart =
+    typeof input.challengeStartedAt === "number" && Number.isFinite(input.challengeStartedAt);
+  const challengeStartedAt = hasChallengeStart
+    ? input.challengeStartedAt!
+    : nowMs - OTP_MAX_AGE_MS + OTP_CLOCK_SKEW_MS;
+  const challengeId =
+    input.challengeId?.trim() ||
+    `otp_${normalizeOtpSite(site).host || "site"}_${normalizeOtpAccount(account) || "anon"}_${challengeStartedAt}`;
+  return {
+    site,
+    account,
+    challengeId,
+    challengeStartedAt,
+  };
+}
+
+function resolveBoundOtpFromCandidates(
+  key: OtpChallengeKey,
+  mailbox: DetectedMailbox,
+  rawCandidates: readonly OtpMailCandidate[],
+  ledger: OtpChallengeLedger,
+  nowMs?: number,
+): BoundOtpResult {
+  const eligible = ledger.filterCandidates(key, rawCandidates, nowMs).filter((item) => {
+    if (ledger === otpChallengeLedger) return true;
+    if (item.messageId && otpChallengeLedger.isConsumed(key, item.messageId)) return false;
+    if (otpChallengeLedger.isConsumed(key, item.code)) return false;
+    return true;
+  });
+
+  // De-duplicate distinct codes
+  const byCode = new Map<string, (typeof eligible)[number]>();
+  for (const item of eligible) {
+    if (!byCode.has(item.code)) {
+      byCode.set(item.code, item);
+    }
+  }
+
+  if (byCode.size === 0) {
+    const resendAllowed = ledger.getResendCount(key.challengeId) < OTP_MAX_RESENDS_PER_CHALLENGE;
+    return {
+      status: "no_code_found",
+      mailbox,
+      resendAllowed,
+    };
+  }
+
+  if (byCode.size > 1) {
+    return {
+      status: "ambiguous_ask_human",
+      candidateCount: byCode.size,
+      mailbox,
+    };
+  }
+
+  const [code, matched] = Array.from(byCode.entries())[0]!;
+  const otpRefId = ledger.issueRef(key, code, matched.messageId);
+  return {
+    status: "resolved",
+    otpRefId,
+    sourceLabel: mailbox.label,
+    ...(matched.messageId ? { messageId: matched.messageId } : {}),
+    mailbox,
+  };
+}
+
+function mapBoundOtpResultToResolution(
+  bound: BoundOtpResult,
+  key: OtpChallengeKey,
+  ledger: OtpChallengeLedger,
+): OtpResolutionResult {
+  if (bound.status === "no_mailbox") {
+    return {
+      tier: 3,
+      status: "manual_required",
+      otpMode: "otp_manual",
+      reason: "no_mailbox",
+      mailbox: null,
+    };
+  }
+  if (bound.status === "permission_required") {
+    return {
+      tier: 2,
+      status: "permission_required",
+      otpMode: "otp_permission",
+      otpSourceHint: bound.otpSourceHint,
+      mailbox: bound.mailbox,
+    };
+  }
+  if (bound.status === "ambiguous_ask_human") {
+    return {
+      tier: 3,
+      status: "manual_required",
+      otpMode: "otp_manual",
+      reason: "ambiguous_codes",
+      mailbox: bound.mailbox,
+    };
+  }
+  if (bound.status === "resolved") {
+    const code = ledger.redeemRef(bound.otpRefId, key);
+    if (code) {
+      return {
+        tier: 1,
+        status: "auto_filled",
+        code,
+        sourceLabel: bound.sourceLabel,
+        mailbox: bound.mailbox,
+        ...(bound.messageId ? { messageId: bound.messageId } : {}),
+      };
+    }
+    return {
+      tier: 3,
+      status: "manual_required",
+      otpMode: "otp_manual",
+      reason: "no_code_found",
+      mailbox: bound.mailbox,
+    };
+  }
+  return {
+    tier: 3,
+    status: "manual_required",
+    otpMode: "otp_manual",
+    reason: "no_code_found",
+    mailbox: bound.mailbox,
+  };
+}
+
+export type OtpRedeemResult =
+  | { ok: true; code: string }
+  | { ok: false; reason: "already_consumed" | "not_found" | "expired" | "binding_mismatch" };
+
+interface StoredOtpRef {
+  code: string;
+  codeHash: string;
+  messageHash?: string;
+  site: string;
+  account: string;
+  challengeId: string;
+  messageId?: string;
+  issuedAt: number;
+}
+
+function hashConsumedKey(site: string, account: string, value: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(`${normalizeOtpSite(site).host}|${normalizeOtpAccount(account)}|${value}`)
+    .digest("hex");
+}
+
+export class OtpChallengeLedger {
+  private readonly now: () => number;
+  private readonly idFactory: () => string;
+  private readonly challenges = new Map<string, OtpChallengeKey>();
+  private readonly consumed = new Set<string>();
+  private readonly consumedRefIds = new Set<string>();
+  private readonly refs = new Map<string, StoredOtpRef>();
+  private readonly activeByIdentity = new Map<string, string>();
+  private readonly resendCounts = new Map<string, number>();
+
+  constructor(deps?: OtpLedgerDeps) {
+    this.now = deps?.now ?? (() => Date.now());
+    this.idFactory = deps?.idFactory ?? (() => `otpref_${crypto.randomBytes(12).toString("hex")}`);
+  }
+
+  private reservationKeysFor(challengeId: string, codeHash: string, messageHash?: string): string[] {
+    const keys = [`${challengeId}|code|${codeHash}`];
+    if (messageHash) keys.push(`${challengeId}|msg|${messageHash}`);
+    return keys;
+  }
+
+  private clearReservations(refId: string, entry: StoredOtpRef): void {
+    for (const rk of this.reservationKeysFor(entry.challengeId, entry.codeHash, entry.messageHash)) {
+      if (this.activeByIdentity.get(rk) === refId) {
+        this.activeByIdentity.delete(rk);
+      }
+    }
+  }
+
+  private pruneExpiredRefs(nowMs: number = this.now()): void {
+    for (const [refId, entry] of this.refs.entries()) {
+      if (nowMs - entry.issuedAt > OTP_MAX_AGE_MS) {
+        this.refs.delete(refId);
+        this.clearReservations(refId, entry);
+      }
+    }
+  }
+
+  register(key: OtpChallengeKey): void {
+    if (!this.challenges.has(key.challengeId)) {
+      this.challenges.set(key.challengeId, {
+        site: normalizeOtpSite(key.site).host || key.site.trim().toLowerCase(),
+        account: normalizeOtpAccount(key.account),
+        challengeId: key.challengeId,
+        challengeStartedAt: key.challengeStartedAt,
+      });
+    }
+  }
+
+  filterCandidates(
+    key: OtpChallengeKey,
+    msgs: readonly OtpMailCandidate[],
+    nowMs?: number,
+  ): Array<{ code: string; messageId?: string; source?: string; timestampMs?: number }> {
+    if (!Array.isArray(msgs) || msgs.length === 0) return [];
+    const effectiveNow = nowMs ?? this.now();
+    const out: Array<{ code: string; messageId?: string; source?: string; timestampMs?: number }> = [];
+
+    for (const msg of msgs) {
+      if (!candidateMatchesBinding(msg, key, effectiveNow)) continue;
+      const combined = [msg.subject, msg.snippet, msg.body].filter(Boolean).join(" \n ");
+      const code = extractOtpCodeFromText(combined);
+      if (!code) continue;
+      if (msg.id && this.isConsumed(key, msg.id)) continue;
+      if (this.isConsumed(key, code)) continue;
+      out.push({
+        code,
+        ...(msg.id ? { messageId: msg.id } : {}),
+        ...(msg.source ? { source: msg.source } : {}),
+        ...(typeof msg.timestampMs === "number" ? { timestampMs: msg.timestampMs } : {}),
+      });
+    }
+
+    return out;
+  }
+
+  isConsumed(key: OtpChallengeKey, messageIdOrCode: string): boolean {
+    if (!messageIdOrCode) return false;
+    return this.consumed.has(hashConsumedKey(key.site, key.account, messageIdOrCode));
+  }
+
+  issueRef(key: OtpChallengeKey, code: string, messageId?: string): string {
+    const nowMs = this.now();
+    this.pruneExpiredRefs(nowMs);
+    const normSite = normalizeOtpSite(key.site).host || key.site.trim().toLowerCase();
+    const normAccount = normalizeOtpAccount(key.account);
+    const codeHash = hashConsumedKey(normSite, normAccount, code);
+    const messageHash = messageId ? hashConsumedKey(normSite, normAccount, messageId) : undefined;
+
+    // If underlying code or messageId was already consumed, never issue a redeemable ref.
+    if (this.consumed.has(codeHash) || (messageHash && this.consumed.has(messageHash))) {
+      const rawId = this.idFactory();
+      const exhaustedRefId = rawId.startsWith("otpref_") ? rawId : `otpref_${rawId}`;
+      this.consumedRefIds.add(exhaustedRefId);
+      return exhaustedRefId;
+    }
+
+    // Atomically reserve (challengeId, codeHash/messageHash) so concurrent resolutions share one single-use ref.
+    const reservationKeys = this.reservationKeysFor(key.challengeId, codeHash, messageHash);
+    for (const rk of reservationKeys) {
+      const existingRefId = this.activeByIdentity.get(rk);
+      if (existingRefId && this.refs.has(existingRefId)) {
+        for (const k of reservationKeys) {
+          this.activeByIdentity.set(k, existingRefId);
+        }
+        return existingRefId;
+      }
+    }
+
+    const rawId = this.idFactory();
+    const otpRefId = rawId.startsWith("otpref_") ? rawId : `otpref_${rawId}`;
+    const entry: StoredOtpRef = {
+      code,
+      codeHash,
+      ...(messageHash ? { messageHash } : {}),
+      site: normSite,
+      account: normAccount,
+      challengeId: key.challengeId,
+      ...(messageId ? { messageId } : {}),
+      issuedAt: nowMs,
+    };
+    this.refs.set(otpRefId, entry);
+    for (const rk of reservationKeys) {
+      this.activeByIdentity.set(rk, otpRefId);
+    }
+    return otpRefId;
+  }
+
+  /**
+   * Server-side only, called by the browser fill tool.
+   * Atomically redeems a single-use ref, marks the underlying code & messageId consumed,
+   * and invalidates all equivalent active refs so any second redemption fails with `already_consumed`.
+   */
+  redeemRefWithStatus(
+    otpRefId: string,
+    key: Pick<OtpChallengeKey, "site" | "account" | "challengeId">,
+  ): OtpRedeemResult {
+    const nowMs = this.now();
+    if (this.consumedRefIds.has(otpRefId)) {
+      return { ok: false, reason: "already_consumed" };
+    }
+
+    const entry = this.refs.get(otpRefId);
+    if (!entry) {
+      return { ok: false, reason: "not_found" };
+    }
+
+    if (nowMs - entry.issuedAt > OTP_MAX_AGE_MS) {
+      this.refs.delete(otpRefId);
+      this.clearReservations(otpRefId, entry);
+      return { ok: false, reason: "expired" };
+    }
+
+    const reqSite = normalizeOtpSite(key.site).host || key.site.trim().toLowerCase();
+    const reqAccount = normalizeOtpAccount(key.account);
+    if (
+      entry.site !== reqSite ||
+      entry.account !== reqAccount ||
+      entry.challengeId !== key.challengeId
+    ) {
+      return { ok: false, reason: "binding_mismatch" };
+    }
+
+    // Guard against already-consumed underlying code/messageId
+    if (this.consumed.has(entry.codeHash) || (entry.messageHash && this.consumed.has(entry.messageHash))) {
+      this.refs.delete(otpRefId);
+      this.clearReservations(otpRefId, entry);
+      this.consumedRefIds.add(otpRefId);
+      return { ok: false, reason: "already_consumed" };
+    }
+
+    // Single use: atomically mark consumed and invalidate this ref + all equivalent refs
+    this.consumed.add(entry.codeHash);
+    if (entry.messageHash) {
+      this.consumed.add(entry.messageHash);
+    }
+    this.refs.delete(otpRefId);
+    this.clearReservations(otpRefId, entry);
+    this.consumedRefIds.add(otpRefId);
+
+    for (const [otherRefId, otherEntry] of Array.from(this.refs.entries())) {
+      if (
+        otherEntry.codeHash === entry.codeHash ||
+        (entry.messageHash && otherEntry.messageHash === entry.messageHash)
+      ) {
+        this.refs.delete(otherRefId);
+        this.clearReservations(otherRefId, otherEntry);
+        this.consumedRefIds.add(otherRefId);
+      }
+    }
+
+    return { ok: true, code: entry.code };
+  }
+
+  /** Server-side only, called by the browser fill tool. Single use: deletes the plaintext and marks it consumed. */
+  redeemRef(
+    otpRefId: string,
+    key: Pick<OtpChallengeKey, "site" | "account" | "challengeId">,
+  ): string | null {
+    const res = this.redeemRefWithStatus(otpRefId, key);
+    return res.ok ? res.code : null;
+  }
+
+  requestResend(challengeId: string): { allowed: boolean; count: number } {
+    const current = this.resendCounts.get(challengeId) ?? 0;
+    if (current >= OTP_MAX_RESENDS_PER_CHALLENGE) {
+      return { allowed: false, count: current };
+    }
+    const next = current + 1;
+    this.resendCounts.set(challengeId, next);
+    return { allowed: true, count: next };
+  }
+
+  getResendCount(challengeId: string): number {
+    return this.resendCounts.get(challengeId) ?? 0;
+  }
+}
+
+export const otpChallengeLedger = new OtpChallengeLedger();
+
+export async function resolveBoundOtp(
+  key: OtpChallengeKey,
+  input: Omit<ResolveOtpInput, "siteName" | "emailHint">,
+  deps: OtpResolverDeps,
+  ledger: OtpChallengeLedger = otpChallengeLedger,
+): Promise<BoundOtpResult> {
+  ledger.register(key);
+
+  const hint = {
+    ...(key.account.trim() ? { emailHint: key.account.trim() } : {}),
+    ...(key.site.trim() ? { siteName: key.site.trim() } : {}),
+  };
+
+  const mailbox = await deps.findMatchingMailbox(hint);
+  if (!mailbox) {
+    return { status: "no_mailbox" };
+  }
+
+  const permitted = Boolean(input.allowOnce || deps.isAutoOtpEnabled());
+  if (!permitted) {
+    return {
+      status: "permission_required",
+      otpSourceHint: mailbox.label,
+      mailbox,
+    };
+  }
+
+  const nowMs = deps.now ? deps.now() : undefined;
+  const rawCandidates = await deps.fetchRecentMessages(mailbox, hint);
+  return resolveBoundOtpFromCandidates(key, mailbox, rawCandidates, ledger, nowMs);
 }

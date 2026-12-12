@@ -70,6 +70,7 @@ import {
   patchLiveTaskCard,
   stopTaskLineById,
 } from "../runtime/assignments.ts";
+import { registerWorkflowRemoteBotStopper } from "../runtime/workflow-net.ts";
 import {
   classifyMessagePushKind,
   formatTaskCardPreview,
@@ -82,6 +83,11 @@ import {
   type RemoteControlActionResult,
   type ScreenCaptureResult,
 } from "../runtime/remote-control.ts";
+import {
+  remoteWebRtcSignaling,
+  type WebRtcSignalKind,
+  type WebRtcSignalRole,
+} from "../runtime/remote-webrtc-signaling.ts";
 import { stampPeerCapsule } from "../tool-doc-ops.ts";
 import { type IrohP2pEngine, parsePeerCard } from "./iroh.ts";
 
@@ -2164,6 +2170,7 @@ export class P2pSyncCoordinator {
     this.hydrateSeenMessages();
     this.hydratePeerHealth();
     this.attachIrohHandler();
+    registerWorkflowRemoteBotStopper(store, (botId) => this.stopRemoteBotTurn(botId));
   }
 
   private getDocTombstonesPath(): string {
@@ -2850,6 +2857,12 @@ export class P2pSyncCoordinator {
       }
       if (reqPath === "/api/p2p/remote-control/end") {
         return this.handleIncomingRemoteControlEnd(body, remoteNodeId) as unknown as Record<string, unknown>;
+      }
+      if (reqPath === "/api/p2p/remote-control/rtc-signal") {
+        return (await this.handleIncomingRemoteControlRtcSignal(body, remoteNodeId)) as unknown as Record<
+          string,
+          unknown
+        >;
       }
       if (reqPath === "/api/p2p/task-card-action") {
         return this.handleIncomingTaskCardAction(body, remoteNodeId) as unknown as Record<string, unknown>;
@@ -11680,12 +11693,61 @@ export class P2pSyncCoordinator {
     }
     session.status = "ended";
     session.lastActivityAt = Date.now();
+    remoteWebRtcSignaling.closeSession(sessionId);
     this.store.mutate("remote_control_session_ended", (draft) => {
       draft.needsYou = draft.needsYou.filter(
         (item) => !(item.kind === "remote_control" && item.remoteSessionId === sessionId),
       );
     });
     return { ok: true, sessionId, status: "ended" };
+  }
+
+  public async handleIncomingRemoteControlRtcSignal(
+    body: Record<string, unknown>,
+    remoteNodeId?: string,
+  ): Promise<Record<string, unknown>> {
+    const check = this.validateActiveIncomingSession(body, remoteNodeId);
+    if (!check.ok) {
+      return { ok: false, error: check.error, statusCode: check.status };
+    }
+    const sessionId = check.session.sessionId;
+    const op = typeof body.op === "string" ? body.op.trim() : "post";
+
+    if (op === "poll") {
+      const role: WebRtcSignalRole = body.role === "host" ? "host" : "viewer";
+      const sinceSeq =
+        typeof body.sinceSeq === "number" && Number.isFinite(body.sinceSeq) && body.sinceSeq >= 0
+          ? Math.floor(body.sinceSeq)
+          : typeof body.since === "number" && Number.isFinite(body.since) && body.since >= 0
+            ? Math.floor(body.since)
+            : 0;
+      const waitMs = typeof body.waitMs === "number" && Number.isFinite(body.waitMs) ? body.waitMs : 0;
+      const haveSdp = body.haveSdp === true;
+      const result = await remoteWebRtcSignaling.pollSignals(sessionId, {
+        role,
+        sinceSeq,
+        waitMs,
+        haveSdp,
+      });
+      return { ...result, statusCode: 200 };
+    }
+
+    if (op === "post") {
+      const role = body.role as WebRtcSignalRole;
+      const kind = body.kind as WebRtcSignalKind;
+      const result = remoteWebRtcSignaling.postSignal(sessionId, {
+        role,
+        kind,
+        ...(typeof body.sdp === "string" ? { sdp: body.sdp } : {}),
+        ...(body.candidate && typeof body.candidate === "object" && !Array.isArray(body.candidate)
+          ? { candidate: body.candidate as Record<string, unknown> }
+          : {}),
+        ...(typeof body.display === "number" && Number.isInteger(body.display) ? { display: body.display } : {}),
+      });
+      return { ...result, statusCode: result.statusCode ?? (result.ok ? 200 : 400) };
+    }
+
+    return { ok: false, error: `Unsupported rtc-signal op: ${op}`, statusCode: 400 };
   }
 
   public listIncomingRemoteControlSessions(): IncomingRemoteControlSession[] {
@@ -11740,6 +11802,7 @@ export class P2pSyncCoordinator {
     // action === "disconnect"
     session.status = "ended";
     session.lastActivityAt = now;
+    remoteWebRtcSignaling.closeSession(sessionId);
     this.store.mutate("remote_control_session_disconnected", (draft) => {
       draft.needsYou = draft.needsYou.filter(
         (item) => !(item.kind === "remote_control" && item.remoteSessionId === sessionId),
@@ -11759,6 +11822,9 @@ export class P2pSyncCoordinator {
       }
     }
     if (endedIds.length > 0) {
+      for (const sid of endedIds) {
+        remoteWebRtcSignaling.closeSession(sid);
+      }
       const endedSet = new Set(endedIds);
       this.store.mutate("remote_control_session_disconnected", (draft) => {
         draft.needsYou = draft.needsYou.filter(
@@ -11932,6 +11998,50 @@ export class P2pSyncCoordinator {
     );
     if (res.data) return res.data;
     return { ok: false, status: "ended", error: res.error ?? "断开远程控制失败" };
+  }
+
+  public async sendPeerRemoteControlRtcSignal(
+    friendId: string,
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const resolved = this.resolveFriendForOutboundRemoteControl(friendId);
+    if (!resolved.friend) {
+      return { ok: false, error: resolved.error, statusCode: resolved.statusCode ?? 404 };
+    }
+    const res = await this.sendPeerRequest(
+      resolved.friend.irohNodeId,
+      "/api/p2p/remote-control/rtc-signal",
+      { ...payload, op: "post", fromNodeId: resolved.myNodeId },
+      { peerUrl: extractHttpUrl(resolved.friend.note), timeoutMs: 8_000 },
+    );
+    if (res.data) return res.data;
+    return { ok: false, error: res.error ?? "发送 WebRTC 信令失败", statusCode: 502 };
+  }
+
+  public async pollPeerRemoteControlRtcSignal(
+    friendId: string,
+    query: { sessionId: string; role: WebRtcSignalRole; sinceSeq?: number; waitMs?: number; haveSdp?: boolean },
+  ): Promise<Record<string, unknown>> {
+    const resolved = this.resolveFriendForOutboundRemoteControl(friendId);
+    if (!resolved.friend) {
+      return { ok: false, error: resolved.error, statusCode: resolved.statusCode ?? 404 };
+    }
+    const res = await this.sendPeerRequest(
+      resolved.friend.irohNodeId,
+      "/api/p2p/remote-control/rtc-signal",
+      {
+        op: "poll",
+        sessionId: query.sessionId,
+        role: query.role,
+        sinceSeq: query.sinceSeq ?? 0,
+        waitMs: query.waitMs ?? 0,
+        haveSdp: query.haveSdp === true,
+        fromNodeId: resolved.myNodeId,
+      },
+      { peerUrl: extractHttpUrl(resolved.friend.note), timeoutMs: 8_000 },
+    );
+    if (res.data) return res.data;
+    return { ok: false, error: res.error ?? "拉取 WebRTC 信令失败", statusCode: 502 };
   }
   // ==================== Friend P2P Remote Bot Debug ====================
 
@@ -12153,6 +12263,101 @@ export class P2pSyncCoordinator {
     return { ok: true, status: 200, runtime };
   }
 
+  private isRemotePeerActiveTurnInitiator(
+    bot: Bot,
+    friend: Friend,
+    effectiveNodeId: string,
+    activeThreadId: string,
+  ): boolean {
+    const snap = this.store.getSnapshot();
+    const activeThread = snap.threads.find((t) => t.id === activeThreadId);
+    const sharedGroup = snap.groups.find(
+      (g) =>
+        (g.threadId === activeThreadId ||
+          (activeThread?.kind === "group" && g.id === activeThread.targetId)) &&
+        g.memberBotIds.includes(bot.id) &&
+        g.memberFriendIds.includes(friend.id),
+    );
+    if (!sharedGroup) return false;
+
+    const effectiveRawNodeId = normalizeRawNodeId(effectiveNodeId);
+    const friendRawNodeId = normalizeRawNodeId(friend.irohNodeId);
+    const matchesPeerNodeId = (raw?: string | null): boolean => {
+      if (!raw || typeof raw !== "string") return false;
+      const norm = normalizeRawNodeId(raw);
+      if (!norm) return false;
+      return (
+        (Boolean(effectiveRawNodeId) && norm === effectiveRawNodeId) ||
+        (Boolean(friendRawNodeId) && norm === friendRawNodeId)
+      );
+    };
+
+    const messageMatchesRemotePeer = (msg: Message): boolean => {
+      const rawSenderNodeId = (msg as Message & { senderNodeId?: string }).senderNodeId;
+      if (typeof rawSenderNodeId === "string" && rawSenderNodeId.trim()) {
+        return matchesPeerNodeId(rawSenderNodeId);
+      }
+      if (msg.role === "user" && !msg.isRemoteFriend && !msg.senderFriendId) {
+        return false;
+      }
+      if (msg.senderFriendId) {
+        return msg.senderFriendId === friend.id || matchesPeerNodeId(msg.senderFriendId);
+      }
+      if (msg.isRemoteFriend && msg.senderUserId) {
+        return msg.senderUserId === friend.id || matchesPeerNodeId(msg.senderUserId);
+      }
+      if (msg.senderBotId) {
+        const senderBot = snap.bots.find((b) => b.id === msg.senderBotId);
+        if (senderBot && senderBot.isRemoteFriendBot === true) {
+          return (
+            senderBot.ownerId === friend.id ||
+            matchesPeerNodeId(senderBot.ownerNodeId) ||
+            matchesPeerNodeId(senderBot.ownerId)
+          );
+        }
+        return false;
+      }
+      return false;
+    };
+
+    const msgs = snap.messagesByThread[activeThreadId] ?? [];
+    if (msgs.length === 0) return false;
+
+    const activeBotMsg = [...msgs]
+      .reverse()
+      .find(
+        (m) =>
+          m.role === "bot" &&
+          m.senderBotId === bot.id &&
+          ((m as Message & { streaming?: boolean }).streaming === true ||
+            Boolean(
+              m.liveTaskCard &&
+                !["completed", "failed", "cancelled"].includes(String(m.liveTaskCard.phase)),
+            )),
+      );
+
+    if (activeBotMsg) {
+      if (activeBotMsg.triggeredByUserId) {
+        return (
+          activeBotMsg.triggeredByUserId === friend.id ||
+          matchesPeerNodeId(activeBotMsg.triggeredByUserId)
+        );
+      }
+      if (activeBotMsg.replyToId) {
+        const triggerMsg = msgs.find((m) => m.id === activeBotMsg.replyToId);
+        if (triggerMsg) {
+          return messageMatchesRemotePeer(triggerMsg);
+        }
+      }
+    }
+
+    const latestTriggerMsg = [...msgs]
+      .reverse()
+      .find((m) => m.role !== "system" && !m.isNotifier && m.senderBotId !== bot.id);
+    if (!latestTriggerMsg) return false;
+    return messageMatchesRemotePeer(latestTriggerMsg);
+  }
+
   public handleIncomingRemoteDebugStop(
     body: Record<string, unknown>,
     remoteNodeId?: string,
@@ -12167,15 +12372,51 @@ export class P2pSyncCoordinator {
     stopped?: boolean;
     botId?: string;
     botName?: string;
+    authorizedBy?: "initiator" | "remote_debug";
   } {
     const bot = this.resolveLocalBotForRemoteDebug(body);
+    const effectiveNodeId = (
+      remoteNodeId || (typeof body.fromNodeId === "string" ? body.fromNodeId : "")
+    ).trim();
+    const initiatorFriend = effectiveNodeId ? this.findAcceptedFriendByNodeId(effectiveNodeId) : null;
+
+    if (bot && initiatorFriend) {
+      const runtimeBefore = getLocalBotRuntimeDebug(this.store, bot.id);
+      const isBotBusy = Boolean(
+        runtimeBefore?.busy || bot.busy || (bot.turnPhase && bot.turnPhase !== "idle"),
+      );
+      const activeThreadId = runtimeBefore?.activeThreadId ?? bot.activeThreadId ?? null;
+      if (
+        isBotBusy &&
+        activeThreadId &&
+        this.isRemotePeerActiveTurnInitiator(bot, initiatorFriend, effectiveNodeId, activeThreadId)
+      ) {
+        const stopped = stopLocalBotTurn(this.store, bot.id);
+        void this.pushBotTurnStatus({
+          threadId: activeThreadId,
+          botId: bot.id,
+          botName: bot.name,
+          turnPhase: "idle",
+          currentActivity: null,
+          busy: false,
+          at: Date.now(),
+        }).catch(() => {});
+        return {
+          ok: true,
+          status: 200,
+          stopped,
+          botId: bot.id,
+          botName: bot.name,
+          authorizedBy: "initiator",
+        };
+      }
+    }
+
     const auth = this.authorizeRemoteDebugOp(body, remoteNodeId, {
       opKind: "write",
       scope: "stop",
       summary: `远程停止本地 Bot「${bot?.name ?? String(body.botName || body.botId || "未知")}」当前任务`,
       pattern: bot?.id,
-      allowSharedGroupFallback: true,
-      bot,
     });
     if (!auth.ok) return auth;
     if (!bot) {
@@ -12219,6 +12460,7 @@ export class P2pSyncCoordinator {
       stopped,
       botId: bot.id,
       botName: bot.name,
+      authorizedBy: "remote_debug",
     };
   }
 

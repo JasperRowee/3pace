@@ -1,4 +1,9 @@
-import type { ChatAttachment } from "@3pace/shared";
+import type {
+  ChatAttachment,
+  LiveTaskCardPayload,
+  WorkflowNetDefinition,
+  WorkflowNetRun,
+} from "@3pace/shared";
 import { cn } from "@3pace/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
@@ -14,8 +19,8 @@ import {
   type DrawerFile,
   type DrawerTask,
 } from "./tasks/TasksDrawerModel.ts";
-import { TasksNeedsYouSection } from "./tasks/TasksNeedsYouSection.tsx";
 import { TasksRunningCard } from "./tasks/TasksRunningCard.tsx";
+import { WorkflowRunDetailModal } from "./tasks/WorkflowRunDetailModal.tsx";
 
 export interface DockTasksTabProps {
   threadId: string;
@@ -25,7 +30,7 @@ export interface DockTasksTabProps {
   onInsertText?: (text: string) => void;
 }
 
-type DrawerScope = "thread" | "all";
+type DrawerTab = "running" | "completed";
 
 const MISSION_PULSE_STYLE = `
 @keyframes tp-mission-pulse {
@@ -46,15 +51,16 @@ export function DockTasksTab({
   focusedTaskNonce = 0,
   onInsertText,
 }: DockTasksTabProps) {
-  const { snapshot, resolveActionCard, openThread, refreshSnapshot } = useAppState();
+  const { snapshot, openThread, refreshSnapshot } = useAppState();
 
-  const [scope, setScope] = useState<DrawerScope>(threadId ? "thread" : "all");
+  const scope = threadId ? ("thread" as const) : ("all" as const);
+  const [activeTab, setActiveTab] = useState<DrawerTab>("running");
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({});
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
-  const [resolvingCardId, setResolvingCardId] = useState<string | null>(null);
   const [stoppingTaskIds, setStoppingTaskIds] = useState<Record<string, boolean>>({});
   const [retryingTaskIds, setRetryingTaskIds] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
   const [previewTarget, setPreviewTarget] = useState<FilePreviewTarget | null>(null);
   const [forwardTarget, setForwardTarget] = useState<ForwardMessageTarget | null>(null);
 
@@ -71,12 +77,12 @@ export function DockTasksTab({
     }
   }, []);
 
-  // Reset scope to current thread when switching threads, and flush any pending cross-thread insert
+  // Reset tab on thread switch, and flush any pending cross-thread insert
   const prevThreadIdRef = useRef(threadId);
   useEffect(() => {
     if (prevThreadIdRef.current !== threadId) {
       prevThreadIdRef.current = threadId;
-      setScope(threadId ? "thread" : "all");
+      setActiveTab("running");
     }
     const pendingInsert = pendingCrossThreadInsertRef.current;
     if (pendingInsert && pendingInsert.threadId === threadId) {
@@ -91,20 +97,68 @@ export function DockTasksTab({
     () => new Map(snapshot.bots.map((b) => [b.id, b])),
     [snapshot.bots],
   );
-  const threadTitleById = useMemo(
-    () => new Map(snapshot.threads.map((t) => [t.id, t.title])),
-    [snapshot.threads],
+
+  const snapExtra = snapshot as unknown as Record<string, unknown>;
+  const workflowRunById = useMemo(() => {
+    const map = new Map<string, WorkflowNetRun>();
+    const addRuns = (rawList: unknown) => {
+      if (!Array.isArray(rawList)) return;
+      for (const item of rawList) {
+        if (!item || typeof item !== "object") continue;
+        const run = item as WorkflowNetRun;
+        if (typeof run.id === "string" && run.id) {
+          map.set(run.id, run);
+        }
+      }
+    };
+    addRuns(snapshot.workflowNetRuns);
+    addRuns(snapExtra.workflowRuns);
+    return map;
+  }, [snapshot.workflowNetRuns, snapExtra.workflowRuns]);
+
+  const workflowNetById = useMemo(() => {
+    const map = new Map<string, WorkflowNetDefinition>();
+    for (const net of snapshot.workflowNets ?? []) {
+      map.set(net.id, net);
+    }
+    return map;
+  }, [snapshot.workflowNets]);
+
+  const findWorkflowRunForTask = useCallback(
+    (task: DrawerTask): WorkflowNetRun | undefined => {
+      if (task.runId && workflowRunById.has(task.runId)) {
+        return workflowRunById.get(task.runId);
+      }
+      if (workflowRunById.has(task.id)) {
+        return workflowRunById.get(task.id);
+      }
+      if (task.msgId?.startsWith("msg_wfcard_")) {
+        const extracted = task.msgId.slice("msg_wfcard_".length);
+        if (extracted && workflowRunById.has(extracted)) {
+          return workflowRunById.get(extracted);
+        }
+      }
+      return undefined;
+    },
+    [workflowRunById],
   );
 
   const allTasks = useMemo(
     () =>
       adaptSnapshotToDrawerTasks({
+        workflowRuns: snapExtra.workflowRuns,
+        assignments: snapExtra.assignments,
         taskLines: snapshot.taskLines,
         messagesByThread: snapshot.messagesByThread,
-        needsYou: snapshot.needsYou,
         artifacts: snapshot.artifacts,
       }),
-    [snapshot.taskLines, snapshot.messagesByThread, snapshot.needsYou, snapshot.artifacts],
+    [
+      snapExtra.workflowRuns,
+      snapExtra.assignments,
+      snapshot.taskLines,
+      snapshot.messagesByThread,
+      snapshot.artifacts,
+    ],
   );
 
   const model = useMemo(
@@ -144,9 +198,7 @@ export function DockTasksTab({
     }
 
     pendingFocusTargetRef.current = null;
-    if (scopeRef.current === "thread" && threadIdRef.current && match.threadId !== threadIdRef.current) {
-      setScope("all");
-    }
+    setActiveTab(match.status === "running" || match.status === "paused" || match.status === "awaiting_human" ? "running" : "completed");
     setExpandedTasks((prev) => ({ ...prev, [match.id]: true }));
     setHighlightedTaskId(match.id);
     pendingScrollIdRef.current = match.id;
@@ -165,9 +217,7 @@ export function DockTasksTab({
       const match = allTasks.find((t) => matchesFocusTarget(t, pendingTarget));
       if (match) {
         pendingFocusTargetRef.current = null;
-        if (scope === "thread" && threadId && match.threadId !== threadId) {
-          setScope("all");
-        }
+        setActiveTab(match.status === "running" || match.status === "paused" || match.status === "awaiting_human" ? "running" : "completed");
         setExpandedTasks((prev) => ({ ...prev, [match.id]: true }));
         setHighlightedTaskId(match.id);
         pendingScrollIdRef.current = match.id;
@@ -184,8 +234,47 @@ export function DockTasksTab({
     }
   }, [allTasks, scope, threadId, scrollToTaskEl]);
 
-  // Single shared 1s elapsed timer while any task is running
-  const hasRunning = model.running.length > 0;
+  const detailTask = useMemo(() => {
+    if (!detailTaskId) return null;
+    return (
+      allTasks.find((t) => t.id === detailTaskId || (t.runId && t.runId === detailTaskId)) ?? null
+    );
+  }, [allTasks, detailTaskId]);
+
+  const detailWorkflowRun = useMemo(
+    () => (detailTask ? findWorkflowRunForTask(detailTask) ?? null : null),
+    [detailTask, findWorkflowRunForTask],
+  );
+
+  const detailWorkflowNet = useMemo(
+    () => (detailWorkflowRun?.netId ? workflowNetById.get(detailWorkflowRun.netId) ?? null : null),
+    [detailWorkflowRun, workflowNetById],
+  );
+
+  const detailLiveCard = useMemo((): LiveTaskCardPayload | null => {
+    if (!detailTask) return null;
+    const msgs = snapshot.messagesByThread[detailTask.threadId] ?? [];
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const m = msgs[i];
+      if (!m?.liveTaskCard) continue;
+      if (detailTask.msgId && m.id === detailTask.msgId) {
+        return m.liveTaskCard;
+      }
+      if (detailTask.runId && m.liveTaskCard.taskLineId === detailTask.runId) {
+        return m.liveTaskCard;
+      }
+      if (m.liveTaskCard.taskLineId === detailTask.id) {
+        return m.liveTaskCard;
+      }
+    }
+    return null;
+  }, [detailTask, snapshot.messagesByThread]);
+
+  // Single shared 1s elapsed timer while any task is running (or open detail modal is running)
+  const hasRunning =
+    model.running.length > 0 ||
+    detailTask?.status === "running" ||
+    detailWorkflowRun?.status === "running";
   useEffect(() => {
     if (!hasRunning) return;
     setNowMs(Date.now());
@@ -194,52 +283,6 @@ export function DockTasksTab({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [hasRunning]);
-
-  const getApprovalKey = (task: DrawerTask): string | null => {
-    if (task.needsYou?.cardId) return `card:${task.needsYou.cardId}`;
-    if (task.needsYou?.taskLineId) return `taskline:${task.needsYou.taskLineId}`;
-    return null;
-  };
-
-  const handleApproveCard = useCallback(
-    async (task: DrawerTask) => {
-      const ny = task.needsYou;
-      const key = getApprovalKey(task);
-      if (!key || resolvingCardId) return;
-      setResolvingCardId(key);
-      try {
-        if (ny?.cardId) {
-          await resolveActionCard(ny.cardId, "approved_once");
-        } else if (ny?.taskLineId) {
-          await desktopApi.approveTaskCard(ny.taskLineId);
-          await refreshSnapshot();
-        }
-      } finally {
-        setResolvingCardId(null);
-      }
-    },
-    [resolvingCardId, resolveActionCard, refreshSnapshot],
-  );
-
-  const handleRejectCard = useCallback(
-    async (task: DrawerTask) => {
-      const ny = task.needsYou;
-      const key = getApprovalKey(task);
-      if (!key || resolvingCardId) return;
-      setResolvingCardId(key);
-      try {
-        if (ny?.cardId) {
-          await resolveActionCard(ny.cardId, "denied");
-        } else if (ny?.taskLineId) {
-          await desktopApi.cancelTaskCard(ny.taskLineId);
-          await refreshSnapshot();
-        }
-      } finally {
-        setResolvingCardId(null);
-      }
-    },
-    [resolvingCardId, resolveActionCard, refreshSnapshot],
-  );
 
   const handleResumeLoop = useCallback(
     async (targetThreadId: string) => {
@@ -396,14 +439,21 @@ export function DockTasksTab({
     });
   }, []);
 
-  const totalVisible =
-    model.needsYou.length + model.running.length + model.completed.length;
+  const handleRevealFile = useCallback((filePath: string) => {
+    if (typeof window !== "undefined" && window.threePace?.revealInFinder) {
+      void window.threePace.revealInFinder(filePath);
+    }
+  }, []);
+
+  const handleOpenDetail = useCallback((task: DrawerTask) => {
+    setDetailTaskId(task.id);
+  }, []);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <style>{MISSION_PULSE_STYLE}</style>
 
-      {/* Top Scope Toggle Bar: 当前群 | 全部群 + all-room active badge */}
+      {/* Top Tab Bar: 进行中 | 已完成 */}
       <div
         className="flex shrink-0 items-center justify-between gap-2 px-2.5 py-2"
         style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
@@ -414,33 +464,40 @@ export function DockTasksTab({
         >
           {(
             [
-              { id: "thread" as const, label: "当前群" },
-              { id: "all" as const, label: "全部群" },
+              { id: "running" as const, label: "进行中", count: model.running.length },
+              { id: "completed" as const, label: "已完成", count: model.completed.length },
             ] as const
           ).map((opt) => {
-            const active = scope === opt.id;
+            const active = activeTab === opt.id;
             return (
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => setScope(opt.id)}
+                onClick={() => setActiveTab(opt.id)}
                 className={cn(
-                  "inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2 text-[11px] outline-none transition-colors",
+                  "inline-flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] border-0 px-2.5 text-[11px] outline-none transition-colors",
                   active
                     ? "bg-[var(--bg-elevated)] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-xs)]"
                     : "bg-transparent text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]",
                 )}
               >
                 <span>{opt.label}</span>
-                {opt.id === "all" && model.counts.runningAllThreads > 0 ? (
+                {opt.count > 0 ? (
                   <span
                     className="tp-tabular inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9.5px] font-medium"
-                    style={{
-                      background: "color-mix(in srgb, var(--accent) 12%, transparent)",
-                      color: "var(--accent-text)",
-                    }}
+                    style={
+                      opt.id === "running"
+                        ? {
+                            background: "color-mix(in srgb, var(--accent) 12%, transparent)",
+                            color: "var(--accent-text)",
+                          }
+                        : {
+                            background: "color-mix(in srgb, var(--ink-muted) 14%, transparent)",
+                            color: "var(--ink-secondary)",
+                          }
+                    }
                   >
-                    {model.counts.runningAllThreads}
+                    {opt.count}
                   </span>
                 ) : null}
               </button>
@@ -463,9 +520,50 @@ export function DockTasksTab({
         </div>
       </div>
 
-      {/* Scrollable 3-Section Mission Control Body */}
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {totalVisible === 0 ? (
+      {/* Scrollable Active Tab Body: 进行中 OR 已完成 */}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {activeTab === "running" ? (
+          model.running.length === 0 ? (
+            <div
+              className="flex min-h-[120px] flex-col items-center justify-center rounded-[12px] px-4 py-6 text-center text-[11.5px] leading-[1.6]"
+              style={{
+                background: "var(--bg-card)",
+                border: "0.5px dashed var(--edge-hairline)",
+                color: "var(--ink-tertiary)",
+              }}
+            >
+              当前暂无进行中的派单或工作流
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {model.running.map((task) => {
+                const isExpanded = expandedTasks[task.id] ?? true;
+                const wfRun = findWorkflowRunForTask(task);
+                return (
+                  <TasksRunningCard
+                    key={task.id}
+                    task={task}
+                    nowMs={nowMs}
+                    botById={botById}
+                    workflowName={wfRun?.netName}
+                    expanded={isExpanded}
+                    isStopping={Boolean(stoppingTaskIds[task.id])}
+                    isFocused={highlightedTaskId === task.id}
+                    onToggleExpand={() =>
+                      setExpandedTasks((prev) => ({ ...prev, [task.id]: !isExpanded }))
+                    }
+                    onOpenDetail={handleOpenDetail}
+                    onStop={(t) => void handleStopTask(t)}
+                    onSteer={handleSteerTask}
+                    onContinue={(t) => void handleContinueTask(t)}
+                    onJumpToMessage={handleJumpToMessage}
+                    registerItemRef={registerItemRef}
+                  />
+                );
+              })}
+            </div>
+          )
+        ) : model.completed.length === 0 ? (
           <div
             className="flex min-h-[120px] flex-col items-center justify-center rounded-[12px] px-4 py-6 text-center text-[11.5px] leading-[1.6]"
             style={{
@@ -474,112 +572,53 @@ export function DockTasksTab({
               color: "var(--ink-tertiary)",
             }}
           >
-            {scope === "thread" && allTasks.length > 0
-              ? "当前群暂无任务，切换到「全部群」查看其他会话任务"
-              : "暂无任务记录 · 发送任务指令后在此追踪进度与产出"}
+            暂无已完成的派单或工作流
           </div>
         ) : (
-          <>
-            {/* Section 1: Needs You (pinned at top, hidden when count === 0) */}
-            <TasksNeedsYouSection
-              tasks={model.needsYou}
-              botById={botById}
-              resolvingCardId={resolvingCardId}
-              focusedTaskId={highlightedTaskId}
-              onApproveCard={(t) => void handleApproveCard(t)}
-              onRejectCard={(t) => void handleRejectCard(t)}
-              onResumeLoop={(tid) => void handleResumeLoop(tid)}
-              onJumpToMessage={handleJumpToMessage}
-              registerItemRef={registerItemRef}
-            />
-
-            {/* Section 2: Running */}
-            {model.running.length > 0 ? (
-              <section aria-label="进行中任务" className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between px-1">
-                  <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-                    进行中
-                  </span>
-                  <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
-                    {model.running.length}
-                  </span>
-                </div>
-                <div className="flex flex-col gap-2">
-                  {model.running.map((task) => {
-                    const isExpanded = expandedTasks[task.id] ?? true;
-                    const otherThreadTitle =
-                      scope === "all" && task.threadId !== threadId
-                        ? threadTitleById.get(task.threadId)
-                        : undefined;
-                    return (
-                      <TasksRunningCard
-                        key={task.id}
-                        task={task}
-                        nowMs={nowMs}
-                        botById={botById}
-                        threadTitle={otherThreadTitle}
-                        expanded={isExpanded}
-                        isStopping={Boolean(stoppingTaskIds[task.id])}
-                        isFocused={highlightedTaskId === task.id}
-                        onToggleExpand={() =>
-                          setExpandedTasks((prev) => ({ ...prev, [task.id]: !isExpanded }))
-                        }
-                        onStop={(t) => void handleStopTask(t)}
-                        onSteer={handleSteerTask}
-                        onContinue={(t) => void handleContinueTask(t)}
-                        onJumpToMessage={handleJumpToMessage}
-                        registerItemRef={registerItemRef}
-                      />
-                    );
-                  })}
-                </div>
-              </section>
-            ) : null}
-
-            {/* Section 3: Completed (failed surfaced first) */}
-            {model.completed.length > 0 ? (
-              <section aria-label="已完成任务" className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between px-1">
-                  <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
-                    已完成
-                  </span>
-                  <span className="tp-tabular text-[10.5px] text-[var(--ink-muted)]">
-                    {model.completed.length}
-                  </span>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  {model.completed.map((task) => {
-                    const isExpanded = expandedTasks[task.id] ?? false;
-                    const otherThreadTitle =
-                      scope === "all" && task.threadId !== threadId
-                        ? threadTitleById.get(task.threadId)
-                        : undefined;
-                    return (
-                      <TasksCompletedRow
-                        key={task.id}
-                        task={task}
-                        expanded={isExpanded}
-                        isFocused={highlightedTaskId === task.id}
-                        isRetrying={Boolean(retryingTaskIds[task.id])}
-                        threadTitle={otherThreadTitle}
-                        onToggleExpand={() =>
-                          setExpandedTasks((prev) => ({ ...prev, [task.id]: !isExpanded }))
-                        }
-                        onRetry={(t) => void handleRetryTask(t)}
-                        onJumpToMessage={handleJumpToMessage}
-                        onPreviewFile={handlePreviewFile}
-                        onForwardFile={handleForwardFile}
-                        registerItemRef={registerItemRef}
-                      />
-                    );
-                  })}
-                </div>
-              </section>
-            ) : null}
-          </>
+          <div className="flex flex-col gap-1.5">
+            {model.completed.map((task) => {
+              const isExpanded = expandedTasks[task.id] ?? false;
+              const wfRun = findWorkflowRunForTask(task);
+              return (
+                <TasksCompletedRow
+                  key={task.id}
+                  task={task}
+                  workflowName={wfRun?.netName}
+                  expanded={isExpanded}
+                  isFocused={highlightedTaskId === task.id}
+                  isRetrying={Boolean(retryingTaskIds[task.id])}
+                  onToggleExpand={() =>
+                    setExpandedTasks((prev) => ({ ...prev, [task.id]: !isExpanded }))
+                  }
+                  onOpenDetail={handleOpenDetail}
+                  onRetry={(t) => void handleRetryTask(t)}
+                  onJumpToMessage={handleJumpToMessage}
+                  onPreviewFile={handlePreviewFile}
+                  onForwardFile={handleForwardFile}
+                  registerItemRef={registerItemRef}
+                />
+              );
+            })}
+          </div>
         )}
       </div>
 
+      <WorkflowRunDetailModal
+        task={detailTask}
+        workflowRun={detailWorkflowRun}
+        workflowNet={detailWorkflowNet}
+        liveCard={detailLiveCard}
+        nowMs={nowMs}
+        botById={botById}
+        isStopping={detailTask ? Boolean(stoppingTaskIds[detailTask.id]) : false}
+        isRetrying={detailTask ? Boolean(retryingTaskIds[detailTask.id]) : false}
+        onClose={() => setDetailTaskId(null)}
+        onStop={(t) => void handleStopTask(t)}
+        onRetry={(t) => void handleRetryTask(t)}
+        onJumpToMessage={handleJumpToMessage}
+        onPreviewFile={handlePreviewFile}
+        onRevealFile={handleRevealFile}
+      />
       <FilePreviewModal target={previewTarget} onClose={() => setPreviewTarget(null)} />
       <ForwardMessageModal
         target={forwardTarget}

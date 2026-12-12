@@ -24,6 +24,12 @@ export interface PureBotSegment {
 export interface PureBotWorkflow {
   readonly run: WorkflowStripRun;
   readonly steps: readonly WorkflowStripStep[];
+  readonly workflowRunId?: string | null;
+  readonly workflowNetId?: string | null;
+  readonly isWorkflow?: boolean;
+  readonly assignmentId?: string | null;
+  readonly delegated?: boolean;
+  readonly workers?: readonly unknown[];
   /** Used for `waiting_approval` (批准) ONLY. `proposed` (开工) is always gated through onStart. */
   readonly onApprove?: (runId: string) => void | Promise<void>;
   readonly onStop?: (runId: string) => void | Promise<void>;
@@ -86,6 +92,111 @@ const START_BUTTON_STYLE: CSSProperties = {
   color: "var(--accent-ink)",
 };
 
+const STOPPED_ONLY_LINE_RE =
+  /^\s*(?:>\s*)+(?:[⏹■▪]\s*)?(?:[（(\[]\s*)?已手动停止(?:生成|该任务)?(?:[（(][^）)\r\n]*[）)])?(?:\s*[）)\]])?\s*$|^\s*[⏹■▪]\s*(?:[（(\[]\s*)?已手动停止(?:生成|该任务)?(?:[（(][^）)\r\n]*[）)])?(?:\s*[）)\]])?\s*$/;
+
+function formatReadableStoppedLine(raw: string): string {
+  let text = raw.trim();
+  text = text.replace(/^(?:>\s*)+/, "").replace(/^[⏹■▪]\s*/, "").trim();
+  if (
+    (text.startsWith("（") && text.endsWith("）")) ||
+    (text.startsWith("(") && text.endsWith(")")) ||
+    (text.startsWith("[") && text.endsWith("]"))
+  ) {
+    const inner = text.slice(1, -1).trim();
+    if (inner) text = inner;
+  }
+  return text || "已手动停止";
+}
+
+function normalizePureBotDisplayText(
+  rawText: string,
+  workflowStatus?: string | null,
+): { displayText: string; isStoppedMessage: boolean } {
+  const trimmed = rawText.trim();
+  if (trimmed && STOPPED_ONLY_LINE_RE.test(trimmed)) {
+    return {
+      displayText: formatReadableStoppedLine(trimmed),
+      isStoppedMessage: true,
+    };
+  }
+  const normStatus = typeof workflowStatus === "string" ? workflowStatus.trim().toLowerCase() : "";
+  const isCancelled =
+    normStatus === "cancelled" ||
+    normStatus === "canceled" ||
+    normStatus === "stopped" ||
+    normStatus === "interrupted";
+  if (!trimmed && isCancelled) {
+    return {
+      displayText: normStatus === "interrupted" ? "已中断" : "已手动停止",
+      isStoppedMessage: true,
+    };
+  }
+  return {
+    displayText: rawText,
+    isStoppedMessage: isCancelled,
+  };
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * True ONLY when `workflow` / `message` represents a real dispatched assignment or workflow run
+ * (matching the right-side Tasks drawer filter: `workflowRunId`, `isWorkflow`, `workers?.length > 0`,
+ * `assignmentId`, or `delegated`). Ordinary front-desk chat turns MUST return false.
+ */
+function isRealDispatchedPureWorkflow(
+  workflow: PureBotWorkflow | null,
+  message: PureBotBubbleProps["message"],
+): boolean {
+  if (!workflow) return false;
+  const wf = workflow as PureBotWorkflow & Record<string, unknown>;
+  const run = workflow.run as WorkflowStripRun & Record<string, unknown>;
+  const msg = message as PureBotBubbleProps["message"] & Record<string, unknown>;
+
+  if (
+    hasNonEmptyString(wf.workflowRunId) ||
+    hasNonEmptyString(run.workflowRunId) ||
+    hasNonEmptyString(msg.workflowRunId) ||
+    hasNonEmptyString(wf.workflowNetId) ||
+    hasNonEmptyString(run.workflowNetId) ||
+    hasNonEmptyString(msg.workflowNetId)
+  ) {
+    return true;
+  }
+  if (wf.isWorkflow === true || run.isWorkflow === true || msg.isWorkflow === true) {
+    return true;
+  }
+  if (
+    hasNonEmptyString(wf.assignmentId) ||
+    hasNonEmptyString(run.assignmentId) ||
+    hasNonEmptyString(msg.assignmentId)
+  ) {
+    return true;
+  }
+  if (wf.delegated === true || run.delegated === true || msg.delegated === true) {
+    return true;
+  }
+  if (
+    (Array.isArray(wf.workers) && wf.workers.length > 0) ||
+    (Array.isArray(run.workers) && run.workers.length > 0)
+  ) {
+    return true;
+  }
+  if (
+    typeof run.id === "string" &&
+    (run.id.startsWith("wfrun_") || run.id.startsWith("wf_"))
+  ) {
+    return true;
+  }
+  if (typeof message.id === "string" && message.id.startsWith("msg_wfcard_")) {
+    return true;
+  }
+  return false;
+}
+
 function PureBotBubbleInner<T extends PureDeliveryItem>(
   props: PureBotBubbleProps<T>,
 ): ReactElement | null {
@@ -131,12 +242,17 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
     [onStart],
   );
 
-  const hasText = message.text.trim().length > 0;
+  const { displayText, isStoppedMessage } = normalizePureBotDisplayText(
+    message.text,
+    workflow?.run.status,
+  );
+  const hasText = displayText.trim().length > 0;
   const start = canShowStart(props);
   const proposed = workflow?.run.status === "proposed";
   const waitingApproval = workflow?.run.status === "waiting_approval";
   const workflowHardTerminal = isHardTerminalWorkflowStatus(workflow?.run.status);
   const workflowFailed = isFailedWorkflowStatus(workflow?.run.status);
+  const realDispatchedWorkflow = isRealDispatchedPureWorkflow(workflow, message);
   const isBackgroundWorkflowRunning = Boolean(
     workflow !== null &&
       !workflowHardTerminal &&
@@ -147,14 +263,29 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
   // Front-desk reply finished while a dispatched background workflow is still running:
   // cool down the chat bubble immediately and show the reply + `后台执行中 · 查看任务 →` chip.
   const frontDeskFinishedWithBackground =
-    hasText && message.streaming !== true && isBackgroundWorkflowRunning;
+    hasText && !isStoppedMessage && message.streaming !== true && isBackgroundWorkflowRunning;
   // Failed / error / cancelled / stopped / interrupted workflows are strictly terminal:
   // never stay hot or hide their error state inside StatusHotBubble.
-  const effectiveHot = hot && !workflowHardTerminal && !frontDeskFinishedWithBackground;
+  const effectiveHot =
+    hot && !isStoppedMessage && !workflowHardTerminal && !frontDeskFinishedWithBackground;
   const stripApprove = proposed ? (start ? startApprove : undefined) : workflow?.onApprove;
   const showStartButton = start && !proposed;
   const hasDelivery = delivery !== undefined && visibleCount > 0;
-  const hasCard = workflow !== null || hasDelivery || showStartButton;
+  const inlineInteractiveWorkflow =
+    workflow !== null && (proposed || waitingApproval || workflowFailed);
+  const showBackgroundRunningChip =
+    frontDeskFinishedWithBackground && !inlineInteractiveWorkflow;
+  const collapsibleWorkflow =
+    workflow !== null &&
+    realDispatchedWorkflow &&
+    !inlineInteractiveWorkflow &&
+    !showBackgroundRunningChip;
+  const hasCard =
+    inlineInteractiveWorkflow ||
+    showBackgroundRunningChip ||
+    collapsibleWorkflow ||
+    hasDelivery ||
+    showStartButton;
 
   // Minimal front-desk status hot bubble while running (unless paused on user approval/proposed plan)
   if (effectiveHot && !proposed && !waitingApproval) {
@@ -190,12 +321,6 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
     }
   };
 
-  const inlineInteractiveWorkflow =
-    workflow !== null && (proposed || waitingApproval || workflowFailed);
-  const showBackgroundRunningChip =
-    frontDeskFinishedWithBackground && !inlineInteractiveWorkflow;
-  const collapsibleWorkflow =
-    workflow !== null && !inlineInteractiveWorkflow && !showBackgroundRunningChip;
   const workflowStepCount = workflow ? Math.max(workflow.steps.length, 1) : 0;
   const showColdFooter = showBackgroundRunningChip || collapsibleWorkflow || hasDelivery;
   const focusTargetId = workflow?.run.id || message.id;
@@ -213,7 +338,7 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
       )}
     >
       {hasText ? (
-        <StreamingMarkdown text={message.text} isStreaming={false} {...markdown} />
+        <StreamingMarkdown text={displayText} isStreaming={false} {...markdown} />
       ) : null}
 
       {segments.length > 0 && (

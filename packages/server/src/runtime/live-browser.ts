@@ -12,9 +12,10 @@ import type {
   LiveBrowserStatusResponse,
   LiveBrowserTabInfo,
 } from "@3pace/shared";
+import { browserHandoffManager, HandoffError } from "./browser-handoff.ts";
 
 export type LiveBrowserTab = LiveBrowserTabInfo;
-export type LiveBrowserStatus = LiveBrowserStatusResponse;
+export type LiveBrowserStatus = LiveBrowserStatusResponse & { code?: string };
 export type LiveBrowserScreenshotResult = LiveBrowserScreenshotResponse;
 export type LiveBrowserActionPayload = SharedLiveBrowserActionPayload;
 
@@ -117,6 +118,57 @@ let launchInFlight: Promise<LiveBrowserStatus> | null = null;
 function normalizeRoomId(roomId?: string | null): string {
   const trimmed = typeof roomId === "string" ? roomId.trim() : "";
   return trimmed || "default";
+}
+
+const HUMAN_DRIVING_BROWSER_CODE = "HUMAN_DRIVING_BROWSER";
+const HUMAN_DRIVING_BROWSER_ERROR =
+  "当前由人工接管浏览器，请等待用户点击「交还给 AI」后再继续操作";
+
+function checkHumanTakeoverBlock(
+  normRoom: string,
+  sessionId?: string,
+  dataDir?: string,
+): LiveBrowserStatus | null {
+  const candidateSessionIds: string[] = [];
+  const explicitSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (explicitSessionId) {
+    candidateSessionIds.push(explicitSessionId);
+  }
+  for (const s of browserHandoffManager.listStatuses(normRoom)) {
+    if (s.driver === "human" && !candidateSessionIds.includes(s.sessionId)) {
+      candidateSessionIds.push(s.sessionId);
+    }
+  }
+  for (const sid of candidateSessionIds) {
+    try {
+      browserHandoffManager.assertAiMayDrive(sid);
+    } catch (err) {
+      if (err instanceof HandoffError && err.code === "wrong_driver") {
+        const reg = loadBrowserProfilesRegistry();
+        const profileId = getRoomProfileId(normRoom);
+        return {
+          ok: false,
+          code: HUMAN_DRIVING_BROWSER_CODE,
+          error: HUMAN_DRIVING_BROWSER_ERROR,
+          running: isProcessAlive(),
+          url: roomLastUrl.get(normRoom) ?? "",
+          title: "",
+          tabs: [],
+          roomId: normRoom,
+          profileId,
+          profiles: reg.profiles,
+          detached: Boolean(roomDetached.get(normRoom)),
+          activeBotName: roomBotName.get(normRoom) ?? null,
+          backend: getElectronBrowserBridgeConfig() ? "electron" : "chrome_cdp",
+          profileDir: state.profileDir || (dataDir ? profileDirForId(dataDir, profileId) : ""),
+          port: state.port,
+          chromeAvailable: Boolean(resolveChromeExecutablePath()),
+        };
+      }
+      throw err;
+    }
+  }
+  return null;
 }
 
 function formatAiActionLabel(
@@ -1104,9 +1156,13 @@ export async function launchLiveBrowser(
 export async function navigateLiveBrowser(
   url: string,
   dataDir?: string,
-  opts?: { roomId?: string; tabId?: string; botName?: string; revealScreen?: boolean },
+  opts?: { roomId?: string; tabId?: string; botName?: string; revealScreen?: boolean; sessionId?: string },
 ): Promise<LiveBrowserStatus> {
   const normRoom = normalizeRoomId(opts?.roomId);
+  const humanBlocked = checkHumanTakeoverBlock(normRoom, opts?.sessionId, dataDir);
+  if (humanBlocked) {
+    return humanBlocked;
+  }
   const revealScreen = opts?.revealScreen === true;
   const check = validateBrowserUrl(url);
 
@@ -1422,6 +1478,7 @@ export type ExtendedLiveBrowserActionPayload = Omit<LiveBrowserActionPayload, "a
   expression?: string;
   revealScreen?: boolean;
   expectedOrigin?: string;
+  sessionId?: string;
 };
 
 export type LiveBrowserActionResult = LiveBrowserStatus & {
@@ -1435,6 +1492,10 @@ export async function dispatchLiveBrowserAction(
   dataDir?: string,
 ): Promise<LiveBrowserActionResult> {
   const normRoom = normalizeRoomId(payload.roomId);
+  const humanBlocked = checkHumanTakeoverBlock(normRoom, payload.sessionId, dataDir);
+  if (humanBlocked) {
+    return humanBlocked;
+  }
   const revealScreen = payload.revealScreen === true;
   // Normalize popout -> detach alias before sending to bridge or handling locally
   const normalizedAction = payload.action === "popout" ? "detach" : payload.action;

@@ -42,6 +42,8 @@ import { mediaReadScope, redactMediaForCaller } from "./routes/media.ts";
 import { handleDocsCatalogRoutes, handleDocsMutationRoutes, handleDocsUploadRoutes } from "./routes/docs-canvas.ts";
 import { handleEnginesConnectRoutes, handleFsMiniAppSdkRoutes, handleStoreRemoteDebugRoutes } from "./routes/studio-settings.ts";
 import { handleInternalNotifyWorkflowRoutes, handleStudioCrudRoutes, handleWakeupLoopRoutes, handleWakeupSkillGetRoutes } from "./routes/workflows.ts";
+import { handleBrowserHandoffRoutes } from "./routes/browser-handoff.ts";
+import { handleRemoteWebRtcRoutes } from "./routes/remote-webrtc.ts";
 
 const execFileAsync = promisify(execFile);
 const attachmentThumbInflight = new Map<string, Promise<string | null>>();
@@ -380,6 +382,19 @@ export function createRequestHandler(
         const snap = store.getSnapshot();
         const status = await remoteAccessMgr.getMobileConnectStatus(snap.me.deviceName || os.hostname());
         sendJson(res, 200, status);
+        return;
+      }
+
+      if (
+        await handleRemoteWebRtcRoutes(
+          { store, p2pSync: p2pMiniApp.sync, remoteAccess: remoteAccessCfg },
+          req,
+          res,
+          method,
+          pathname,
+          url,
+        )
+      ) {
         return;
       }
 
@@ -779,6 +794,7 @@ export function createRequestHandler(
       if (await handleWakeupLoopRoutes(workflowsCtx, req, res, method, pathname, url, body)) return;
       if (await handleEnginesConnectRoutes(studioSettingsCtx, req, res, method, pathname, url, body)) return;
       if (await handleInternalNotifyWorkflowRoutes(workflowsCtx, req, res, method, pathname, url, body)) return;
+      if (await handleBrowserHandoffRoutes({ store, remoteAccess: remoteAccessCfg }, req, res, method, pathname, url, body)) return;
 
       if (method === "PATCH" && pathname === "/api/p2p/remote-debug-grants") {
         const VALID_POLICIES = new Set<RemoteDebugPolicy>(["off", "readonly", "write_approve", "rw_approve", "full"]);

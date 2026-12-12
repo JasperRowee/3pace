@@ -62,6 +62,10 @@ const menuBarBridge = {
   },
 };
 
+const remoteScreenBridge = {
+  getRemoteScreenSource: (displayIndex) => ipcRenderer.invoke("threePace:getRemoteScreenSource", displayIndex),
+};
+
 contextBridge.exposeInMainWorld("threePace", {
   isElectron: true,
   pickFolder: () => ipcRenderer.invoke("threePace:pickFolder"),
@@ -81,6 +85,7 @@ contextBridge.exposeInMainWorld("threePace", {
   ...browserBridge,
   ...incomingShareBridge,
   ...menuBarBridge,
+  ...remoteScreenBridge,
   getPathForFile: (file) => {
     try {
       return webUtils && typeof webUtils.getPathForFile === "function" ? webUtils.getPathForFile(file) : "";
@@ -98,4 +103,5 @@ contextBridge.exposeInMainWorld("threePaceDesktop", {
   ...browserBridge,
   ...incomingShareBridge,
   ...menuBarBridge,
+  ...remoteScreenBridge,
 });

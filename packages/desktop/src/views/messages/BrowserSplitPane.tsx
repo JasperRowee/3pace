@@ -39,6 +39,17 @@ import {
 } from "react";
 import type { ElectronWebviewElement } from "../../env.d.ts";
 import { desktopApi } from "../../lib/api.ts";
+import {
+  BrowserHandbackBar,
+  type CurrentPageState,
+  type HandbackResult,
+  type HandoffStatus,
+} from "./BrowserHandbackBar.tsx";
+
+const HANDOFF_API_ORIGIN =
+  typeof window !== "undefined" && window.location?.protocol === "file:"
+    ? "http://127.0.0.1:19300"
+    : "";
 
 const DEFAULT_PROFILE_LIST: BrowserProfileInfo[] = [
   { id: "default", name: "默认", builtIn: true },
@@ -594,6 +605,7 @@ export function BrowserSplitPane({
     readSavedViewportMode(),
   );
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [handoff, setHandoff] = useState<HandoffStatus | null>(null);
 
   const webviewRefs = useRef<Map<string, ExtendedWebviewElement>>(new Map());
   const readyTabIdsRef = useRef<Set<string>>(new Set());
@@ -733,6 +745,101 @@ export function BrowserSplitPane({
       registeredWcIdRef.current = null;
     };
   }, [isElectronWebview, roomId]);
+
+  // Poll browser handoff status for this room every 2s while mounted
+  useEffect(() => {
+    let cancelled = false;
+    const effectiveRoom = (roomId || "").trim() || "default";
+
+    const pollStatus = async () => {
+      try {
+        const res = await fetch(
+          `${HANDOFF_API_ORIGIN}/api/browser/handoff/status?roomId=${encodeURIComponent(effectiveRoom)}`,
+        );
+        if (!res.ok || cancelled) return;
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          status?: HandoffStatus | null;
+        } | null;
+        if (!cancelled && data && "status" in data) {
+          setHandoff(data.status ?? null);
+        }
+      } catch {
+        // ignore transient polling errors
+      }
+    };
+
+    void pollStatus();
+    const timer = window.setInterval(() => {
+      void pollStatus();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [roomId]);
+
+  const getCurrentPageState = useCallback(async (): Promise<CurrentPageState> => {
+    const fallbackUrl = currentUrlRef.current || "";
+    const fallbackTitle = currentTitle || "";
+    const selectorsToProbe = Array.from(
+      new Set<string>([
+        ...(handoff?.snapshot?.successCriteria?.selectorPresent ?? []),
+        ...(handoff?.snapshot?.successCriteria?.selectorAbsent ?? []),
+        ...(handoff?.snapshot?.expectedSelector ? [handoff.snapshot.expectedSelector] : []),
+        'iframe[src*="recaptcha"]',
+        'iframe[src*="hcaptcha"]',
+        'iframe[src*="turnstile"]',
+        "#captcha",
+      ]),
+    );
+
+    const activeId = activeWebviewTabIdRef.current;
+    const wv = activeId ? webviewRefs.current.get(activeId) : null;
+    if (wv && typeof wv.executeJavaScript === "function") {
+      try {
+        const script = `(() => {
+          const sels = ${JSON.stringify(selectorsToProbe)};
+          const present = [];
+          for (const s of sels) {
+            try {
+              if (document.querySelector(s)) present.push(s);
+            } catch {}
+          }
+          const bodyText = (document.body && document.body.innerText ? document.body.innerText : "").slice(0, 2000);
+          return {
+            url: location.href || "",
+            title: document.title || "",
+            presentSelectors: present,
+            bodyTextSample: bodyText,
+          };
+        })()`;
+        const probed = (await wv.executeJavaScript(script)) as Partial<CurrentPageState> | null;
+        if (probed && typeof probed === "object" && Array.isArray(probed.presentSelectors)) {
+          return {
+            url: typeof probed.url === "string" && probed.url ? probed.url : fallbackUrl,
+            title: typeof probed.title === "string" ? probed.title : fallbackTitle,
+            presentSelectors: probed.presentSelectors,
+            ...(typeof probed.bodyTextSample === "string"
+              ? { bodyTextSample: probed.bodyTextSample.slice(0, 2000) }
+              : {}),
+          };
+        }
+      } catch {
+        // DOM inspection failed — report inspectionFailed without fabricating presentSelectors
+      }
+    }
+
+    return {
+      url: fallbackUrl,
+      title: fallbackTitle,
+      inspectionFailed: true,
+    } as CurrentPageState;
+  }, [currentTitle, handoff?.snapshot]);
+
+  const handleHandedBack = useCallback((result: HandbackResult) => {
+    setHandoff((prev) => (prev ? { ...prev, driver: result.driver, lastHandback: result } : null));
+  }, []);
 
   // Publish live sidebar context so ChatStream can attach active URL & title when user sends a message
   useEffect(() => {
@@ -1820,6 +1927,16 @@ export function BrowserSplitPane({
           <X size={13} strokeWidth={1.85} />
         </button>
       </div>
+
+      {handoff?.driver === "human" ? (
+        <BrowserHandbackBar
+          roomId={roomId || handoff.roomId || "default"}
+          sessionId={handoff.sessionId}
+          snapshot={handoff.snapshot}
+          getCurrentPageState={getCurrentPageState}
+          onHandedBack={handleHandedBack}
+        />
+      ) : null}
 
       {/* Row 2: Nav Row (← → ↻ URL input | 指给 AI | ⋯) */}
       <div

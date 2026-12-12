@@ -30,6 +30,8 @@ const READ_ONLY_BLOCKED_MCP_TOOLS = new Set([
   "run_ephemeral_workflow",
   "start_task_loop",
   "create_workflow_net",
+  "update_workflow_net",
+  "delete_workflow_net",
   "run_workflow_net",
   "propose_execution_plan",
   "doc_apply_ops",
@@ -46,6 +48,8 @@ const REAL_MEMBERS_ONLY_BLOCKED_TOOLS = new Set([
   "spawn_workers",
   "run_ephemeral_workflow",
   "create_workflow_net",
+  "update_workflow_net",
+  "delete_workflow_net",
   "run_workflow_net",
   "dispatch_parallel_tasks",
   "start_task_loop",
@@ -657,6 +661,87 @@ const TOOLS = [
       type: "object",
       properties: {},
       additionalProperties: false,
+    },
+  },
+  {
+    name: "update_workflow_net",
+    description:
+      "Update an existing saved 3pace Workflow Net by netId or netName (rename, update description, nodes, edges, or modular stage modules/lanes).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        netId: {
+          type: "string",
+          description: "Target saved Workflow Net ID.",
+        },
+        netName: {
+          type: "string",
+          description: "Target saved Workflow Net name (exact or substring match) when netId is omitted.",
+        },
+        name: {
+          type: "string",
+          description: "New display name for the workflow net.",
+        },
+        description: {
+          type: "string",
+          description: "New description for the workflow net.",
+        },
+        enabled: {
+          type: "boolean",
+          description: "Whether the workflow net is enabled.",
+        },
+        kind: {
+          type: "string",
+          enum: ["standing", "run"],
+          description: "Workflow kind (standing or run).",
+        },
+        nodes: {
+          description: "Updated WorkflowNetNode array or modular_lanes_v1 envelope.",
+        },
+        edges: {
+          type: "array",
+          description: "Updated WorkflowNetEdge array.",
+          items: { type: "object" },
+        },
+        modules: {
+          type: "array",
+          description: "Optional modular workflow stages (e.g. parallel, design, tdd, review, approval) to compile and replace nodes/edges.",
+          items: { type: "string" },
+        },
+        lanes: {
+          type: "array",
+          description: "Optional parallel lanes used with modules.",
+          items: { type: "object" },
+        },
+        nodeConfigs: {
+          type: "object",
+          description: "Optional per-stage nodeConfigs used with modules.",
+        },
+        maxReworkRounds: {
+          type: "integer",
+          description: "Optional max rework rounds used with modules.",
+        },
+      },
+    },
+  },
+  {
+    name: "delete_workflow_net",
+    description:
+      "Delete a saved custom 3pace Workflow Net by netId or netName (built-in templates cannot be deleted).",
+    annotations: SAFE_COLLAB_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        netId: {
+          type: "string",
+          description: "Target saved Workflow Net ID to delete.",
+        },
+        netName: {
+          type: "string",
+          description: "Target saved Workflow Net name (exact or substring match) when netId is omitted.",
+        },
+      },
     },
   },
   {
@@ -2811,6 +2896,74 @@ async function handleToolCall(name, args = {}) {
       };
     }
     return res;
+  }
+
+  if (name === "update_workflow_net") {
+    let targetNetId = typeof safeArgs.netId === "string" ? safeArgs.netId.trim() : "";
+    let existingNetName = "";
+    if (!targetNetId && typeof safeArgs.netName === "string" && safeArgs.netName.trim()) {
+      const lower = safeArgs.netName.trim().toLowerCase();
+      const listed = await callServer("GET", "/api/workflow-nets");
+      const nets = Array.isArray(listed?.nets) ? listed.nets : [];
+      const found =
+        nets.find((n) => String(n?.name || "").trim().toLowerCase() === lower) ??
+        nets.find((n) => String(n?.name || "").trim().toLowerCase().includes(lower));
+      if (found?.id) {
+        targetNetId = String(found.id);
+        existingNetName = String(found.name || "");
+      }
+    }
+    if (!targetNetId) {
+      return { ok: false, error: "Workflow Net not found (provide a valid netId or netName)." };
+    }
+    const patchBody = {};
+    if (typeof safeArgs.name === "string" && safeArgs.name.trim()) patchBody.name = safeArgs.name.trim();
+    if ("description" in safeArgs) patchBody.description = typeof safeArgs.description === "string" ? safeArgs.description : "";
+    if (safeArgs.kind === "standing" || safeArgs.kind === "run") patchBody.kind = safeArgs.kind;
+    if (typeof safeArgs.enabled === "boolean") patchBody.enabled = safeArgs.enabled;
+    if (safeArgs.nodes !== undefined) {
+      patchBody.nodes = safeArgs.nodes;
+      if (Array.isArray(safeArgs.edges)) patchBody.edges = safeArgs.edges;
+    } else if (Array.isArray(safeArgs.modules)) {
+      patchBody.nodes = {
+        kind: "modular_lanes_v1",
+        spec: {
+          ...(typeof safeArgs.name === "string" && safeArgs.name.trim()
+            ? { name: safeArgs.name.trim() }
+            : existingNetName
+              ? { name: existingNetName }
+              : {}),
+          modules: safeArgs.modules,
+          ...(Array.isArray(safeArgs.lanes) ? { lanes: safeArgs.lanes } : {}),
+          ...(safeArgs.nodeConfigs && typeof safeArgs.nodeConfigs === "object"
+            ? { nodeConfigs: safeArgs.nodeConfigs }
+            : {}),
+          ...(typeof safeArgs.maxReworkRounds === "number" ? { maxReworkRounds: safeArgs.maxReworkRounds } : {}),
+        },
+      };
+    } else if (Array.isArray(safeArgs.edges)) {
+      patchBody.edges = safeArgs.edges;
+    }
+    return await callServer("PATCH", `/api/workflow-nets/${encodeURIComponent(targetNetId)}`, patchBody);
+  }
+
+  if (name === "delete_workflow_net") {
+    let targetNetId = typeof safeArgs.netId === "string" ? safeArgs.netId.trim() : "";
+    if (!targetNetId && typeof safeArgs.netName === "string" && safeArgs.netName.trim()) {
+      const lower = safeArgs.netName.trim().toLowerCase();
+      const listed = await callServer("GET", "/api/workflow-nets");
+      const nets = Array.isArray(listed?.nets) ? listed.nets : [];
+      const found =
+        nets.find((n) => String(n?.name || "").trim().toLowerCase() === lower) ??
+        nets.find((n) => String(n?.name || "").trim().toLowerCase().includes(lower));
+      if (found?.id) {
+        targetNetId = String(found.id);
+      }
+    }
+    if (!targetNetId) {
+      return { ok: false, error: "Workflow Net not found (provide a valid netId or netName)." };
+    }
+    return await callServer("DELETE", `/api/workflow-nets/${encodeURIComponent(targetNetId)}`);
   }
 
   if (name === "run_ephemeral_workflow") {

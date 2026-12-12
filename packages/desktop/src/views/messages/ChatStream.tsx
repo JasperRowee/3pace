@@ -76,6 +76,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   COMPOSER_SHARE_STAGE_EVENT,
   drainStagedComposerShares,
@@ -112,7 +113,10 @@ import {
   isBotMessageActivelyRunning,
   isBotMessageHot,
 } from "./MessageBubbleRow.tsx";
-import { WorkflowBlockStudioModal } from "./WorkflowBlockStudioModal.tsx";
+import {
+  WorkflowBlockStudioModal,
+  type TurnOverrideDraft,
+} from "./WorkflowBlockStudioModal.tsx";
 import { StatusHotBubble } from "./StatusHotBubble.tsx";
 import {
   hasPendingInteractiveCard,
@@ -280,6 +284,93 @@ interface QueuedChatItem {
 }
 
 const DRAFT_STORAGE_PREFIX = "3pace-draft:";
+
+type WorkflowFlowKind = "fixed" | "fluid";
+type WorkflowTurnModelTier = "auto" | "fast" | "balanced" | "flagship";
+type WorkflowTurnReasoningEffort = "default" | "low" | "medium" | "high" | "xhigh";
+
+interface AttachedWorkflowTurnOverride {
+  name?: string;
+  netName?: string;
+  workflowKind?: WorkflowFlowKind;
+  nodes?: WorkflowNetNode[];
+  edges?: WorkflowNetEdge[];
+  fixedLaneCount?: number;
+  summary?: string;
+  [key: string]: unknown;
+}
+
+interface AttachedWorkflowState {
+  netId?: string;
+  ephemeral?: boolean;
+  netName: string;
+  flowKind?: WorkflowFlowKind;
+  nodes?: WorkflowNetNode[];
+  edges?: WorkflowNetEdge[];
+  modelTier?: WorkflowTurnModelTier;
+  reasoningEffort?: WorkflowTurnReasoningEffort;
+  turnOverride?: AttachedWorkflowTurnOverride | null;
+}
+
+const WORKFLOW_TURN_MODEL_TIERS: ReadonlyArray<{ value: WorkflowTurnModelTier; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "fast", label: "极速" },
+  { value: "balanced", label: "均衡" },
+  { value: "flagship", label: "旗舰" },
+];
+
+const WORKFLOW_TURN_REASONING_EFFORTS: ReadonlyArray<{
+  value: WorkflowTurnReasoningEffort;
+  label: string;
+}> = [
+  { value: "default", label: "默认" },
+  { value: "low", label: "low" },
+  { value: "medium", label: "medium" },
+  { value: "high", label: "high" },
+  { value: "xhigh", label: "xhigh" },
+];
+
+function resolveWorkflowNetFlowKind(net?: WorkflowNetDefinition | null): WorkflowFlowKind {
+  if (!net) return "fluid";
+  const rec = net as unknown as Record<string, unknown>;
+  const explicit = String(
+    rec.flowKind ?? rec.flowType ?? rec.workflowKind ?? rec.workflowType ?? rec.style ?? "",
+  )
+    .trim()
+    .toLowerCase();
+  if (explicit === "fixed" || explicit === "standing" || explicit === "deterministic") {
+    return "fixed";
+  }
+  if (
+    explicit === "fluid" ||
+    explicit === "dynamic" ||
+    explicit === "adaptive" ||
+    explicit === "modular"
+  ) {
+    return "fluid";
+  }
+  if (net.kind === "standing") return "fixed";
+  return "fluid";
+}
+
+function workflowFlowBadgeMeta(flowKind: WorkflowFlowKind): {
+  label: string;
+  className: string;
+  borderColor: string;
+} {
+  if (flowKind === "fixed") {
+    return {
+      label: "固定",
+      className: "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+      borderColor: "rgba(99, 102, 241, 0.24)",
+    };
+  }
+  return {
+    label: "流动",
+    className: "bg-teal-500/10 text-teal-700 dark:text-teal-300",
+    borderColor: "rgba(20, 184, 166, 0.26)",
+  };
+}
 
 const DISCUSS_EXEC_INTENT_RE =
   /(?:修改|改动|改一下|改成|改掉|重构|修复|修一下|修好|实现|写一个|写代码|编写|新增|新建|创建文件|添加|加上|删除|删掉|移除|替换|部署|发布|提交|运行|执行|跑一下|安装|升级|初始化|生成代码|改文件|写文件|\bfix\b|\brefactor\b|\bimplement\b|\bedit\b|\bmodify\b|\bcreate\b|\bdelete\b|\bremove\b|\bdeploy\b|\brun\b|\bbuild\b|\bcommit\b|\binstall\b|\bwrite\s+(?:a|the|code|file))/i;
@@ -1187,20 +1278,117 @@ export function ChatStream({
   );
 
   const [attachedWorkflowByThread, setAttachedWorkflowByThread] = useState<
-    Record<
-      string,
-      {
-        netId?: string;
-        ephemeral?: boolean;
-        netName: string;
-        nodes?: WorkflowNetNode[];
-        edges?: WorkflowNetEdge[];
-      } | null
-    >
+    Record<string, AttachedWorkflowState | null>
   >({});
   const attachedWorkflow = currentThreadId
     ? (attachedWorkflowByThread[currentThreadId] ?? null)
     : null;
+
+  const [workflowPickerOpen, setWorkflowPickerOpen] = useState(false);
+  const [workflowPickerPos, setWorkflowPickerPos] = useState<{
+    left: number;
+    bottom: number;
+  } | null>(null);
+  const workflowPickerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const workflowPickerPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const savedWorkflowNets = useMemo(
+    () =>
+      [...(snapshot.workflowNets ?? [])].sort(
+        (a, b) =>
+          Number(Boolean(b.builtIn)) - Number(Boolean(a.builtIn)) || b.updatedAt - a.updatedAt,
+      ),
+    [snapshot.workflowNets],
+  );
+
+  const attachedWorkflowFlowKind = useMemo<WorkflowFlowKind>(() => {
+    if (!attachedWorkflow) return "fluid";
+    if (attachedWorkflow.flowKind) return attachedWorkflow.flowKind;
+    if (attachedWorkflow.netId) {
+      const matched = (snapshot.workflowNets ?? []).find((n) => n.id === attachedWorkflow.netId);
+      if (matched) return resolveWorkflowNetFlowKind(matched);
+    }
+    return "fluid";
+  }, [attachedWorkflow, snapshot.workflowNets]);
+
+  useEffect(() => {
+    setWorkflowPickerOpen(false);
+  }, [currentThreadId]);
+
+  useEffect(() => {
+    if (!workflowPickerOpen) return;
+    const updatePosition = () => {
+      const btn = workflowPickerBtnRef.current;
+      if (!btn) return;
+      const r = btn.getBoundingClientRect();
+      const popW = 296;
+      const left = Math.max(12, Math.min(r.left, window.innerWidth - popW - 12));
+      const bottom = Math.max(12, window.innerHeight - r.top + 8);
+      setWorkflowPickerPos({ left, bottom });
+    };
+    updatePosition();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (workflowPickerBtnRef.current?.contains(target)) return;
+      if (workflowPickerPopoverRef.current?.contains(target)) return;
+      setWorkflowPickerOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWorkflowPickerOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", updatePosition);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", updatePosition);
+    };
+  }, [workflowPickerOpen]);
+
+  const handleToggleMountWorkflow = useCallback(
+    (net: WorkflowNetDefinition) => {
+      if (!currentThreadId) return;
+      const isSameMounted = attachedWorkflow?.netId === net.id && !attachedWorkflow?.ephemeral;
+      setAttachedWorkflowByThread((prev) => ({
+        ...prev,
+        [currentThreadId]: isSameMounted
+          ? null
+          : {
+              netId: net.id,
+              netName: net.name,
+              flowKind: resolveWorkflowNetFlowKind(net),
+              modelTier: "auto",
+              reasoningEffort: "default",
+              turnOverride: null,
+            },
+      }));
+      setWorkflowPickerOpen(false);
+      if (!isSameMounted) {
+        window.requestAnimationFrame(() => inputRef.current?.focus());
+      }
+    },
+    [attachedWorkflow?.ephemeral, attachedWorkflow?.netId, currentThreadId],
+  );
+
+  const handleUpdateAttachedWorkflowPrefs = useCallback(
+    (patch: Partial<Pick<AttachedWorkflowState, "modelTier" | "reasoningEffort">>) => {
+      if (!currentThreadId) return;
+      setAttachedWorkflowByThread((prev) => {
+        const curr = prev[currentThreadId];
+        if (!curr) return prev;
+        return {
+          ...prev,
+          [currentThreadId]: {
+            ...curr,
+            ...patch,
+          },
+        };
+      });
+    },
+    [currentThreadId],
+  );
 
   useEffect(() => {
     const onAttachWorkflow = (e: Event) => {
@@ -1210,6 +1398,7 @@ export function ChatStream({
           netId?: string;
           ephemeral?: boolean;
           netName?: string;
+          flowKind?: WorkflowFlowKind;
           nodes?: WorkflowNetNode[];
           edges?: WorkflowNetEdge[];
         }>
@@ -1219,18 +1408,31 @@ export function ChatStream({
         detail.ephemeral && Array.isArray(detail.nodes) && Array.isArray(detail.edges),
       );
       if (!isEphemeral && !detail.netId) return;
+      const matchedNet = detail.netId
+        ? (snapshot.workflowNets ?? []).find((n) => n.id === detail.netId)
+        : undefined;
+      const resolvedKind: WorkflowFlowKind =
+        detail.flowKind ?? (matchedNet ? resolveWorkflowNetFlowKind(matchedNet) : "fluid");
       setAttachedWorkflowByThread((prev) => ({
         ...prev,
         [detail.threadId!]: isEphemeral
           ? {
               ephemeral: true,
               netName: detail.netName!,
+              flowKind: resolvedKind,
               nodes: detail.nodes,
               edges: detail.edges,
+              modelTier: "auto",
+              reasoningEffort: "default",
+              turnOverride: null,
             }
           : {
               netId: detail.netId!,
               netName: detail.netName!,
+              flowKind: resolvedKind,
+              modelTier: "auto",
+              reasoningEffort: "default",
+              turnOverride: null,
             },
       }));
       if (detail.threadId === currentThreadId) {
@@ -1239,7 +1441,7 @@ export function ChatStream({
     };
     window.addEventListener(ATTACH_WORKFLOW_EVENT, onAttachWorkflow);
     return () => window.removeEventListener(ATTACH_WORKFLOW_EVENT, onAttachWorkflow);
-  }, [currentThreadId]);
+  }, [currentThreadId, snapshot.workflowNets]);
 
   useEffect(() => {
     if (!currentThreadId) return;
@@ -1259,52 +1461,164 @@ export function ChatStream({
     open: boolean;
     net: WorkflowNetDefinition | null;
     ephemeralMode: boolean;
-  }>({ open: false, net: null, ephemeralMode: true });
+    turnOverrideMode: boolean;
+  }>({ open: false, net: null, ephemeralMode: true, turnOverrideMode: false });
 
-  const handleOpenWorkflowEditor = useCallback(() => {
-    if (!currentThreadId) return;
-    if (attachedWorkflow) {
-      if (
-        attachedWorkflow.ephemeral &&
-        Array.isArray(attachedWorkflow.nodes) &&
-        Array.isArray(attachedWorkflow.edges)
-      ) {
-        const now = Date.now();
+  const handleOpenWorkflowEditor = useCallback(
+    (opts?: { turnOverrideMode?: boolean; createNew?: boolean }) => {
+      if (!currentThreadId) return;
+      if (opts?.createNew) {
         setWorkflowEditorModal({
           open: true,
-          net: {
-            id: "",
-            name: attachedWorkflow.netName,
-            kind: "run",
-            enabled: true,
-            threadId: currentThreadId,
-            projectId: resolvedProjectId ?? null,
-            nodes: attachedWorkflow.nodes,
-            edges: attachedWorkflow.edges,
-            createdAt: now,
-            updatedAt: now,
+          net: null,
+          ephemeralMode: false,
+          turnOverrideMode: false,
+        });
+        return;
+      }
+      const isTurnOverride = Boolean(opts?.turnOverrideMode);
+      if (attachedWorkflow) {
+        const overrideNodes = attachedWorkflow.turnOverride?.nodes;
+        const overrideEdges = attachedWorkflow.turnOverride?.edges;
+        if (Array.isArray(overrideNodes) && Array.isArray(overrideEdges)) {
+          const now = Date.now();
+          setWorkflowEditorModal({
+            open: true,
+            net: {
+              id: "",
+              name: attachedWorkflow.turnOverride?.name || attachedWorkflow.netName,
+              kind: attachedWorkflowFlowKind === "fixed" ? "standing" : "run",
+              enabled: true,
+              threadId: currentThreadId,
+              projectId: resolvedProjectId ?? null,
+              nodes: overrideNodes,
+              edges: overrideEdges,
+              createdAt: now,
+              updatedAt: now,
+            },
+            ephemeralMode: !isTurnOverride && Boolean(attachedWorkflow.ephemeral),
+            turnOverrideMode: isTurnOverride,
+          });
+          return;
+        }
+        if (
+          attachedWorkflow.ephemeral &&
+          Array.isArray(attachedWorkflow.nodes) &&
+          Array.isArray(attachedWorkflow.edges)
+        ) {
+          const now = Date.now();
+          setWorkflowEditorModal({
+            open: true,
+            net: {
+              id: "",
+              name: attachedWorkflow.netName,
+              kind: attachedWorkflowFlowKind === "fixed" ? "standing" : "run",
+              enabled: true,
+              threadId: currentThreadId,
+              projectId: resolvedProjectId ?? null,
+              nodes: attachedWorkflow.nodes,
+              edges: attachedWorkflow.edges,
+              createdAt: now,
+              updatedAt: now,
+            },
+            ephemeralMode: !isTurnOverride,
+            turnOverrideMode: isTurnOverride,
+          });
+          return;
+        }
+        if (attachedWorkflow.netId) {
+          const existingNet =
+            (snapshot.workflowNets ?? []).find((n) => n.id === attachedWorkflow.netId) ?? null;
+          setWorkflowEditorModal({
+            open: true,
+            net: isTurnOverride && existingNet ? { ...existingNet, id: "" } : existingNet,
+            ephemeralMode: !isTurnOverride && !existingNet,
+            turnOverrideMode: isTurnOverride,
+          });
+          return;
+        }
+      }
+      setWorkflowEditorModal({
+        open: true,
+        net: null,
+        ephemeralMode: !isTurnOverride,
+        turnOverrideMode: isTurnOverride,
+      });
+    },
+    [
+      attachedWorkflow,
+      attachedWorkflowFlowKind,
+      currentThreadId,
+      resolvedProjectId,
+      snapshot.workflowNets,
+    ],
+  );
+
+  const handleApplyWorkflowTurnOverride = useCallback(
+    (override: TurnOverrideDraft | AttachedWorkflowTurnOverride | WorkflowNetDefinition) => {
+      if (!currentThreadId) return;
+      setAttachedWorkflowByThread((prev) => {
+        const curr = prev[currentThreadId];
+        if (!curr) return prev;
+        const rec = override as Record<string, unknown>;
+        const resolvedName =
+          (typeof rec.netName === "string" && rec.netName.trim()) ||
+          (typeof rec.name === "string" && rec.name.trim()) ||
+          curr.netName;
+        const resolvedFlowKind: WorkflowFlowKind | undefined =
+          rec.workflowKind === "fixed" || rec.workflowKind === "fluid"
+            ? rec.workflowKind
+            : curr.flowKind;
+        const normalized: AttachedWorkflowTurnOverride = {
+          ...(rec as AttachedWorkflowTurnOverride),
+          name: resolvedName,
+          netName: resolvedName,
+          ...(resolvedFlowKind ? { workflowKind: resolvedFlowKind } : {}),
+          ...(Array.isArray(rec.nodes) ? { nodes: rec.nodes as WorkflowNetNode[] } : {}),
+          ...(Array.isArray(rec.edges) ? { edges: rec.edges as WorkflowNetEdge[] } : {}),
+        };
+        return {
+          ...prev,
+          [currentThreadId]: {
+            ...curr,
+            ...(resolvedFlowKind ? { flowKind: resolvedFlowKind } : {}),
+            turnOverride: normalized,
           },
-          ephemeralMode: true,
+        };
+      });
+      setWorkflowEditorModal((prev) => ({ ...prev, open: false }));
+      window.requestAnimationFrame(() => inputRef.current?.focus());
+    },
+    [currentThreadId],
+  );
+
+  const handleWorkflowModalSaved = useCallback(
+    (savedNet: WorkflowNetDefinition) => {
+      if (!currentThreadId) return;
+      if (workflowEditorModal.turnOverrideMode) {
+        handleApplyWorkflowTurnOverride({
+          name: savedNet.name,
+          nodes: savedNet.nodes,
+          edges: savedNet.edges,
         });
         return;
       }
-      if (attachedWorkflow.netId) {
-        const existingNet =
-          (snapshot.workflowNets ?? []).find((n) => n.id === attachedWorkflow.netId) ?? null;
-        setWorkflowEditorModal({
-          open: true,
-          net: existingNet,
-          ephemeralMode: !existingNet,
-        });
-        return;
-      }
-    }
-    setWorkflowEditorModal({
-      open: true,
-      net: null,
-      ephemeralMode: true,
-    });
-  }, [attachedWorkflow, currentThreadId, resolvedProjectId, snapshot.workflowNets]);
+      setAttachedWorkflowByThread((prev) => ({
+        ...prev,
+        [currentThreadId]: {
+          netId: savedNet.id,
+          netName: savedNet.name,
+          flowKind: resolveWorkflowNetFlowKind(savedNet),
+          modelTier: "auto",
+          reasoningEffort: "default",
+          turnOverride: null,
+        },
+      }));
+      setWorkflowEditorModal((prev) => ({ ...prev, open: false }));
+      window.requestAnimationFrame(() => inputRef.current?.focus());
+    },
+    [currentThreadId, handleApplyWorkflowTurnOverride, workflowEditorModal.turnOverrideMode],
+  );
 
   const handleGreenlightAndLaunchFromBotMsg = useCallback(
     async (msg?: Message) => {
@@ -3069,6 +3383,18 @@ export function ChatStream({
     }
 
     try {
+      const wfModelTier = wf?.modelTier && wf.modelTier !== "auto" ? wf.modelTier : undefined;
+      const wfReasoningEffort =
+        wf?.reasoningEffort && wf.reasoningEffort !== "default" ? wf.reasoningEffort : undefined;
+      const wfTurnOverride = wf?.turnOverride ?? undefined;
+      const sendMessageWorkflowExtras: Record<string, unknown> = wf
+        ? {
+            ...(wf.netId ? { workflowNetId: wf.netId } : {}),
+            ...(wfModelTier ? { modelTier: wfModelTier } : {}),
+            ...(wfReasoningEffort ? { reasoningEffort: wfReasoningEffort } : {}),
+            ...(wfTurnOverride ? { turnOverride: wfTurnOverride } : {}),
+          }
+        : {};
       await sendMessage(sendThreadId, finalText, {
         replyToId: rep?.id ?? null,
         attachments: atts.length > 0 ? atts : undefined,
@@ -3083,31 +3409,43 @@ export function ChatStream({
         rhythmId: rhythmToSend,
         loopEnabled: loopEnabledToSend,
         loopMaxRounds: loopMaxRoundsToSend,
+        ...sendMessageWorkflowExtras,
       });
       if (wf) {
-        if (wf.ephemeral && wf.nodes && wf.edges) {
-          void desktopApi
-            .runEphemeralWorkflowNet({
-              threadId: sendThreadId,
-              name: wf.netName,
-              nodes: wf.nodes,
-              edges: wf.edges,
-              triggerInput: finalText,
-              requesterName: snapshot.me.name,
-              async: true,
-              includeRecentContext: true,
-            })
-            .then(() => refreshSnapshot());
+        const overrideNodes = wfTurnOverride?.nodes;
+        const overrideEdges = wfTurnOverride?.edges;
+        const hasGraphOverride = Array.isArray(overrideNodes) && Array.isArray(overrideEdges);
+        const dispatchExtras: Record<string, unknown> = {
+          ...(wfModelTier ? { modelTier: wfModelTier } : {}),
+          ...(wfReasoningEffort ? { reasoningEffort: wfReasoningEffort } : {}),
+          ...(wfTurnOverride ? { turnOverride: wfTurnOverride } : {}),
+        };
+        if ((wf.ephemeral && wf.nodes && wf.edges) || hasGraphOverride) {
+          const ephemeralPayload: Parameters<typeof desktopApi.runEphemeralWorkflowNet>[0] &
+            Record<string, unknown> = {
+            threadId: sendThreadId,
+            name: wfTurnOverride?.name || wf.netName,
+            nodes: hasGraphOverride ? overrideNodes! : wf.nodes!,
+            edges: hasGraphOverride ? overrideEdges! : wf.edges!,
+            triggerInput: finalText,
+            requesterName: snapshot.me.name,
+            async: true,
+            includeRecentContext: true,
+            ...(wf.netId ? { sourceNetId: wf.netId } : {}),
+            ...dispatchExtras,
+          };
+          void desktopApi.runEphemeralWorkflowNet(ephemeralPayload).then(() => refreshSnapshot());
         } else if (wf.netId) {
-          void desktopApi
-            .runWorkflowNet(wf.netId, {
-              threadId: sendThreadId,
-              triggerInput: finalText,
-              requesterName: snapshot.me.name,
-              async: true,
-              includeRecentContext: true,
-            })
-            .then(() => refreshSnapshot());
+          const runPayload: Parameters<typeof desktopApi.runWorkflowNet>[1] &
+            Record<string, unknown> = {
+            threadId: sendThreadId,
+            triggerInput: finalText,
+            requesterName: snapshot.me.name,
+            async: true,
+            includeRecentContext: true,
+            ...dispatchExtras,
+          };
+          void desktopApi.runWorkflowNet(wf.netId, runPayload).then(() => refreshSnapshot());
         }
       }
     } catch {
@@ -4157,7 +4495,7 @@ export function ChatStream({
                         </button>
                         <button
                           type="button"
-                          onClick={handleOpenWorkflowEditor}
+                          onClick={() => handleOpenWorkflowEditor()}
                           className="tp-press inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[7px] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                           style={{ border: "0.5px solid var(--edge-hairline)" }}
                         >
@@ -4370,6 +4708,150 @@ export function ChatStream({
               boxShadow: "var(--shadow-float)",
             }}
           >
+            {/* Composer Workflow Extension Bar — seamless top extension when a workflow is mounted */}
+            {attachedWorkflow ? (() => {
+              const badge = workflowFlowBadgeMeta(attachedWorkflowFlowKind);
+              const displayName = attachedWorkflow.turnOverride?.name || attachedWorkflow.netName;
+              const currentTier: WorkflowTurnModelTier = attachedWorkflow.modelTier ?? "auto";
+              const currentEffort: WorkflowTurnReasoningEffort =
+                attachedWorkflow.reasoningEffort ?? "default";
+              return (
+                <div
+                  className="-mx-3 -mt-3 mb-0.5 flex flex-wrap items-center justify-between gap-2 rounded-t-[21.5px] px-3.5 py-2"
+                  style={{
+                    background: "var(--bg-panel)",
+                    borderBottom: "0.5px solid var(--edge-hairline)",
+                  }}
+                >
+                  {/* Left: Flow badge + workflow name + 编辑本轮 + × unmount */}
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <span
+                      className={cn(
+                        "inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[10.5px] font-medium",
+                        badge.className,
+                      )}
+                      style={{ border: `0.5px solid ${badge.borderColor}` }}
+                    >
+                      {badge.label}
+                    </span>
+                    <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">·</span>
+                    <span
+                      className="min-w-0 truncate text-[12px] font-medium text-[var(--ink-primary)]"
+                      title={displayName}
+                    >
+                      {displayName}
+                    </span>
+                    {attachedWorkflow.turnOverride ? (
+                      <span
+                        className="inline-flex h-[17px] shrink-0 items-center rounded-full px-1.5 text-[10px] font-medium text-[var(--ink-secondary)]"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          border: "0.5px solid var(--edge-hairline)",
+                        }}
+                        title="本轮已应用临时调整（不影响已保存模板）"
+                      >
+                        本轮已调优
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenWorkflowEditor({ turnOverrideMode: true })}
+                      title="自定义本轮工作流配置（不修改已保存模板）"
+                      className="tp-press ml-0.5 inline-flex h-[21px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                    >
+                      <SlidersHorizontal size={10.5} strokeWidth={1.9} />
+                      <span>编辑本轮</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="卸载工作流"
+                      title="取消挂载工作流"
+                      onClick={() => {
+                        setAttachedWorkflowByThread((prev) => ({
+                          ...prev,
+                          [thread.id]: null,
+                        }));
+                      }}
+                      className="tp-press inline-flex h-[20px] w-[20px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                    >
+                      <X size={11.5} strokeWidth={2} />
+                    </button>
+                  </div>
+
+                  {/* Right: Inline compact selectors for 本轮模型档位 & 思考强度 */}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <label
+                      className="inline-flex h-[22px] items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-[var(--ink-tertiary)]"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                      title="本轮模型档位"
+                    >
+                      <span className="shrink-0 select-none">档位</span>
+                      <span className="relative inline-flex items-center">
+                        <select
+                          aria-label="本轮模型档位"
+                          value={currentTier}
+                          onChange={(e) =>
+                            handleUpdateAttachedWorkflowPrefs({
+                              modelTier: e.target.value as WorkflowTurnModelTier,
+                            })
+                          }
+                          className="cursor-pointer appearance-none border-0 bg-transparent pr-3.5 pl-0.5 text-[11px] font-medium text-[var(--ink-primary)] outline-none"
+                        >
+                          {WORKFLOW_TURN_MODEL_TIERS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown
+                          size={10}
+                          strokeWidth={2}
+                          className="pointer-events-none absolute right-0 text-[var(--ink-muted)]"
+                        />
+                      </span>
+                    </label>
+
+                    <label
+                      className="inline-flex h-[22px] items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-[var(--ink-tertiary)]"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                      title="本轮思考强度"
+                    >
+                      <span className="shrink-0 select-none">思考</span>
+                      <span className="relative inline-flex items-center">
+                        <select
+                          aria-label="本轮思考强度"
+                          value={currentEffort}
+                          onChange={(e) =>
+                            handleUpdateAttachedWorkflowPrefs({
+                              reasoningEffort: e.target.value as WorkflowTurnReasoningEffort,
+                            })
+                          }
+                          className="cursor-pointer appearance-none border-0 bg-transparent pr-3.5 pl-0.5 text-[11px] font-medium text-[var(--ink-primary)] outline-none"
+                        >
+                          {WORKFLOW_TURN_REASONING_EFFORTS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown
+                          size={10}
+                          strokeWidth={2}
+                          className="pointer-events-none absolute right-0 text-[var(--ink-muted)]"
+                        />
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              );
+            })() : null}
+
             {/* Slash Command & Skill Autocomplete */}
             {slashSuggestions.length > 0 ? (
               <div
@@ -4642,48 +5124,6 @@ export function ChatStream({
               </div>
             ) : null}
 
-            {/* Attached Workflow Net Chip (clickable to re-open & edit before sending) */}
-            {attachedWorkflow ? (
-              <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
-                <div
-                  className="inline-flex h-[24px] max-w-full items-center gap-1 rounded-[7px] pl-2 pr-1 text-[11.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                  style={{
-                    background: "var(--bg-subtle)",
-                    border: "0.5px solid var(--edge-hairline)",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={handleOpenWorkflowEditor}
-                    title="点击编辑工作流步骤"
-                    className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-left text-[11.5px] font-medium text-[var(--ink-primary)] outline-none"
-                  >
-                    <Zap size={11} strokeWidth={2} className="shrink-0 text-[var(--ink-secondary)]" />
-                    <span className="truncate">
-                      {attachedWorkflow.ephemeral
-                        ? `临时工作流：${attachedWorkflow.netName}`
-                        : `工作流：${attachedWorkflow.netName}`}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="移除挂载的工作流"
-                    title="移除工作流"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setAttachedWorkflowByThread((prev) => ({
-                        ...prev,
-                        [thread.id]: null,
-                      }));
-                    }}
-                    className="tp-press inline-flex h-[16px] w-[16px] shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
-                  >
-                    <X size={10.5} strokeWidth={2} />
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
             {/* Pending Image Thumbnails & File Chips */}
             <ComposerAttachmentBar
               attachments={pendingAttachments}
@@ -4937,6 +5377,44 @@ export function ChatStream({
                   });
                 }}
               />
+
+              {/* Quick-Mount Workflow Button */}
+              <button
+                ref={workflowPickerBtnRef}
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={workflowPickerOpen}
+                title={
+                  attachedWorkflow
+                    ? `已挂载工作流：${attachedWorkflow.netName}（点击切换或卸载）`
+                    : "快捷挂载工作流"
+                }
+                onClick={() => setWorkflowPickerOpen((v) => !v)}
+                className={cn(
+                  "tp-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border-0 px-2 text-[12px] whitespace-nowrap transition-colors select-none outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-black/15 dark:focus-visible:ring-white/20",
+                  attachedWorkflow
+                    ? "font-medium text-[var(--ink-primary)]"
+                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]",
+                )}
+                style={
+                  attachedWorkflow
+                    ? {
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }
+                    : undefined
+                }
+              >
+                <Layers size={13} strokeWidth={1.85} className="shrink-0" />
+                <span>工作流</span>
+                {attachedWorkflow ? (
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ background: "var(--status-online)" }}
+                  />
+                ) : null}
+              </button>
 
               <span className="flex-1" />
 
@@ -5209,11 +5687,140 @@ export function ChatStream({
         open={workflowEditorModal.open}
         net={workflowEditorModal.net}
         ephemeralMode={workflowEditorModal.ephemeralMode}
+        turnOverrideMode={workflowEditorModal.turnOverrideMode}
+        onApplyTurnOverride={
+          workflowEditorModal.turnOverrideMode ? handleApplyWorkflowTurnOverride : undefined
+        }
         roomName={thread.title}
+        roomBots={memberBots}
         threadId={thread.id}
         projectId={resolvedProjectId}
+        onSaved={handleWorkflowModalSaved}
         onClose={() => setWorkflowEditorModal((prev) => ({ ...prev, open: false }))}
       />
+
+      {/* Quick-Mount Workflow Popover */}
+      {workflowPickerOpen && workflowPickerPos && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={workflowPickerPopoverRef}
+              role="menu"
+              aria-label="快捷挂载工作流"
+              className="fixed w-[296px] overflow-hidden rounded-[14px]"
+              style={{
+                left: workflowPickerPos.left,
+                bottom: workflowPickerPos.bottom,
+                zIndex: 9500,
+                background: "var(--bg-elevated)",
+                border: "0.5px solid var(--edge-strong)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div
+                className="flex items-center justify-between px-3 py-2"
+                style={{ borderBottom: "0.5px solid var(--edge-hairline)" }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <Layers size={12} strokeWidth={1.9} className="text-[var(--ink-secondary)]" />
+                  <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+                    挂载工作流
+                  </span>
+                  <span className="tp-tabular text-[11px] text-[var(--ink-muted)]">
+                    {savedWorkflowNets.length}
+                  </span>
+                </div>
+                {attachedWorkflow ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAttachedWorkflowByThread((prev) => ({
+                        ...prev,
+                        [thread.id]: null,
+                      }));
+                      setWorkflowPickerOpen(false);
+                    }}
+                    className="tp-press cursor-pointer rounded-[6px] border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    取消挂载
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="max-h-[280px] overflow-y-auto p-1.5">
+                {savedWorkflowNets.length === 0 ? (
+                  <div className="px-2.5 py-5 text-center text-[12px] text-[var(--ink-tertiary)]">
+                    暂无已保存的工作流
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-0.5">
+                    {savedWorkflowNets.map((net) => {
+                      const flowKind = resolveWorkflowNetFlowKind(net);
+                      const badge = workflowFlowBadgeMeta(flowKind);
+                      const isMounted =
+                        attachedWorkflow?.netId === net.id && !attachedWorkflow?.ephemeral;
+                      return (
+                        <button
+                          key={net.id}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => handleToggleMountWorkflow(net)}
+                          className="flex w-full cursor-pointer items-start gap-2 rounded-[9px] border-0 px-2 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: isMounted ? "var(--bg-raised)" : "transparent",
+                          }}
+                        >
+                          <span
+                            className={cn(
+                              "mt-0.5 inline-flex h-[17px] shrink-0 items-center rounded-full px-1.5 text-[10px] font-medium",
+                              badge.className,
+                            )}
+                            style={{ border: `0.5px solid ${badge.borderColor}` }}
+                          >
+                            {badge.label}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+                              {net.name}
+                            </div>
+                            {net.description ? (
+                              <div className="mt-0.5 truncate text-[11px] text-[var(--ink-tertiary)]">
+                                {net.description}
+                              </div>
+                            ) : null}
+                          </div>
+                          {isMounted ? (
+                            <span className="mt-0.5 inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-[var(--ink-primary)]">
+                              <Check size={12.5} strokeWidth={2.2} />
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div
+                className="p-1.5"
+                style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setWorkflowPickerOpen(false);
+                    handleOpenWorkflowEditor({ createNew: true });
+                  }}
+                  className="tp-press flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] border-0 bg-transparent px-2.5 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                >
+                  <Plus size={13} strokeWidth={2} />
+                  <span>新建工作流</span>
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </section>
   );
 }

@@ -3,13 +3,25 @@ import type {
   LiveTaskCardPayload,
   ProposedWorkflowSpec,
   ProposedWorkflowStepSpec,
+  WorkflowNetDefinition,
 } from "@3pace/shared";
 import { BotAvatar } from "@3pace/ui";
 import { Bell, Check, Loader2, Pencil, X } from "lucide-react";
 import { memo, useEffect, useMemo, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
-import { formatModelLabel } from "./modelHelpers.ts";
+import { buildLiveModelOptions, formatModelLabel } from "./modelHelpers.ts";
+import {
+  DEFAULT_MODULAR_VALUE,
+  ModularWorkflowComposer,
+  modularValueFromNet,
+  toModularLanesEnvelope,
+  type ComposerLane,
+  type ComposerStage,
+  type ComposerStageModel,
+  type ComposerWorkStage,
+  type ModularComposerValue,
+} from "./ModularWorkflowComposer.tsx";
 import {
   BLIND_DECISION_OPTIONS,
   EFFORT_OPTIONS,
@@ -86,6 +98,306 @@ function isApprovalGateRawStep(step: ProposedWorkflowStep): boolean {
   return kind === "approval_gate" || kind === "approval" || kind === "gate";
 }
 
+function isNonModularNodeKind(step: ProposedWorkflowStep): boolean {
+  const kind = (step.nodeKind ?? step.kind ?? "").toLowerCase().trim();
+  return kind === "script" || kind === "miniapp" || kind === "emit_doc";
+}
+
+function resolveProposedFlowKind(
+  wfRaw: ProposedWorkflowPayload,
+  card: LiveTaskCardWithProposed,
+): "fixed" | "fluid" {
+  const wfRec = wfRaw as unknown as Record<string, unknown>;
+  const cardRec = card as unknown as Record<string, unknown>;
+  const explicit = String(
+    wfRec.flowKind ??
+      wfRec.flowType ??
+      wfRec.workflowKind ??
+      wfRec.workflowType ??
+      wfRec.style ??
+      wfRec.kind ??
+      cardRec.flowKind ??
+      cardRec.workflowKind ??
+      "",
+  )
+    .trim()
+    .toLowerCase();
+  if (explicit === "fixed" || explicit === "standing" || explicit === "deterministic") {
+    return "fixed";
+  }
+  if (
+    explicit === "fluid" ||
+    explicit === "run" ||
+    explicit === "dynamic" ||
+    explicit === "adaptive" ||
+    explicit === "modular"
+  ) {
+    return "fluid";
+  }
+  if (Array.isArray(wfRec.nodes)) {
+    return modularValueFromNet(wfRec as unknown as WorkflowNetDefinition) ? "fluid" : "fixed";
+  }
+  const rawMode = String(wfRaw.mode ?? wfRaw.dispatchMode ?? "")
+    .trim()
+    .toLowerCase();
+  if (
+    rawMode === "pipeline" ||
+    (Array.isArray(wfRaw.steps) && wfRaw.steps.some((s) => isNonModularNodeKind(s)))
+  ) {
+    return "fixed";
+  }
+  return "fluid";
+}
+
+function proposedToModularValue(
+  wfRaw: ProposedWorkflowPayload,
+  parsed: UnifiedWorkflowDraft,
+  card: LiveTaskCardWithProposed,
+  resolveBot: (botId?: string | null, botName?: string | null) => Bot | undefined,
+): ModularComposerValue | null {
+  const wfRec = wfRaw as Record<string, unknown>;
+  if (Array.isArray(wfRec.nodes)) {
+    return modularValueFromNet(wfRec as unknown as WorkflowNetDefinition);
+  }
+
+  const rawMode = (wfRaw.mode ?? wfRaw.dispatchMode ?? "").toLowerCase().trim();
+  if (
+    parsed.dispatchMode === "blind" ||
+    parsed.dispatchMode === "self_claim" ||
+    rawMode === "blind" ||
+    rawMode === "blind_arena" ||
+    rawMode === "self_claim"
+  ) {
+    return null;
+  }
+  if (Array.isArray(wfRaw.waves) && wfRaw.waves.length > 1) {
+    return null;
+  }
+  if (Array.isArray(wfRaw.steps) && wfRaw.steps.some((s) => isNonModularNodeKind(s))) {
+    return null;
+  }
+
+  const allThinking = new Set<string>();
+  for (const m of wfRaw.thinkingModules ?? []) {
+    if (typeof m === "string" && m.trim()) allThinking.add(m.trim().toLowerCase());
+  }
+  for (const s of wfRaw.steps ?? []) {
+    for (const m of s.thinkingModules ?? []) {
+      if (typeof m === "string" && m.trim()) allThinking.add(m.trim().toLowerCase());
+    }
+  }
+
+  const modules: ComposerStage[] = [];
+  if (parsed.dispatchMode === "parallel" || rawMode === "parallel" || rawMode === "multi_bot") {
+    modules.push("parallel");
+  }
+  if (
+    parsed.planMode === "design_first" ||
+    allThinking.has("design") ||
+    allThinking.has("plan") ||
+    allThinking.has("architecture")
+  ) {
+    modules.push("design");
+  }
+  const execStage: ComposerWorkStage =
+    parsed.executeMode === "tdd" || allThinking.has("tdd") ? "tdd" : "implement";
+  modules.push(execStage);
+
+  const hasIndependentReview =
+    parsed.verifyMode === "independent" ||
+    wfRaw.verifyMode === "independent" ||
+    card.reviewGate?.mode === "independent" ||
+    allThinking.has("code_review") ||
+    allThinking.has("verification");
+  if (hasIndependentReview) {
+    modules.push("review");
+  }
+
+  const hasApproval = Boolean(
+    wfRaw.approvalRequired ||
+      card.approvalRequired ||
+      card.approvalGate?.required ||
+      (Array.isArray(wfRaw.steps) && wfRaw.steps.some((s) => isApprovalGateRawStep(s))),
+  );
+  if (hasApproval) {
+    modules.push("approval");
+  }
+
+  const lanes: ComposerLane[] =
+    parsed.branches.length > 0
+      ? parsed.branches.map((branch, idx) => ({
+          key: branch.id || `lane_${idx + 1}`,
+          title: branch.title || `切片 ${idx + 1}`,
+          prompt: branch.instruction || "",
+          allowedFiles: [],
+          acceptanceCriteria: [],
+        }))
+      : DEFAULT_MODULAR_VALUE.lanes;
+
+  const stageModels: Partial<Record<ComposerWorkStage, ComposerStageModel>> = {};
+  const firstBranch = parsed.branches[0];
+  if (firstBranch) {
+    const matched = resolveBot(firstBranch.targetBotId, firstBranch.targetBotName);
+    const botAny = matched as (Bot & { engine?: string; cliTool?: string }) | undefined;
+    const sm: ComposerStageModel = {};
+    if (matched?.id || firstBranch.targetBotId) {
+      sm.botId = matched?.id ?? firstBranch.targetBotId ?? undefined;
+    }
+    const eng = botAny?.engine ?? botAny?.cliTool;
+    if (typeof eng === "string" && eng.trim()) sm.engine = eng.trim();
+    const model = firstBranch.model || matched?.model;
+    if (model?.trim()) sm.model = model.trim();
+    if (
+      firstBranch.effort === "low" ||
+      firstBranch.effort === "medium" ||
+      firstBranch.effort === "high"
+    ) {
+      sm.reasoningEffort = firstBranch.effort;
+    }
+    if (Object.keys(sm).length > 0) {
+      stageModels[execStage] = sm;
+    }
+  }
+
+  if (hasIndependentReview) {
+    const revBot = resolveBot(
+      card.reviewGate?.reviewerBotId,
+      card.reviewGate?.reviewerName || wfRaw.verifyBotName,
+    );
+    const revAny = revBot as (Bot & { engine?: string; cliTool?: string }) | undefined;
+    const revSm: ComposerStageModel = {};
+    if (revBot?.id) revSm.botId = revBot.id;
+    const revEng = revAny?.engine ?? revAny?.cliTool;
+    if (typeof revEng === "string" && revEng.trim()) revSm.engine = revEng.trim();
+    const revModel =
+      card.reviewGate?.reviewerModel || wfRaw.verifyModel || parsed.verifyModel || revBot?.model;
+    if (revModel?.trim()) revSm.model = revModel.trim();
+    if (Object.keys(revSm).length > 0) {
+      stageModels.review = revSm;
+    }
+  }
+
+  const goal = (card.scopeSummary || wfRaw.scopeSummary || wfRaw.summary || parsed.title || "").trim();
+  return {
+    modules,
+    lanes,
+    stageModels,
+    goal,
+  };
+}
+
+function modularValueToProposedPatch(
+  modularValue: ModularComposerValue,
+  title: string,
+  baseDraft: UnifiedWorkflowDraft,
+  bots: Bot[],
+): Record<string, unknown> {
+  const envelope = toModularLanesEnvelope(modularValue, title);
+  const spec = envelope.spec as {
+    name?: string;
+    goal?: string;
+    modules?: ComposerStage[];
+    lanes?: Array<{
+      title?: string;
+      prompt?: string;
+      allowedFiles?: string[];
+      acceptanceCriteria?: string[];
+    }>;
+    stageModels?: Partial<Record<ComposerWorkStage, ComposerStageModel>>;
+  };
+
+  const modules = spec.modules ?? modularValue.modules;
+  const lanes = spec.lanes ?? [];
+  const stageModels = spec.stageModels ?? modularValue.stageModels;
+
+  const sourceLanes =
+    modularValue.lanes.length > 0
+      ? lanes
+      : baseDraft.branches.length > 0
+        ? baseDraft.branches.map((br) => ({
+            title: br.title,
+            prompt: br.instruction || "",
+          }))
+        : lanes;
+
+  const isParallel = modules.includes("parallel") && sourceLanes.length > 1;
+  const hasDesign = modules.includes("design");
+  const hasTdd = modules.includes("tdd");
+  const hasReview = modules.includes("review");
+  const hasApproval = modules.includes("approval");
+
+  const primaryStage: ComposerWorkStage = hasTdd
+    ? "tdd"
+    : modules.includes("implement")
+      ? "implement"
+      : hasDesign
+        ? "design"
+        : "implement";
+  const primaryCfg = stageModels[primaryStage] ?? stageModels.implement ?? stageModels.tdd ?? stageModels.design;
+  const primaryBot = primaryCfg?.botId ? bots.find((b) => b.id === primaryCfg.botId) : undefined;
+
+  const reviewCfg = stageModels.review;
+  const reviewBot = reviewCfg?.botId ? bots.find((b) => b.id === reviewCfg.botId) : undefined;
+
+  const thinkingModules: string[] = [];
+  if (hasDesign) thinkingModules.push("design");
+  if (hasTdd) thinkingModules.push("tdd");
+  if (hasReview) thinkingModules.push("verification", "code_review");
+
+  const steps = (sourceLanes.length > 0 ? sourceLanes : [{ title: "执行实现", prompt: "" }]).map((lane, idx) => {
+    const laneTyped = lane as {
+      title?: string;
+      prompt?: string;
+      allowedFiles?: string[];
+      acceptanceCriteria?: string[];
+    };
+    const parts: string[] = [];
+    if (laneTyped.prompt?.trim()) parts.push(laneTyped.prompt.trim());
+    if (laneTyped.allowedFiles && laneTyped.allowedFiles.length > 0) {
+      parts.push(`[只允许修改] ${laneTyped.allowedFiles.join(", ")}`);
+    }
+    if (laneTyped.acceptanceCriteria && laneTyped.acceptanceCriteria.length > 0) {
+      parts.push(`[验收标准] ${laneTyped.acceptanceCriteria.join("；")}`);
+    }
+    const inst = parts.join("\n").trim();
+    return {
+      id: modularValue.lanes[idx]?.key || baseDraft.branches[idx]?.id || `step_${idx + 1}`,
+      title: laneTyped.title?.trim() || `任务切片 ${idx + 1}`,
+      instruction: inst || undefined,
+      prompt: inst || undefined,
+      nodeKind: "ai",
+      thinkingModules,
+      model: primaryCfg?.model?.trim() || primaryBot?.model || undefined,
+      effort: primaryCfg?.reasoningEffort ?? "medium",
+      botId: primaryCfg?.botId ?? undefined,
+      botName: primaryBot?.name ?? undefined,
+      targetBotId: primaryCfg?.botId ?? undefined,
+      targetBotName: primaryBot?.name ?? undefined,
+    };
+  });
+
+  const cleanTitle = title.trim() || baseDraft.title.trim() || "待开工方案";
+  const cleanGoal = spec.goal?.trim() || modularValue.goal.trim() || undefined;
+
+  return {
+    title: cleanTitle,
+    summary: cleanGoal,
+    scopeSummary: cleanGoal,
+    mode: isParallel ? "parallel" : "solo",
+    dispatchMode: isParallel ? "parallel" : "solo",
+    planMode: hasDesign ? "design_first" : "skip",
+    executeMode: hasTdd ? "tdd" : "direct",
+    verifyMode: hasReview ? "independent" : "self",
+    verifyModel: hasReview ? reviewCfg?.model?.trim() || reviewBot?.model || undefined : undefined,
+    verifyBotName: hasReview ? reviewBot?.name || undefined : undefined,
+    approvalRequired: hasApproval,
+    maxRetries: baseDraft.maxRetries,
+    notifyOnComplete: baseDraft.notifyOnComplete ? "inbox_only" : false,
+    thinkingModules,
+    steps,
+  };
+}
+
 function normalizeProposedForDraft(
   raw: ProposedWorkflowPayload | ProposedWorkflowSpec | null | undefined,
 ): UnifiedProposedPayloadLike {
@@ -156,16 +468,6 @@ export const ProposedWorkflowCard = memo(function ProposedWorkflowCard({
     [wfForDraft, card.title, card.mode, card.steps, card.workers],
   );
 
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState<UnifiedWorkflowDraft>(parsed);
-  const [busyAction, setBusyAction] = useState<"start" | "save" | "save_start" | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (editing) return;
-    setDraft(parsed);
-  }, [card.taskLineId, card.updatedAt, editing, parsed]);
-
   const resolveBot = useMemo(() => {
     return (botId?: string | null, botName?: string | null): Bot | undefined => {
       if (botId) {
@@ -179,6 +481,62 @@ export const ProposedWorkflowCard = memo(function ProposedWorkflowCard({
       return undefined;
     };
   }, [bots]);
+
+  const initialModular = useMemo(
+    () => proposedToModularValue(wfRaw, parsed, card, resolveBot),
+    [wfRaw, parsed, card, resolveBot],
+  );
+
+  const composerBots = useMemo<Array<{ id: string; name: string; engine?: string; model?: string }>>(() => {
+    const seen = new Set<string>();
+    const list: Array<{ id: string; name: string; engine?: string; model?: string }> = [];
+    for (const b of bots) {
+      if (!b?.id || !b?.name || seen.has(b.id)) continue;
+      seen.add(b.id);
+      const bAny = b as Bot & { engine?: string; model?: string; cliTool?: string };
+      list.push({
+        id: b.id,
+        name: b.name,
+        ...(typeof bAny.engine === "string" && bAny.engine
+          ? { engine: bAny.engine }
+          : typeof bAny.cliTool === "string" && bAny.cliTool
+            ? { engine: bAny.cliTool }
+            : {}),
+        ...(typeof bAny.model === "string" && bAny.model ? { model: bAny.model } : {}),
+      });
+    }
+    return list;
+  }, [bots]);
+
+  const composerModelOptions = useMemo(
+    () =>
+      buildLiveModelOptions([], snapshot?.models ?? []).map((opt) => ({
+        model: opt.model,
+        label: opt.label,
+        engine: opt.engine,
+      })),
+    [snapshot?.models],
+  );
+
+  const [editing, setEditing] = useState(false);
+  const [editorMode, setEditorMode] = useState<"modular" | "unified">(() =>
+    initialModular ? "modular" : "unified",
+  );
+  const [modularValue, setModularValue] = useState<ModularComposerValue>(
+    () => initialModular ?? DEFAULT_MODULAR_VALUE,
+  );
+  const [modularTitle, setModularTitle] = useState<string>(() => parsed.title);
+  const [draft, setDraft] = useState<UnifiedWorkflowDraft>(parsed);
+  const [busyAction, setBusyAction] = useState<"start" | "save" | "save_start" | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (editing) return;
+    setDraft(parsed);
+    setModularTitle(parsed.title);
+    setModularValue(initialModular ?? DEFAULT_MODULAR_VALUE);
+    setEditorMode(initialModular ? "modular" : "unified");
+  }, [card.taskLineId, card.updatedAt, editing, parsed, initialModular]);
 
   const handleStart = async () => {
     if (busyAction || !canApprove) return;
@@ -200,13 +558,22 @@ export const ProposedWorkflowCard = memo(function ProposedWorkflowCard({
 
   const handleSave = async (andStart: boolean) => {
     if (busyAction) return;
+    if (editorMode === "modular" && modularValue.modules.length === 0) {
+      setErrorMsg("请至少添加一个流程模块");
+      return;
+    }
+    if (editorMode === "modular" && !modularValue.modules.some((m) => m !== "parallel")) {
+      setErrorMsg("请至少添加一个工作阶段");
+      return;
+    }
     setBusyAction(andStart ? "save_start" : "save");
     setErrorMsg(null);
     try {
-      const patchRes = await desktopApi.patchProposedWorkflow(
-        card.taskLineId,
-        unifiedDraftToProposedPatch(draft),
-      );
+      const patchPayload =
+        editorMode === "modular"
+          ? modularValueToProposedPatch(modularValue, modularTitle, draft, bots)
+          : unifiedDraftToProposedPatch(draft);
+      const patchRes = await desktopApi.patchProposedWorkflow(card.taskLineId, patchPayload);
       if (!patchRes.ok) {
         setErrorMsg(patchRes.error ?? "保存失败，请重试");
         return;
@@ -461,6 +828,19 @@ export const ProposedWorkflowCard = memo(function ProposedWorkflowCard({
   ]);
 
   const summaryText = (card.scopeSummary || wfRaw.scopeSummary || wfRaw.summary || "").trim();
+  const flowKind = useMemo(() => resolveProposedFlowKind(wfRaw, card), [wfRaw, card]);
+  const flowBadge =
+    flowKind === "fixed"
+      ? {
+          label: "固定",
+          className: "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+          borderColor: "rgba(99, 102, 241, 0.24)",
+        }
+      : {
+          label: "流动",
+          className: "bg-teal-500/10 text-teal-700 dark:text-teal-300",
+          borderColor: "rgba(20, 184, 166, 0.26)",
+        };
 
   return (
     <div
@@ -477,9 +857,11 @@ export const ProposedWorkflowCard = memo(function ProposedWorkflowCard({
       >
         <div className="flex min-w-0 items-center gap-2">
           <span
-            className="h-1.5 w-1.5 shrink-0 rounded-full"
-            style={{ background: "var(--ink-primary)" }}
-          />
+            className={`inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[10.5px] font-medium ${flowBadge.className}`}
+            style={{ border: `0.5px solid ${flowBadge.borderColor}` }}
+          >
+            {flowBadge.label}
+          </span>
           <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">
             {parsed.title}
           </span>
@@ -665,13 +1047,91 @@ export const ProposedWorkflowCard = memo(function ProposedWorkflowCard({
           </div>
         </div>
       ) : (
-        <UnifiedWorkflowEditor
-          value={draft}
-          onChange={setDraft}
-          showTitleInput
-          showNotifyToggle
-          compact
-        />
+        <div className="flex flex-col">
+          {/* Mode Switch & Title Strip */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2"
+            style={{
+              background: "var(--bg-panel)",
+              borderBottom: "0.5px solid var(--edge-hairline)",
+            }}
+          >
+            {editorMode === "modular" ? (
+              <input
+                type="text"
+                value={modularTitle}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setModularTitle(next);
+                  setDraft((prev) => ({ ...prev, title: next }));
+                }}
+                placeholder="工作流标题…"
+                className="h-7 min-w-[140px] flex-1 rounded-[7px] px-2 text-[12.5px] font-medium text-[var(--ink-primary)] outline-none"
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              />
+            ) : (
+              <span className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                编辑工作流配置
+              </span>
+            )}
+            <div
+              className="inline-flex h-7 shrink-0 items-center rounded-full p-0.5"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              {(
+                [
+                  { id: "modular", label: "模块化编排" },
+                  { id: "unified", label: "积木图模式" },
+                ] as const
+              ).map((tab) => {
+                const active = editorMode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setEditorMode(tab.id)}
+                    className="inline-flex h-6 cursor-pointer items-center rounded-full border-0 px-2.5 text-[11px] font-medium transition-colors"
+                    style={{
+                      backgroundColor: active ? "var(--accent)" : "transparent",
+                      color: active ? "var(--accent-ink)" : "var(--ink-secondary)",
+                    }}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {editorMode === "modular" ? (
+            <div className="max-h-[460px] overflow-hidden">
+              <ModularWorkflowComposer
+                value={modularValue}
+                onChange={setModularValue}
+                bots={composerBots}
+                modelOptions={composerModelOptions}
+                compact
+              />
+            </div>
+          ) : (
+            <UnifiedWorkflowEditor
+              value={draft}
+              onChange={(next) => {
+                setDraft(next);
+                setModularTitle(next.title);
+              }}
+              showTitleInput
+              showNotifyToggle
+              compact
+            />
+          )}
+        </div>
       )}
 
       {errorMsg ? (
@@ -716,6 +1176,9 @@ export const ProposedWorkflowCard = memo(function ProposedWorkflowCard({
               disabled={busyAction !== null}
               onClick={() => {
                 setDraft(parsed);
+                setModularTitle(parsed.title);
+                setModularValue(initialModular ?? DEFAULT_MODULAR_VALUE);
+                setEditorMode(initialModular ? "modular" : "unified");
                 setEditing(true);
               }}
               className="tp-btn tp-btn-sm tp-btn-secondary"

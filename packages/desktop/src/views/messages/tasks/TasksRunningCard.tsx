@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  Maximize2,
   MessageSquarePlus,
   Play,
   Square,
@@ -25,11 +26,13 @@ export interface TasksRunningCardProps {
   task: DrawerTask;
   nowMs: number;
   botById: Map<string, Bot>;
+  workflowName?: string;
   threadTitle?: string;
   expanded: boolean;
   isStopping?: boolean;
   isFocused?: boolean;
   onToggleExpand: () => void;
+  onOpenDetail?: (task: DrawerTask) => void;
   onStop?: (task: DrawerTask) => void;
   onSteer?: (task: DrawerTask) => void;
   onContinue?: (task: DrawerTask) => void;
@@ -108,11 +111,13 @@ export function TasksRunningCard({
   task,
   nowMs,
   botById,
+  workflowName,
   threadTitle,
   expanded,
   isStopping,
   isFocused,
   onToggleExpand,
+  onOpenDetail,
   onStop,
   onSteer,
   onContinue,
@@ -122,6 +127,7 @@ export function TasksRunningCard({
   const [logExpanded, setLogExpanded] = useState(false);
 
   const leadBot = task.leadBotId ? botById.get(task.leadBotId) : undefined;
+  const displayTitle = workflowName?.trim() || task.title;
   const elapsedMs = task.startedAt > 0 ? Math.max(0, nowMs - task.startedAt) : 0;
   const elapsedLabel = formatDurationCompact(elapsedMs);
   const doneSteps = task.steps.filter((s) => s.status === "done").length;
@@ -149,8 +155,15 @@ export function TasksRunningCard({
       <div className="flex items-start gap-2 px-2.5 pt-2.5 pb-2">
         <button
           type="button"
-          onClick={onToggleExpand}
-          className="flex min-w-0 flex-1 cursor-pointer items-start gap-2 border-0 bg-transparent p-0 text-left outline-none"
+          onClick={() => {
+            if (onOpenDetail) {
+              onOpenDetail(task);
+            } else {
+              onToggleExpand();
+            }
+          }}
+          title="查看工作流详情"
+          className="group flex min-w-0 flex-1 cursor-pointer items-start gap-2 border-0 bg-transparent p-0 text-left outline-none"
         >
           <span className="relative mt-0.5 inline-flex shrink-0">
             <BotAvatar
@@ -166,8 +179,8 @@ export function TasksRunningCard({
 
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <div className="flex items-center justify-between gap-1.5">
-              <span className="truncate text-[12.5px] font-medium leading-[1.35] text-[var(--ink-primary)]">
-                {task.title}
+              <span className="truncate text-[12.5px] font-medium leading-[1.35] text-[var(--ink-primary)] group-hover:underline">
+                {displayTitle}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--ink-tertiary)]">
@@ -196,6 +209,23 @@ export function TasksRunningCard({
           >
             {elapsedLabel}
           </span>
+          {onOpenDetail ? (
+            <button
+              type="button"
+              onClick={() => onOpenDetail(task)}
+              title="查看详情"
+              aria-label="查看工作流详情"
+              className="tp-press inline-flex h-[20px] cursor-pointer items-center gap-1 rounded-[6px] px-1.5 text-[10px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+              style={{
+                background: "var(--bg-subtle)",
+                color: "var(--ink-secondary)",
+                border: "0.5px solid var(--edge-hairline)",
+              }}
+            >
+              <Maximize2 size={9.5} strokeWidth={1.9} />
+              <span>详情</span>
+            </button>
+          ) : null}
           {onJumpToMessage && task.msgId ? (
             <button
               type="button"

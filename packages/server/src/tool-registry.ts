@@ -101,17 +101,32 @@ import {
   normalizeCredentialOrigin,
 } from "./runtime/credential-vault.ts";
 import { hasConnectedComposioEmailSync } from "./runtime/composio.ts";
-import { resolveOtpChallengeSync } from "./runtime/otp-resolver.ts";
+import {
+  createStoreOtpResolverDeps,
+  otpChallengeLedger,
+  resolveBoundOtp,
+  resolveOtpChallengeSync,
+  type OtpChallengeKey,
+} from "./runtime/otp-resolver.ts";
+import {
+  checkFrontDeskToolCall,
+  getFrontDeskTurnState,
+} from "./chat/front-desk-guard.ts";
 import { startThreadLoop } from "./runtime/loop-engine.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
 import { createWakeup } from "./runtime/wakeups.ts";
 import {
   type DynamicLegoBlockSpec,
+  deleteWorkflowNet,
   generateWorkflowNetFromPrompt,
+  getWorkflowNet,
+  listWorkflowNets,
   resolveOrCreateDynamicWorkflowNet,
   startWorkflowNetRunAsync,
+  updateWorkflowNet,
 } from "./runtime/workflow-net.ts";
+import { MODULAR_LANES_ENVELOPE_KIND } from "./runtime/workflow-lanes-compiler.ts";
 import { buildRealWorkflowAgentExecutorForStore } from "./routes-ext.ts";
 import { resolveThreadExecutionWorkspace } from "./ai/runner.ts";
 import {
@@ -294,6 +309,8 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "browser_click", category: "browser", description: "在真实 Chrome Live Browser 指定坐标 (x, y) 模拟真实鼠标点击", surface: "browser" },
   { name: "browser_type", category: "browser", description: "在真实 Chrome Live Browser 当前焦点输入框中输入文本", surface: "browser" },
   { name: "create_workflow_net", category: "automation", description: "根据自然语言描述生成并保存可视化 Workflow Net 工作流网（支持常驻触发与临时编排 DAG）", surface: "doc_write" },
+  { name: "update_workflow_net", category: "automation", description: "按 netId 或 netName 更新已保存 Workflow Net 的名称、描述、节点、连线或模块化阶段配置", surface: "doc_write" },
+  { name: "delete_workflow_net", category: "automation", description: "按 netId 或 netName 删除已保存的自定义 Workflow Net（不可删除系统内置模板）", surface: "doc_write" },
   { name: "run_workflow_net", category: "automation", description: "通过 3pace 真实工作流引擎执行已保存或临时乐高编排的 Workflow Net（支持 netId / netName / dynamicBlocks），实时同步任务进度与审批卡", surface: "doc_write" },
   { name: "dispatch_parallel_tasks", category: "automation", description: "无需绑定工作流即可直接并行派发 2–5 个子任务给房间成员 Bot 或子代理执行并追踪任务 ID", surface: "doc_write" },
   { name: "start_blind_review", category: "automation", description: "向 2 个以上房间 Bot 发起独立盲选作答并汇总对比，避免互相干扰", surface: "doc_write" },
@@ -889,6 +906,8 @@ const EARLY_MUTATING_TOOLS = new Set([
   "schedule_wakeup",
   "save_memory",
   "create_workflow_net",
+  "update_workflow_net",
+  "delete_workflow_net",
   "run_workflow_net",
   "dispatch_parallel_tasks",
   "start_blind_review",
@@ -1097,6 +1116,26 @@ function evaluateEarlyMutatingToolGate(
 }
 
 export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInput): ToolInvokeResult {
+  const fdThreadId =
+    (typeof input.threadId === "string" && input.threadId.trim()) ||
+    (typeof input.args?.threadId === "string" && input.args.threadId.trim()) ||
+    "";
+  const fdBotId =
+    (typeof input.botId === "string" && input.botId.trim()) ||
+    (typeof input.args?.botId === "string" && input.args.botId.trim()) ||
+    "";
+  if (fdThreadId && fdBotId && getFrontDeskTurnState(fdThreadId, fdBotId)) {
+    const fdVerdict = checkFrontDeskToolCall(fdThreadId, fdBotId, input.tool);
+    if (!fdVerdict.allow) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "FRONT_DESK_HEAVY_TOOL_BLOCKED",
+        reason: `Front-desk turn cannot execute tool "${input.tool}" (${fdVerdict.reason}). Reply briefly to the user and dispatch heavy work to a background worker instead.`,
+      };
+    }
+  }
+
   if (EARLY_MUTATING_TOOLS.has(input.tool)) {
     const earlyBlocked = evaluateEarlyMutatingToolGate(store, input);
     if (earlyBlocked) return earlyBlocked;
@@ -1566,12 +1605,20 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     const targetOrigin = normalizeCredentialOrigin(rawUrl || rawSiteName);
     const liveBrowserOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(roomId));
 
-    // P1-3: 3-tier OTP resolution at challenge detection time
+    // P1-3: 3-tier OTP resolution at challenge detection time (with 4-tuple bound OTP ledger when challenge metadata is present)
     const hasOtpField = Boolean(rawFields?.some((f) => f && f.kind === "otp"));
     const isOtpChallenge = hasOtpField || rawOtpMode === "otp_permission" || rawOtpMode === "otp_manual";
+    const rawChallengeId =
+      typeof args.challengeId === "string" && args.challengeId.trim() ? args.challengeId.trim() : "";
+    const rawChallengeStartedAt =
+      typeof args.challengeStartedAt === "number" && Number.isFinite(args.challengeStartedAt)
+        ? args.challengeStartedAt
+        : undefined;
+    const hasChallengeMetadata = Boolean(rawChallengeId || rawChallengeStartedAt !== undefined);
     let resolvedOtpMode: "credentials" | "otp_permission" | "otp_manual" | undefined = rawOtpMode;
     let resolvedOtpSourceHint = typeof args.otpSourceHint === "string" ? args.otpSourceHint : undefined;
     let resolvedCanFetchEmailOtp = args.canFetchEmailOtp === true;
+    let ambiguousOtpStatus: "ambiguous_ask_human" | undefined;
 
     if (isOtpChallenge) {
       const otpRes = resolveOtpChallengeSync(
@@ -1579,6 +1626,9 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         {
           emailHint: rawEmailHint,
           siteName: rawSiteName || rawUrl,
+          siteDomain: targetOrigin || undefined,
+          challengeStartedAt: rawChallengeStartedAt,
+          allowOnce: args.allowOnce === true,
         },
         {
           hasConnectedGmail: () => hasConnectedComposioEmailSync(store),
@@ -1586,38 +1636,58 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       );
       if (otpRes.status === "auto_filled") {
         const otpFieldName = rawFields?.find((f) => f.kind === "otp")?.name ?? "otp";
-        if (!input._skipAsyncDispatch && targetOrigin && liveBrowserOrigin && liveBrowserOrigin === targetOrigin) {
-          void dispatchLiveBrowserAction(
-            {
-              action: "type",
-              selector: `input[name="${otpFieldName}"], input[id="${otpFieldName}"], input[autocomplete="one-time-code"]`,
-              text: otpRes.code,
-              roomId,
-              expectedOrigin: targetOrigin,
-              revealScreen: false,
-            },
-            store.dataDir,
-          ).catch(() => {});
+        let fillCode: string | null = otpRes.code;
+        let boundOtpRefId: string | undefined;
+        if (hasChallengeMetadata) {
+          const challengeKey: OtpChallengeKey = {
+            site: rawSiteName || rawUrl || targetOrigin,
+            account: rawEmailHint?.trim() ?? "",
+            challengeId: rawChallengeId || `chal_${roomId}_${rawChallengeStartedAt ?? Date.now()}`,
+            challengeStartedAt: rawChallengeStartedAt ?? Date.now(),
+          };
+          otpChallengeLedger.register(challengeKey);
+          boundOtpRefId = otpChallengeLedger.issueRef(challengeKey, otpRes.code, otpRes.messageId);
+          fillCode = otpChallengeLedger.redeemRef(boundOtpRefId, challengeKey);
         }
-        return {
-          ok: true,
-          status: "executed",
-          code: "OK",
-          data: {
-            otpAutoFilled: true,
-            tier: 1,
-            sourceLabel: otpRes.sourceLabel,
-            filledFields: [otpFieldName],
-          },
-        };
-      }
-      if (otpRes.status === "permission_required") {
+        if (fillCode) {
+          if (!input._skipAsyncDispatch && targetOrigin && liveBrowserOrigin && liveBrowserOrigin === targetOrigin) {
+            void dispatchLiveBrowserAction(
+              {
+                action: "type",
+                selector: `input[name="${otpFieldName}"], input[id="${otpFieldName}"], input[autocomplete="one-time-code"]`,
+                text: fillCode,
+                roomId,
+                expectedOrigin: targetOrigin,
+                revealScreen: false,
+              },
+              store.dataDir,
+            ).catch(() => {});
+          }
+          return {
+            ok: true,
+            status: "executed",
+            code: "OK",
+            data: {
+              otpAutoFilled: true,
+              tier: 1,
+              ...(boundOtpRefId ? { otpRefId: boundOtpRefId } : {}),
+              sourceLabel: otpRes.sourceLabel,
+              filledFields: [otpFieldName],
+            },
+          };
+        }
+        resolvedOtpMode = "otp_manual";
+        resolvedCanFetchEmailOtp = false;
+      } else if (otpRes.status === "permission_required") {
         resolvedOtpMode = "otp_permission";
         resolvedOtpSourceHint = otpRes.otpSourceHint;
         resolvedCanFetchEmailOtp = true;
       } else {
         resolvedOtpMode = "otp_manual";
         resolvedCanFetchEmailOtp = false;
+        if (otpRes.reason === "ambiguous_codes") {
+          ambiguousOtpStatus = "ambiguous_ask_human";
+        }
       }
     }
 
@@ -1696,7 +1766,12 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       reason: res.card.actionSummary,
       actionCard: res.card,
       needsYou: res.needsYou,
-      data: { cardId: res.card.id, messageId: res.message.id, threadId: res.threadId },
+      data: {
+        cardId: res.card.id,
+        messageId: res.message.id,
+        threadId: res.threadId,
+        ...(ambiguousOtpStatus ? { status: ambiguousOtpStatus, otpStatus: ambiguousOtpStatus } : {}),
+      },
     };
   }
 
@@ -1897,6 +1972,86 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
     });
     if (!res.ok) {
       return { ok: false, status: "confirmation_required", code: "WORKFLOW_NET_CREATE_FAILED", reason: res.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "update_workflow_net") {
+    const args = input.args ?? {};
+    const rawNetId = typeof args.netId === "string" ? args.netId.trim() : "";
+    const rawNetName = typeof args.netName === "string" ? args.netName.trim() : "";
+    let targetNet = rawNetId ? getWorkflowNet(store, rawNetId) : null;
+    if (!targetNet && rawNetName) {
+      const lower = rawNetName.toLowerCase();
+      const all = listWorkflowNets(store);
+      targetNet =
+        all.find((n) => n.name.trim().toLowerCase() === lower) ??
+        all.find((n) => n.name.trim().toLowerCase().includes(lower)) ??
+        null;
+    }
+    if (!targetNet) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "WORKFLOW_NET_NOT_FOUND",
+        reason: `未找到目标 Workflow Net（netId=${rawNetId || "空"}, netName=${rawNetName || "空"}）`,
+      };
+    }
+    const patchBody: Record<string, unknown> = {};
+    if (typeof args.name === "string" && args.name.trim()) patchBody.name = args.name.trim();
+    if ("description" in args) patchBody.description = typeof args.description === "string" ? args.description : undefined;
+    if (args.kind === "standing" || args.kind === "run") patchBody.kind = args.kind;
+    if (typeof args.enabled === "boolean") patchBody.enabled = args.enabled;
+    if ("threadId" in args) patchBody.threadId = typeof args.threadId === "string" ? args.threadId : null;
+    if ("projectId" in args) patchBody.projectId = typeof args.projectId === "string" ? args.projectId : null;
+    if (args.nodes !== undefined) {
+      patchBody.nodes = args.nodes;
+      if (Array.isArray(args.edges)) patchBody.edges = args.edges;
+    } else if (Array.isArray(args.modules)) {
+      patchBody.nodes = {
+        kind: MODULAR_LANES_ENVELOPE_KIND,
+        spec: {
+          ...(typeof args.name === "string" && args.name.trim() ? { name: args.name.trim() } : { name: targetNet.name }),
+          modules: args.modules,
+          ...(Array.isArray(args.lanes) ? { lanes: args.lanes } : {}),
+          ...(args.nodeConfigs && typeof args.nodeConfigs === "object" ? { nodeConfigs: args.nodeConfigs } : {}),
+          ...(typeof args.maxReworkRounds === "number" ? { maxReworkRounds: args.maxReworkRounds } : {}),
+        },
+      };
+    } else if (Array.isArray(args.edges)) {
+      patchBody.edges = args.edges;
+    }
+    const res = updateWorkflowNet(store, targetNet.id, patchBody);
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: "WORKFLOW_NET_UPDATE_FAILED", reason: res.error };
+    }
+    return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "delete_workflow_net") {
+    const args = input.args ?? {};
+    const rawNetId = typeof args.netId === "string" ? args.netId.trim() : "";
+    const rawNetName = typeof args.netName === "string" ? args.netName.trim() : "";
+    let targetNet = rawNetId ? getWorkflowNet(store, rawNetId) : null;
+    if (!targetNet && rawNetName) {
+      const lower = rawNetName.toLowerCase();
+      const all = listWorkflowNets(store);
+      targetNet =
+        all.find((n) => n.name.trim().toLowerCase() === lower) ??
+        all.find((n) => n.name.trim().toLowerCase().includes(lower)) ??
+        null;
+    }
+    if (!targetNet) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "WORKFLOW_NET_NOT_FOUND",
+        reason: `未找到目标 Workflow Net（netId=${rawNetId || "空"}, netName=${rawNetName || "空"}）`,
+      };
+    }
+    const res = deleteWorkflowNet(store, targetNet.id);
+    if (!res.ok) {
+      return { ok: false, status: "confirmation_required", code: "WORKFLOW_NET_DELETE_FAILED", reason: res.error };
     }
     return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
   }
@@ -4243,6 +4398,165 @@ export async function invokeBrowserToolAsync(
     default:
       return gate;
   }
+}
+
+export async function invokeRequestLoginCardAsync(
+  store: ThreePaceStore,
+  input: ToolInvokeInput,
+): Promise<ToolInvokeResult> {
+  const args = input.args ?? {};
+  const fdThreadId =
+    (typeof input.threadId === "string" && input.threadId.trim()) ||
+    (typeof args.threadId === "string" && args.threadId.trim()) ||
+    "";
+  const fdBotId =
+    (typeof input.botId === "string" && input.botId.trim()) ||
+    (typeof args.botId === "string" && args.botId.trim()) ||
+    "";
+  if (fdThreadId && fdBotId && getFrontDeskTurnState(fdThreadId, fdBotId)) {
+    const fdVerdict = checkFrontDeskToolCall(fdThreadId, fdBotId, input.tool);
+    if (!fdVerdict.allow) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "FRONT_DESK_HEAVY_TOOL_BLOCKED",
+        reason: `Front-desk turn cannot execute tool "${input.tool}" (${fdVerdict.reason}). Reply briefly to the user and dispatch heavy work to a background worker instead.`,
+      };
+    }
+  }
+
+  const rawSiteName = typeof args.siteName === "string" ? args.siteName : "";
+  const rawUrl = typeof args.url === "string" ? args.url : "";
+  const rawEmailHint = typeof args.emailHint === "string" ? args.emailHint : undefined;
+  const rawFields = Array.isArray(args.fields) ? (args.fields as LoginChallengeField[]) : undefined;
+  const rawOtpMode =
+    args.otpMode === "otp_permission" || args.otpMode === "otp_manual" || args.otpMode === "credentials"
+      ? args.otpMode
+      : undefined;
+  const hasOtpField = Boolean(rawFields?.some((f) => f && f.kind === "otp"));
+  const isOtpChallenge = hasOtpField || rawOtpMode === "otp_permission" || rawOtpMode === "otp_manual";
+  const rawChallengeId =
+    typeof args.challengeId === "string" && args.challengeId.trim() ? args.challengeId.trim() : "";
+  const rawChallengeStartedAt =
+    typeof args.challengeStartedAt === "number" && Number.isFinite(args.challengeStartedAt)
+      ? args.challengeStartedAt
+      : undefined;
+  const hasChallengeMetadata = Boolean(rawChallengeId || rawChallengeStartedAt !== undefined);
+
+  if (input.tool !== "request_login_card" || !isOtpChallenge || !hasChallengeMetadata) {
+    return invokeRegisteredTool(store, input);
+  }
+
+  const roomId = fdThreadId || "default";
+  const targetOrigin = normalizeCredentialOrigin(rawUrl || rawSiteName);
+  const liveBrowserOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(roomId));
+  const challengeKey: OtpChallengeKey = {
+    site: rawSiteName || rawUrl || targetOrigin,
+    account: rawEmailHint?.trim() ?? "",
+    challengeId: rawChallengeId || `chal_${roomId}_${rawChallengeStartedAt ?? Date.now()}`,
+    challengeStartedAt: rawChallengeStartedAt ?? Date.now(),
+  };
+
+  const deps = createStoreOtpResolverDeps(store, {
+    hasConnectedGmail: () => hasConnectedComposioEmailSync(store),
+    fetchGmailMessages: async () => ({ ok: false }),
+  });
+  const boundRes = await resolveBoundOtp(
+    challengeKey,
+    { allowOnce: args.allowOnce === true },
+    deps,
+    otpChallengeLedger,
+  );
+
+  if (boundRes.status === "resolved") {
+    const otpFieldName = rawFields?.find((f) => f.kind === "otp")?.name ?? "otp";
+    const redeemedCode = otpChallengeLedger.redeemRef(boundRes.otpRefId, challengeKey);
+    if (redeemedCode) {
+      if (!input._skipAsyncDispatch && targetOrigin && liveBrowserOrigin && liveBrowserOrigin === targetOrigin) {
+        await dispatchLiveBrowserAction(
+          {
+            action: "type",
+            selector: `input[name="${otpFieldName}"], input[id="${otpFieldName}"], input[autocomplete="one-time-code"]`,
+            text: redeemedCode,
+            roomId,
+            expectedOrigin: targetOrigin,
+            revealScreen: false,
+          },
+          store.dataDir,
+        ).catch(() => {});
+      }
+      return {
+        ok: true,
+        status: "executed",
+        code: "OK",
+        data: {
+          otpAutoFilled: true,
+          tier: 1,
+          otpRefId: boundRes.otpRefId,
+          sourceLabel: boundRes.sourceLabel,
+          filledFields: [otpFieldName],
+        },
+      };
+    }
+  }
+
+  let resolvedOtpMode: "credentials" | "otp_permission" | "otp_manual" | undefined = rawOtpMode;
+  let resolvedOtpSourceHint = typeof args.otpSourceHint === "string" ? args.otpSourceHint : undefined;
+  let resolvedCanFetchEmailOtp = args.canFetchEmailOtp === true;
+  if (boundRes.status === "permission_required") {
+    resolvedOtpMode = "otp_permission";
+    resolvedOtpSourceHint = boundRes.otpSourceHint;
+    resolvedCanFetchEmailOtp = true;
+  } else {
+    resolvedOtpMode = "otp_manual";
+    resolvedCanFetchEmailOtp = false;
+  }
+
+  const cardRes = createLoginChallengeCard(store, {
+    threadId: fdThreadId || input.threadId,
+    botId: fdBotId || input.botId,
+    appId: typeof args.appId === "string" ? args.appId : undefined,
+    siteName: rawSiteName,
+    url: rawUrl,
+    fields: rawFields,
+    canFetchEmailOtp: resolvedCanFetchEmailOtp,
+    emailHint: rawEmailHint,
+    actionSummary: typeof args.actionSummary === "string" ? args.actionSummary : undefined,
+    rememberable: args.rememberable !== false,
+    otpMode: resolvedOtpMode,
+    otpSourceHint: resolvedOtpSourceHint,
+  });
+  if (!cardRes.ok) {
+    return {
+      ok: false,
+      status: "login_required",
+      code: boundRes.status === "ambiguous_ask_human" ? "AMBIGUOUS_OTP_ASK_HUMAN" : "INVALID_ARGS",
+      reason: cardRes.error,
+      ...(boundRes.status === "ambiguous_ask_human"
+        ? { data: { status: "ambiguous_ask_human", candidateCount: boundRes.candidateCount } }
+        : {}),
+    };
+  }
+  return {
+    ok: true,
+    status: "login_required",
+    code: boundRes.status === "ambiguous_ask_human" ? "AMBIGUOUS_OTP_ASK_HUMAN" : "LOGIN_CHALLENGE_REQUIRED",
+    reason: cardRes.card.actionSummary,
+    actionCard: cardRes.card,
+    needsYou: cardRes.needsYou,
+    data: {
+      cardId: cardRes.card.id,
+      messageId: cardRes.message.id,
+      threadId: cardRes.threadId,
+      ...(boundRes.status === "ambiguous_ask_human"
+        ? {
+            status: "ambiguous_ask_human",
+            otpStatus: "ambiguous_ask_human",
+            candidateCount: boundRes.candidateCount,
+          }
+        : {}),
+    },
+  };
 }
 
 function botBelongsToThread(snap: AppBootstrapSnapshot, botId: string | undefined, threadId: string): boolean {

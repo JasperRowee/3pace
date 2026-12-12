@@ -85,15 +85,32 @@ function playSoftChime(): void {
   }
 }
 
-function fireDesktopNotification(title: string, body: string, onClick?: () => void, threadId?: string): void {
+function fireDesktopNotification(
+  title: string,
+  body: string,
+  onClick?: () => void,
+  threadId?: string,
+  dedupeKey?: string,
+): void {
   try {
     if (typeof window === "undefined") return;
     if (window.localStorage.getItem("3pace-notifications") === "false") return;
     const trimmedBody = body.slice(0, 140);
     const nativeShow = window.threePace?.showNotification;
     if (typeof nativeShow === "function") {
-      void nativeShow({ title, body: trimmedBody, ...(threadId ? { threadId } : {}), silent: true });
-      playSoftChime();
+      void nativeShow({
+        title,
+        body: trimmedBody,
+        ...(threadId ? { threadId } : {}),
+        ...(dedupeKey ? { dedupeKey } : {}),
+        silent: true,
+      }).then((res: { ok?: boolean; deduplicated?: boolean } | undefined) => {
+        if (!res?.deduplicated) playSoftChime();
+      }).catch(() => {});
+      return;
+    }
+    // Avoid duplicate notifications with host IDE/browser icon when viewing localhost in an external browser/webview
+    if (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") {
       return;
     }
     if (!("Notification" in window)) return;
@@ -1077,6 +1094,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                 setActiveThreadId(ev.threadId);
               },
               ev.threadId,
+              `msg:${ev.messageId}`,
             );
           }
           scheduleDebouncedRefresh();
@@ -1149,6 +1167,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                     setActiveThreadId(evThreadId);
                   },
                   evThreadId,
+                  `action:${incoming.id}`,
                 );
               }
             } else if (incoming.kind === "task_card" || incoming.liveTaskCard) {
@@ -1201,6 +1220,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                       setActiveThreadId(evThreadId);
                     },
                     evThreadId,
+                    `msg:${incoming.id}`,
                   );
                 }
               }
@@ -1232,6 +1252,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
                     setActiveThreadId(evThreadId);
                   },
                   evThreadId,
+                  `msg:${incoming.id}`,
                 );
               }
             }

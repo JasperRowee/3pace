@@ -21,6 +21,7 @@ import { resumeInterruptedLoopsOnStartup, stopAllLoopTimers } from "./runtime/lo
 import { stopAllProcesses } from "./runtime/process-runner.ts";
 import { closeAllTerminalSessions } from "./runtime/pty-sessions.ts";
 import { RemoteAccessManager } from "./runtime/remote-access.ts";
+import { remoteWebRtcSignaling } from "./runtime/remote-webrtc-signaling.ts";
 import { RoutineScheduler } from "./runtime/scheduler.ts";
 import { setUpdaterEventBroadcaster } from "./runtime/updater.ts";
 import { hydrateWakeupWatchers, stopAllWakeupWatchers } from "./runtime/wakeups.ts";
@@ -244,6 +245,7 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
       interruptedResumeTimers.length = 0;
       stopAllProcesses();
       closeAllTerminalSessions();
+      remoteWebRtcSignaling.dispose();
       await stopLiveBrowser();
       stopCloudSyncLoop(store);
       stopAllWakeupWatchers();

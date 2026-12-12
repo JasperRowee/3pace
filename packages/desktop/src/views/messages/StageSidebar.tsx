@@ -13,6 +13,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { DockFilesTab, DockTerminalTab, DockWebTab } from "./DockTaskAndLive.tsx";
+import { HtmlMiniAppFrame } from "./HtmlMiniAppFrame.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
 
 export type StageTabKind = "terminal" | "screen" | "files" | "miniapp";
@@ -175,10 +176,8 @@ function StageMiniAppViewport() {
             </div>
           )
         ) : chosen?.kind === "html" ? (
-          <iframe
-            title={chosen.name}
-            sandbox="allow-scripts allow-forms"
-            srcDoc={chosen.htmlContent ?? ""}
+          <HtmlMiniAppFrame
+            app={chosen}
             className="min-h-[240px] w-full flex-1 rounded-[8px] bg-white"
             style={{ border: "0.5px solid var(--edge-hairline)" }}
           />

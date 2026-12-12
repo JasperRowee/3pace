@@ -4609,7 +4609,7 @@ export function ChatMailShell() {
                   ) : (
                     systemNotifications.map((item) => {
                       const isAlert = /异常|失败|error|timeout/i.test(
-                        `${item.title ?? ""} ${item.summary ?? ""}`,
+                        `${item.title ?? ""} ${item.summary ?? item.preview ?? ""}`,
                       );
                       return (
                         <div key={item.id} className="flex items-start gap-2.5">

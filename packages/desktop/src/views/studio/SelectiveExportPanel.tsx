@@ -1,6 +1,8 @@
 import { Badge, Button, Checkbox } from "@3pace/ui";
 import { Check, Copy, Download, ShieldCheck } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { Bot, MiniAppItem, SkillItem } from "@3pace/shared";
+import { desktopApi, isFieldOmitted } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 
 export function redactSecrets(text?: string | null): string {
@@ -22,142 +24,272 @@ export function SelectiveExportPanel() {
   const [incRoutines, setIncRoutines] = useState(true);
   const [incMiniApps, setIncMiniApps] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [hydrating, setHydrating] = useState(false);
+  const [hydrationError, setHydrationError] = useState<string | null>(null);
+  const [hydratedBots, setHydratedBots] = useState<Record<string, Bot>>({});
+  const [hydratedSkills, setHydratedSkills] = useState<Record<string, SkillItem>>({});
+  const [hydratedMiniApps, setHydratedMiniApps] = useState<Record<string, MiniAppItem>>({});
 
-  const exportedJson = useMemo(() => {
-    const bundle: Record<string, unknown> = {
-      schema: "3pace.selective-bundle.v2",
-      backupCompatible: true,
-      exportedAt: new Date().toISOString(),
-      securityNote: "Secrets, API keys, cookies, chat history, and owner-private memory are strictly excluded.",
-    };
+  const hydrateMissingForExport = useCallback(async () => {
+    const botsToFetch = incBots
+      ? (snapshot.bots ?? []).filter(
+          (b) =>
+            (isFieldOmitted(b, "memoryGeneral") || isFieldOmitted(b, "systemPrompt") || !b.memoryGeneral) &&
+            !hydratedBots[b.id],
+        )
+      : [];
+    const skillsToFetch = incSkills
+      ? (snapshot.skills ?? []).filter(
+          (s) => s.installed && (isFieldOmitted(s, "contentMd") || !s.contentMd) && !hydratedSkills[s.id],
+        )
+      : [];
+    const miniAppsToFetch = incMiniApps
+      ? (snapshot.miniApps ?? []).filter(
+          (m) =>
+            (isFieldOmitted(m, "htmlContent") || (m.kind === "html" && !m.htmlContent)) &&
+            !hydratedMiniApps[m.id],
+        )
+      : [];
 
-    if (incBots) {
-      const exportedBots = (snapshot.bots ?? []).map((b) => ({
-        id: b.id,
-        name: b.name,
-        title: b.title,
-        engine: b.engine,
-        model: b.model,
-        avatarShape: b.avatarShape,
-        avatarColor: b.avatarColor,
-        memoryGeneral: redactSecrets(b.memoryGeneral),
-        systemPrompt: redactSecrets(b.systemPrompt),
-      }));
-      bundle.botTemplates = exportedBots;
-    }
-
-    if (incSkills) {
-      bundle.skills = (snapshot.skills ?? [])
-        .filter((s) => s.installed)
-        .map((s) => ({
-          id: s.id,
-          name: s.name,
-          slug: s.slug,
-          version: s.version,
-          author: s.author,
-          installed: true,
-          description: redactSecrets(s.description),
-          category: s.category ?? null,
-          isSuperpowerPreset: Boolean(s.isSuperpowerPreset),
-          contentMd: redactSecrets(s.contentMd),
-          modelRules: (s.modelRules ?? []).map((rule) => ({
-            id: rule.id,
-            targetType: rule.targetType,
-            targetValue: rule.targetValue,
-            action: rule.action,
-            anchorText: rule.anchorText ? redactSecrets(rule.anchorText) : undefined,
-            replacementMd: rule.replacementMd ? redactSecrets(rule.replacementMd) : undefined,
-          })),
-        }));
-    }
-
-    if (incThinkingPresets) {
-      bundle.activeThinkingPresetId = snapshot.activeThinkingPresetId ?? null;
-      bundle.thinkingPresets = {
-        activeThinkingPresetId: snapshot.activeThinkingPresetId ?? null,
-        presets: (snapshot.thinkingPresets ?? []).map((preset) => ({
-          id: preset.id,
-          name: preset.name,
-          description: preset.description ? redactSecrets(preset.description) : undefined,
-          slotSkillMap: preset.slotSkillMap ?? {},
-          isBuiltIn: Boolean(preset.isBuiltIn),
-        })),
+    if (botsToFetch.length === 0 && skillsToFetch.length === 0 && miniAppsToFetch.length === 0) {
+      setHydrationError(null);
+      return {
+        bots: hydratedBots,
+        skills: hydratedSkills,
+        miniApps: hydratedMiniApps,
+        failedItems: [] as string[],
       };
     }
 
-    if (incWorkflows) {
-      bundle.workflows = (snapshot.workflows ?? []).map((wf) => ({
-        id: wf.id,
-        name: wf.name,
-        description: wf.description ? redactSecrets(wf.description) : undefined,
-        steps: (wf.steps ?? []).map((step) => ({
-          id: step.id,
-          title: step.title,
-          botId: step.botId,
-          instruction: redactSecrets(step.instruction),
-          requireApproval: Boolean(step.requireApproval),
-        })),
-      }));
-    }
+    setHydrating(true);
+    try {
+      const [fetchedBots, fetchedSkills, fetchedMiniApps] = await Promise.all([
+        Promise.all(
+          botsToFetch.map(async (b) => {
+            try {
+              const full = await desktopApi.fetchBotById(b.id);
+              return { item: b, full };
+            } catch {
+              return { item: b, full: null };
+            }
+          }),
+        ),
+        Promise.all(
+          skillsToFetch.map(async (s) => {
+            try {
+              const full = await desktopApi.fetchSkillById(s.id);
+              return { item: s, full };
+            } catch {
+              return { item: s, full: null };
+            }
+          }),
+        ),
+        Promise.all(
+          miniAppsToFetch.map(async (m) => {
+            try {
+              const full = await desktopApi.fetchMiniAppById(m.id);
+              return { item: m, full };
+            } catch {
+              return { item: m, full: null };
+            }
+          }),
+        ),
+      ]);
 
-    if (incProjects) {
-      const exportedProjects = (snapshot.projects ?? []).map((p) => ({
-        id: p.id,
-        name: p.name,
-        description: redactSecrets(p.description),
-        sharedMarkdown: redactSecrets(p.sharedMarkdown),
-        contentPolicy: p.contentPolicy,
-      }));
-      bundle.projectSpecs = exportedProjects;
-    }
+      const failedItems: string[] = [];
+      const nextBots: Record<string, Bot> = { ...hydratedBots };
+      for (const { item, full } of fetchedBots) {
+        if (full && !isFieldOmitted(full, "memoryGeneral") && !isFieldOmitted(full, "systemPrompt")) {
+          nextBots[full.id] = full;
+        } else {
+          failedItems.push(`AI 成员「${item.name}」`);
+        }
+      }
+      const nextSkills: Record<string, SkillItem> = { ...hydratedSkills };
+      for (const { item, full } of fetchedSkills) {
+        if (full && !isFieldOmitted(full, "contentMd")) {
+          nextSkills[full.id] = full;
+        } else {
+          failedItems.push(`技能「${item.name}」`);
+        }
+      }
+      const nextMiniApps: Record<string, MiniAppItem> = { ...hydratedMiniApps };
+      for (const { item, full } of fetchedMiniApps) {
+        if (full && !isFieldOmitted(full, "htmlContent")) {
+          nextMiniApps[full.id] = full;
+        } else {
+          failedItems.push(`小程序「${item.name}」`);
+        }
+      }
 
-    if (incRoutines) {
-      bundle.routines = (snapshot.routines ?? []).map((r) => ({
-        id: r.id,
-        name: r.name,
-        botId: r.botId,
-        projectId: r.projectId ?? null,
-        scheduleLabel: r.scheduleLabel,
-        cronExpr: r.cronExpr,
-        timezone: r.timezone,
-        channel: r.channel,
-        prompt: redactSecrets(r.prompt),
-        enabled: r.enabled,
-      }));
+      setHydratedBots(nextBots);
+      setHydratedSkills(nextSkills);
+      setHydratedMiniApps(nextMiniApps);
+      if (failedItems.length > 0) {
+        setHydrationError(
+          `以下所选项目加载完整内容失败，已中止导出以避免生成残缺备份：${failedItems.join("、")}`,
+        );
+      } else {
+        setHydrationError(null);
+      }
+      return { bots: nextBots, skills: nextSkills, miniApps: nextMiniApps, failedItems };
+    } finally {
+      setHydrating(false);
     }
+  }, [incBots, incSkills, incMiniApps, snapshot.bots, snapshot.skills, snapshot.miniApps, hydratedBots, hydratedSkills, hydratedMiniApps]);
 
-    if (incMiniApps) {
-      bundle.miniApps = (snapshot.miniApps ?? []).map((m) => ({
-        id: m.id,
-        name: m.name,
-        description: redactSecrets(m.description),
-        kind: m.kind,
-        appKind: m.appKind,
-        url: m.url ? redactSecrets(m.url) : undefined,
-        htmlContent: m.htmlContent ? redactSecrets(m.htmlContent) : undefined,
-      }));
-    }
+  useEffect(() => {
+    void hydrateMissingForExport();
+  }, [incBots, incSkills, incMiniApps, snapshot.bots, snapshot.skills, snapshot.miniApps]);
 
-    return JSON.stringify(bundle, null, 2);
-  }, [
-    snapshot,
-    incBots,
-    incSkills,
-    incThinkingPresets,
-    incWorkflows,
-    incProjects,
-    incRoutines,
-    incMiniApps,
-  ]);
+  const buildBundleJson = useCallback(
+    (maps: { bots: Record<string, Bot>; skills: Record<string, SkillItem>; miniApps: Record<string, MiniAppItem> }) => {
+      const bundle: Record<string, unknown> = {
+        schema: "3pace.selective-bundle.v2",
+        backupCompatible: true,
+        exportedAt: new Date().toISOString(),
+        securityNote: "Secrets, API keys, cookies, chat history, and owner-private memory are strictly excluded.",
+      };
+
+      if (incBots) {
+        const exportedBots = (snapshot.bots ?? []).map((raw) => {
+          const b = maps.bots[raw.id] ?? raw;
+          return {
+            id: b.id,
+            name: b.name,
+            title: b.title,
+            engine: b.engine,
+            model: b.model,
+            avatarShape: b.avatarShape,
+            avatarColor: b.avatarColor,
+            memoryGeneral: redactSecrets(b.memoryGeneral),
+            systemPrompt: redactSecrets(b.systemPrompt),
+          };
+        });
+        bundle.botTemplates = exportedBots;
+      }
+
+      if (incSkills) {
+        bundle.skills = (snapshot.skills ?? [])
+          .filter((s) => s.installed)
+          .map((raw) => {
+            const s = maps.skills[raw.id] ?? raw;
+            return {
+              id: s.id,
+              name: s.name,
+              slug: s.slug,
+              version: s.version,
+              author: s.author,
+              installed: true,
+              description: redactSecrets(s.description),
+              category: s.category ?? null,
+              isSuperpowerPreset: Boolean(s.isSuperpowerPreset),
+              contentMd: redactSecrets(s.contentMd),
+              modelRules: (s.modelRules ?? []).map((rule) => ({
+                id: rule.id,
+                targetType: rule.targetType,
+                targetValue: rule.targetValue,
+                action: rule.action,
+                anchorText: rule.anchorText ? redactSecrets(rule.anchorText) : undefined,
+                replacementMd: rule.replacementMd ? redactSecrets(rule.replacementMd) : undefined,
+              })),
+            };
+          });
+      }
+
+      if (incThinkingPresets) {
+        bundle.activeThinkingPresetId = snapshot.activeThinkingPresetId ?? null;
+        bundle.thinkingPresets = {
+          activeThinkingPresetId: snapshot.activeThinkingPresetId ?? null,
+          presets: (snapshot.thinkingPresets ?? []).map((preset) => ({
+            id: preset.id,
+            name: preset.name,
+            description: preset.description ? redactSecrets(preset.description) : undefined,
+            slotSkillMap: preset.slotSkillMap ?? {},
+            isBuiltIn: Boolean(preset.isBuiltIn),
+          })),
+        };
+      }
+
+      if (incWorkflows) {
+        bundle.workflows = (snapshot.workflows ?? []).map((wf) => ({
+          id: wf.id,
+          name: wf.name,
+          description: wf.description ? redactSecrets(wf.description) : undefined,
+          steps: (wf.steps ?? []).map((step) => ({
+            id: step.id,
+            title: step.title,
+            botId: step.botId,
+            instruction: redactSecrets(step.instruction),
+            requireApproval: Boolean(step.requireApproval),
+          })),
+        }));
+      }
+
+      if (incProjects) {
+        const exportedProjects = (snapshot.projects ?? []).map((p) => ({
+          id: p.id,
+          name: p.name,
+          description: redactSecrets(p.description),
+          sharedMarkdown: redactSecrets(p.sharedMarkdown),
+          contentPolicy: p.contentPolicy,
+        }));
+        bundle.projectSpecs = exportedProjects;
+      }
+
+      if (incRoutines) {
+        bundle.routines = (snapshot.routines ?? []).map((r) => ({
+          id: r.id,
+          name: r.name,
+          botId: r.botId,
+          projectId: r.projectId ?? null,
+          scheduleLabel: r.scheduleLabel,
+          cronExpr: r.cronExpr,
+          timezone: r.timezone,
+          channel: r.channel,
+          prompt: redactSecrets(r.prompt),
+          enabled: r.enabled,
+        }));
+      }
+
+      if (incMiniApps) {
+        bundle.miniApps = (snapshot.miniApps ?? []).map((raw) => {
+          const m = maps.miniApps[raw.id] ?? raw;
+          return {
+            id: m.id,
+            name: m.name,
+            description: redactSecrets(m.description),
+            kind: m.kind,
+            appKind: m.appKind,
+            url: m.url ? redactSecrets(m.url) : undefined,
+            htmlContent: m.htmlContent ? redactSecrets(m.htmlContent) : undefined,
+          };
+        });
+      }
+
+      return JSON.stringify(bundle, null, 2);
+    },
+    [snapshot, incBots, incSkills, incThinkingPresets, incWorkflows, incProjects, incRoutines, incMiniApps],
+  );
+
+  const exportedJson = useMemo(
+    () => buildBundleJson({ bots: hydratedBots, skills: hydratedSkills, miniApps: hydratedMiniApps }),
+    [buildBundleJson, hydratedBots, hydratedSkills, hydratedMiniApps],
+  );
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(exportedJson);
+    const maps = await hydrateMissingForExport();
+    if (maps.failedItems.length > 0) return;
+    await navigator.clipboard.writeText(buildBundleJson(maps));
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   };
 
-  const handleDownload = () => {
-    const blob = new Blob([exportedJson], { type: "application/json;charset=utf-8;" });
+  const handleDownload = async () => {
+    const maps = await hydrateMissingForExport();
+    if (maps.failedItems.length > 0) return;
+    const json = buildBundleJson(maps);
+    const blob = new Blob([json], { type: "application/json;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -195,6 +327,27 @@ export function SelectiveExportPanel() {
           <Checkbox checked={incMiniApps} onChange={setIncMiniApps} label="小程序模板" />
         </div>
 
+        {hydrationError ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-[12px]"
+            style={{
+              background: "var(--bg-subtle)",
+              border: "0.5px solid var(--edge-hairline)",
+              color: "var(--status-danger)",
+            }}
+          >
+            <span>{hydrationError}</span>
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={hydrating}
+              onClick={() => void hydrateMissingForExport()}
+            >
+              {hydrating ? "重试中…" : "重试加载"}
+            </Button>
+          </div>
+        ) : null}
+
         <div
           className="flex flex-wrap items-center justify-between gap-2 pt-3"
           style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
@@ -203,11 +356,11 @@ export function SelectiveExportPanel() {
             导出的 JSON 含标准备份 ID，可直接通过「设置 → 数据 → 导入备份」恢复或分享给团队成员。
           </span>
           <div className="flex items-center gap-2">
-            <Button size="sm" variant="secondary" onClick={() => void handleCopy()}>
+            <Button size="sm" variant="secondary" disabled={hydrating} onClick={() => void handleCopy()}>
               {copied ? <Check size={13} /> : <Copy size={13} />}
-              {copied ? "已复制 JSON" : "复制 JSON"}
+              {hydrating ? "加载完整内容…" : copied ? "已复制 JSON" : "复制 JSON"}
             </Button>
-            <Button size="sm" variant="primary" onClick={handleDownload}>
+            <Button size="sm" variant="primary" disabled={hydrating} onClick={() => void handleDownload()}>
               <Download size={13} />
               下载模板包
             </Button>

@@ -103,7 +103,14 @@ export interface LiteSnapshotKernelState {
 
 export type LiteBootstrapSnapshot = LiteSnapshot<AppBootstrapSnapshot> & {
   readonly kernel: LiteSnapshotKernelState;
+  readonly omitted?: readonly string[];
 };
+
+export function isFieldOmitted(item: unknown, field: string): boolean {
+  if (!item || typeof item !== "object") return false;
+  const omitted = (item as { omitted?: unknown }).omitted;
+  return Array.isArray(omitted) && omitted.includes(field);
+}
 
 export interface ThreadMessagesPage {
   ok: boolean;
@@ -485,6 +492,48 @@ export const desktopApi = {
       `/api/inbox/${encodeURIComponent(itemId)}`,
     );
     return res.ok && res.data?.ok !== false && res.data?.item ? res.data.item : null;
+  },
+
+  async fetchMiniAppById(id: string): Promise<MiniAppItem | null> {
+    if (!id || id === "sdk.js") return null;
+    const res = await reqJson<{ ok?: boolean; app?: MiniAppItem; error?: string }>(
+      `/api/mini-apps/${encodeURIComponent(id)}`,
+    );
+    return res.ok && res.data?.ok !== false && res.data?.app ? res.data.app : null;
+  },
+
+  async fetchSkillById(skillId: string): Promise<SkillItem | null> {
+    if (!skillId) return null;
+    const res = await reqJson<{
+      ok?: boolean;
+      skill?: SkillItem;
+      id?: string;
+      name?: string;
+      slug?: string;
+      description?: string;
+      contentMd?: string;
+      error?: string;
+    }>(`/api/skills/${encodeURIComponent(skillId)}`);
+    if (!res.ok || !res.data || res.data.ok === false) return null;
+    if (res.data.skill) return res.data.skill;
+    if (res.data.id) {
+      return {
+        id: res.data.id,
+        name: res.data.name ?? "",
+        slug: res.data.slug ?? "",
+        description: res.data.description ?? "",
+        contentMd: res.data.contentMd ?? "",
+      } as SkillItem;
+    }
+    return null;
+  },
+
+  async fetchBotById(botId: string): Promise<Bot | null> {
+    if (!botId) return null;
+    const res = await reqJson<{ ok?: boolean; bot?: Bot; error?: string }>(
+      `/api/bots/${encodeURIComponent(botId)}`,
+    );
+    return res.ok && res.data?.ok !== false && res.data?.bot ? res.data.bot : null;
   },
 
   subscribeEvents(onEvent: (ev: ServerEvent) => void, onStatus?: (connected: boolean) => void): () => void {

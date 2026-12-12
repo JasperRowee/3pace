@@ -9,6 +9,7 @@ import {
   type RuntimeEnvironmentStatus,
 } from "@3pace/shared";
 import { Badge, BotAvatar, Button, cn } from "@3pace/ui";
+import { HtmlMiniAppFrame } from "./HtmlMiniAppFrame.tsx";
 import {
   AtSign,
   Check,
@@ -1448,10 +1449,8 @@ export function BotScreenModal({
                 }}
               >
                 {chosenApp?.kind === "html" ? (
-                  <iframe
-                    title={chosenApp.name}
-                    sandbox="allow-scripts allow-forms"
-                    srcDoc={chosenApp.htmlContent ?? ""}
+                  <HtmlMiniAppFrame
+                    app={chosenApp}
                     className="h-full w-full flex-1 border-0 bg-white"
                   />
                 ) : chosenApp?.kind === "url" && chosenApp.url ? (

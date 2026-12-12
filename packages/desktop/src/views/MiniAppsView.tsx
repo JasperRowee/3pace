@@ -74,7 +74,7 @@ import { createPortal } from "react-dom";
 import { EmptyState } from "../components/Page.tsx";
 import { ShareAccessModal } from "../components/ShareAccessModal.tsx";
 import type { ElectronWebviewElement } from "../env.d.ts";
-import { desktopApi, normalizeNodeId, type StoreCatalogApp } from "../lib/api.ts";
+import { desktopApi, isFieldOmitted, normalizeNodeId, type StoreCatalogApp } from "../lib/api.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { executeWebviewDomCommand } from "../lib/webviewDomBridge.ts";
 import { useAppState } from "../state/AppStateContext.tsx";
@@ -1814,6 +1814,10 @@ function MiniAppEditorModal({
   const [projectId, setProjectId] = useState<string>("");
   const [url, setUrl] = useState("https://");
   const [htmlContent, setHtmlContent] = useState("");
+  const [htmlHydrationState, setHtmlHydrationState] = useState<"ready" | "loading" | "error">("ready");
+  const [htmlLoadError, setHtmlLoadError] = useState<string | null>(null);
+  const [htmlDirty, setHtmlDirty] = useState(false);
+  const [htmlRetryNonce, setHtmlRetryNonce] = useState(0);
   const [localPath, setLocalPath] = useState("");
   const [startCommand, setStartCommand] = useState("");
   const [iconMode, setIconMode] = useState<MiniAppIconMode>("auto");
@@ -1849,6 +1853,7 @@ function MiniAppEditorModal({
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     const current = editingAppRef.current;
     setActiveTab("basic");
     setFaviconHint(null);
@@ -1869,7 +1874,33 @@ function MiniAppEditorModal({
       setDescription(current.description ?? "");
       setProjectId(current.projectId ?? "");
       setUrl(current.url ?? (inferredKind === "web" ? "https://" : ""));
-      setHtmlContent(current.htmlContent ?? "");
+      setHtmlDirty(false);
+      setHtmlLoadError(null);
+      if (current.kind === "html" && (isFieldOmitted(current, "htmlContent") || !current.htmlContent)) {
+        setHtmlContent("");
+        setHtmlHydrationState("loading");
+        void desktopApi
+          .fetchMiniAppById(current.id)
+          .then((full) => {
+            if (cancelled) return;
+            if (!full || isFieldOmitted(full, "htmlContent") || typeof full.htmlContent !== "string") {
+              setHtmlHydrationState("error");
+              setHtmlLoadError("加载 HTML 源码失败，已锁定源码编辑以防覆盖。可点击重试，或仅保存基本信息。");
+              return;
+            }
+            setHtmlContent(full.htmlContent);
+            setHtmlHydrationState("ready");
+            setHtmlLoadError(null);
+          })
+          .catch(() => {
+            if (cancelled) return;
+            setHtmlHydrationState("error");
+            setHtmlLoadError("加载 HTML 源码失败，已锁定源码编辑以防覆盖。可点击重试，或仅保存基本信息。");
+          });
+      } else {
+        setHtmlContent(current.htmlContent ?? "");
+        setHtmlHydrationState("ready");
+      }
       setLocalPath(current.localPath ?? "");
       setStartCommand(current.startCommand ?? "");
       setIconMode(current.iconMode === "preset" ? "preset" : "auto");
@@ -1905,6 +1936,9 @@ function MiniAppEditorModal({
       setProjectId("");
       setUrl("https://");
       setHtmlContent("");
+      setHtmlHydrationState("ready");
+      setHtmlLoadError(null);
+      setHtmlDirty(false);
       setLocalPath("");
       setStartCommand("");
       setIconMode("auto");
@@ -1917,7 +1951,47 @@ function MiniAppEditorModal({
       setAllowedBotIds([]);
       setAutomations([]);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [open, editingAppIdKey]);
+
+  const handleRetryHtmlLoad = useCallback(() => {
+    const current = editingAppRef.current;
+    if (!current || current.kind !== "html") return;
+    setHtmlRetryNonce((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!open || htmlRetryNonce === 0) return;
+    const current = editingAppRef.current;
+    if (!current || current.kind !== "html") return;
+    let cancelled = false;
+    setHtmlHydrationState("loading");
+    setHtmlLoadError(null);
+    void desktopApi
+      .fetchMiniAppById(current.id)
+      .then((full) => {
+        if (cancelled) return;
+        if (!full || isFieldOmitted(full, "htmlContent") || typeof full.htmlContent !== "string") {
+          setHtmlHydrationState("error");
+          setHtmlLoadError("加载 HTML 源码失败，已锁定源码编辑以防覆盖。可点击重试，或仅保存基本信息。");
+          return;
+        }
+        setHtmlContent(full.htmlContent);
+        setHtmlDirty(false);
+        setHtmlHydrationState("ready");
+        setHtmlLoadError(null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setHtmlHydrationState("error");
+        setHtmlLoadError("加载 HTML 源码失败，已锁定源码编辑以防覆盖。可点击重试，或仅保存基本信息。");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, htmlRetryNonce]);
 
   const projectOptions = useMemo(
     () => [
@@ -1930,8 +2004,10 @@ function MiniAppEditorModal({
   const handleSourceKindChange = (nextSource: "url" | "html") => {
     setSourceKind(nextSource);
     if (nextSource === "html") {
-      if (!htmlContent.trim()) {
+      const isExistingHtml = editingApp?.kind === "html";
+      if (!isExistingHtml && !htmlContent.trim()) {
         setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE);
+        setHtmlDirty(true);
       }
       if (appKind === "web") setAppKind("ide");
       if (iconMode === "preset") setIconPreset("code");
@@ -2058,6 +2134,18 @@ function MiniAppEditorModal({
         isolateSession,
         ...(botAccessScope === "selected" ? { allowedBotIds } : { allowedBotIds: undefined }),
       };
+      const isExistingHtml = editingApp?.kind === "html";
+      const htmlPatch =
+        sourceKind === "html"
+          ? isExistingHtml
+            ? htmlHydrationState === "ready" && htmlDirty
+              ? { htmlContent, html: htmlContent }
+              : {}
+            : {
+                htmlContent: htmlContent || DEFAULT_HTML_MINIAPP_TEMPLATE,
+                html: htmlContent || DEFAULT_HTML_MINIAPP_TEMPLATE,
+              }
+          : {};
       const payload: Partial<MiniAppItem> & { html?: string } = {
         name: name.trim(),
         description: description.trim(),
@@ -2065,12 +2153,7 @@ function MiniAppEditorModal({
         appKind: sourceKind === "html" ? (appKind === "automation" ? "automation" : "ide") : appKind,
         projectId: projectId || null,
         url: sourceKind === "url" ? cleanUrl || undefined : cleanUrl || undefined,
-        ...(sourceKind === "html"
-          ? {
-              htmlContent: htmlContent || DEFAULT_HTML_MINIAPP_TEMPLATE,
-              html: htmlContent || DEFAULT_HTML_MINIAPP_TEMPLATE,
-            }
-          : {}),
+        ...htmlPatch,
         localPath: localPath.trim() || undefined,
         startCommand: startCommand.trim() || undefined,
         iconMode,
@@ -2396,20 +2479,61 @@ function MiniAppEditorModal({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE)}
-                            className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] hover:underline"
+                            disabled={editingApp?.kind === "html" && htmlHydrationState !== "ready"}
+                            onClick={() => {
+                              setHtmlContent(DEFAULT_HTML_MINIAPP_TEMPLATE);
+                              setHtmlDirty(true);
+                            }}
+                            className="cursor-pointer border-0 bg-transparent p-0 text-[11.5px] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
                             style={{ color: "var(--ink-tertiary)" }}
                           >
                             填入示例模板
                           </button>
                         </div>
                       </div>
+                      {editingApp?.kind === "html" && htmlHydrationState === "loading" ? (
+                        <div
+                          className="rounded-[8px] px-3 py-2 text-[11.5px]"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            color: "var(--ink-tertiary)",
+                          }}
+                        >
+                          正在加载完整 HTML 源码…（加载完成前已锁定源码编辑，基本信息可照常保存）
+                        </div>
+                      ) : null}
+                      {editingApp?.kind === "html" && htmlHydrationState === "error" ? (
+                        <div
+                          className="flex items-center justify-between gap-2 rounded-[8px] px-3 py-2 text-[11.5px]"
+                          style={{
+                            background: "var(--bg-subtle)",
+                            border: "0.5px solid var(--edge-hairline)",
+                            color: "var(--status-danger)",
+                          }}
+                        >
+                          <span>{htmlLoadError || "加载 HTML 源码失败"}</span>
+                          <Button size="xs" variant="secondary" onClick={handleRetryHtmlLoad}>
+                            重试加载
+                          </Button>
+                        </div>
+                      ) : null}
                       <textarea
                         rows={8}
+                        disabled={editingApp?.kind === "html" && htmlHydrationState !== "ready"}
                         value={htmlContent}
-                        onChange={(e) => setHtmlContent(e.target.value)}
-                        placeholder="<!doctype html><html>...</html>"
-                        className="tp-textarea font-mono-code w-full"
+                        onChange={(e) => {
+                          setHtmlContent(e.target.value);
+                          setHtmlDirty(true);
+                        }}
+                        placeholder={
+                          editingApp?.kind === "html" && htmlHydrationState === "loading"
+                            ? "正在加载完整 HTML 源码…"
+                            : editingApp?.kind === "html" && htmlHydrationState === "error"
+                              ? "源码加载失败，点击上方「重试加载」后再编辑源码"
+                              : "<!doctype html><html>...</html>"
+                        }
+                        className="tp-textarea font-mono-code w-full disabled:cursor-not-allowed disabled:opacity-60"
                         style={{ fontSize: 11.5, lineHeight: 1.5 }}
                       />
                       <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
@@ -2998,6 +3122,8 @@ export function MiniAppsView() {
   const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
   const [autoRunFeedback, setAutoRunFeedback] = useState<Record<string, string>>({});
   const [shareOpen, setShareOpen] = useState(false);
+  const [hydratedHtmlById, setHydratedHtmlById] = useState<Record<string, string>>({});
+  const [loadingHtmlAppId, setLoadingHtmlAppId] = useState<string | null>(null);
   const [sdkPromptCopied, setSdkPromptCopied] = useState(false);
   const sdkCopyTimerRef = useRef<number | null>(null);
 
@@ -3064,6 +3190,34 @@ export function MiniAppsView() {
 
   const activeApp = openedId ? snapshot.miniApps.find((a) => a.id === openedId) ?? null : null;
   const editingApp = editingAppId ? snapshot.miniApps.find((a) => a.id === editingAppId) ?? null : null;
+
+  useEffect(() => {
+    if (!activeApp || activeApp.kind !== "html") return;
+    const cacheKey = `${activeApp.id}:${activeApp.updatedAt ?? ""}`;
+    const needsFetch = isFieldOmitted(activeApp, "htmlContent") || !activeApp.htmlContent;
+    if (!needsFetch || hydratedHtmlById[cacheKey]) return;
+    let cancelled = false;
+    setLoadingHtmlAppId(activeApp.id);
+    void desktopApi
+      .fetchMiniAppById(activeApp.id)
+      .then((full) => {
+        if (cancelled || !full?.htmlContent) return;
+        const resolvedKey = `${activeApp.id}:${full.updatedAt ?? activeApp.updatedAt ?? ""}`;
+        setHydratedHtmlById((prev) => ({
+          ...prev,
+          [cacheKey]: full.htmlContent!,
+          [resolvedKey]: full.htmlContent!,
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingHtmlAppId((prev) => (prev === activeApp.id ? null : prev));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeApp?.id, activeApp?.kind, activeApp?.htmlContent, activeApp?.updatedAt, hydratedHtmlById]);
 
   const handleOpenCreate = () => {
     setEditingAppId(null);
@@ -3402,7 +3556,19 @@ export function MiniAppsView() {
         setEditorOpen(false);
         setEditingAppId(null);
       }}
-      onSaved={refreshSnapshot}
+      onSaved={async () => {
+        if (editingAppId) {
+          setHydratedHtmlById((prev) => {
+            const prefix = `${editingAppId}:`;
+            const next: Record<string, string> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (!k.startsWith(prefix)) next[k] = v;
+            }
+            return next;
+          });
+        }
+        await refreshSnapshot();
+      }}
       onDelete={handleDeleteApp}
     />
   );
@@ -3927,7 +4093,11 @@ export function MiniAppsView() {
   const ideProcess = snapshot.processes.find((p) => p.id === `proc_miniapp_${activeApp.id}`) ?? null;
   const ideRunning = ideProcess?.status === "running";
   const activeFeedback = launchFeedback?.appId === activeApp.id ? launchFeedback : null;
-  const hasVisualSurface = Boolean((activeApp.kind === "html" && activeApp.htmlContent) || effectiveAppUrl);
+  const activeHtmlCacheKey = `${activeApp.id}:${activeApp.updatedAt ?? ""}`;
+  const activeHtmlContent = activeApp.htmlContent || hydratedHtmlById[activeHtmlCacheKey] || "";
+  const isHydratingActiveHtml =
+    activeApp.kind === "html" && !activeHtmlContent && loadingHtmlAppId === activeApp.id;
+  const hasVisualSurface = Boolean((activeApp.kind === "html" && activeHtmlContent) || effectiveAppUrl);
 
   const openExternal = () => {
     const target = surfaceRef.current?.getCurrentUrl() || liveUrl;
@@ -4386,14 +4556,21 @@ export function MiniAppsView() {
         ) : null}
 
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-          {hasVisualSurface ? (
+          {isHydratingActiveHtml ? (
+            <div
+              className="flex flex-1 items-center justify-center text-[13px]"
+              style={{ background: "var(--bg-canvas)", color: "var(--ink-muted)" }}
+            >
+              正在加载小程序内容…
+            </div>
+          ) : hasVisualSurface ? (
             <SingleMiniAppSurface
               ref={surfaceRef}
               appId={activeApp.id}
               appName={activeApp.name}
               kind={activeApp.kind}
               url={effectiveAppUrl}
-              htmlContent={activeApp.htmlContent ?? ""}
+              htmlContent={activeHtmlContent}
               updatedAt={activeApp.updatedAt}
               partition={partition}
               isElectron={isElectron}

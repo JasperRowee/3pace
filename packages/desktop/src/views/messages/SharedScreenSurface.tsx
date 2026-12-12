@@ -6,6 +6,7 @@ import type {
   SharedScreenKind,
 } from "@3pace/shared";
 import { BotAvatar, cn } from "@3pace/ui";
+import { HtmlMiniAppFrame } from "./HtmlMiniAppFrame.tsx";
 import {
   AppWindow,
   ArrowLeft,
@@ -1181,11 +1182,8 @@ function MiniAppPureScreen({
     }
     if (chosen.kind === "html") {
       return (
-        <iframe
-          key={chosen.id}
-          title={chosen.name}
-          sandbox="allow-scripts allow-forms"
-          srcDoc={chosen.htmlContent ?? ""}
+        <HtmlMiniAppFrame
+          app={chosen}
           style={dimStyle}
           className={scaled ? "block border-0 bg-white" : "h-full w-full flex-1 border-0 bg-white"}
         />

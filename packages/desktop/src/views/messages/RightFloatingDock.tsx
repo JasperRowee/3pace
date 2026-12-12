@@ -74,7 +74,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { BotAppearanceModal } from "../contacts/BotAppearanceModal.tsx";
-import { desktopApi, normalizeNodeId } from "../../lib/api.ts";
+import { desktopApi, isFieldOmitted, normalizeNodeId } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { AssistantProactiveSettingsCard } from "../../components/AssistantProactiveSettingsCard.tsx";
@@ -1178,6 +1178,24 @@ function InlineFilesPanel({
     () => (thread?.kind === "bot_dm" ? snapshot.bots.find((b) => b.id === thread.targetId) : undefined),
     [thread, snapshot.bots],
   );
+  const [hydratedDmBotMem, setHydratedDmBotMem] = useState<{ botId: string; general: string; priv: string } | null>(null);
+
+  useEffect(() => {
+    if (!dmBot || dmBot.isRemoteFriendBot) return;
+    if (!isFieldOmitted(dmBot, "memoryGeneral") && !isFieldOmitted(dmBot, "memoryOwnerPrivate")) return;
+    let cancelled = false;
+    void desktopApi.fetchBotById(dmBot.id).then((full) => {
+      if (cancelled || !full) return;
+      setHydratedDmBotMem({
+        botId: dmBot.id,
+        general: full.memoryGeneral ?? "",
+        priv: full.memoryOwnerPrivate ?? "",
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [dmBot?.id, dmBot?.isRemoteFriendBot, dmBot?.memoryGeneral, dmBot?.memoryOwnerPrivate]);
 
   const allFiles = useMemo<InlineFileItem[]>(() => {
     const list: InlineFileItem[] = [];
@@ -1227,6 +1245,7 @@ function InlineFilesPanel({
           });
         });
     } else if (dmBot && !dmBot.isRemoteFriendBot) {
+      const hydrated = hydratedDmBotMem?.botId === dmBot.id ? hydratedDmBotMem : null;
       list.push(
         {
           key: "norm:bot_general",
@@ -1234,7 +1253,7 @@ function InlineFilesPanel({
           title: "通用记忆",
           subtitle: dmBot.name,
           kind: "markdown",
-          content: dmBot.memoryGeneral ?? "",
+          content: hydrated ? hydrated.general : dmBot.memoryGeneral ?? "",
         },
         {
           key: "norm:bot_private",
@@ -1242,7 +1261,7 @@ function InlineFilesPanel({
           title: "主人私密记忆",
           subtitle: dmBot.name,
           kind: "markdown",
-          content: dmBot.memoryOwnerPrivate ?? "",
+          content: hydrated ? hydrated.priv : dmBot.memoryOwnerPrivate ?? "",
           isPrivate: true,
         },
       );
@@ -1323,7 +1342,7 @@ function InlineFilesPanel({
     }
 
     return list;
-  }, [project, group, dmBot, snapshot.docs, snapshot.artifacts, snapshot.reviewDiffs, threadId, focusedDocId]);
+  }, [project, group, dmBot, hydratedDmBotMem, snapshot.docs, snapshot.artifacts, snapshot.reviewDiffs, threadId, focusedDocId]);
 
   useEffect(() => {
     if (focusedDocId) {

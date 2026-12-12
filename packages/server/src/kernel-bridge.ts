@@ -31,6 +31,7 @@ import {
   type TurnTransitionPatch,
 } from "@3pace/kernel";
 import type { ThreePaceStore } from "./db.ts";
+import { appendVaryHeader, gzipAsync, resAcceptsGzipMap } from "./routes/http.ts";
 
 export const KERNEL_TURNS_KV_KEY = "kernel_turn_runs_v1";
 export const KERNEL_SSE_EVENT = "kernel";
@@ -44,6 +45,11 @@ export type KernelBridgeDeps = Partial<
   readonly log?: (msg: string, err?: unknown) => void;
   readonly flushDelayMs?: number;
   readonly maxPersistedTerminal?: number;
+  readonly slimLite?: <T extends Record<string, unknown>>(
+    payload: T,
+    req: IncomingMessage,
+    url: URL,
+  ) => T;
   readonly redactSnapshot?: <T extends Record<string, unknown>>(
     payload: T,
     req: IncomingMessage,
@@ -112,14 +118,41 @@ const MAX_RECALL_MESSAGES_PER_THREAD = 50;
 const THREAD_MESSAGES_RE = /^\/api\/threads\/([^/]+)\/messages$/;
 const INBOX_ITEM_RE = /^\/api\/inbox\/([^/]+)$/;
 
-function writeJson(res: ServerResponse, status: number, payload: unknown): void {
+const KERNEL_GZIP_MIN_BYTES = 1024;
+
+function writeJson(res: ServerResponse, status: number, payload: unknown, req?: IncomingMessage): void {
   if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-  });
-  res.end(body);
+  const buf = Buffer.from(body, "utf8");
+  const acceptEncoding = req?.headers["accept-encoding"];
+  const acceptsGzip =
+    (typeof acceptEncoding === "string" && /\bgzip\b/i.test(acceptEncoding)) ||
+    resAcceptsGzipMap.get(res) === true;
+
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+
+  if (acceptsGzip && buf.byteLength > KERNEL_GZIP_MIN_BYTES) {
+    void gzipAsync(buf, { level: 6 }).then(
+      (compressed) => {
+        if (res.writableEnded || res.destroyed) return;
+        res.setHeader("Content-Encoding", "gzip");
+        appendVaryHeader(res, "Accept-Encoding");
+        res.setHeader("Content-Length", String(compressed.byteLength));
+        res.end(compressed);
+      },
+      () => {
+        if (res.writableEnded || res.destroyed) return;
+        res.setHeader("Content-Length", String(buf.byteLength));
+        res.end(buf);
+      },
+    );
+    return;
+  }
+
+  res.setHeader("Content-Length", String(buf.byteLength));
+  res.end(buf);
 }
 
 function createKvTurnPersistence(
@@ -462,22 +495,28 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
       if (pathname === "/api/snapshot/lite") {
         const snap = store.getSnapshotReadOnly();
         const rawLite = toLiteSnapshot(snap) as unknown as Record<string, unknown>;
-        const lite = deps.redactSnapshot ? deps.redactSnapshot(rawLite, req, url) : rawLite;
-        writeJson(res, 200, {
-          ...lite,
-          kernel: {
-            cursor: cursor(),
-            live: kernel.liveTurns.snapshot(),
-            activeTurns: kernel.turnStore.listActive(),
+        const slimmed = deps.slimLite ? deps.slimLite(rawLite, req, url) : rawLite;
+        const lite = deps.redactSnapshot ? deps.redactSnapshot(slimmed, req, url) : slimmed;
+        writeJson(
+          res,
+          200,
+          {
+            ...lite,
+            kernel: {
+              cursor: cursor(),
+              live: kernel.liveTurns.snapshot(),
+              activeTurns: kernel.turnStore.listActive(),
+            },
           },
-        });
+          req,
+        );
         return true;
       }
 
       if (pathname === KERNEL_RECALL_PATH) {
         const q = (searchParams.get("q") ?? "").trim();
         if (!q || q.length > 512) {
-          writeJson(res, 400, { ok: false, error: "bad_query" });
+          writeJson(res, 400, { ok: false, error: "bad_query" }, req);
           return true;
         }
         const projectId = searchParams.get("projectId")?.trim() || undefined;
@@ -493,10 +532,10 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
             limit: Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : undefined,
           })
           .then(
-            (hits: RecallHit[]) => writeJson(res, 200, { ok: true, hits }),
+            (hits: RecallHit[]) => writeJson(res, 200, { ok: true, hits }, req),
             (err) => {
               log("recall failed", err);
-              writeJson(res, 500, { ok: false, error: "kernel_recall_failed" });
+              writeJson(res, 500, { ok: false, error: "kernel_recall_failed" }, req);
             },
           );
         return true;
@@ -514,7 +553,7 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
         try {
           threadId = decodeURIComponent(threadMatch[1]!);
         } catch {
-          writeJson(res, 400, { ok: false, error: "bad_id" });
+          writeJson(res, 400, { ok: false, error: "bad_id" }, req);
           return true;
         }
         const snap = store.getSnapshotReadOnly();
@@ -522,22 +561,27 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
           snap.threads.some((t) => t.id === threadId) ||
           Object.prototype.hasOwnProperty.call(snap.messagesByThread, threadId);
         if (!exists) {
-          writeJson(res, 404, { ok: false, error: `Thread not found: ${threadId}` });
+          writeJson(res, 404, { ok: false, error: `Thread not found: ${threadId}` }, req);
           return true;
         }
         const page = pageMessages(snap.messagesByThread[threadId] ?? [], {
           limit: rawLimit,
           before: searchParams.get("before"),
         });
-        writeJson(res, 200, {
-          ok: true,
-          threadId,
-          count: page.items.length,
-          messages: page.items,
-          hasMore: page.hasMore,
-          nextBefore: page.nextBefore,
-          limit: page.limit,
-        });
+        writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            threadId,
+            count: page.items.length,
+            messages: page.items,
+            hasMore: page.hasMore,
+            nextBefore: page.nextBefore,
+            limit: page.limit,
+          },
+          req,
+        );
         return true;
       }
 
@@ -547,15 +591,15 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
         try {
           itemId = decodeURIComponent(inboxMatch[1]!);
         } catch {
-          writeJson(res, 400, { ok: false, error: "bad_id" });
+          writeJson(res, 400, { ok: false, error: "bad_id" }, req);
           return true;
         }
         const item = (store.getSnapshotReadOnly().inbox ?? []).find((x) => x.id === itemId);
         if (!item) {
-          writeJson(res, 404, { ok: false, error: "inbox_not_found" });
+          writeJson(res, 404, { ok: false, error: "inbox_not_found" }, req);
           return true;
         }
-        writeJson(res, 200, { ok: true, item: { ...item } });
+        writeJson(res, 200, { ok: true, item: { ...item } }, req);
         return true;
       }
 

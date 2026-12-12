@@ -43,7 +43,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import { BotAppearanceModal } from "../contacts/BotAppearanceModal.tsx";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, isFieldOmitted } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { formatModelLabel } from "./modelHelpers.ts";
@@ -221,6 +221,60 @@ export function RoomDetailSidebar({
     return snapshot.bots.filter((b) => !group.memberBotIds.includes(b.id));
   }, [group, snapshot.bots]);
 
+  const [hydratedDmBotMem, setHydratedDmBotMem] = useState<{ botId: string; general: string; priv: string } | null>(null);
+  const [dmBotMemLoading, setDmBotMemLoading] = useState(false);
+  const [dmBotMemLoadError, setDmBotMemLoadError] = useState<string | null>(null);
+  const [dmBotMemRetryNonce, setDmBotMemRetryNonce] = useState(0);
+
+  useEffect(() => {
+    setDmBotMemLoadError(null);
+    if (!dmBot || dmBot.isRemoteFriendBot) {
+      setDmBotMemLoading(false);
+      return;
+    }
+    const needsHydration =
+      isFieldOmitted(dmBot, "memoryGeneral") || isFieldOmitted(dmBot, "memoryOwnerPrivate");
+    if (!needsHydration) {
+      setDmBotMemLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setDmBotMemLoading(true);
+    void desktopApi
+      .fetchBotById(dmBot.id)
+      .then((full) => {
+        if (cancelled) return;
+        if (!full || isFieldOmitted(full, "memoryGeneral") || isFieldOmitted(full, "memoryOwnerPrivate")) {
+          setDmBotMemLoadError("加载助手记忆失败，请重试");
+          return;
+        }
+        setHydratedDmBotMem({
+          botId: dmBot.id,
+          general: full.memoryGeneral ?? "",
+          priv: full.memoryOwnerPrivate ?? "",
+        });
+        setDmBotMemLoadError(null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setDmBotMemLoadError("加载助手记忆失败，请重试");
+      })
+      .finally(() => {
+        if (!cancelled) setDmBotMemLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dmBot?.id, dmBot?.isRemoteFriendBot, dmBot?.memoryGeneral, dmBot?.memoryOwnerPrivate, dmBotMemRetryNonce]);
+
+  const isBotMemRowBlocked = (rowId: string): boolean => {
+    if (!dmBot || project || group || dmBot.isRemoteFriendBot) return false;
+    if (rowId !== "bot_mem_general" && rowId !== "bot_mem_private") return false;
+    const fieldName = rowId === "bot_mem_private" ? "memoryOwnerPrivate" : "memoryGeneral";
+    if (!isFieldOmitted(dmBot, fieldName)) return false;
+    return hydratedDmBotMem?.botId !== dmBot.id;
+  };
+
   const overviewNormRows = useMemo<OverviewNormRow[]>(() => {
     if (project) {
       if (project.normDocs && project.normDocs.length > 0) {
@@ -298,12 +352,13 @@ export function RoomDetailSidebar({
     }
 
     if (dmBot) {
+      const hydrated = hydratedDmBotMem?.botId === dmBot.id ? hydratedDmBotMem : null;
       return [
         {
           id: "bot_mem_general",
           slot: "通用记忆",
           title: "通用记忆",
-          content: dmBot.memoryGeneral ?? "",
+          content: hydrated ? hydrated.general : dmBot.memoryGeneral ?? "",
           order: 0,
           updatedAt: dmBot.createdAt,
           removable: false,
@@ -312,7 +367,7 @@ export function RoomDetailSidebar({
           id: "bot_mem_private",
           slot: "主人私密记忆",
           title: "主人私密记忆",
-          content: dmBot.memoryOwnerPrivate ?? "",
+          content: hydrated ? hydrated.priv : dmBot.memoryOwnerPrivate ?? "",
           order: 1,
           updatedAt: dmBot.createdAt,
           removable: false,
@@ -321,7 +376,7 @@ export function RoomDetailSidebar({
     }
 
     return [];
-  }, [project, group, dmBot]);
+  }, [project, group, dmBot, hydratedDmBotMem]);
 
   const projectDocs = useMemo(
     () =>
@@ -481,10 +536,21 @@ export function RoomDetailSidebar({
 
   const handleSaveNormRow = async (row: OverviewNormRow) => {
     if (dmBot && !project && !group) {
+      if (isBotMemRowBlocked(row.id) || dmBotMemLoading || Boolean(dmBotMemLoadError)) return;
+      if (normDraft === row.content) {
+        setNormEditMode(false);
+        return;
+      }
       if (row.id === "bot_mem_private") {
         await updateBot(dmBot.id, { memoryOwnerPrivate: normDraft });
+        setHydratedDmBotMem((prev) =>
+          prev && prev.botId === dmBot.id ? { ...prev, priv: normDraft } : prev,
+        );
       } else {
         await updateBot(dmBot.id, { memoryGeneral: normDraft });
+        setHydratedDmBotMem((prev) =>
+          prev && prev.botId === dmBot.id ? { ...prev, general: normDraft } : prev,
+        );
       }
       setNormEditMode(false);
       return;
@@ -776,7 +842,8 @@ export function RoomDetailSidebar({
                   >
                     {overviewNormRows.map((row, idx) => {
                       const isExpanded = expandedNormId === row.id;
-                      const previewLine = summarizeOneLine(row.content);
+                      const rowBlocked = isBotMemRowBlocked(row.id);
+                      const previewLine = rowBlocked ? "" : summarizeOneLine(row.content);
                       const isPrivateRow = row.id === "bot_mem_private";
                       const isDesignRow = row.slot.includes("设计");
 
@@ -795,8 +862,13 @@ export function RoomDetailSidebar({
                                 setNormEditMode(false);
                               } else {
                                 setExpandedNormId(row.id);
-                                setNormDraft(row.content);
-                                setNormEditMode(!row.content.trim());
+                                if (rowBlocked) {
+                                  setNormDraft("");
+                                  setNormEditMode(false);
+                                } else {
+                                  setNormDraft(row.content);
+                                  setNormEditMode(!row.content.trim());
+                                }
                               }
                             }}
                             className="flex w-full items-center justify-between gap-2.5 border-0 bg-transparent px-1.5 py-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--bg-hover)] rounded-[7px]"
@@ -818,10 +890,18 @@ export function RoomDetailSidebar({
                               <span
                                 className="max-w-[172px] truncate text-[12px]"
                                 style={{
-                                  color: previewLine ? "var(--ink-tertiary)" : "var(--ink-muted)",
+                                  color: rowBlocked && dmBotMemLoadError
+                                    ? "var(--status-danger)"
+                                    : previewLine
+                                      ? "var(--ink-tertiary)"
+                                      : "var(--ink-muted)",
                                 }}
                               >
-                                {previewLine || "点击编写"}
+                                {rowBlocked
+                                  ? dmBotMemLoadError
+                                    ? "加载失败"
+                                    : "加载中…"
+                                  : previewLine || "点击编写"}
                               </span>
                               {isExpanded ? (
                                 <ChevronDown size={13} className="shrink-0 text-[var(--ink-muted)]" />
@@ -833,7 +913,28 @@ export function RoomDetailSidebar({
 
                           {isExpanded ? (
                             <div className="pb-3 pt-1 px-1.5">
-                              {normEditMode ? (
+                              {rowBlocked ? (
+                                <div
+                                  className="flex items-center justify-between gap-2 rounded-[10px] px-3 py-2.5 text-[12px]"
+                                  style={{
+                                    background: "var(--bg-elevated)",
+                                    border: "0.5px solid var(--edge-hairline)",
+                                    color: dmBotMemLoadError ? "var(--status-danger)" : "var(--ink-tertiary)",
+                                  }}
+                                >
+                                  <span>{dmBotMemLoadError ?? "正在加载完整记忆内容…"}</span>
+                                  {dmBotMemLoadError ? (
+                                    <Button
+                                      size="xs"
+                                      variant="secondary"
+                                      disabled={dmBotMemLoading}
+                                      onClick={() => setDmBotMemRetryNonce((n) => n + 1)}
+                                    >
+                                      重试
+                                    </Button>
+                                  ) : null}
+                                </div>
+                              ) : normEditMode ? (
                                 <div className="flex flex-col gap-2">
                                   <textarea
                                     rows={6}

@@ -9,7 +9,7 @@ import {
 import { Badge, Button, Modal, SegmentedControl, SelectMenu } from "@3pace/ui";
 import { Eye, Plus, Sparkles, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, isFieldOmitted } from "../../lib/api.ts";
 import { BUILT_IN_THINKING_CATEGORIES } from "./thinkingConstants.ts";
 
 const NONE_CATEGORY = "__none__";
@@ -95,6 +95,8 @@ export function SkillEditorModal({
   const [modelRules, setModelRules] = useState<SkillModelRule[]>([]);
   const [previewTab, setPreviewTab] = useState<PreviewTarget>("raw");
   const [saving, setSaving] = useState(false);
+  const [loadingContent, setLoadingContent] = useState(false);
+  const [hydrateFailed, setHydrateFailed] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -116,10 +118,13 @@ export function SkillEditorModal({
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     const currentSkill = skillRef.current;
     const cats = knownCategoriesRef.current;
     setErrorMsg(null);
     setConfirmDelete(false);
+    setLoadingContent(false);
+    setHydrateFailed(false);
     if (currentSkill) {
       setName(currentSkill.name);
       setDescription(currentSkill.description ?? "");
@@ -147,6 +152,42 @@ export function SkillEditorModal({
         })),
       );
       setPreviewTab((currentSkill.modelRules?.length ?? 0) > 0 ? "claude" : "raw");
+      if (isFieldOmitted(currentSkill, "contentMd") || !currentSkill.contentMd) {
+        setLoadingContent(true);
+        void desktopApi
+          .fetchSkillById(currentSkill.id)
+          .then((full) => {
+            if (cancelled) return;
+            if (!full) {
+              setHydrateFailed(true);
+              setErrorMsg("加载技能正文失败，请关闭重试，已禁止保存以防覆盖原内容");
+              return;
+            }
+            setHydrateFailed(false);
+            setContentMd(full.contentMd ?? "");
+            if (Array.isArray(full.modelRules)) {
+              setModelRules(
+                full.modelRules.map((r) => ({
+                  id: r.id || makeRuleId(),
+                  targetType: r.targetType,
+                  targetValue: r.targetValue,
+                  action: r.action,
+                  anchorText: r.anchorText ?? "",
+                  replacementMd: r.replacementMd ?? "",
+                })),
+              );
+            }
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setHydrateFailed(true);
+              setErrorMsg("加载技能正文失败，请关闭重试，已禁止保存以防覆盖原内容");
+            }
+          })
+          .finally(() => {
+            if (!cancelled) setLoadingContent(false);
+          });
+      }
     } else {
       setName("");
       setDescription("");
@@ -166,6 +207,9 @@ export function SkillEditorModal({
       setModelRules([]);
       setPreviewTab("raw");
     }
+    return () => {
+      cancelled = true;
+    };
   }, [open, skillIdKey, initialCategory]);
 
   const categoryOptions = useMemo(() => {
@@ -267,6 +311,7 @@ export function SkillEditorModal({
   };
 
   const handleSave = async () => {
+    if (loadingContent || hydrateFailed) return;
     const trimmedName = name.trim();
     if (!trimmedName) {
       setErrorMsg("请填写技能名称");
@@ -461,14 +506,15 @@ export function SkillEditorModal({
             <div className="mb-2 flex items-center justify-between">
               <span className="tp-section-title">技能正文 (通用基线 Markdown)</span>
               <span className="font-mono-code" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                {contentMd.length} 字
+                {loadingContent ? "加载中…" : `${contentMd.length} 字`}
               </span>
             </div>
             <textarea
               value={contentMd}
               onChange={(e) => setContentMd(e.target.value)}
+              disabled={loadingContent}
               rows={11}
-              placeholder="# 核心原则&#10;&#10;编写适用于大多数模型的基准方法论…"
+              placeholder={loadingContent ? "正在加载技能正文…" : "# 核心原则\n\n编写适用于大多数模型的基准方法论…"}
               className="tp-textarea font-mono-code"
               style={{ fontSize: 12.5, minHeight: 248 }}
             />

@@ -2,7 +2,7 @@ import type { SkillItem, ThinkingModulePreset } from "@3pace/shared";
 import { Button, Modal, SelectMenu, Switch } from "@3pace/ui";
 import { Check, Eye, Pencil, Plus, Search, Share2, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import { useMemo, useState } from "react";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, isFieldOmitted } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
   BUILT_IN_THINKING_CATEGORIES,
@@ -518,6 +518,16 @@ export function ThinkingModulesPanel({
     }
   };
 
+  const handleEditSkill = (sk: SkillItem) => {
+    if (isFieldOmitted(sk, "contentMd") || !sk.contentMd) {
+      void desktopApi.fetchSkillById(sk.id).then((full) => {
+        onEditSkill(full ?? sk);
+      });
+      return;
+    }
+    onEditSkill(sk);
+  };
+
   const quickCategoryOptions = useMemo(
     () => [
       { value: NONE_CAT_VALUE, label: "仅手动调用（不归入思考模块）" },
@@ -976,7 +986,7 @@ export function ThinkingModulesPanel({
                       <Button
                         size="xs"
                         variant="secondary"
-                        onClick={() => onEditSkill(inspectedSkill)}
+                        onClick={() => handleEditSkill(inspectedSkill)}
                       >
                         <SlidersHorizontal size={11.5} />
                         <span>编辑技能与规则</span>
@@ -1193,11 +1203,11 @@ export function ThinkingModulesPanel({
                   key={sk.id}
                   role="button"
                   tabIndex={0}
-                  onClick={() => onEditSkill(sk)}
+                  onClick={() => handleEditSkill(sk)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      onEditSkill(sk);
+                      handleEditSkill(sk);
                     }
                   }}
                   className="flex items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]"

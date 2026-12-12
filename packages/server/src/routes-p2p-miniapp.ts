@@ -53,7 +53,8 @@ import {
   updatePlan,
 } from "./runtime/plans.ts";
 import { controlRealProcess, execRealProcessCommand } from "./runtime/process-runner.ts";
-import { MINI_APP_PROXY_COOKIE_NAME } from "./runtime/remote-access.ts";
+import { MINI_APP_PROXY_COOKIE_NAME, type RemoteAccessConfig } from "./runtime/remote-access.ts";
+import { resolveRequestActor } from "./vault/doc-access.ts";
 import {
   type MobileCredentialVaultUpdateInput,
   mergeMobileCredentialVaultUpdate,
@@ -121,15 +122,26 @@ export interface RouteRegistrarLike {
   delete?: (pattern: string, handler: (req: RouteCallInput) => Promise<ExtRouteResult> | ExtRouteResult) => void;
 }
 
+export interface RouteRequestContext {
+  req: IncomingMessage;
+  url: URL;
+  remoteAccessCfg: RemoteAccessConfig;
+}
+
 export interface RouteCallInput {
   params?: Record<string, string>;
   body?: Record<string, unknown>;
   searchParams?: URLSearchParams;
+  reqContext?: RouteRequestContext;
 }
 
 export interface RegisteredP2pMiniAppRoutes {
   sync: P2pSyncCoordinator;
-  handleGet: (pathname: string, searchParams?: URLSearchParams) => Promise<ExtRouteResult>;
+  handleGet: (
+    pathname: string,
+    searchParams?: URLSearchParams,
+    reqContext?: RouteRequestContext,
+  ) => Promise<ExtRouteResult>;
   handleMutation: (
     method: string,
     pathname: string,
@@ -3119,6 +3131,35 @@ export function registerP2pAndMiniAppRoutes(
     };
   };
 
+  const onGetMiniApp = async (
+    appId: string,
+    reqContext?: RouteRequestContext,
+  ): Promise<ExtRouteResult> => {
+    if (!appId || appId === "sdk.js") {
+      return { handled: false };
+    }
+    const snap = ctx.store.getSnapshotReadOnly();
+    if (reqContext) {
+      const actor = resolveRequestActor(snap, reqContext.req, reqContext.url, reqContext.remoteAccessCfg);
+      if (actor.untrusted) {
+        return {
+          handled: true,
+          status: 403,
+          payload: { ok: false, error: "Forbidden" },
+        };
+      }
+    }
+    const appItem = (snap.miniApps ?? []).find((a) => a.id === appId);
+    if (!appItem) {
+      return { handled: true, status: 404, payload: { ok: false, error: `MiniApp not found: ${appId}` } };
+    }
+    return {
+      handled: true,
+      status: 200,
+      payload: { ok: true, app: structuredClone(appItem) },
+    };
+  };
+
   const onGetMiniAppState = async (appId: string): Promise<ExtRouteResult> => {
     const snap = ctx.store.getSnapshot();
     const appItem = snap.miniApps.find((a) => a.id === appId);
@@ -4260,6 +4301,7 @@ export function registerP2pAndMiniAppRoutes(
     app.get("/api/mini-apps/:id/sdk-context", (req) => onGetMiniAppSdkContext(req.params?.id ?? ""));
     app.get("/api/mini-apps/:id/user-settings", (req) => onGetMiniAppUserSettings(req.params?.id ?? ""));
     app.get("/api/mini-apps/:id/state", (req) => onGetMiniAppState(req.params?.id ?? ""));
+    app.get("/api/mini-apps/:id", (req) => onGetMiniApp(req.params?.id ?? "", req.reqContext));
     app.get("/api/plans", () => onListPlans());
   }
   if (app?.post) {
@@ -4339,7 +4381,11 @@ export function registerP2pAndMiniAppRoutes(
     app.delete("/api/routines/:id", (req) => onDeleteRoutine(req.params?.id ?? ""));
   }
 
-  const handleGet = async (pathname: string, searchParams?: URLSearchParams): Promise<ExtRouteResult> => {
+  const handleGet = async (
+    pathname: string,
+    searchParams?: URLSearchParams,
+    reqContext?: RouteRequestContext,
+  ): Promise<ExtRouteResult> => {
     if (pathname === "/api/p2p/sync/status") return onSyncStatus();
     if (pathname === "/api/p2p/my-card" || pathname === "/api/p2p/card") return onMyCard();
     if (pathname === "/api/p2p/attachment-blob") return onAttachmentBlobGet(searchParams);
@@ -4368,6 +4414,8 @@ export function registerP2pAndMiniAppRoutes(
     if (userSettingsParams?.id) return onGetMiniAppUserSettings(userSettingsParams.id);
     const stateParams = defaultMatchPath(pathname, "/api/mini-apps/:id/state");
     if (stateParams?.id) return onGetMiniAppState(stateParams.id);
+    const appParams = defaultMatchPath(pathname, "/api/mini-apps/:id");
+    if (appParams?.id && appParams.id !== "sdk.js") return onGetMiniApp(appParams.id, reqContext);
     return { handled: false };
   };
 

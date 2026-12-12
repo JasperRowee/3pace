@@ -15,6 +15,7 @@ import type {
   TaskLineItem,
 } from "@3pace/shared";
 import { Badge, BotAvatar, Button, Checkbox, GroupAvatar, IconButton, PersonAvatar, SelectMenu, Switch, cn } from "@3pace/ui";
+import { HtmlMiniAppFrame } from "./HtmlMiniAppFrame.tsx";
 import {
   AlertCircle,
   ArrowLeft,
@@ -70,7 +71,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { QuickCreateBotModal } from "../../components/QuickCreateBotModal.tsx";
 import { ThreadFace } from "../../components/ThreadFace.tsx";
 import type { ElectronWebviewElement } from "../../env.d.ts";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, isFieldOmitted } from "../../lib/api.ts";
 import { Markdown } from "../../lib/markdown.tsx";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import {
@@ -2355,10 +2356,8 @@ export function DockWebTab() {
               </div>
             )
           ) : chosenMiniApp?.kind === "html" ? (
-            <iframe
-              title={chosenMiniApp.name}
-              sandbox="allow-scripts allow-forms"
-              srcDoc={chosenMiniApp.htmlContent ?? ""}
+            <HtmlMiniAppFrame
+              app={chosenMiniApp}
               className="min-h-[180px] w-full flex-1 rounded-[8px] bg-white"
               style={{ border: "0.5px solid var(--edge-hairline)" }}
             />
@@ -2975,10 +2974,8 @@ export function DockMiniAppsTab() {
             </div>
           )
         ) : chosen?.kind === "html" ? (
-          <iframe
-            title={chosen.name}
-            sandbox="allow-scripts allow-forms"
-            srcDoc={chosen.htmlContent ?? ""}
+          <HtmlMiniAppFrame
+            app={chosen}
             className="min-h-[240px] w-full flex-1 rounded-[8px] bg-white"
             style={{ border: "0.5px solid var(--edge-hairline)" }}
           />
@@ -3795,6 +3792,60 @@ export function DockFilesHubTab({
     setNewDocTitle("");
   }, [threadId]);
 
+  const [hydratedDmBotMem, setHydratedDmBotMem] = useState<{ botId: string; general: string; priv: string } | null>(null);
+  const [dmBotMemLoading, setDmBotMemLoading] = useState(false);
+  const [dmBotMemLoadError, setDmBotMemLoadError] = useState<string | null>(null);
+  const [dmBotMemRetryNonce, setDmBotMemRetryNonce] = useState(0);
+
+  useEffect(() => {
+    setDmBotMemLoadError(null);
+    if (!dmBot || dmBot.isRemoteFriendBot) {
+      setDmBotMemLoading(false);
+      return;
+    }
+    const needsHydration =
+      isFieldOmitted(dmBot, "memoryGeneral") || isFieldOmitted(dmBot, "memoryOwnerPrivate");
+    if (!needsHydration) {
+      setDmBotMemLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setDmBotMemLoading(true);
+    void desktopApi
+      .fetchBotById(dmBot.id)
+      .then((full) => {
+        if (cancelled) return;
+        if (!full || isFieldOmitted(full, "memoryGeneral") || isFieldOmitted(full, "memoryOwnerPrivate")) {
+          setDmBotMemLoadError("加载助手记忆失败，请重试");
+          return;
+        }
+        setHydratedDmBotMem({
+          botId: dmBot.id,
+          general: full.memoryGeneral ?? "",
+          priv: full.memoryOwnerPrivate ?? "",
+        });
+        setDmBotMemLoadError(null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setDmBotMemLoadError("加载助手记忆失败，请重试");
+      })
+      .finally(() => {
+        if (!cancelled) setDmBotMemLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dmBot?.id, dmBot?.isRemoteFriendBot, dmBot?.memoryGeneral, dmBot?.memoryOwnerPrivate, dmBotMemRetryNonce]);
+
+  const isBotMemRowBlocked = (rowId: string): boolean => {
+    if (!dmBot || project || group || dmBot.isRemoteFriendBot) return false;
+    if (rowId !== "bot_mem_general" && rowId !== "bot_mem_private") return false;
+    const fieldName = rowId === "bot_mem_private" ? "memoryOwnerPrivate" : "memoryGeneral";
+    if (!isFieldOmitted(dmBot, fieldName)) return false;
+    return hydratedDmBotMem?.botId !== dmBot.id;
+  };
+
   const normRows = useMemo<KnowledgeNormRow[]>(() => {
     if (project) {
       if (project.normDocs && project.normDocs.length > 0) {
@@ -3872,12 +3923,13 @@ export function DockFilesHubTab({
     }
 
     if (dmBot && !dmBot.isRemoteFriendBot) {
+      const hydrated = hydratedDmBotMem?.botId === dmBot.id ? hydratedDmBotMem : null;
       return [
         {
           id: "bot_mem_general",
           slot: "通用记忆",
           title: "通用记忆",
-          content: dmBot.memoryGeneral ?? "",
+          content: hydrated ? hydrated.general : dmBot.memoryGeneral ?? "",
           order: 0,
           updatedAt: dmBot.createdAt,
           removable: false,
@@ -3886,7 +3938,7 @@ export function DockFilesHubTab({
           id: "bot_mem_private",
           slot: "主人私密记忆",
           title: "主人私密记忆",
-          content: dmBot.memoryOwnerPrivate ?? "",
+          content: hydrated ? hydrated.priv : dmBot.memoryOwnerPrivate ?? "",
           order: 1,
           updatedAt: dmBot.createdAt,
           removable: false,
@@ -3895,7 +3947,7 @@ export function DockFilesHubTab({
     }
 
     return [];
-  }, [project, group, dmBot]);
+  }, [project, group, dmBot, hydratedDmBotMem]);
 
   const scopedDocs = useMemo(() => {
     const map = new Map<string, DocItem>();
@@ -3945,13 +3997,26 @@ export function DockFilesHubTab({
   };
 
   const handleSaveNormRow = async (row: KnowledgeNormRow) => {
+    if (dmBot && !project && !group) {
+      if (isBotMemRowBlocked(row.id) || dmBotMemLoading || Boolean(dmBotMemLoadError)) return;
+      if (normDraft === row.content) {
+        setNormEditMode(false);
+        return;
+      }
+    }
     setSavingNorm(true);
     try {
       if (dmBot && !project && !group) {
         if (row.id === "bot_mem_private") {
           await updateBot(dmBot.id, { memoryOwnerPrivate: normDraft });
+          setHydratedDmBotMem((prev) =>
+            prev && prev.botId === dmBot.id ? { ...prev, priv: normDraft } : prev,
+          );
         } else {
           await updateBot(dmBot.id, { memoryGeneral: normDraft });
+          setHydratedDmBotMem((prev) =>
+            prev && prev.botId === dmBot.id ? { ...prev, general: normDraft } : prev,
+          );
         }
         setNormEditMode(false);
         return;
@@ -4139,7 +4204,8 @@ export function DockFilesHubTab({
             <div className="flex flex-col gap-2">
               {normRows.map((row) => {
                 const isExpanded = expandedNormId === row.id;
-                const preview = summarizeNormLine(row.content);
+                const rowBlocked = isBotMemRowBlocked(row.id);
+                const preview = rowBlocked ? "" : summarizeNormLine(row.content);
                 const isDesign = row.slot.includes("设计");
                 const isPrivate = row.id === "bot_mem_private";
 
@@ -4160,7 +4226,7 @@ export function DockFilesHubTab({
                           setNormEditMode(false);
                         } else {
                           setExpandedNormId(row.id);
-                          setNormDraft(row.content);
+                          setNormDraft(rowBlocked ? "" : row.content);
                           setNormEditMode(false);
                         }
                       }}
@@ -4179,8 +4245,17 @@ export function DockFilesHubTab({
                             {row.title}
                           </div>
                           {!isExpanded ? (
-                            <div className="truncate text-[11px] text-[var(--ink-tertiary)]">
-                              {preview || "点击展开编辑 Markdown 内容…"}
+                            <div
+                              className="truncate text-[11px]"
+                              style={{
+                                color: rowBlocked && dmBotMemLoadError ? "var(--status-danger)" : "var(--ink-tertiary)",
+                              }}
+                            >
+                              {rowBlocked
+                                ? dmBotMemLoadError
+                                  ? "加载失败，点击重试"
+                                  : "加载完整记忆中…"
+                                : preview || "点击展开编辑 Markdown 内容…"}
                             </div>
                           ) : null}
                         </div>
@@ -4197,6 +4272,29 @@ export function DockFilesHubTab({
                         className="flex flex-col gap-2 px-3 pt-2 pb-3"
                         style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
                       >
+                        {rowBlocked ? (
+                          <div
+                            className="flex items-center justify-between gap-2 rounded-[9px] px-3 py-2 text-[12px]"
+                            style={{
+                              background: "var(--bg-canvas)",
+                              border: "0.5px solid var(--edge-hairline)",
+                              color: dmBotMemLoadError ? "var(--status-danger)" : "var(--ink-tertiary)",
+                            }}
+                          >
+                            <span>{dmBotMemLoadError ?? "正在加载完整记忆内容…"}</span>
+                            {dmBotMemLoadError ? (
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                disabled={dmBotMemLoading}
+                                onClick={() => setDmBotMemRetryNonce((n) => n + 1)}
+                              >
+                                重试
+                              </Button>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <>
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[10.5px] text-[var(--ink-muted)]">
                             {row.content.trim()
@@ -4288,6 +4386,8 @@ export function DockFilesHubTab({
                           <div className="py-2 text-[11.5px] text-[var(--ink-muted)]">
                             暂无内容，点击右上角「编辑」即可写入。
                           </div>
+                        )}
+                          </>
                         )}
                       </div>
                     ) : null}

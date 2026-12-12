@@ -705,9 +705,50 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        // 2. Preserve already-fetched inbox item bodies when lite snapshot strips `body`.
-        let mergedInbox = data.inbox;
-        if (isLite && data.inbox && prev.inbox && prev.inbox.length > 0) {
+        // 2. Preserve already-fetched heavy fields stripped by lite snapshot (`omitted` + inbox `body`).
+        const preserveOmittedFields = <T extends { id: string }>(
+          prevList: readonly T[] | undefined,
+          nextList: readonly T[] | undefined,
+          opts?: { requireMatchingUpdatedAt?: boolean },
+        ): T[] | undefined => {
+          if (!nextList || !prevList || prevList.length === 0) return nextList as T[] | undefined;
+          const prevById = new Map<string, T>();
+          for (const item of prevList) prevById.set(item.id, item);
+          return nextList.map((item) => {
+            const omitted = (item as { omitted?: readonly string[] }).omitted;
+            if (!Array.isArray(omitted) || omitted.length === 0) return item;
+            const prevItem = prevById.get(item.id);
+            if (!prevItem) return item;
+            const prevRec = prevItem as unknown as Record<string, unknown>;
+            const nextRec: Record<string, unknown> = { ...(item as unknown as Record<string, unknown>) };
+            if (opts?.requireMatchingUpdatedAt) {
+              if (prevRec.updatedAt === undefined || prevRec.updatedAt !== nextRec.updatedAt) {
+                return item;
+              }
+            }
+            const remainingOmitted: string[] = [];
+            for (const field of omitted) {
+              const prevVal = prevRec[field];
+              const hasCached =
+                (typeof prevVal === "string" && prevVal.length > 0) ||
+                (prevVal !== undefined && prevVal !== null && typeof prevVal !== "string");
+              if (hasCached) {
+                nextRec[field] = prevVal;
+              } else {
+                remainingOmitted.push(field);
+              }
+            }
+            if (remainingOmitted.length > 0) {
+              nextRec.omitted = remainingOmitted;
+            } else {
+              delete nextRec.omitted;
+            }
+            return nextRec as unknown as T;
+          });
+        };
+
+        let mergedInbox = isLite ? preserveOmittedFields(prev.inbox, data.inbox) : data.inbox;
+        if (isLite && mergedInbox && prev.inbox && prev.inbox.length > 0) {
           const prevBodies = new Map<string, string>();
           for (const item of prev.inbox) {
             if (item.body && item.body.trim()) {
@@ -715,15 +756,22 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             }
           }
           if (prevBodies.size > 0) {
-            mergedInbox = data.inbox.map((item) => {
+            mergedInbox = mergedInbox.map((item) => {
               if (item.body && item.body.trim()) return item;
               const cachedBody = prevBodies.get(item.id);
               return cachedBody ? { ...item, body: cachedBody } : item;
             });
           }
         }
+        const mergedMiniApps = isLite
+          ? (preserveOmittedFields(prev.miniApps, data.miniApps, { requireMatchingUpdatedAt: true }) ?? data.miniApps)
+          : data.miniApps;
+        const mergedSkills = isLite
+          ? (preserveOmittedFields(prev.skills, data.skills, { requireMatchingUpdatedAt: true }) ?? data.skills)
+          : data.skills;
 
         // 3. Reconcile bot live status from kernel live snapshot and fresher SSE turn updates.
+        // Bots have no `updatedAt`, so never retain omitted memory fields across lite refreshes.
         let mergedBots = data.bots;
         if (liteData?.kernel || kernelTurnsRef.current.size > 0) {
           const sseTerminalTurnIds = new Set<string>();
@@ -747,7 +795,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           const busySet = new Set(
             (liteData?.kernel.live.busyBotIds ?? []).filter((botId) => !sseEndedBots.has(botId) || liveTurnByBot.has(botId)),
           );
-          mergedBots = data.bots.map((b) => {
+          mergedBots = mergedBots.map((b) => {
             const sseThread = sseRunningByBot.get(b.id);
             if (sseThread) {
               return { ...b, busy: true, activeThreadId: sseThread };
@@ -784,6 +832,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         return {
           ...data,
           bots: mergedBots,
+          miniApps: mergedMiniApps,
+          skills: mergedSkills,
           threads: mergedThreads,
           ...(mergedInbox !== undefined ? { inbox: mergedInbox } : {}),
           messagesByThread: mergedMessagesByThread,
@@ -1781,10 +1831,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   };
 
   const updateBot = async (botId: string, patch: Partial<Bot>) => {
+    let previousBot: Bot | undefined = snapshot.bots.find((b) => b.id === botId);
     setSnapshot((prev) => {
       let nextBot: Bot | undefined;
       const nextBots = prev.bots.map((b) => {
         if (b.id !== botId) return b;
+        previousBot = b;
         nextBot = { ...b, ...patch };
         return nextBot;
       });
@@ -1812,7 +1864,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         const mergedBot = res.bot;
         setSnapshot((prev) => ({
           ...prev,
-          bots: prev.bots.map((b) => (b.id === botId ? { ...b, ...mergedBot } : b)),
+          bots: prev.bots.map((b) => {
+            if (b.id !== botId) return b;
+            const next = { ...b, ...mergedBot };
+            delete (next as { omitted?: unknown }).omitted;
+            return next;
+          }),
           threads: prev.threads.map((t) =>
             t.id === mergedBot.dmThreadId || (t.kind === "bot_dm" && t.targetId === botId)
               ? { ...t, title: mergedBot.name, subtitle: `${mergedBot.title} · ${mergedBot.model}` }
@@ -1821,6 +1878,18 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }));
       }
     } catch {
+      if (previousBot) {
+        const restored = previousBot;
+        setSnapshot((prev) => ({
+          ...prev,
+          bots: prev.bots.map((b) => (b.id === botId ? restored : b)),
+          threads: prev.threads.map((t) =>
+            t.id === restored.dmThreadId || (t.kind === "bot_dm" && t.targetId === botId)
+              ? { ...t, title: restored.name, subtitle: `${restored.title} · ${restored.model}` }
+              : t,
+          ),
+        }));
+      }
       await refreshSnapshot();
     }
   };

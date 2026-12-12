@@ -21,7 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { desktopApi } from "../../lib/api.ts";
+import { desktopApi, isFieldOmitted } from "../../lib/api.ts";
 import { useAppState } from "../../state/AppStateContext.tsx";
 import { BotAppearanceModal } from "./BotAppearanceModal.tsx";
 import { resolveBotAffiliation } from "./botAffiliation.ts";
@@ -34,6 +34,16 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
   const { snapshot, updateBot, openThread, refreshSnapshot } = useAppState();
   const [memGeneral, setMemGeneral] = useState(bot.memoryGeneral);
   const [memPrivate, setMemPrivate] = useState(bot.memoryOwnerPrivate);
+  const [baselineGeneral, setBaselineGeneral] = useState(bot.memoryGeneral);
+  const [baselinePrivate, setBaselinePrivate] = useState(bot.memoryOwnerPrivate);
+  const [loadingMemory, setLoadingMemory] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [memHydrated, setMemHydrated] = useState(
+    () =>
+      Boolean(bot.isRemoteFriendBot) ||
+      (!isFieldOmitted(bot, "memoryGeneral") && !isFieldOmitted(bot, "memoryOwnerPrivate")),
+  );
+  const [memRetryNonce, setMemRetryNonce] = useState(0);
   const [savedToast, setSavedToast] = useState(false);
   const [addingCmd, setAddingCmd] = useState(false);
   const [newCmd, setNewCmd] = useState("");
@@ -65,12 +75,51 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
   }, [bot.engine]);
 
   useEffect(() => {
+    let cancelled = false;
     setMemGeneral(bot.memoryGeneral);
     setMemPrivate(bot.memoryOwnerPrivate);
+    setBaselineGeneral(bot.memoryGeneral);
+    setBaselinePrivate(bot.memoryOwnerPrivate);
     setConfirmDelete(false);
     setDeleting(false);
     setAppearanceModalOpen(false);
-  }, [bot.id, bot.memoryGeneral, bot.memoryOwnerPrivate]);
+    setLoadingMemory(false);
+    setLoadError(null);
+    const needsHydration =
+      !bot.isRemoteFriendBot &&
+      (isFieldOmitted(bot, "memoryGeneral") || isFieldOmitted(bot, "memoryOwnerPrivate"));
+    if (needsHydration) {
+      setMemHydrated(false);
+      setLoadingMemory(true);
+      void desktopApi
+        .fetchBotById(bot.id)
+        .then((full) => {
+          if (cancelled) return;
+          if (!full || isFieldOmitted(full, "memoryGeneral") || isFieldOmitted(full, "memoryOwnerPrivate")) {
+            setLoadError("加载助手记忆失败，已禁用保存以防覆盖原有记忆。");
+            return;
+          }
+          setMemGeneral(full.memoryGeneral ?? "");
+          setMemPrivate(full.memoryOwnerPrivate ?? "");
+          setBaselineGeneral(full.memoryGeneral ?? "");
+          setBaselinePrivate(full.memoryOwnerPrivate ?? "");
+          setMemHydrated(true);
+          setLoadError(null);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setLoadError("加载助手记忆失败，已禁用保存以防覆盖原有记忆。");
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingMemory(false);
+        });
+    } else {
+      setMemHydrated(true);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [bot.id, bot.memoryGeneral, bot.memoryOwnerPrivate, bot.isRemoteFriendBot, memRetryNonce]);
 
   const affiliation = useMemo(
     () => resolveBotAffiliation(bot, snapshot.projects, snapshot.groups),
@@ -162,7 +211,12 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
 
   const policy = bot.callPolicy;
   const allowAllInGroups = (policy.allowedCallers ?? []).includes("*");
-  const memDirty = !isRemote && (memGeneral !== bot.memoryGeneral || memPrivate !== bot.memoryOwnerPrivate);
+  const memDirty =
+    !isRemote &&
+    memHydrated &&
+    !loadingMemory &&
+    !loadError &&
+    (memGeneral !== baselineGeneral || memPrivate !== baselinePrivate);
 
   const patchPolicy = (partial: Partial<Bot["callPolicy"]>) => {
     if (isRemote) return;
@@ -589,19 +643,55 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
                 通用方法论跨群复用，主人私密记忆在多人合作群默认自动隔离
               </div>
             </div>
-            <Button
-              size="xs"
-              variant={memDirty ? "primary" : "secondary"}
-              onClick={async () => {
-                await updateBot(bot.id, { memoryGeneral: memGeneral, memoryOwnerPrivate: memPrivate });
-                setSavedToast(true);
-                window.setTimeout(() => setSavedToast(false), 1400);
+            <div className="flex items-center gap-1.5">
+              {loadError ? (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={loadingMemory}
+                  onClick={() => setMemRetryNonce((n) => n + 1)}
+                >
+                  重试加载
+                </Button>
+              ) : null}
+              <Button
+                size="xs"
+                variant={memDirty ? "primary" : "secondary"}
+                disabled={loadingMemory || !memHydrated || Boolean(loadError) || !memDirty}
+                onClick={async () => {
+                  if (loadingMemory || !memHydrated || loadError) return;
+                  const patch: Partial<Bot> = {};
+                  if (memGeneral !== baselineGeneral) patch.memoryGeneral = memGeneral;
+                  if (memPrivate !== baselinePrivate) patch.memoryOwnerPrivate = memPrivate;
+                  if (Object.keys(patch).length === 0) return;
+                  await updateBot(bot.id, patch);
+                  if (patch.memoryGeneral !== undefined) setBaselineGeneral(memGeneral);
+                  if (patch.memoryOwnerPrivate !== undefined) setBaselinePrivate(memPrivate);
+                  setSavedToast(true);
+                  window.setTimeout(() => setSavedToast(false), 1400);
+                }}
+              >
+                <Save size={12} />
+                {loadingMemory ? "加载记忆中…" : loadError ? "加载失败" : savedToast ? "记忆已保存" : "保存记忆"}
+              </Button>
+            </div>
+          </div>
+
+          {loadError ? (
+            <div
+              className="flex items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-[12px]"
+              style={{
+                background: "var(--bg-subtle)",
+                border: "0.5px solid var(--edge-hairline)",
+                color: "var(--status-danger)",
               }}
             >
-              <Save size={12} />
-              {savedToast ? "记忆已保存" : "保存记忆"}
-            </Button>
-          </div>
+              <span>{loadError}</span>
+              <Button size="xs" variant="secondary" onClick={() => setMemRetryNonce((n) => n + 1)}>
+                重试
+              </Button>
+            </div>
+          ) : null}
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="flex flex-col gap-1.5">
@@ -611,10 +701,17 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
               </div>
               <textarea
                 rows={4}
+                disabled={loadingMemory || !memHydrated || Boolean(loadError)}
                 value={memGeneral}
                 onChange={(e) => setMemGeneral(e.target.value)}
-                placeholder="工作习惯、代码规范、SOP，可在被拉入的合作群正常发挥…"
-                className="tp-textarea font-mono-code w-full rounded-[10px] p-3"
+                placeholder={
+                  loadingMemory
+                    ? "正在加载通用记忆…"
+                    : loadError
+                      ? "记忆加载失败，请先点击重试"
+                      : "工作习惯、代码规范、SOP，可在被拉入的合作群正常发挥…"
+                }
+                className="tp-textarea font-mono-code w-full rounded-[10px] p-3 disabled:cursor-not-allowed disabled:opacity-60"
                 style={{
                   background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",
@@ -630,10 +727,17 @@ export function BotInspector({ bot, onDeleted }: { bot: Bot; onDeleted?: () => v
               </div>
               <textarea
                 rows={4}
+                disabled={loadingMemory || !memHydrated || Boolean(loadError)}
                 value={memPrivate}
                 onChange={(e) => setMemPrivate(e.target.value)}
-                placeholder="与主人的私聊上下文、私人偏好与未共享文件，多人群聊自动屏蔽…"
-                className="tp-textarea font-mono-code w-full rounded-[10px] p-3"
+                placeholder={
+                  loadingMemory
+                    ? "正在加载私密记忆…"
+                    : loadError
+                      ? "记忆加载失败，请先点击重试"
+                      : "与主人的私聊上下文、私人偏好与未共享文件，多人群聊自动屏蔽…"
+                }
+                className="tp-textarea font-mono-code w-full rounded-[10px] p-3 disabled:cursor-not-allowed disabled:opacity-60"
                 style={{
                   background: "var(--bg-elevated)",
                   border: "0.5px solid var(--edge-hairline)",

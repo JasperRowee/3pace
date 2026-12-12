@@ -112,7 +112,13 @@ export async function startThreePaceServer(options: ServerOptions = {}): Promise
         : path.join(desktopDistDir, "index.html");
       if (fs.existsSync(target)) {
         const ext = path.extname(target).toLowerCase();
-        res.writeHead(200, { "Content-Type": MIME[ext] ?? "application/octet-stream" });
+        const headers: Record<string, string> = {
+          "Content-Type": MIME[ext] ?? "application/octet-stream",
+        };
+        if (ext === ".html") {
+          headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+        }
+        res.writeHead(200, headers);
         if (req.method === "HEAD") {
           res.end();
         } else {

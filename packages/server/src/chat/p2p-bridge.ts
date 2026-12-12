@@ -368,6 +368,7 @@ export function dispatchIncomingPeerMessageToLocalBots(
 
   const rawText = incomingMsg.text ?? "";
   const normalizedText = normalizeRepeatedMentions(rawText);
+  let hasExplicitBotMention = false;
   if (normalizedText.includes("@")) {
     // Match against all group bots first so longer remote bot names claim their spans
     // and cannot falsely match shorter local bot names.
@@ -375,16 +376,22 @@ export function dispatchIncomingPeerMessageToLocalBots(
     for (const span of spans) {
       if (span.bot.isRemoteFriendBot !== true) {
         addMatched(span.bot);
+        hasExplicitBotMention = true;
       }
     }
   }
 
-  if (incomingMsg.replyToId) {
+  if (!hasExplicitBotMention && incomingMsg.replyToId) {
     const repliedMsg = (snap.messagesByThread[threadId] ?? []).find((m) => m.id === incomingMsg.replyToId);
     if (repliedMsg && repliedMsg.role === "bot" && repliedMsg.senderBotId) {
       const repliedBot = localGroupBots.find((b) => b.id === repliedMsg.senderBotId);
       addMatched(repliedBot);
     }
+  }
+
+  // Strict single-lead guard: without explicit `@bot` mentions, NEVER dispatch more than 1 local bot.
+  if (!hasExplicitBotMention && matchedBots.length > 1) {
+    matchedBots.length = 1;
   }
 
   if (matchedBots.length === 0) {

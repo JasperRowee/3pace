@@ -1381,7 +1381,7 @@ function assembleBenchmarkEntries(
   const openaiAvailable = engineStatuses.some((s) => s.engine === "openai" && s.available);
   const preferredGptEngine: AiEngineId | null = codexAvailable ? "codex" : openaiAvailable ? "openai" : null;
   if (preferredGptEngine) {
-    for (const gptModel of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]) {
+    for (const gptModel of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]) {
       recordConnectedStem(normalizeModelStem(gptModel), preferredGptEngine);
     }
   }

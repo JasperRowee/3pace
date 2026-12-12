@@ -77,6 +77,7 @@ import {
   buildInvokedSkillsPromptPrefix,
   extractInvokedSkills,
   findExplicitMentionedBot,
+  findExplicitMentionedBots,
   isRealMembersOnlyAssistantBot,
   parseSlashCommandInvocation,
   pickRespondingBot,
@@ -464,7 +465,8 @@ export function postThreadMessage(
         : (group?.loopMaxRounds !== undefined ? group.loopMaxRounds : thread.loopMaxRounds);
 
     const slashInv = parseSlashCommandInvocation(snap, threadId, body.text);
-    const explicitMentionedBot = slashInv?.bot ?? findExplicitMentionedBot(snap, threadId, body.text);
+    const explicitMentionedBots = findExplicitMentionedBots(snap, threadId, body.text);
+    const explicitMentionedBot = slashInv?.bot ?? explicitMentionedBots[0] ?? findExplicitMentionedBot(snap, threadId, body.text);
     const repliedMsg = body.replyToId
       ? (snap.messagesByThread[threadId] ?? []).find((m) => m.id === body.replyToId)
       : undefined;
@@ -579,7 +581,7 @@ export function postThreadMessage(
       group?.defaultResponder?.kind === "bot"
         ? group.defaultResponder.botId
         : undefined;
-    const bot = pickRespondingBot(snap, threadId, body.text, {
+    const pickedBot = pickRespondingBot(snap, threadId, body.text, {
       explicitBotId:
         body.targetBotId ??
         (thread.kind !== "friend_dm" &&
@@ -595,6 +597,10 @@ export function postThreadMessage(
       recipientRouting: effectiveRouting,
       workflowFirstBotId: workflowFirstBot?.id ?? null,
     });
+    const bot =
+      pickedBot?.isRemoteFriendBot === true && explicitMentionedBots.length > 1
+        ? (explicitMentionedBots.find((b) => b.isRemoteFriendBot !== true) ?? pickedBot)
+        : pickedBot;
 
     const safeAttachments = Array.isArray(body.attachments) ? body.attachments : undefined;
     thread.hidden = false;
@@ -976,33 +982,26 @@ export function postThreadMessage(
       effectivePrompt = `${promptPrefixes.join("\n\n")}\n\n[用户消息]\n${effectivePrompt}`;
     }
 
-    // Parallel read-only discussion (non-workflow)
-    let respondingBots: Bot[] = [bot];
+    // Strict single-lead guard: when a group message has NO explicit `@bot` mentions,
+    // dispatch to strictly at most ONE lead bot (chosen by `pickRespondingBot`) — never pile-on 2-3 bots.
+    // When explicit `@bot1 @bot2` mentions ARE present, keep multi-bot dispatch working normally.
+    const respondingBots: Bot[] = [bot];
     if (
-      !isModelPinned &&
-      ((isReadOnlyDiscussion && effectiveDiscussion?.style === "parallel") || isArenaDispatch) &&
       isGroup &&
       group &&
       !body.targetBotId &&
-      !explicitMentionedBot &&
-      !repliedToBot
+      explicitMentionedBots.length > 1
     ) {
-      const candidateGroupBots = snap.bots.filter(
-        (b) =>
-          group.memberBotIds.includes(b.id) &&
-          b.id !== bot.id &&
-          b.isRemoteFriendBot !== true &&
-          !isRealMembersOnlyAssistantBot(snap, b) &&
-          !(b.id !== snap.me.assistantBotId && b.busy && b.activeThreadId && b.activeThreadId !== threadId),
-      );
-      const sortedPeers = [
-        ...candidateGroupBots.filter((b) => !b.busy),
-        ...candidateGroupBots.filter((b) => b.busy),
-      ];
-      for (const peer of sortedPeers) {
-        if (respondingBots.length >= 3) break;
+      const seenIds = new Set<string>([bot.id]);
+      for (const mentioned of explicitMentionedBots) {
+        if (seenIds.has(mentioned.id)) continue;
+        if (mentioned.isRemoteFriendBot === true) continue;
+        const isBusyElsewhere =
+          mentioned.id !== snap.me.assistantBotId &&
+          Boolean(mentioned.busy && mentioned.activeThreadId && mentioned.activeThreadId !== threadId);
+        if (isBusyElsewhere) continue;
         const peerPerm = checkBotCallPermission({
-          bot: peer,
+          bot: mentioned,
           callerUserId: senderUserId,
           projectId: thread.projectId,
           surface: "chat",
@@ -1010,7 +1009,8 @@ export function postThreadMessage(
           shieldPrivateMem: settings.security.shieldPrivateMem,
         });
         if (peerPerm.allowed) {
-          respondingBots.push(peer);
+          seenIds.add(mentioned.id);
+          respondingBots.push(mentioned);
         }
       }
     }

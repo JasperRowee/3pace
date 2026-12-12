@@ -1260,6 +1260,8 @@ export function startThreadAiRun(
     onPidChange: (pid) => {
       if (pid !== null) {
         appendBotDebugLog(params.bot.id, `[proc:spawn] pid=${pid}`);
+        // Once a real CLI process is spawned, delegate execution liveness to its native harness.
+        markStartupActivity();
         if (run.kernelTurnId && !run.kernelEnded) {
           const activeBridge = getActiveKernelBridge(store);
           if (activeBridge?.kernel.turnStore.ready) {
@@ -2230,6 +2232,7 @@ export function startThreadAiRun(
       }).readOnly;
 
       if (
+        process.env.THREE_PACE_FORCE_CODEX_AUTO_CONTINUE === "1" &&
         params.bot.engine === "codex" &&
         !run.aborted &&
         !run.controller.signal.aborted &&
@@ -2373,7 +2376,7 @@ export function startThreadAiRun(
         }
         const partial = streamed.trim();
         const fallbackText = startupTimedOut
-          ? "启动无响应（45s），已自动中断，可点击继续重试"
+          ? "启动阶段无响应，已自动中断，可点击继续重试"
           : timedOut
             ? `${partial ? `${partial}\n\n` : ""}（响应超时已自动终止，请重试或精简问题）`
             : runErr

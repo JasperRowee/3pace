@@ -83,6 +83,13 @@ import { LiveBrowserPanel } from "./LiveBrowserPanel.tsx";
 import { LivePtyTerminalPanel } from "./LivePtyTerminalPanel.tsx";
 import { RoomSkillsPanel } from "./RoomSkillsPanel.tsx";
 import { RoomWorkflowPanel } from "./RoomWorkflowPanel.tsx";
+import { DockTasksTab } from "./DockTasksTab.tsx";
+import {
+  adaptSnapshotToDrawerTasks,
+  buildDrawerModel,
+  nextFocusState,
+  type FocusState,
+} from "./tasks/TasksDrawerModel.ts";
 import { formatModelLabel } from "./modelHelpers.ts";
 import {
   SharedScreenSurface,
@@ -4590,6 +4597,7 @@ export interface RightFloatingDockProps {
   onInsertText?: (text: string) => void;
   focusedBotId?: string | null;
   focusedTaskId?: string | null;
+  focusedTaskNonce?: number;
   focusedDocId?: string | null;
   focusedDocNonce?: number;
   pendingTerminalCommand?: { id: number; command: string } | null;
@@ -4615,6 +4623,7 @@ export function RightFloatingDock({
   onInsertText,
   focusedBotId,
   focusedTaskId,
+  focusedTaskNonce,
   focusedDocId,
   focusedDocNonce,
   pendingTerminalCommand,
@@ -4622,20 +4631,22 @@ export function RightFloatingDock({
 }: RightFloatingDockProps) {
   const { snapshot, activeThreadId } = useAppState();
   const [internalScreenSubTab, setInternalScreenSubTab] = useState<ScreenSubTab>("browser");
-  const [internalFocusedTask, setInternalFocusedTask] = useState<{ target: string; nonce: number } | null>(null);
+  const [internalFocusedTask, setInternalFocusedTask] = useState<FocusState | null>(null);
   const resolvedScreenSubTab = onSelectScreenSubTab ? activeScreenSubTab : internalScreenSubTab;
   const handleSelectScreenSubTab = onSelectScreenSubTab ?? setInternalScreenSubTab;
+  const onSelectSectionRef = useRef(onSelectSection);
+  onSelectSectionRef.current = onSelectSection;
 
   useEffect(() => {
     const onFocusTask = (ev: Event) => {
       const target = (ev as CustomEvent<{ target?: string }>).detail?.target?.trim();
       if (!target) return;
-      setInternalFocusedTask({ target, nonce: Date.now() });
-      onSelectSection("tasks");
+      setInternalFocusedTask((prev) => nextFocusState(prev, target, Date.now()));
+      onSelectSectionRef.current("tasks");
     };
     window.addEventListener(DOCK_FOCUS_TASK_EVENT, onFocusTask);
     return () => window.removeEventListener(DOCK_FOCUS_TASK_EVENT, onFocusTask);
-  }, [onSelectSection]);
+  }, []);
 
   const thread = useMemo(
     () => snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0],
@@ -4677,11 +4688,19 @@ export function RightFloatingDock({
       ? 1
       : 0;
 
-  const runningTaskCount = useMemo(() => {
-    if (!thread) return 0;
-    const pool = deriveThreadTaskLines(thread.id, snapshot.taskLines, snapshot.messagesByThread);
-    return pool.filter((t) => t.status === "running" || t.status === "waiting_user").length;
-  }, [snapshot.taskLines, snapshot.messagesByThread, thread]);
+  const tasksDrawerSummary = useMemo(() => {
+    const adapted = adaptSnapshotToDrawerTasks({
+      taskLines: snapshot.taskLines,
+      messagesByThread: snapshot.messagesByThread,
+      needsYou: snapshot.needsYou,
+      artifacts: snapshot.artifacts,
+    });
+    return buildDrawerModel({
+      tasks: adapted,
+      scope: thread?.id ? "thread" : "all",
+      threadId: thread?.id ?? null,
+    });
+  }, [snapshot.taskLines, snapshot.messagesByThread, snapshot.needsYou, snapshot.artifacts, thread?.id]);
 
   const runningProcCount = useMemo(
     () => snapshot.processes.filter((p) => p.status === "running").length,
@@ -4721,6 +4740,13 @@ export function RightFloatingDock({
       onSelectSection("tasks");
     }
   }, [thread, isFriendDm, activeSection, onSelectSection]);
+
+  const effectiveFocusedTaskId =
+    focusedTaskNonce !== undefined
+      ? (focusedTaskId ?? null)
+      : (internalFocusedTask?.target ?? focusedTaskId ?? null);
+  const effectiveFocusedTaskNonce =
+    focusedTaskNonce !== undefined ? focusedTaskNonce : (internalFocusedTask?.nonce ?? 0);
 
   if (!thread) return null;
 
@@ -4779,9 +4805,14 @@ export function RightFloatingDock({
         >
           {dockButtons.map(({ id, label, Icon }) => {
             const isActive = activeSection === id;
-            const showDot =
-              (id === "screen" && (Boolean(sharedScreen?.activeKind) || runningProcCount > 0)) ||
-              (id === "tasks" && runningTaskCount > 0);
+            const isTasksBtn = id === "tasks";
+            const taskSignal = isTasksBtn ? tasksDrawerSummary.headerSignal : "idle";
+            const showScreenDot =
+              id === "screen" && (Boolean(sharedScreen?.activeKind) || runningProcCount > 0);
+            const displayLabel =
+              isTasksBtn && taskSignal === "running"
+                ? `${label} ${tasksDrawerSummary.counts.running}`
+                : label;
 
             return (
               <button
@@ -4796,20 +4827,42 @@ export function RightFloatingDock({
                     : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]",
                 )}
               >
-                <Icon
-                  size={13.5}
-                  strokeWidth={isActive ? 1.9 : 1.7}
-                  className={cn(
-                    "shrink-0",
-                    isActive ? "text-[var(--bg-canvas)]" : "text-[var(--ink-tertiary)]",
-                  )}
-                />
-                <span className="truncate text-[12px] font-medium leading-none">{label}</span>
-                {showDot ? (
+                {isTasksBtn && taskSignal === "running" ? (
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+                    style={{
+                      background: isActive ? "var(--bg-canvas)" : "var(--accent)",
+                    }}
+                  />
+                ) : (
+                  <Icon
+                    size={13.5}
+                    strokeWidth={isActive ? 1.9 : 1.7}
+                    className={cn(
+                      "shrink-0",
+                      isActive ? "text-[var(--bg-canvas)]" : "text-[var(--ink-tertiary)]",
+                    )}
+                  />
+                )}
+                <span className="tp-tabular truncate text-[12px] font-medium leading-none">
+                  {displayLabel}
+                </span>
+                {isTasksBtn && taskSignal === "needs_you" ? (
+                  <span
+                    className="tp-tabular inline-flex h-[16px] min-w-[16px] shrink-0 items-center justify-center rounded-full px-1 text-[10px] font-medium leading-none"
+                    style={{
+                      background: "var(--status-warning)",
+                      color: "var(--bg-canvas)",
+                    }}
+                  >
+                    {tasksDrawerSummary.counts.needsYou}
+                  </span>
+                ) : null}
+                {showScreenDot ? (
                   <span
                     className="absolute top-1.5 right-2 h-1.5 w-1.5 rounded-full animate-pulse"
                     style={{
-                      background: isActive ? "#34d399" : "var(--status-online)",
+                      background: "var(--status-online)",
                     }}
                   />
                 ) : null}
@@ -4837,10 +4890,12 @@ export function RightFloatingDock({
           ) : null}
 
           {activeSection === "tasks" && !isFriendDm ? (
-            <InlineTasksPanel
+            <DockTasksTab
+              threadId={thread.id}
               focusedBotId={focusedBotId}
-              focusedTaskTarget={internalFocusedTask?.target ?? focusedTaskId ?? null}
-              focusedTaskNonce={internalFocusedTask?.nonce ?? 0}
+              focusedTaskId={effectiveFocusedTaskId}
+              focusedTaskNonce={effectiveFocusedTaskNonce}
+              onInsertText={onInsertText}
             />
           ) : null}
 

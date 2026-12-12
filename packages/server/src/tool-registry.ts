@@ -1,10 +1,12 @@
 import { proposeFileOpsReview } from "./vault/file-ops-review.ts";
 import { isSlideContent } from "@3pace/canvas-core";
 import { SLIDE_PROPOSAL_REQUIRED_REASON, applySlideDocOps, parseSlideApplyOpsArgs, slideDeckOf, slideDeckSummary } from "./slide-doc-ops.ts";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { SandboxMode } from "../../kernel/src/turn-policy.ts";
 import {
   type ActionCardPayload,
   type AppBootstrapSnapshot,
@@ -85,6 +87,14 @@ import {
   validateBrowserUrl,
 } from "./runtime/live-browser.ts";
 import { classifySensitiveBrowserAction } from "./runtime/browser-sensitive-guard.ts";
+import {
+  consumeOnceGrant,
+  evaluateGate,
+  registerL3Card,
+} from "./runtime/permission-gate.ts";
+import { execRealProcessCommand } from "./runtime/process-runner.ts";
+import { wrapWithSeatbelt } from "./runtime/seatbelt-sandbox.ts";
+import { resolveActivePermissionProfile } from "./chat/turn-policy.ts";
 import {
   getSiteCredential,
   listSiteCredentials,
@@ -262,6 +272,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "routine_manage", category: "automation", description: "创建、启停或立即执行定时巡检任务", surface: "doc_write" },
   { name: "skill_share", category: "studio", description: "将已安装的 Skill 卡片分享到群聊或私聊", surface: "read" },
   { name: "local_repo_diff", category: "code", description: "修改挂载目录代码文件并生成可回滚的 ReviewDiff", surface: "shell" },
+  { name: "shell_exec", category: "code", description: "在受控工作区沙箱中执行终端命令（受 4 级风险分级与 macOS Seatbelt 约束）", surface: "shell" },
   { name: "os_frontmost_app", category: "os", description: "读取当前 macOS 前台应用名称与活动窗口标题（只读）", surface: "read" },
   { name: "os_screenshot", category: "os", description: "静默截取屏幕快照保存至 ~/.3pace/screenshots/shot-<ts>.png（只读）", surface: "read" },
   { name: "os_open_app", category: "os", description: "唤起或切换 macOS 应用程序（受 allowOsControl 与 ActionCard 保护）", surface: "os_control" },
@@ -272,7 +283,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "generate_image", category: "media", description: "调用已绑定的多模态模型（OpenAI / Gemini / Grok / 豆包 / GLM / Qwen / 混元 / Fal 等）生成图片并保存到本地附件目录", surface: "read" },
   { name: "generate_video", category: "media", description: "调用已绑定的视频生成模型（Sora / Veo / 豆包 Seedance / MiniMax 海螺 / GLM CogVideoX / Fal 等）生成视频并保存到本地附件目录", surface: "read" },
   { name: "im_read_messages", category: "im", description: "读取已连接的外部 IM 插件消息（支持 telegram / feishu / lark / imessage），支持关键词筛选与条数限制", surface: "read" },
-  { name: "schedule_wakeup", category: "automation", description: "注册零 Token 事件驱动唤醒器（支持 on_bot_complete / on_process_exit / on_file_change / after_delay），满足条件时自动唤醒目标成员", surface: "read" },
+  { name: "schedule_wakeup", category: "automation", description: "注册零 Token 事件驱动唤醒器（支持 on_bot_complete / on_process_exit / on_file_change / after_delay），满足条件时自动唤醒目标成员", surface: "doc_write" },
   { name: "save_memory", category: "project", description: "持久化保存长期记忆（bot_general 通用记忆、bot_private 主人私密记忆、user_profile 用户画像），自动去重", surface: "doc_write" },
   { name: "start_interview_card", category: "project", description: "向用户弹出结构化交互对齐问卷卡（最多 5 个关键决策题及推荐默认值），用于在编码前快速对齐关键决策", surface: "read" },
   { name: "commit_design_spec", category: "docs", description: "将设计规格书（Spec Markdown）落盘为工作区文档并在当前会话发送规格卡片，可选自动唤醒第 2 轮进入编码实施", surface: "doc_write" },
@@ -282,19 +293,20 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "browser_action", category: "browser", description: "在房间共享 Live Browser 中执行交互/标签页/Profile 操作（默认后台静默，可选 revealScreen: true；涉及支付/转账/删除/发布/对外发送/关键设置时会自动暂停并弹出一次性确认卡）", surface: "browser" },
   { name: "browser_click", category: "browser", description: "在真实 Chrome Live Browser 指定坐标 (x, y) 模拟真实鼠标点击", surface: "browser" },
   { name: "browser_type", category: "browser", description: "在真实 Chrome Live Browser 当前焦点输入框中输入文本", surface: "browser" },
-  { name: "create_workflow_net", category: "automation", description: "根据自然语言描述生成并保存可视化 Workflow Net 工作流网（支持常驻触发与临时编排 DAG）", surface: "read" },
-  { name: "run_workflow_net", category: "automation", description: "通过 3pace 真实工作流引擎执行已保存或临时乐高编排的 Workflow Net（支持 netId / netName / dynamicBlocks），实时同步任务进度与审批卡", surface: "read" },
-  { name: "dispatch_parallel_tasks", category: "automation", description: "无需绑定工作流即可直接并行派发 2–5 个子任务给房间成员 Bot 或子代理执行并追踪任务 ID", surface: "read" },
-  { name: "start_blind_review", category: "automation", description: "向 2 个以上房间 Bot 发起独立盲选作答并汇总对比，避免互相干扰", surface: "read" },
-  { name: "start_task_loop", category: "automation", description: "在当前会话启动带验收命令与最大轮次保护的持续迭代攻坚循环（Loop）", surface: "read" },
-  { name: "contact_member", category: "automation", description: "向房间/工作区内的指定成员 Bot（按 botName 或 botId）发送定向交接或协作提问并记录派单", surface: "read" },
+  { name: "create_workflow_net", category: "automation", description: "根据自然语言描述生成并保存可视化 Workflow Net 工作流网（支持常驻触发与临时编排 DAG）", surface: "doc_write" },
+  { name: "run_workflow_net", category: "automation", description: "通过 3pace 真实工作流引擎执行已保存或临时乐高编排的 Workflow Net（支持 netId / netName / dynamicBlocks），实时同步任务进度与审批卡", surface: "doc_write" },
+  { name: "dispatch_parallel_tasks", category: "automation", description: "无需绑定工作流即可直接并行派发 2–5 个子任务给房间成员 Bot 或子代理执行并追踪任务 ID", surface: "doc_write" },
+  { name: "start_blind_review", category: "automation", description: "向 2 个以上房间 Bot 发起独立盲选作答并汇总对比，避免互相干扰", surface: "doc_write" },
+  { name: "start_task_loop", category: "automation", description: "在当前会话启动带验收命令与最大轮次保护的持续迭代攻坚循环（Loop）", surface: "doc_write" },
+  { name: "contact_member", category: "automation", description: "向房间/工作区内的指定成员 Bot（按 botName 或 botId）发送定向交接或协作提问并记录派单", surface: "doc_write" },
   { name: "manage_heartbeat", category: "automation", description: "查看或管理个人助理主动模式（reactive/balanced/active）、沟通语气偏好、早晚简报时间、关注/忽略规则、免打扰时段、自定义巡检项或触发即时简报", surface: "read" },
   { name: "request_email_send_card", category: "im", description: "生成邮件发送确认卡 (email_send_confirm)，展示收件人、抄送、主题与正文草稿，待用户确认或编辑后再通过 Gmail 发送", surface: "read" },
   { name: "assistant_watchlist_read", category: "automation", description: "读取个人助理持久化待办与新闻/告警去重账本 (assistant-watchlist.json)", surface: "read" },
-  { name: "assistant_watchlist_upsert", category: "automation", description: "新增或更新个人助理持久化待办与去重账本条目 (assistant-watchlist.json)", surface: "read" },
+  { name: "assistant_watchlist_upsert", category: "automation", description: "新增或更新个人助理持久化待办与去重账本条目 (assistant-watchlist.json)", surface: "doc_write" },
+  { name: "upsert_skill", category: "automation", description: "在 3pace 中创建或更新自定义 Skill（默认 installed=true，写入后立刻进入全局 Open Skill Toolbox、/slug 菜单并可供所有 Bot 通过 read_skill 调用；禁止覆盖系统内置 Skill）", surface: "doc_write" },
   { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，支持本机加密记住密码、autoReuse 静默复用已保存账号以及三层邮箱 OTP 验证码解析，凭据绝不写入 SQLite/聊天记录/日志", surface: "read" },
   { name: "render_pdf_template", category: "docs", description: "从 PDF 模板文档（支持多页按 pageName/pageIndex/allPages 选择与 overrides 覆盖字段）渲染矢量 A4 PDF 并可选直接发送到当前会话", surface: "read" },
-  { name: "import_local_files_to_docs", category: "docs", description: "批量导入本地文件或文件夹（支持 .pdf/.zip/.docx/.xlsx/.pptx/.md/.txt/.csv/.json，目录最多递归 3 层）到 3pace 文档库（支持自定义分类、自动去重）或挂载目录到工作区", surface: "read" },
+  { name: "import_local_files_to_docs", category: "docs", description: "批量导入本地文件或文件夹（支持 .pdf/.zip/.docx/.xlsx/.pptx/.md/.txt/.csv/.json，目录最多递归 3 层）到 3pace 文档库（支持自定义分类、自动去重）或挂载目录到工作区", surface: "doc_write" },
   { name: "list_docs", category: "docs", description: "列出或搜索 3pace 工作区文档与表格（支持按 projectId / category / kind / query 过滤）", surface: "read" },
   { name: "read_doc", category: "docs", description: "读取 3pace 文档、表格或 .zip 压缩包内容（支持 docId 或 docTitle 模糊匹配；表格支持按 sheetTab 与 maxRows 切片读取；.zip 文档支持列出内部文件及通过 archiveEntryPath 预览指定条目）", surface: "read" },
   { name: "create_doc", category: "docs", description: "在 3pace 文档库中创建新文档或表格（自动规范化表格行并注册分类，实时同步桌面端/移动端/P2P）", surface: "doc_write" },
@@ -309,6 +321,8 @@ export interface ToolInvokeInput {
   threadId?: string;
   projectId?: string | null;
   approvedCardId?: string;
+  permissionMode?: string;
+  signal?: AbortSignal;
   args?: Record<string, unknown>;
   /** Internal flag used by async wrappers to run gate checks without double-dispatching side effects */
   _skipAsyncDispatch?: boolean;
@@ -372,14 +386,51 @@ function canonicalizeForFingerprint(value: unknown): unknown {
   return value;
 }
 
+export interface ToolOperationFingerprintContext {
+  callerUserId?: string | null;
+  threadId?: string | null;
+  botId?: string | null;
+  target?: string | null;
+  browserOrigin?: string | null;
+}
+
+function resolveToolOperationTarget(args: Record<string, unknown>, targetDocId?: string | null): string {
+  for (const key of ["docId", "appId", "filePath", "path", "targetPath", "relativePath", "netId", "key"] as const) {
+    const raw = args[key];
+    if (typeof raw === "string" && raw.trim()) return raw.trim();
+  }
+  if (Array.isArray(args.paths) && args.paths.length > 0) {
+    const first = args.paths.find((p): p is string => typeof p === "string" && p.trim().length > 0);
+    if (first) return first.trim();
+  }
+  return targetDocId?.trim() || "";
+}
+
 /**
- * Stable SHA-256 fingerprint of a tool invocation (tool name + canonicalized args). A one-time os_control
- * approval is bound to this value so it cannot authorize a different tool or arguments edited after review.
+ * Authoritative SHA-256 fingerprint of a tool invocation used for BOTH ActionCard issuance and
+ * approval verification. Binds callerUserId, threadId, botId, tool, target, canonicalized args,
+ * and authoritative browserOrigin (when applicable).
  */
-export function computeToolOperationFingerprint(tool: string, args: Record<string, unknown> | undefined): string {
+export function computeToolOperationFingerprint(
+  tool: string,
+  args: Record<string, unknown> | undefined,
+  ctx?: ToolOperationFingerprintContext,
+): string {
   const filtered: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(args ?? {})) {
-    if (!OPERATION_FINGERPRINT_IGNORED_KEYS.has(k)) filtered[k] = v;
+    if (!OPERATION_FINGERPRINT_IGNORED_KEYS.has(k) && v !== undefined) filtered[k] = v;
+  }
+  if (ctx) {
+    const boundCtx: Record<string, unknown> = {
+      callerUserId: ctx.callerUserId?.trim() || "",
+      threadId: ctx.threadId?.trim() || "",
+      botId: ctx.botId?.trim() || "",
+      target: ctx.target?.trim() || "",
+      ...(ctx.browserOrigin !== undefined ? { browserOrigin: ctx.browserOrigin?.trim() || "" } : {}),
+    };
+    return createHash("sha256")
+      .update(JSON.stringify([tool, boundCtx, canonicalizeForFingerprint(filtered)]))
+      .digest("hex");
   }
   return createHash("sha256")
     .update(JSON.stringify([tool, canonicalizeForFingerprint(filtered)]))
@@ -829,7 +880,228 @@ export function findActiveBubbleAnchorMessage(
   return undefined;
 }
 
+const EARLY_MUTATING_TOOLS = new Set([
+  "assistant_watchlist_upsert",
+  "upsert_skill",
+  "import_local_files_to_docs",
+  "create_doc",
+  "update_doc",
+  "schedule_wakeup",
+  "save_memory",
+  "create_workflow_net",
+  "run_workflow_net",
+  "dispatch_parallel_tasks",
+  "start_blind_review",
+  "start_task_loop",
+  "contact_member",
+  "commit_design_spec",
+]);
+
+function evaluateEarlyMutatingToolGate(
+  store: ThreePaceStore,
+  input: ToolInvokeInput,
+): ToolInvokeResult | null {
+  const descriptor = TOOL_DESCRIPTORS.find((d) => d.name === input.tool);
+  if (!descriptor) return null;
+
+  let p2pToPush: { threadId: string; message: Message } | null = null;
+  const blocked = store.mutate<ToolInvokeResult | null>(`tool_early_gate:${input.tool}`, (snap, helpers) => {
+    const args = input.args ?? {};
+    const callerUserId = input.callerUserId || snap.me.id;
+    const bot: Bot =
+      snap.bots.find((b) => b.id === input.botId) ??
+      snap.bots[0] ?? {
+        id: input.botId || "bot_system",
+        name: "系统助手",
+        title: "工作区守卫",
+        ownerId: snap.me.id,
+        ownerName: snap.me.name || "Owner",
+        ownerDeviceName: snap.me.deviceName || "Mac",
+        engine: "claude",
+        model: "claude-opus-4-6",
+        memoryGeneral: "",
+        memoryOwnerPrivate: "",
+        systemPrompt: "",
+        callPolicy: {
+          allowedCallers: ["*"],
+          allowChatAndRead: true,
+          allowDocAndSheetWrite: true,
+          allowShellExecution: true,
+          allowMiniAppWrite: true,
+          allowBrowserControl: true,
+          allowOsControl: true,
+          exposeOwnerPrivateMemoryInGroups: false,
+        },
+        skillIds: [],
+        busy: false,
+        currentActivity: null,
+        dmThreadId: `thr_${input.botId || "bot_system"}`,
+        createdAt: Date.now(),
+      };
+    const docId = typeof args.docId === "string" && args.docId.trim() ? args.docId.trim() : undefined;
+    const targetDoc = docId ? snap.docs.find((d) => d.id === docId) : undefined;
+    const projectId =
+      input.projectId ?? targetDoc?.projectId ?? (typeof args.projectId === "string" ? args.projectId : null);
+    const threadId = resolveThread(snap, bot, input.threadId, projectId);
+    const threadObj = snap.threads.find((t) => t.id === threadId);
+    const threadGroup =
+      threadObj?.kind === "group"
+        ? snap.groups.find((g) => g.id === threadObj.targetId || g.threadId === threadObj.id)
+        : undefined;
+
+    const operationTarget = resolveToolOperationTarget(args, targetDoc?.id ?? null);
+    const authoritativeFingerprint = computeToolOperationFingerprint(input.tool, args, {
+      callerUserId,
+      threadId,
+      botId: bot.id,
+      target: operationTarget,
+    });
+    const boundOperation: ActionCardPayload["boundOperation"] = {
+      tool: input.tool,
+      fingerprint: authoritativeFingerprint,
+    };
+
+    const isOwnerBot = callerUserId === bot.ownerId;
+    const gateProfile = resolveActivePermissionProfile({
+      threadId,
+      botId: bot.id,
+      explicitMode: input.permissionMode ?? null,
+      roomDefaultMode: threadGroup?.approvalPolicy === "auto_internal" ? "auto_internal" : null,
+    });
+    const gateDecision = evaluateGate({
+      botId: bot.id,
+      callerUserId,
+      threadId,
+      tool: input.tool,
+      args,
+      surface: descriptor.surface,
+      profile: gateProfile,
+      isOwnerBot,
+      signal: input.signal,
+      target: operationTarget,
+      fingerprint: authoritativeFingerprint,
+    });
+
+    if (gateDecision.verdict === "allow") {
+      return null;
+    }
+
+    if (gateDecision.verdict === "deny") {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "PERMISSION_TIER_DENIED",
+        reason: `当前权限档位（${gateProfile.preset} / ${gateProfile.sandbox}）拒绝执行 ${gateDecision.tier} 级操作「${input.tool}」。`,
+        data: {
+          tier: gateDecision.tier,
+          fingerprint: authoritativeFingerprint,
+          ...(gateDecision.enforcement ? { enforcement: gateDecision.enforcement } : {}),
+        },
+      };
+    }
+
+    let approvedCard: ConsumableActionCard | undefined;
+    if (input.approvedCardId) {
+      for (const msgs of Object.values(snap.messagesByThread)) {
+        const foundMsg = msgs.find((m) => m.actionCard?.id === input.approvedCardId);
+        if (!foundMsg?.actionCard) continue;
+        const candidate = foundMsg.actionCard as ConsumableActionCard;
+        const statusOk =
+          gateDecision.tier === "L3"
+            ? candidate.status === "approved_once"
+            : candidate.status === "approved_once" ||
+              candidate.status === "approved_session" ||
+              candidate.status === "approved_always";
+        const notConsumed = candidate.status !== "approved_once" || !candidate.consumedAt;
+        const botMatches = !input.botId || candidate.botId === bot.id;
+        const threadMatches = !input.threadId || foundMsg.threadId === threadId;
+        const surfaceMatches = isApprovedCardSurfaceCompatible(candidate.surface, descriptor.surface);
+        const callerMatches = !candidate.requesterUserId || candidate.requesterUserId === callerUserId;
+        const operationMatches = Boolean(
+          candidate.boundOperation &&
+            candidate.boundOperation.tool === input.tool &&
+            candidate.boundOperation.fingerprint === authoritativeFingerprint,
+        );
+        if (statusOk && notConsumed && botMatches && threadMatches && surfaceMatches && callerMatches && operationMatches) {
+          approvedCard = candidate;
+        }
+        break;
+      }
+    }
+
+    if (approvedCard) {
+      if (approvedCard.status === "approved_once" && !approvedCard.consumedAt) {
+        approvedCard.consumedAt = Date.now();
+      }
+      return null;
+    }
+
+    if (consumeOnceGrant(authoritativeFingerprint)) {
+      return null;
+    }
+
+    const gateSurface: ActionCardPayload["surface"] =
+      descriptor.surface === "shell"
+        ? "shell"
+        : descriptor.surface === "os_control"
+          ? "os_control"
+          : descriptor.surface === "browser"
+            ? "browser"
+            : descriptor.surface === "doc_write" || descriptor.surface === "sheet_write"
+              ? "file_share"
+              : "mini_app";
+    const reason =
+      gateDecision.tier === "L3"
+        ? `高危操作（L3）「${input.tool}」需要人工逐次确认（不可自动放行）。`
+        : `当前权限策略（${gateProfile.preset}）要求执行 ${gateDecision.tier} 级操作「${input.tool}」前经人工确认。`;
+    const built = toCardResult(
+      snap,
+      helpers,
+      {
+        allowed: false,
+        requiresConfirmation: true,
+        code: "BOT_CALL_POLICY",
+        surface: gateSurface,
+        reason,
+        pendingOp: {
+          kind: "bot_call_override",
+          botId: bot.id,
+          callerUserId,
+          projectId: projectId ?? null,
+          blockedCode: "BOT_CALL_POLICY",
+          blockedSurface: descriptor.surface,
+          summary: reason,
+        },
+      },
+      bot,
+      threadId,
+      targetDoc?.title ?? bot.name,
+      {
+        approvalScope: gateDecision.scope,
+        requesterUserId: callerUserId,
+        boundOperation,
+      },
+    );
+    if (gateDecision.tier === "L3" && built.createdMessage.actionCard?.id) {
+      registerL3Card(built.createdMessage.actionCard.id);
+    }
+    p2pToPush = { threadId: built.createdMessage.threadId, message: structuredClone(built.createdMessage) };
+    return built.result;
+  });
+
+  if (p2pToPush) {
+    const msgPush = p2pToPush as { threadId: string; message: Message };
+    pushMessageToP2pIfRegistered(store, msgPush.threadId, msgPush.message);
+  }
+  return blocked;
+}
+
 export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInput): ToolInvokeResult {
+  if (EARLY_MUTATING_TOOLS.has(input.tool)) {
+    const earlyBlocked = evaluateEarlyMutatingToolGate(store, input);
+    if (earlyBlocked) return earlyBlocked;
+  }
+
   if (input.tool === "request_email_send_card") {
     const args = input.args ?? {};
     const res = createEmailSendConfirmCard(store, {
@@ -911,6 +1183,147 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       expiresAt: typeof args.expiresAt === "number" ? args.expiresAt : undefined,
     });
     return { ok: true, status: "executed", code: "OK", data: res as unknown as Record<string, unknown> };
+  }
+
+  if (input.tool === "upsert_skill") {
+    const args = input.args ?? {};
+    const rawId = typeof args.skillId === "string" ? args.skillId.trim() : "";
+    const rawSlug = typeof args.slug === "string" ? args.slug.trim() : "";
+    const rawName = typeof args.name === "string" ? args.name.trim() : "";
+    const rawContentMd = typeof args.contentMd === "string" ? args.contentMd : "";
+    const rawDescription = typeof args.description === "string" ? args.description.trim() : undefined;
+    const rawCategory =
+      args.category === undefined
+        ? undefined
+        : args.category === null
+          ? null
+          : String(args.category).trim() || null;
+    const rawVersion = typeof args.version === "string" && args.version.trim() ? args.version.trim() : undefined;
+    const rawInstalled = typeof args.installed === "boolean" ? args.installed : undefined;
+
+    if (rawContentMd.length > 65536) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "INVALID_ARGS",
+        reason: "contentMd 长度超过 64KB 上限，请精简 Skill 正文",
+      };
+    }
+
+    const isBuiltInSkill = (sk: { id?: string; isSuperpowerPreset?: boolean } | undefined): boolean =>
+      Boolean(
+        sk?.isSuperpowerPreset ||
+          (typeof sk?.id === "string" && (sk.id.startsWith("sk_sp_") || sk.id.startsWith("sk_builtin_"))),
+      );
+
+    const snapRO = store.getSnapshotReadOnly();
+    const existing = (snapRO.skills ?? []).find(
+      (s) =>
+        (rawId && s.id === rawId) ||
+        (rawSlug && s.slug.toLowerCase() === rawSlug.toLowerCase()),
+    );
+
+    if (existing && isBuiltInSkill(existing)) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "BUILTIN_SKILL_PROTECTED",
+        reason: `禁止覆盖内置系统技能 (${existing.id})，请使用新的 slug 创建自定义技能`,
+      };
+    }
+    if (!existing && rawId && (rawId.startsWith("sk_sp_") || rawId.startsWith("sk_builtin_"))) {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "BUILTIN_SKILL_PROTECTED",
+        reason: "自定义技能 ID 不能使用系统内置前缀 sk_sp_ 或 sk_builtin_",
+      };
+    }
+
+    if (!existing) {
+      if (!rawName) {
+        return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "创建新 Skill 时必须提供 name" };
+      }
+      if (!rawContentMd.trim()) {
+        return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "创建新 Skill 时必须提供非空的 contentMd" };
+      }
+      const normalizedSlug =
+        rawSlug ||
+        rawName
+          .toLowerCase()
+          .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, "-")
+          .replace(/^-+|-+$/g, "") ||
+        `skill-${Date.now().toString(36)}`;
+      const result = store.mutate("skill_created", (snap) => {
+        const now = Date.now();
+        const actorBot = snap.bots.find((b) => b.id === input.botId);
+        const skill = {
+          id: rawId || `sk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+          name: rawName,
+          slug: normalizedSlug,
+          description: rawDescription ?? "",
+          version: rawVersion ?? "1.0.0",
+          author: actorBot?.name || snap.me?.name || "Local",
+          installed: rawInstalled ?? true,
+          contentMd: rawContentMd,
+          category: rawCategory ?? "工作流",
+          modelRules: [],
+          updatedAt: now,
+        };
+        snap.skills.unshift(skill);
+        return skill;
+      });
+      return {
+        ok: true,
+        status: "executed",
+        code: "OK",
+        data: {
+          created: true,
+          skill: {
+            id: result.id,
+            name: result.name,
+            slug: result.slug,
+            description: result.description,
+            category: result.category,
+            installed: result.installed,
+            version: result.version,
+            updatedAt: result.updatedAt,
+          },
+        },
+      };
+    }
+
+    const updated = store.mutate("skill_patched", (snap) => {
+      const target = snap.skills.find((s) => s.id === existing.id);
+      if (!target) throw new Error(`Skill not found: ${existing.id}`);
+      if (rawName) target.name = rawName;
+      if (rawSlug) target.slug = rawSlug;
+      if (rawDescription !== undefined) target.description = rawDescription;
+      if (rawContentMd.trim()) target.contentMd = rawContentMd;
+      if (rawCategory !== undefined) target.category = rawCategory;
+      if (rawVersion) target.version = rawVersion;
+      if (rawInstalled !== undefined) target.installed = rawInstalled;
+      target.updatedAt = Date.now();
+      return target;
+    });
+    return {
+      ok: true,
+      status: "executed",
+      code: "OK",
+      data: {
+        created: false,
+        skill: {
+          id: updated.id,
+          name: updated.name,
+          slug: updated.slug,
+          description: updated.description,
+          category: updated.category,
+          installed: updated.installed,
+          version: updated.version,
+          updatedAt: updated.updatedAt,
+        },
+      },
+    };
   }
 
   if (input.tool === "import_local_files_to_docs") {
@@ -2030,6 +2443,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
   const sideEffects: {
     p2pMessageToPush: { threadId: string; message: Message } | null;
     updatedDocToPush: DocItem | null;
+    gateEnforcement?: "full" | "partial";
   } = {
     p2pMessageToPush: null,
     updatedDocToPush: null,
@@ -2093,38 +2507,27 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         : undefined;
     const approvalPolicy = resolveGroupApprovalPolicy(threadGroup);
 
-    // An approval of an operation-bound tool releases exactly the reviewed call: for sheet_apply_ops the fingerprint
-    // covers the server-derived caller, the target doc, the base version and the ops (canonicalized).
-    // For browser tools, the fingerprint also includes the authoritative current live page origin.
+    // ONE authoritative fingerprint for BOTH ActionCard issuance and approval verification, binding
+    // callerUserId, threadId, botId, tool, target, canonicalized args, and authoritative live browser origin.
     const operationBound = OPERATION_BOUND_TOOLS.has(input.tool);
     const browserRoomIdForFingerprint =
       (typeof args.roomId === "string" && args.roomId.trim()) || threadId;
     const authoritativeBrowserOrigin =
       descriptor.surface === "browser"
         ? normalizeCredentialOrigin(getLiveBrowserRoomUrl(browserRoomIdForFingerprint))
-        : "";
-    const boundOperation: ActionCardPayload["boundOperation"] | undefined =
-      descriptor.surface === "os_control"
-        ? { tool: input.tool, fingerprint: computeToolOperationFingerprint(input.tool, args) }
-        : descriptor.surface === "browser"
-          ? {
-              tool: input.tool,
-              fingerprint: computeToolOperationFingerprint(input.tool, {
-                ...args,
-                __pageOrigin: authoritativeBrowserOrigin,
-              }),
-            }
-          : operationBound
-            ? {
-                tool: input.tool,
-                fingerprint: computeToolOperationFingerprint(input.tool, {
-                  ...args,
-                  __caller: input.callerUserId || snap.me.id,
-                  __docId: typeof args.docId === "string" ? args.docId.trim() : null,
-                  __baseVersionId: args.baseVersionId ?? null,
-                }),
-              }
-            : undefined;
+        : undefined;
+    const operationTarget = resolveToolOperationTarget(args, targetDoc?.id ?? null);
+    const authoritativeFingerprint = computeToolOperationFingerprint(input.tool, args, {
+      callerUserId,
+      threadId,
+      botId: bot.id,
+      target: operationTarget,
+      ...(authoritativeBrowserOrigin !== undefined ? { browserOrigin: authoritativeBrowserOrigin } : {}),
+    });
+    const boundOperation: ActionCardPayload["boundOperation"] = {
+      tool: input.tool,
+      fingerprint: authoritativeFingerprint,
+    };
 
     const recordCardResult = (
       decision: PermissionDecision,
@@ -2134,16 +2537,27 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         requesterUserId?: string | null;
         sensitiveAction?: ActionCardPayload["sensitiveAction"];
         bindOperation?: boolean;
+        boundOperationOverride?: ActionCardPayload["boundOperation"];
+        isL3?: boolean;
       },
     ): ToolInvokeResult => {
+      const effectiveBoundOp =
+        cardOpts?.boundOperationOverride ??
+        (decision.surface === "os_control" ||
+        decision.surface === "browser" ||
+        operationBound ||
+        cardOpts?.bindOperation
+          ? boundOperation
+          : undefined);
       const built = toCardResult(snap, helpers, decision, bot, threadId, targetName, {
         requesterUserId: cardOpts?.requesterUserId ?? callerUserId,
         ...(cardOpts?.approvalScope ? { approvalScope: cardOpts.approvalScope } : {}),
-        ...(boundOperation && (decision.surface === "os_control" || operationBound || cardOpts?.bindOperation)
-          ? { boundOperation }
-          : {}),
+        ...(effectiveBoundOp ? { boundOperation: effectiveBoundOp } : {}),
         ...(cardOpts?.sensitiveAction ? { sensitiveAction: cardOpts.sensitiveAction } : {}),
       });
+      if (cardOpts?.isL3 && built.createdMessage.actionCard?.id) {
+        registerL3Card(built.createdMessage.actionCard.id);
+      }
       sideEffects.p2pMessageToPush = { threadId: built.createdMessage.threadId, message: structuredClone(built.createdMessage) };
       return built.result;
     };
@@ -2162,25 +2576,25 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const botMatches = !input.botId || candidate.botId === bot.id;
         const threadMatches = !input.threadId || foundMsg.threadId === threadId;
         const surfaceMatches = isApprovedCardSurfaceCompatible(candidate.surface, descriptor.surface);
-        // One-time os_control approvals authorize exactly the reviewed operation (same tool + same args).
-        // Any other card bound to a specific operation (e.g. the legacy workbench archive) only releases
-        // that operation, never a different tool on a compatible surface.
+        const callerMatches = !candidate.requesterUserId || candidate.requesterUserId === callerUserId;
+        // Unified fingerprint verification: any operation-bound card (including browser, os_control once-cards,
+        // sheet_apply_ops, and gate-issued cards) MUST match the exact authoritativeFingerprint.
         const operationMatches = operationBound
-          ? // operation-bound tools: only a card issued for this very call (same caller, doc, base, ops) releases it
-            candidate.boundOperation?.tool === input.tool &&
-            candidate.boundOperation.fingerprint === boundOperation?.fingerprint &&
-            (!candidate.requesterUserId || candidate.requesterUserId === callerUserId)
+          ? candidate.boundOperation?.tool === input.tool &&
+            candidate.boundOperation.fingerprint === authoritativeFingerprint &&
+            callerMatches
           : descriptor.surface === "browser"
             ? Boolean(
                 candidate.boundOperation &&
                 candidate.boundOperation.tool === input.tool &&
-                candidate.boundOperation.fingerprint === boundOperation?.fingerprint,
+                candidate.boundOperation.fingerprint === authoritativeFingerprint &&
+                callerMatches,
               )
-            : descriptor.surface !== "os_control"
-              ? !candidate.boundOperation || candidate.boundOperation.tool === input.tool
-              : candidate.status !== "approved_once" ||
-                (candidate.boundOperation?.tool === input.tool &&
-                  candidate.boundOperation.fingerprint === boundOperation?.fingerprint);
+            : candidate.boundOperation
+              ? candidate.boundOperation.tool === input.tool &&
+                candidate.boundOperation.fingerprint === authoritativeFingerprint &&
+                callerMatches
+              : descriptor.surface !== "os_control" || candidate.status !== "approved_once";
         if (statusOk && notConsumed && botMatches && threadMatches && surfaceMatches && operationMatches) {
           approvedCard = candidate;
         }
@@ -2188,13 +2602,13 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       }
     }
 
-    const hasBoundBrowserOnceApproval = Boolean(
+    const hasValidOnceCardForOperation = Boolean(
       approvedCard &&
       approvedCard.status === "approved_once" &&
       !approvedCard.consumedAt &&
       approvedCard.boundOperation?.tool === input.tool &&
-      Boolean(boundOperation?.fingerprint) &&
-      approvedCard.boundOperation.fingerprint === boundOperation?.fingerprint,
+      approvedCard.boundOperation.fingerprint === authoritativeFingerprint &&
+      (!approvedCard.requesterUserId || approvedCard.requesterUserId === callerUserId),
     );
 
     const consumeApprovedOnceIfNeeded = () => {
@@ -2271,8 +2685,221 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       return recordCardResult(guardrailDecision, targetDoc?.title ?? bot.name);
     }
 
+    const STRICT_MUTATING_TOOLS = new Set([
+      "doc_edit",
+      "doc_apply_ops",
+      "design_apply_ops",
+      "slide_apply_ops",
+      "media_apply_ops",
+      "sheet_ops",
+      "sheet_apply_ops",
+      "board_ops",
+      "board_apply_ops",
+      "slide_ops",
+      "project_md_read_write",
+      "local_repo_diff",
+      "shell_exec",
+      "routine_manage",
+      "commit_design_spec",
+    ]);
+    if (approvalPolicy === "strict" && !approvedCard && STRICT_MUTATING_TOOLS.has(input.tool)) {
+      const strictReason = `当前群聊处于严格审批策略（strict），执行「${input.tool}」前需由任务发起人确认。`;
+      const strictDecision: PermissionDecision = {
+        allowed: false,
+        requiresConfirmation: true,
+        code: "BOT_CALL_POLICY",
+        surface: descriptor.surface === "shell" ? "shell" : "file_share",
+        reason: strictReason,
+        pendingOp: {
+          kind: "bot_call_override",
+          botId: bot.id,
+          callerUserId,
+          projectId: projectId ?? null,
+          blockedCode: "BOT_CALL_POLICY",
+          blockedSurface: descriptor.surface,
+          summary: strictReason,
+        },
+      };
+      return recordCardResult(strictDecision, targetDoc?.title ?? bot.name, {
+        approvalScope: "business",
+        requesterUserId: callerUserId,
+      });
+    }
+
+    // Unified 2-Knob + 4-Tier Risk Gate (evaluated before checkBotCallPermission; custom guardrails & strict stay ahead)
+    const isOwnerBot = callerUserId === bot.ownerId;
+    const gateProfile = resolveActivePermissionProfile({
+      threadId,
+      botId: bot.id,
+      explicitMode: input.permissionMode ?? null,
+      roomDefaultMode: threadGroup?.approvalPolicy === "auto_internal" ? "auto_internal" : null,
+    });
+    const gateDecision = evaluateGate({
+      botId: bot.id,
+      callerUserId,
+      threadId,
+      tool: input.tool,
+      args,
+      surface: descriptor.surface,
+      profile: gateProfile,
+      isOwnerBot,
+      signal: input.signal,
+      target: operationTarget,
+      ...(authoritativeBrowserOrigin !== undefined ? { browserOrigin: authoritativeBrowserOrigin } : {}),
+      fingerprint: authoritativeFingerprint,
+    });
+    sideEffects.gateEnforcement = gateDecision.enforcement;
+
+    const gateSurface: ActionCardPayload["surface"] =
+      descriptor.surface === "shell"
+        ? "shell"
+        : descriptor.surface === "os_control"
+          ? "os_control"
+          : descriptor.surface === "browser"
+            ? "browser"
+            : descriptor.surface === "doc_write" || descriptor.surface === "sheet_write"
+              ? "file_share"
+              : "mini_app";
+
+    if (gateDecision.verdict === "deny") {
+      return {
+        ok: false,
+        status: "confirmation_required",
+        code: "PERMISSION_TIER_DENIED",
+        reason: `当前权限档位（${gateProfile.preset} / ${gateProfile.sandbox}）拒绝执行 ${gateDecision.tier} 级操作「${input.tool}」。`,
+        data: {
+          tier: gateDecision.tier,
+          fingerprint: authoritativeFingerprint,
+          ...(gateDecision.enforcement ? { enforcement: gateDecision.enforcement } : {}),
+        },
+      };
+    }
+
+    let consumedOnceGateGrant = false;
+    if (gateDecision.tier === "L3") {
+      // Security: ANY L3 operation (browser or non-browser) ONLY accepts an unconsumed `approved_once`
+      // card matching the exact authoritativeFingerprint, or a single-use once-grant, consumed atomically.
+      if (hasValidOnceCardForOperation) {
+        consumeApprovedOnceIfNeeded();
+        consumedOnceGateGrant = true;
+      } else if (consumeOnceGrant(authoritativeFingerprint)) {
+        consumedOnceGateGrant = true;
+      } else if (descriptor.surface === "browser") {
+        const browserRoomId =
+          (typeof args.roomId === "string" && args.roomId.trim()) || threadId;
+        const currentUrl =
+          getLiveBrowserRoomUrl(browserRoomId) ||
+          (typeof args.pageUrl === "string" && args.pageUrl.trim()) ||
+          (typeof args.url === "string" && args.url.trim()) ||
+          "";
+        const sensitive = classifySensitiveBrowserAction(input.tool, args, currentUrl);
+        if (sensitive) {
+          return recordCardResult(
+            { allowed: false, requiresConfirmation: true, code: "BOT_CALL_POLICY", surface: "browser", reason: sensitive.reason },
+            sensitive.origin,
+            {
+              approvalScope: gateDecision.scope,
+              bindOperation: true,
+              boundOperationOverride: boundOperation,
+              sensitiveAction: { category: sensitive.category, origin: sensitive.origin, tool: sensitive.tool },
+              isL3: true,
+            },
+          );
+        }
+        const l3Reason = `高危操作（L3）「${input.tool}」需要人工逐次确认。`;
+        return recordCardResult(
+          {
+            allowed: false,
+            requiresConfirmation: true,
+            code: "BOT_CALL_POLICY",
+            surface: "browser",
+            reason: l3Reason,
+            pendingOp: {
+              kind: "bot_call_override",
+              botId: bot.id,
+              callerUserId,
+              projectId: projectId ?? null,
+              blockedCode: "BOT_CALL_POLICY",
+              blockedSurface: descriptor.surface,
+              summary: l3Reason,
+            },
+          },
+          targetDoc?.title ?? bot.name,
+          {
+            approvalScope: gateDecision.scope,
+            requesterUserId: callerUserId,
+            boundOperationOverride: boundOperation,
+            isL3: true,
+          },
+        );
+      } else {
+        const l3Reason = `高危操作（L3）「${input.tool}」需要人工逐次确认（不可自动放行）。`;
+        return recordCardResult(
+          {
+            allowed: false,
+            requiresConfirmation: true,
+            code: "BOT_CALL_POLICY",
+            surface: gateSurface,
+            reason: l3Reason,
+            pendingOp: {
+              kind: "bot_call_override",
+              botId: bot.id,
+              callerUserId,
+              projectId: projectId ?? null,
+              blockedCode: "BOT_CALL_POLICY",
+              blockedSurface: descriptor.surface,
+              summary: l3Reason,
+            },
+          },
+          targetDoc?.title ?? bot.name,
+          {
+            approvalScope: gateDecision.scope,
+            requesterUserId: callerUserId,
+            boundOperationOverride: boundOperation,
+            isL3: true,
+          },
+        );
+      }
+    } else if (gateDecision.verdict === "ask") {
+      if (!approvedCard) {
+        if (consumeOnceGrant(authoritativeFingerprint)) {
+          consumedOnceGateGrant = true;
+        } else if (descriptor.surface !== "os_control" || bot.callPolicy.allowOsControl) {
+          const askReason = `当前权限策略（${gateProfile.preset}）要求执行 ${gateDecision.tier} 级操作「${input.tool}」前经人工确认。`;
+          return recordCardResult(
+            {
+              allowed: false,
+              requiresConfirmation: true,
+              code: "BOT_CALL_POLICY",
+              surface: gateSurface,
+              reason: askReason,
+              pendingOp: {
+                kind: "bot_call_override",
+                botId: bot.id,
+                callerUserId,
+                projectId: projectId ?? null,
+                blockedCode: "BOT_CALL_POLICY",
+                blockedSurface: descriptor.surface,
+                summary: askReason,
+              },
+            },
+            targetDoc?.title ?? bot.name,
+            {
+              approvalScope: gateDecision.scope,
+              requesterUserId: callerUserId,
+              boundOperationOverride: boundOperation,
+            },
+          );
+        }
+      }
+    }
+
+    const hasBoundBrowserOnceApproval = Boolean(
+      hasValidOnceCardForOperation || (gateDecision.tier === "L3" && consumedOnceGateGrant),
+    );
+
     const isMiniAppDomTool = input.tool.startsWith("mini_app.");
-    if (!approvedCard && input.tool !== "mini_app_write_with_card" && !isMiniAppDomTool) {
+    if (!approvedCard && !consumedOnceGateGrant && input.tool !== "mini_app_write_with_card" && !isMiniAppDomTool) {
       const bp = checkBotCallPermission({
         bot,
         callerUserId,
@@ -2280,6 +2907,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         surface: descriptor.surface,
         isMultiPersonGroup: threadObj?.kind === "group",
         approvalPolicy,
+        tierVerdict: gateDecision.verdict,
       });
       if (!bp.allowed) {
         const osTarget =
@@ -2312,46 +2940,6 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
           { approvalScope: "asset_security", requesterUserId: callerUserId },
         );
       }
-    }
-
-    const STRICT_MUTATING_TOOLS = new Set([
-      "doc_edit",
-      "doc_apply_ops",
-      "design_apply_ops",
-      "slide_apply_ops",
-      "media_apply_ops",
-      "sheet_ops",
-      "sheet_apply_ops",
-      "board_ops",
-      "board_apply_ops",
-      "slide_ops",
-      "project_md_read_write",
-      "local_repo_diff",
-      "routine_manage",
-      "commit_design_spec",
-    ]);
-    if (approvalPolicy === "strict" && !approvedCard && STRICT_MUTATING_TOOLS.has(input.tool)) {
-      const strictReason = `当前群聊处于严格审批策略（strict），执行「${input.tool}」前需由任务发起人确认。`;
-      const strictDecision: PermissionDecision = {
-        allowed: false,
-        requiresConfirmation: true,
-        code: "BOT_CALL_POLICY",
-        surface: descriptor.surface === "shell" ? "shell" : "file_share",
-        reason: strictReason,
-        pendingOp: {
-          kind: "bot_call_override",
-          botId: bot.id,
-          callerUserId,
-          projectId: projectId ?? null,
-          blockedCode: "BOT_CALL_POLICY",
-          blockedSurface: descriptor.surface,
-          summary: strictReason,
-        },
-      };
-      return recordCardResult(strictDecision, targetDoc?.title ?? bot.name, {
-        approvalScope: "business",
-        requesterUserId: callerUserId,
-      });
     }
 
     const userProjectIds = getUserProjectIds(snap, callerUserId);
@@ -2835,7 +3423,8 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
           const pp = checkProjectContentPolicy({ project, actorUserId: callerUserId, bot, action: "mini_app_write" });
           if (!pp.allowed) return recordCardResult(pp, app.name);
         }
-        if ((app.writeRequiresConfirmCard || !bot.callPolicy.allowMiniAppWrite) && !approvedCard) {
+        const ownerMiniAppTierAllow = isOwnerBot && gateDecision.verdict === "allow";
+        if ((app.writeRequiresConfirmCard || (!bot.callPolicy.allowMiniAppWrite && !ownerMiniAppTierAllow)) && !approvedCard && !consumedOnceGateGrant) {
           const actionSummary = String(args.actionSummary ?? `请求向小程序「${app.name}」写入数据`);
           const created = createActionCardAndNeedsYou(snap, helpers, {
             threadId,
@@ -2992,6 +3581,65 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         if (!res.ok) return { ok: false, status: "confirmation_required", code: "PATH_OUTSIDE_MOUNT", reason: res.reason };
         consumeApprovedOnceIfNeeded();
         return { ok: true, status: "executed", code: "OK", data: { reviewDiff: res.review } };
+      }
+
+      case "shell_exec": {
+        const command = typeof args.command === "string" ? args.command.trim() : "";
+        if (!command) {
+          return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "shell_exec 需要指定 command" };
+        }
+        const ws = resolveThreadExecutionWorkspace(snap, threadId);
+        const workspaceRoot = ws.cwd || snap.mountedFolders[0]?.rootPath || store.dataDir;
+        consumeApprovedOnceIfNeeded();
+        if (input._skipAsyncDispatch) {
+          return {
+            ok: true,
+            status: "executed",
+            code: "OK",
+            data: {
+              command,
+              workspaceRoot,
+              threadId,
+              botName: bot.name,
+              tier: gateDecision.tier,
+              sandbox: gateProfile.sandbox,
+              enforcement: gateDecision.enforcement,
+            },
+          };
+        }
+        const useZsh = fs.existsSync("/bin/zsh");
+        const shellBin = useZsh ? "/bin/zsh" : "/bin/sh";
+        const shellArgs = useZsh ? ["-l", "-o", "interactivecomments", "-c", command] : ["-lc", command];
+        const plan = wrapWithSeatbelt([shellBin, ...shellArgs], {
+          mode: gateProfile.sandbox,
+          workspaceRoot,
+        });
+        const cwd = fs.existsSync(workspaceRoot) ? workspaceRoot : process.cwd();
+        const spawned = spawnSync(plan.argv[0] ?? shellBin, plan.argv.slice(1), {
+          cwd,
+          env: { ...process.env, NO_COLOR: "1" },
+          encoding: "utf8",
+          timeout: 10_000,
+        });
+        const combinedOutput = [spawned.stdout ?? "", spawned.stderr ?? ""]
+          .filter((s) => s.length > 0)
+          .join("\n")
+          .trim();
+        const exitCode = typeof spawned.status === "number" ? spawned.status : -1;
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            command,
+            output: combinedOutput,
+            exitCode,
+            workspaceRoot,
+            tier: gateDecision.tier,
+            sandbox: gateProfile.sandbox,
+            enforcement: plan.enforcement,
+          },
+        };
       }
 
       case "os_frontmost_app": {
@@ -3352,6 +4000,12 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
       void getP2pSyncCoordinator(store).pushDocUpdate(sideEffects.updatedDocToPush).catch(() => {});
     }
   }
+  if (result.ok && sideEffects.gateEnforcement) {
+    result.data = {
+      ...(result.data ?? {}),
+      enforcement: sideEffects.gateEnforcement,
+    };
+  }
   if (result.actionCard) {
     const targetThreadId =
       (result.needsYou as { threadId?: string } | undefined)?.threadId ?? input.threadId;
@@ -3422,6 +4076,57 @@ export async function invokeImReadMessagesAsync(
     code: res.ok ? "OK" : "IM_READ_FAILED",
     ...(res.error ? { reason: res.error } : res.hint ? { reason: res.hint } : {}),
     data: { ...res },
+  };
+}
+
+export async function invokeShellExecAsync(
+  store: ThreePaceStore,
+  input: ToolInvokeInput,
+): Promise<ToolInvokeResult> {
+  // Run unified permission/guardrail gate synchronously first without double-executing
+  const gate = invokeRegisteredTool(store, { ...input, _skipAsyncDispatch: true });
+  if (!gate.ok) {
+    return gate;
+  }
+  const gateData = (gate.data ?? {}) as Record<string, unknown>;
+  const command = typeof gateData.command === "string" ? gateData.command : "";
+  const workspaceRoot =
+    typeof gateData.workspaceRoot === "string" && gateData.workspaceRoot.trim()
+      ? gateData.workspaceRoot.trim()
+      : store.dataDir;
+  const sandboxMode = (
+    gateData.sandbox === "read_only" ||
+    gateData.sandbox === "workspace_write" ||
+    gateData.sandbox === "danger_full_access"
+      ? gateData.sandbox
+      : "workspace_write"
+  ) as SandboxMode;
+  const threadId = typeof gateData.threadId === "string" ? gateData.threadId : input.threadId ?? null;
+  const botName = typeof gateData.botName === "string" ? gateData.botName : undefined;
+
+  const procRes = await execRealProcessCommand(store, {
+    command,
+    cwd: workspaceRoot,
+    threadId,
+    actor: "agent",
+    actorName: botName,
+    sandbox: { mode: sandboxMode, workspaceRoot },
+  });
+
+  return {
+    ok: true,
+    status: "executed",
+    code: "OK",
+    data: {
+      command,
+      output: procRes.output,
+      exitCode: procRes.exitCode,
+      processId: procRes.process.id,
+      workspaceRoot,
+      tier: gateData.tier,
+      sandbox: sandboxMode,
+      enforcement: procRes.enforcement ?? gateData.enforcement,
+    },
   };
 }
 

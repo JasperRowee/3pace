@@ -356,6 +356,7 @@ describe("3-Primitive Chorus3 Collaboration & Workflow Core", () => {
       "register_script_routine",
       "list_script_routines",
       "read_skill",
+      "upsert_skill",
       "macos_ui_tree",
       "assistant_watchlist_read",
       "assistant_watchlist_upsert",

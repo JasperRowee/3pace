@@ -482,7 +482,7 @@ export function sortModelsForDomain(
 
 const FALLBACK_MODELS: ModelBenchmarkEntry[] = [
   { id: "fb_1", engine: "claude", model: "claude-fable-5-2", displayName: "Claude Fable 5.2 (Max)", aaIntelligence: 65, aaCoding: 65, pricePer1MUsd: 25, priceTier: "flagship", contextWindow: "1M", vendor: "Anthropic", connected: true },
-  { id: "fb_2", engine: "codex", model: "gpt-6.2-astra", displayName: "GPT-6.2 Astra (Max)", aaIntelligence: 62, aaCoding: 62, pricePer1MUsd: 15, priceTier: "flagship", contextWindow: "1M", vendor: "OpenAI", connected: true },
+  { id: "fb_2", engine: "codex", model: "gpt-6.3-astra", displayName: "GPT-6.3 Astra (Max)", aaIntelligence: 64, aaCoding: 64, pricePer1MUsd: 15, priceTier: "flagship", contextWindow: "1M", vendor: "OpenAI", connected: true },
   { id: "fb_3", engine: "gemini", model: "gemini-4-neon", displayName: "Gemini 4 Neon", aaIntelligence: 61, aaCoding: 60, pricePer1MUsd: 10, priceTier: "flagship", contextWindow: "2M", vendor: "Google", connected: true },
   { id: "fb_4", engine: "claude", model: "claude-opus-5-5", displayName: "Claude Opus 5.5", aaIntelligence: 59, aaCoding: 60, pricePer1MUsd: 15, priceTier: "sub_flagship", contextWindow: "1M", vendor: "Anthropic", connected: true },
 ];
@@ -493,7 +493,7 @@ const FALLBACK_ROUTING: TierRoutingConfig = {
     default: {
       flagship: [{ id: "fb_s1", engine: "claude", model: "claude-fable-5-2", label: "Claude Fable 5.2" }],
       sub_flagship: [{ id: "fb_s2", engine: "gemini", model: "gemini-4-neon", label: "Gemini 4 Neon" }],
-      mainstream: [{ id: "fb_s3", engine: "codex", model: "gpt-6.2-astra", label: "GPT-6.2 Astra" }],
+      mainstream: [{ id: "fb_s3", engine: "codex", model: "gpt-6.3-astra", label: "GPT-6.3 Astra" }],
       value: [{ id: "fb_s4", engine: "gemini", model: "gemini-4-flash", label: "Gemini 4 Flash" }],
     },
   },

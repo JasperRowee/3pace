@@ -1364,6 +1364,49 @@ const TOOLS = [
     },
   },
   {
+    name: "upsert_skill",
+    description:
+      "Create or update a custom 3pace Skill (defaults to installed=true so it immediately appears in Open Skill Toolbox, /slug autocomplete, and is readable by all bots via read_skill). Built-in system skills cannot be overwritten.",
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        skillId: {
+          type: "string",
+          description: "Optional existing custom skill ID to update.",
+        },
+        slug: {
+          type: "string",
+          description: "URL/slash-command slug (e.g. 'parallel-tdd-review'). If it matches an existing custom skill, updates that skill.",
+        },
+        name: {
+          type: "string",
+          description: "Display name of the skill (required when creating a new skill).",
+        },
+        description: {
+          type: "string",
+          description: "Concise one-line summary shown in the Open Skill Toolbox index.",
+        },
+        contentMd: {
+          type: "string",
+          description: "Full markdown playbook / instructions for the skill (required when creating, max 64KB).",
+        },
+        category: {
+          type: "string",
+          description: "Optional category label (default '工作流').",
+        },
+        installed: {
+          type: "boolean",
+          description: "Whether the skill is immediately installed and enabled for all bots (default true).",
+        },
+        version: {
+          type: "string",
+          description: "Optional semantic version string (default '1.0.0').",
+        },
+      },
+    },
+  },
+  {
     name: "macos_ui_tree",
     description:
       "Read the structured macOS Accessibility UI tree (AXUIElement) of the frontmost or named app plus an incremental diff vs the previous snapshot. Read-only, zero-Computer-Use, and token-cheap.",
@@ -2987,6 +3030,16 @@ async function handleToolCall(name, args = {}) {
       return { ok: false, error: "skillId is required" };
     }
     return await callServer("GET", `/api/internal/skills/${encodeURIComponent(skillId)}`);
+  }
+
+  if (name === "upsert_skill") {
+    const threadId = (typeof safeArgs.threadId === "string" && safeArgs.threadId.trim()) || DEFAULT_THREAD_ID;
+    return await callServer("POST", "/api/tools/invoke", {
+      tool: "upsert_skill",
+      botId: DEFAULT_BOT_ID || "bot_assistant",
+      ...(threadId ? { threadId } : {}),
+      args: safeArgs,
+    });
   }
 
   if (name === "assistant_watchlist_read" || name === "assistant_watchlist_upsert") {

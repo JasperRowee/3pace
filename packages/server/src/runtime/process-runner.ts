@@ -2,11 +2,29 @@ import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { BackgroundProcessItem, TerminalActivityItem } from "@3pace/shared";
+import type { SandboxMode } from "../../../kernel/src/turn-policy.ts";
 import type { ThreePaceStore } from "../db.ts";
 import { makeId } from "../permissions.ts";
+import { wrapWithSeatbelt } from "./seatbelt-sandbox.ts";
 import { notifyProcessExitedForWakeups } from "./wakeups.ts";
 
 const activeChildren = new Map<string, ChildProcess>();
+
+export interface ProcessSandboxConfig {
+  mode: SandboxMode;
+  workspaceRoot: string;
+}
+
+type TrackedBackgroundProcessItem = BackgroundProcessItem & {
+  sandbox?: ProcessSandboxConfig;
+};
+
+const processSandboxes = new Map<string, ProcessSandboxConfig>();
+
+export function getTrackedProcessSandbox(processId: string): ProcessSandboxConfig | undefined {
+  const saved = processSandboxes.get(processId);
+  return saved ? { ...saved } : undefined;
+}
 
 const MAX_TERMINAL_ACTIVITIES_PER_THREAD = 100;
 const MAX_TERMINAL_ACTIVITY_OUTPUT_CHARS = 16_000;
@@ -134,6 +152,7 @@ interface SpawnProcessResult {
   exitCode: number | null;
   status: "running" | "done" | "error";
   activity?: TerminalActivityItem;
+  enforcement?: "full" | "partial";
 }
 
 function spawnIntoProcess(
@@ -142,6 +161,7 @@ function spawnIntoProcess(
   rawCommand: string,
   cwd: string,
   activityCtx?: SpawnActivityContext,
+  sandbox?: { mode: SandboxMode; workspaceRoot: string },
 ): Promise<SpawnProcessResult> {
   const existing = activeChildren.get(procId);
   if (existing) killChild(procId, existing);
@@ -150,7 +170,19 @@ function spawnIntoProcess(
   const useZsh = fs.existsSync("/bin/zsh");
   const shellBin = useZsh ? "/bin/zsh" : "/bin/sh";
   const shellArgs = useZsh ? ["-l", "-o", "interactivecomments", "-c", command] : ["-lc", command];
-  const child = spawn(shellBin, shellArgs, {
+  let spawnBin = shellBin;
+  let spawnArgs = shellArgs;
+  let enforcement: "full" | "partial" | undefined;
+  if (sandbox) {
+    const plan = wrapWithSeatbelt([shellBin, ...shellArgs], {
+      mode: sandbox.mode,
+      workspaceRoot: sandbox.workspaceRoot || cwd,
+    });
+    enforcement = plan.enforcement;
+    spawnBin = plan.argv[0] ?? shellBin;
+    spawnArgs = plan.argv.slice(1);
+  }
+  const child = spawn(spawnBin, spawnArgs, {
     cwd,
     env: { ...process.env, NO_COLOR: "1" },
     stdio: ["ignore", "pipe", "pipe"],
@@ -232,6 +264,7 @@ function spawnIntoProcess(
         exitCode: finalExitCode,
         status: finalStatus,
         ...(latestActivity ? { activity: latestActivity } : {}),
+        ...(enforcement ? { enforcement } : {}),
       });
     };
 
@@ -315,6 +348,7 @@ export async function execRealProcessCommand(
     threadId?: string | null;
     actor?: "user" | "agent";
     actorName?: string;
+    sandbox?: { mode: SandboxMode; workspaceRoot: string };
   },
 ): Promise<{
   ok: boolean;
@@ -322,6 +356,7 @@ export async function execRealProcessCommand(
   exitCode: number | null;
   process: BackgroundProcessItem;
   activity?: TerminalActivityItem;
+  enforcement?: "full" | "partial";
 }> {
   const command = normalizeShellScript(input.command);
   if (!command) throw new Error("Command cannot be empty");
@@ -331,16 +366,25 @@ export async function execRealProcessCommand(
   const cwd = input.cwd && fs.existsSync(input.cwd) ? path.resolve(input.cwd) : (fs.existsSync(defaultCwd) ? defaultCwd : process.cwd());
 
   let procId = input.processId;
-  const existingProc = procId ? snap.processes.find((p) => p.id === procId) : undefined;
+  const existingProc = procId
+    ? (snap.processes.find((p) => p.id === procId) as TrackedBackgroundProcessItem | undefined)
+    : undefined;
   const resolvedThreadId =
     (typeof input.threadId === "string" && input.threadId.trim()) ||
     (typeof existingProc?.threadId === "string" && existingProc.threadId.trim()) ||
     null;
 
+  const effectiveSandbox: ProcessSandboxConfig | undefined = input.sandbox
+    ? {
+        mode: input.sandbox.mode,
+        workspaceRoot: input.sandbox.workspaceRoot || cwd,
+      }
+    : (procId ? processSandboxes.get(procId) : undefined) ?? existingProc?.sandbox;
+
   if (!procId || !existingProc) {
     const created = store.mutate("process_created", (draft) => {
       const bin = deriveShellTitleBin(command);
-      const proc: BackgroundProcessItem = {
+      const proc: TrackedBackgroundProcessItem = {
         id: procId ?? makeId("proc"),
         threadId: resolvedThreadId,
         title: input.title ?? `Shell (${bin})`,
@@ -351,6 +395,7 @@ export async function execRealProcessCommand(
         status: "running",
         logs: [],
         startedAt: Date.now(),
+        ...(effectiveSandbox ? { sandbox: { ...effectiveSandbox } } : {}),
       };
       draft.processes.unshift(proc);
       return proc;
@@ -358,13 +403,18 @@ export async function execRealProcessCommand(
     procId = created.id;
   } else {
     store.mutate("process_updated", (draft) => {
-      const existing = draft.processes.find((p) => p.id === procId);
+      const existing = draft.processes.find((p) => p.id === procId) as TrackedBackgroundProcessItem | undefined;
       if (existing) {
         existing.command = command;
         existing.cwd = cwd;
         if (resolvedThreadId) existing.threadId = resolvedThreadId;
+        if (effectiveSandbox) existing.sandbox = { ...effectiveSandbox };
       }
     });
+  }
+
+  if (effectiveSandbox) {
+    processSandboxes.set(procId, { ...effectiveSandbox });
   }
 
   const actor: "user" | "agent" = input.actor === "agent" ? "agent" : "user";
@@ -378,7 +428,7 @@ export async function execRealProcessCommand(
     actorName,
   };
 
-  const spawned = await spawnIntoProcess(store, procId, command, cwd, activityCtx);
+  const spawned = await spawnIntoProcess(store, procId, command, cwd, activityCtx, effectiveSandbox);
   const finalProc = store.getSnapshot().processes.find((p) => p.id === procId)!;
   return {
     ok: true,
@@ -386,6 +436,7 @@ export async function execRealProcessCommand(
     exitCode: spawned.exitCode,
     process: finalProc,
     ...(spawned.activity ? { activity: spawned.activity } : {}),
+    ...(spawned.enforcement ? { enforcement: spawned.enforcement } : {}),
   };
 }
 
@@ -393,9 +444,9 @@ export async function controlRealProcess(
   store: ThreePaceStore,
   processId: string,
   action: "stop" | "restart",
-): Promise<{ ok: boolean; process: BackgroundProcessItem }> {
+): Promise<{ ok: boolean; process: BackgroundProcessItem; enforcement?: "full" | "partial" }> {
   const snap = store.getSnapshot();
-  const proc = snap.processes.find((p) => p.id === processId);
+  const proc = snap.processes.find((p) => p.id === processId) as TrackedBackgroundProcessItem | undefined;
   if (!proc) throw new Error(`Process not found: ${processId}`);
 
   const child = activeChildren.get(processId);
@@ -407,8 +458,16 @@ export async function controlRealProcess(
 
   if (child) killChild(processId, child);
   const cwd = fs.existsSync(proc.cwd) ? proc.cwd : process.cwd();
-  await spawnIntoProcess(store, processId, proc.command, cwd);
-  return { ok: true, process: store.getSnapshot().processes.find((p) => p.id === processId)! };
+  const savedSandbox = processSandboxes.get(processId) ?? proc.sandbox;
+  if (savedSandbox) {
+    processSandboxes.set(processId, { ...savedSandbox });
+  }
+  const spawned = await spawnIntoProcess(store, processId, proc.command, cwd, undefined, savedSandbox);
+  return {
+    ok: true,
+    process: store.getSnapshot().processes.find((p) => p.id === processId)!,
+    ...(spawned.enforcement ? { enforcement: spawned.enforcement } : {}),
+  };
 }
 
 export function stopAllProcesses(): void {

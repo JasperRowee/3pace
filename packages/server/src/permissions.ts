@@ -16,6 +16,7 @@ import {
   canFileAccessManage,
   canFileAccessWrite,
 } from "@3pace/shared";
+import type { TierVerdict } from "../../kernel/src/turn-policy.ts";
 import type { PendingCardOp, StoreHelpers } from "./db.ts";
 
 export type BotCallSurface =
@@ -106,6 +107,7 @@ export function checkBotCallPermission(params: {
   isMultiPersonGroup?: boolean;
   shieldPrivateMem?: boolean;
   approvalPolicy?: ApprovalReleasePolicy;
+  tierVerdict?: TierVerdict;
 }): PermissionDecision {
   const {
     bot,
@@ -115,8 +117,10 @@ export function checkBotCallPermission(params: {
     isMultiPersonGroup = false,
     shieldPrivateMem,
     approvalPolicy = "auto_internal",
+    tierVerdict,
   } = params;
   const isOwner = callerUserId === bot.ownerId;
+  const ownerTierAllow = isOwner && tierVerdict === "allow";
   const policy = bot.callPolicy;
   const allowPrivateInGroup = shieldPrivateMem === true ? false : policy.exposeOwnerPrivateMemoryInGroups;
   const effectiveMemory = {
@@ -146,15 +150,21 @@ export function checkBotCallPermission(params: {
   }
 
   if (surface === "shell" && !policy.allowShellExecution) {
+    if (ownerTierAllow) {
+      return { allowed: true, requiresConfirmation: false, code: "OK", surface: "shell", reason: "Allowed (owner tier allow)", effectiveMemory };
+    }
     const reason = `Bot「${bot.name}」默认禁止直接执行终端命令，需人工确认。`;
     return deny("BOT_CALL_POLICY", "shell", reason, effectiveMemory, makeBotOp(reason));
   }
   if (surface === "mini_app_write" && !policy.allowMiniAppWrite) {
+    if (ownerTierAllow) {
+      return { allowed: true, requiresConfirmation: false, code: "OK", surface: "mini_app", reason: "Allowed (owner tier allow)", effectiveMemory };
+    }
     const reason = `Bot「${bot.name}」对小程序执行写操作需通过 ActionCard 审批。`;
     return deny("BOT_CALL_POLICY", "mini_app", reason, effectiveMemory, makeBotOp(reason));
   }
   if (surface === "browser" && !policy.allowBrowserControl) {
-    if (isOwner && approvalPolicy === "auto_internal") {
+    if (isOwner && (approvalPolicy === "auto_internal" || tierVerdict === "allow")) {
       return { allowed: true, requiresConfirmation: false, code: "OK", surface: "browser", reason: "Allowed (owner auto_internal)", effectiveMemory };
     }
     const reason = `Bot「${bot.name}」受控浏览器操作需人工确认。`;

@@ -154,6 +154,52 @@ export function hasPendingInteractiveCard(msg: FrontDeskInteractiveCardLike | nu
   return false;
 }
 
+const NON_RUNNING_WORKFLOW_STATUSES = new Set([
+  "proposed",
+  "awaiting_approval",
+  "waiting_approval",
+  "waiting_user",
+  "idle",
+  "pending_approval",
+]);
+
+/**
+ * True when a workflow or taskLine status represents active background execution
+ * (neither terminal nor paused awaiting user input/approval).
+ */
+export function isRunningBackgroundWorkflowStatus(status: string | null | undefined): boolean {
+  const norm = normalizeStatusToken(status);
+  if (!norm) return false;
+  if (isTerminalWorkflowStatus(norm)) return false;
+  if (NON_RUNNING_WORKFLOW_STATUSES.has(norm)) return false;
+  return true;
+}
+
+export interface BackgroundTaskStatusInput {
+  readonly workflowStatus?: string | null;
+  readonly taskLineStatus?: string | null;
+  readonly activeWorkflowStepCount?: number;
+  readonly hasActiveLoop?: boolean;
+  readonly isStopped?: boolean;
+}
+
+/**
+ * True when a dispatched workflow / taskLine / loop is still actively running in the background
+ * (used to show the subtle clickable `后台执行中 · 查看任务 →` footer chip on a cooled-down reply bubble).
+ */
+export function hasRunningBackgroundTask(input: BackgroundTaskStatusInput): boolean {
+  if (input.isStopped) return false;
+  if (isFrontDeskWorkflowHardTerminal(input.workflowStatus, input.taskLineStatus)) {
+    return false;
+  }
+  return Boolean(
+    isRunningBackgroundWorkflowStatus(input.workflowStatus) ||
+      isRunningBackgroundWorkflowStatus(input.taskLineStatus) ||
+      (input.activeWorkflowStepCount ?? 0) > 0 ||
+      input.hasActiveLoop,
+  );
+}
+
 export interface FrontDeskWorkflowEvaluationInput {
   readonly workflowStatus?: string | null;
   readonly taskLineStatus?: string | null;
@@ -163,12 +209,17 @@ export interface FrontDeskWorkflowEvaluationInput {
   readonly hasActiveLoop?: boolean;
   readonly isStopped?: boolean;
   readonly hasPendingInteractiveCard?: boolean;
+  /** True when the front-desk message already has a completed natural reply text (`!streaming && text.trim().length > 0`). */
+  readonly hasCompletedReplyText?: boolean;
 }
 
 /**
  * Determine whether a bot message/workflow should render as a minimal `StatusHotBubble`.
- * Evaluates hard-terminal statuses (`failed`/`error`/`cancelled`/`stopped`/`interrupted`)
- * BEFORE stale steps, loops, or streaming flags.
+ * - Evaluates hard-terminal statuses (`failed`/`error`/`cancelled`/`stopped`/`interrupted`)
+ *   BEFORE stale steps, loops, or streaming flags.
+ * - Keeps `StatusHotBubble` active while the front-desk turn itself is still streaming/thinking/dispatching.
+ * - Once the front-desk bot finishes writing its natural reply (`!isStreaming && hasCompletedReplyText`),
+ *   cools down immediately even if dispatched background workflows/taskLines are still running.
  */
 export function shouldShowFrontDeskHotBubble(
   input: FrontDeskWorkflowEvaluationInput,
@@ -178,15 +229,11 @@ export function shouldShowFrontDeskHotBubble(
     return false;
   }
   if (input.hasPendingInteractiveCard) return false;
-  const normWorkflow = normalizeStatusToken(input.workflowStatus);
-  const workflowIsLive =
-    normWorkflow.length > 0 &&
-    !isTerminalWorkflowStatus(normWorkflow) &&
-    normWorkflow !== "proposed" &&
-    normWorkflow !== "awaiting_approval";
+  if (input.isStreaming) return true;
+  if (input.hasCompletedReplyText) return false;
+  const workflowIsLive = isRunningBackgroundWorkflowStatus(input.workflowStatus);
   return Boolean(
-    input.isStreaming ||
-      input.hasRunningTool ||
+    input.hasRunningTool ||
       (input.activeWorkflowStepCount ?? 0) > 0 ||
       input.hasActiveLoop ||
       workflowIsLive,
@@ -202,6 +249,10 @@ export interface UnifiedChainPartition<T> {
  * Partition a unified bot chain while a child is actively running:
  * collapse completed intermediate plan/narration children behind ONE chain-level `StatusHotBubble`,
  * while keeping any pending interactive cards (`login_challenge` / `permission_confirm` / approval) visible.
+ *
+ * When `isItemCompletedReply` is supplied and no item is actively streaming (and `attachLiveTail` is false),
+ * a chain that already has a completed front-desk natural reply cools down immediately so the reply
+ * is visible while background workflows continue in the right-side Tasks drawer.
  */
 export function partitionUnifiedChainForFrontDesk<T>(
   items: readonly T[],
@@ -209,10 +260,21 @@ export function partitionUnifiedChainForFrontDesk<T>(
     readonly attachLiveTail: boolean;
     readonly isItemRunning: (item: T) => boolean;
     readonly isItemPendingInteractive: (item: T) => boolean;
+    readonly isItemStreaming?: (item: T) => boolean;
+    readonly isItemCompletedReply?: (item: T) => boolean;
   },
 ): UnifiedChainPartition<T> {
-  const collapseToChainHotBubble =
-    options.attachLiveTail || items.some((item) => options.isItemRunning(item));
+  const anyStreaming = options.isItemStreaming
+    ? items.some((item) => options.isItemStreaming!(item))
+    : false;
+  const hasCompletedReply =
+    !options.attachLiveTail &&
+    !anyStreaming &&
+    Boolean(options.isItemCompletedReply && items.some((item) => options.isItemCompletedReply!(item)));
+
+  const collapseToChainHotBubble = hasCompletedReply
+    ? false
+    : options.attachLiveTail || anyStreaming || items.some((item) => options.isItemRunning(item));
   if (!collapseToChainHotBubble) {
     return {
       collapseToChainHotBubble: false,

@@ -36,6 +36,10 @@ import {
 } from "./discussion.ts";
 import { pushMessageToP2pIfRegistered } from "./p2p-bridge.ts";
 import {
+  clearActiveTurnPermission,
+  registerActiveTurnPermission,
+} from "./turn-policy.ts";
+import {
   MAX_BOT_HANDOFF_HOPS,
   extractBotHandoffTargets,
   extractPerBotTaskInstructions,
@@ -477,6 +481,11 @@ export function scheduleBotTurnWithHandoff(
     getBotMaxConcurrency(store, bot.id) > 1;
 
   const executeTurn = async (effectivePrompt: string | undefined, effectiveUserMsg: Message) => {
+    registerActiveTurnPermission(
+      threadId,
+      bot.id,
+      runOpts.permissionMode ?? (runOpts.readOnly ? "discuss" : undefined),
+    );
     try {
       await runQueuedBotAiTurn(
         store,
@@ -510,6 +519,7 @@ export function scheduleBotTurnWithHandoff(
         },
       );
     } finally {
+      clearActiveTurnPermission(threadId, bot.id);
       if (runOpts.relockGreenlightAfterTurn) {
         relockThreadOneShotGreenlight(store, threadId);
       }

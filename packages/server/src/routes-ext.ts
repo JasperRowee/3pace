@@ -62,6 +62,7 @@ import {
   submitArenaV2HumanScores,
 } from "./ai/model-lab-arena.ts";
 import { resolveThreadExecutionWorkspace, runSinglePrompt, stopThreadAiRun } from "./ai/runner.ts";
+import { resolveActivePermissionProfile } from "./chat/turn-policy.ts";
 import {
   compileAndDispatchWorkflow,
   patchProposedWorkflow,
@@ -5024,14 +5025,30 @@ export async function handleExtendedMutationRoute(
 
   if (method === "POST" && pathname === "/api/processes/exec") {
     try {
+      const snapNow = store.getSnapshotReadOnly();
+      const procThreadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : null;
+      const procBotId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : null;
+      const procThread = procThreadId ? snapNow.threads.find((t) => t.id === procThreadId) : undefined;
+      const procGroup =
+        procThread?.kind === "group"
+          ? snapNow.groups.find((g) => g.id === procThread.targetId || g.threadId === procThread.id)
+          : undefined;
+      const ws = resolveThreadExecutionWorkspace(snapNow, procThreadId ?? undefined);
+      const workspaceRoot = ws.cwd || snapNow.mountedFolders[0]?.rootPath || store.dataDir;
+      const profile = resolveActivePermissionProfile({
+        threadId: procThreadId,
+        botId: procBotId,
+        roomDefaultMode: procGroup?.approvalPolicy === "auto_internal" ? "auto_internal" : null,
+      });
       const procRes = await execRealProcessCommand(store, {
         command: String(body.command ?? ""),
         processId: typeof body.processId === "string" ? body.processId : undefined,
         cwd: typeof body.cwd === "string" ? body.cwd : undefined,
         title: typeof body.title === "string" ? body.title : undefined,
-        threadId: typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : null,
+        threadId: procThreadId,
         actor: body.actor === "agent" ? "agent" : "user",
         actorName: typeof body.actorName === "string" ? body.actorName : undefined,
+        sandbox: { mode: profile.sandbox, workspaceRoot },
       });
       return { handled: true, status: 200, payload: procRes };
     } catch (err) {
@@ -6621,6 +6638,7 @@ export function buildRealWorkflowAgentExecutorForStore(
         })()
       : baseTargetBot;
     const ws = resolveThreadExecutionWorkspace(snapNow, ctx.threadId);
+    const effectiveReadOnly = typeof ctx.readOnly === "boolean" ? ctx.readOnly : ctx.access === "read";
     const systemContext = buildWorkflowNodeSystemContext(
       snapNow,
       ctx.threadId,
@@ -6634,9 +6652,11 @@ export function buildRealWorkflowAgentExecutorForStore(
       systemContext,
       userPrompt: ctx.prompt,
       threadId: ctx.threadId,
-      cwd: ws.cwd,
+      cwd: ctx.workspaceDir || ws.cwd,
       addDirs: ws.addDirs,
-      readOnly: ctx.access === "read",
+      readOnly: effectiveReadOnly,
+      permissionMode: effectiveReadOnly ? "discuss" : "full_auto",
+      autoApprove: !effectiveReadOnly,
     });
     return { output: reply.trim(), botName: targetBot.name };
   };

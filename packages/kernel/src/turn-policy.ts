@@ -109,3 +109,87 @@ export function canAutoContinue(policy: TurnPolicy, used = 0): boolean {
 export function needsStartApproval(policy: TurnPolicy, initiatorId: string): boolean {
   return requiresPlanApproval(policy) && initiatorId === LOCAL_USER_ID;
 }
+
+// ---------------------------------------------------------------------------
+// Unified 2-Knob + 4-Tier Risk Permission Model (additive; MODE_ALIASES intact)
+// ---------------------------------------------------------------------------
+
+export type SandboxMode = 'read_only' | 'workspace_write' | 'danger_full_access';
+export type ApprovalPolicy = 'ask' | 'never';
+export type RiskTier = 'L0' | 'L1' | 'L2' | 'L3';
+export type PermissionPreset = 'read_only' | 'approval' | 'general' | 'full_auto';
+export type TierVerdict = 'allow' | 'ask' | 'deny';
+
+export interface PermissionProfile {
+  readonly preset: PermissionPreset;
+  readonly sandbox: SandboxMode;
+  readonly approval: ApprovalPolicy;
+}
+
+const PRESET_ALIASES: ReadonlyMap<string, PermissionPreset> = new Map([
+  ['discuss', 'read_only'],
+  ['read_only', 'read_only'],
+  ['approval', 'approval'],
+  ['review_each', 'approval'],
+  ['default', 'general'],
+  ['auto_internal', 'general'],
+  ['general', 'general'],
+  ['full_auto', 'full_auto'],
+]);
+
+export function normalizePermissionPreset(raw: string | null | undefined): PermissionPreset {
+  const key = raw?.trim().toLowerCase() ?? '';
+  if (key === '') return 'general';
+  return PRESET_ALIASES.get(key) ?? 'approval';
+}
+
+export function presetToProfile(p: PermissionPreset, headless = false): PermissionProfile {
+  const approval: ApprovalPolicy = headless ? 'never' : 'ask';
+  let sandbox: SandboxMode;
+  switch (p) {
+    case 'read_only':
+      sandbox = 'read_only';
+      break;
+    case 'approval':
+    case 'general':
+      sandbox = 'workspace_write';
+      break;
+    case 'full_auto':
+      sandbox = 'danger_full_access';
+      break;
+    default: {
+      // Fail-closed for unexpected runtime values
+      return Object.freeze({ preset: 'approval', sandbox: 'workspace_write', approval });
+    }
+  }
+  return Object.freeze({ preset: p, sandbox, approval });
+}
+
+export function decideTier(
+  profile: PermissionProfile,
+  tier: RiskTier,
+  ctx: { isOwnerBot: boolean },
+): TierVerdict {
+  if (tier === 'L0') return 'allow';
+
+  let verdict: TierVerdict;
+  if (profile.preset === 'read_only' || profile.sandbox === 'read_only') {
+    verdict = 'deny';
+  } else if (tier === 'L1') {
+    if (profile.preset === 'general' || profile.preset === 'full_auto') {
+      verdict = ctx.isOwnerBot ? 'allow' : 'ask';
+    } else {
+      verdict = 'ask';
+    }
+  } else if (tier === 'L2') {
+    verdict = profile.preset === 'full_auto' ? 'allow' : 'ask';
+  } else {
+    // L3: always ask even under full_auto
+    verdict = 'ask';
+  }
+
+  if (profile.approval === 'never' && verdict === 'ask') {
+    return 'deny';
+  }
+  return verdict;
+}

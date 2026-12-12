@@ -8,6 +8,7 @@ import { PureWorkflowStrip, type WorkflowStripRun, type WorkflowStripStep } from
 import { PureDeliveryBar, type PureDeliveryActionResult, type PureDeliveryItem } from "./PureDeliveryBar.tsx";
 import { StatusHotBubble } from "./StatusHotBubble.tsx";
 import {
+  hasRunningBackgroundTask,
   isFailedWorkflowStatus,
   isHardTerminalWorkflowStatus,
 } from "./frontDeskStatus.ts";
@@ -46,7 +47,10 @@ export type PureBotMarkdownHandlers = Pick<
 >;
 
 export interface PureBotBubbleProps<T extends PureDeliveryItem = PureDeliveryItem> {
-  readonly message: Pick<Message, "id" | "threadId" | "text"> & { readonly createdAt?: number };
+  readonly message: Pick<Message, "id" | "threadId" | "text"> & {
+    readonly createdAt?: number;
+    readonly streaming?: boolean;
+  };
   readonly bot: Pick<Bot, "id" | "name" | "avatarColor" | "avatarShape"> & {
     readonly turnPhase?: Bot["turnPhase"];
     readonly busy?: boolean;
@@ -133,9 +137,20 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
   const waitingApproval = workflow?.run.status === "waiting_approval";
   const workflowHardTerminal = isHardTerminalWorkflowStatus(workflow?.run.status);
   const workflowFailed = isFailedWorkflowStatus(workflow?.run.status);
+  const isBackgroundWorkflowRunning = Boolean(
+    workflow !== null &&
+      !workflowHardTerminal &&
+      !proposed &&
+      !waitingApproval &&
+      hasRunningBackgroundTask({ workflowStatus: workflow.run.status }),
+  );
+  // Front-desk reply finished while a dispatched background workflow is still running:
+  // cool down the chat bubble immediately and show the reply + `后台执行中 · 查看任务 →` chip.
+  const frontDeskFinishedWithBackground =
+    hasText && message.streaming !== true && isBackgroundWorkflowRunning;
   // Failed / error / cancelled / stopped / interrupted workflows are strictly terminal:
   // never stay hot or hide their error state inside StatusHotBubble.
-  const effectiveHot = hot && !workflowHardTerminal;
+  const effectiveHot = hot && !workflowHardTerminal && !frontDeskFinishedWithBackground;
   const stripApprove = proposed ? (start ? startApprove : undefined) : workflow?.onApprove;
   const showStartButton = start && !proposed;
   const hasDelivery = delivery !== undefined && visibleCount > 0;
@@ -177,9 +192,12 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
 
   const inlineInteractiveWorkflow =
     workflow !== null && (proposed || waitingApproval || workflowFailed);
-  const collapsibleWorkflow = workflow !== null && !inlineInteractiveWorkflow;
+  const showBackgroundRunningChip =
+    frontDeskFinishedWithBackground && !inlineInteractiveWorkflow;
+  const collapsibleWorkflow =
+    workflow !== null && !inlineInteractiveWorkflow && !showBackgroundRunningChip;
   const workflowStepCount = workflow ? Math.max(workflow.steps.length, 1) : 0;
-  const showColdFooter = collapsibleWorkflow || hasDelivery;
+  const showColdFooter = showBackgroundRunningChip || collapsibleWorkflow || hasDelivery;
   const focusTargetId = workflow?.run.id || message.id;
 
   return (
@@ -261,6 +279,25 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
           style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
         >
           <div className="flex flex-wrap items-center gap-2">
+            {showBackgroundRunningChip && (
+              <button
+                type="button"
+                onClick={onFocusTask ? () => onFocusTask(focusTargetId) : undefined}
+                disabled={!onFocusTask}
+                className="tp-press inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)] disabled:cursor-default"
+                style={{
+                  background: "var(--bg-subtle)",
+                  border: "0.5px solid var(--edge-hairline)",
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse motion-reduce:animate-none"
+                  style={{ background: accent }}
+                />
+                <span>后台执行中 · 查看任务 →</span>
+              </button>
+            )}
             {collapsibleWorkflow && (
               <button
                 type="button"

@@ -21,6 +21,7 @@ import {
 import type { ThreePaceStore } from "../db.ts";
 import { isProtectedAppBundlePath } from "../fs-ops.ts";
 import { makeId } from "../permissions.ts";
+import { classifyToolRisk, isL3Card } from "../runtime/permission-gate.ts";
 import {
   applySheetCenterAndOps,
   decideSheetReviewWhole,
@@ -186,6 +187,22 @@ export function resolveActionCard(
         err.status = 403;
         throw err;
       }
+    }
+
+    // L3 high-risk operations strictly require single-use `approved_once`; never allow session or permanent grants.
+    const isL3ApprovalCard =
+      isL3Card(card.id) ||
+      Boolean(card.sensitiveAction) ||
+      (typeof card.actionSummary === "string" && card.actionSummary.includes("（L3）")) ||
+      Boolean(card.boundOperation?.tool && classifyToolRisk(card.boundOperation.tool, {}, card.surface) === "L3");
+    if (isL3ApprovalCard && (resolution === "approved_session" || resolution === "approved_always")) {
+      const err = new Error("高危操作（L3）仅支持单次确认（approved_once），禁止会话级或永久授权") as Error & {
+        status?: number;
+        code?: string;
+      };
+      err.status = 400;
+      err.code = "L3_REQUIRES_ONCE_APPROVAL";
+      throw err;
     }
 
     // Multisig approval support: accumulate distinct approvals until requiredApprovals is met

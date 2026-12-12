@@ -1,4 +1,9 @@
 import type { DiscussionChannelState, Group, WorkflowTopMode } from "@3pace/shared";
+import {
+  normalizePermissionPreset,
+  presetToProfile,
+  type PermissionProfile,
+} from "../../../kernel/src/turn-policy.ts";
 
 /**
  * Deep Module: TurnPolicy
@@ -434,4 +439,60 @@ export function buildTurnPolicyDirective(policy: TurnPolicy): string {
   }
 
   return "";
+}
+
+// ---------------------------------------------------------------------------
+// Active Turn Permission Registry (bridges composer mode -> tool-registry)
+// ---------------------------------------------------------------------------
+
+const activeTurnPermissions = new Map<string, string>();
+
+function activeTurnPermissionKey(threadId: string, botId: string): string {
+  return `${threadId.trim()}::${botId.trim()}`;
+}
+
+export function registerActiveTurnPermission(
+  threadId: string,
+  botId: string,
+  mode?: string | null,
+): void {
+  const tid = threadId.trim();
+  const bid = botId.trim();
+  if (!tid || !bid) return;
+  if (mode && mode.trim()) {
+    activeTurnPermissions.set(activeTurnPermissionKey(tid, bid), mode.trim());
+  } else {
+    activeTurnPermissions.delete(activeTurnPermissionKey(tid, bid));
+  }
+}
+
+export function clearActiveTurnPermission(threadId: string, botId: string): void {
+  const tid = threadId.trim();
+  const bid = botId.trim();
+  if (!tid || !bid) return;
+  activeTurnPermissions.delete(activeTurnPermissionKey(tid, bid));
+}
+
+export function resolveActivePermissionProfile(opts: {
+  threadId?: string | null;
+  botId?: string | null;
+  explicitMode?: string | null;
+  roomDefaultMode?: string | null;
+  botDefaultMode?: string | null;
+  headless?: boolean;
+}): PermissionProfile {
+  const tid = opts.threadId?.trim() ?? "";
+  const bid = opts.botId?.trim() ?? "";
+  const activeMode = tid && bid ? activeTurnPermissions.get(activeTurnPermissionKey(tid, bid)) : undefined;
+  // Server-side active turn permission ALWAYS takes precedence over caller-supplied explicitMode
+  // to prevent permission escalation during an active turn (explicitMode is only a fallback when no
+  // active turn permission is registered).
+  const rawMode =
+    activeMode ??
+    (opts.explicitMode?.trim() ? opts.explicitMode.trim() : null) ??
+    (opts.roomDefaultMode?.trim() ? opts.roomDefaultMode.trim() : null) ??
+    (opts.botDefaultMode?.trim() ? opts.botDefaultMode.trim() : null) ??
+    "general";
+  const preset = normalizePermissionPreset(rawMode);
+  return presetToProfile(preset, Boolean(opts.headless));
 }

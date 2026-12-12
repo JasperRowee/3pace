@@ -9,9 +9,11 @@ import {
   deriveFrontDeskStatus,
   formatElapsedTimer,
   hasPendingInteractiveCard,
+  hasRunningBackgroundTask,
   isFailedWorkflowStatus,
   isFrontDeskWorkflowHardTerminal,
   isHardTerminalWorkflowStatus,
+  isRunningBackgroundWorkflowStatus,
   isTerminalWorkflowStatus,
   partitionUnifiedChainForFrontDesk,
   shouldShowFrontDeskHotBubble,
@@ -325,5 +327,136 @@ describe("Track 1A — Failed workflow terminal state & unified chain partitioni
 
     expect(res.collapseToChainHotBubble).toBe(false);
     expect(res.visiblePendingInteractiveItems).toEqual([]);
+  });
+});
+
+describe("Front-desk dispatch -> immediate cooldown while background workflow runs (frontDeskStatus.ts)", () => {
+  it("shows StatusHotBubble while the front-desk turn itself is streaming or has no final reply yet", () => {
+    // Still thinking / dispatching with no reply text yet
+    expect(
+      shouldShowFrontDeskHotBubble({
+        isStreaming: true,
+        hasCompletedReplyText: false,
+        workflowStatus: "dispatching",
+        taskLineStatus: "running",
+      }),
+    ).toBe(true);
+
+    // Partial ack reply still actively streaming -> stays in StatusHotBubble until stream ends
+    expect(
+      shouldShowFrontDeskHotBubble({
+        isStreaming: true,
+        hasCompletedReplyText: true,
+        workflowStatus: "running",
+        taskLineStatus: "running",
+      }),
+    ).toBe(true);
+
+    // No final reply text yet while workflow is running
+    expect(
+      shouldShowFrontDeskHotBubble({
+        isStreaming: false,
+        hasCompletedReplyText: false,
+        workflowStatus: "running",
+      }),
+    ).toBe(true);
+  });
+
+  it("cools down immediately once front-desk finishes replying while background workflow/taskLine keeps running", () => {
+    const replyText = "已安排给 Milo 处理，后台正在执行，右侧「任务」随时可看进度。你可以接着聊或补充要求。";
+    const hasCompletedReplyText = replyText.trim().length > 0;
+
+    // Front-desk turn finished (!isStreaming) with natural reply -> bubble MUST cool down immediately
+    expect(
+      shouldShowFrontDeskHotBubble({
+        workflowStatus: "running",
+        taskLineStatus: "running",
+        isStreaming: false,
+        hasCompletedReplyText,
+        activeWorkflowStepCount: 3,
+        hasActiveLoop: true,
+      }),
+    ).toBe(false);
+
+    // Cold reply bubble shows the subtle clickable `后台执行中 · 查看任务 →` task link
+    expect(isRunningBackgroundWorkflowStatus("running")).toBe(true);
+    expect(isRunningBackgroundWorkflowStatus("dispatching")).toBe(true);
+    expect(isRunningBackgroundWorkflowStatus("proposed")).toBe(false);
+    expect(isRunningBackgroundWorkflowStatus("completed")).toBe(false);
+    expect(
+      hasRunningBackgroundTask({
+        workflowStatus: "running",
+        taskLineStatus: "running",
+        activeWorkflowStepCount: 3,
+      }),
+    ).toBe(true);
+
+    // Unified chain with [running background task_card, completed front-desk ack reply] cools down immediately
+    const runningTaskCard = {
+      id: "msg_wfcard_1",
+      text: "重构登录模块",
+      streaming: false,
+      completedReply: false,
+      running: true,
+      actionCard: null,
+      liveTaskCard: { phase: "running" },
+    };
+    const completedAckReply = {
+      id: "msg_ack_1",
+      text: replyText,
+      streaming: false,
+      completedReply: true,
+      running: false,
+      actionCard: null,
+      liveTaskCard: null,
+    };
+
+    const cooledChain = partitionUnifiedChainForFrontDesk([runningTaskCard, completedAckReply], {
+      attachLiveTail: false,
+      isItemRunning: (item) => item.running,
+      isItemPendingInteractive: (item) => hasPendingInteractiveCard(item),
+      isItemStreaming: (item) => item.streaming,
+      isItemCompletedReply: (item) => item.completedReply,
+    });
+    expect(cooledChain.collapseToChainHotBubble).toBe(false);
+
+    // While the ack reply is still streaming, the chain stays collapsed in StatusHotBubble
+    const streamingAckReply = { ...completedAckReply, streaming: true, completedReply: false };
+    const hotChain = partitionUnifiedChainForFrontDesk([runningTaskCard, streamingAckReply], {
+      attachLiveTail: false,
+      isItemRunning: (item) => item.running,
+      isItemPendingInteractive: (item) => hasPendingInteractiveCard(item),
+      isItemStreaming: (item) => item.streaming,
+      isItemCompletedReply: (item) => item.completedReply,
+    });
+    expect(hotChain.collapseToChainHotBubble).toBe(true);
+  });
+
+  it("surfaces failed workflow errors immediately and never shows background-running chip", () => {
+    expect(isFailedWorkflowStatus("failed")).toBe(true);
+    expect(isFailedWorkflowStatus("error")).toBe(true);
+    expect(
+      shouldShowFrontDeskHotBubble({
+        workflowStatus: "failed",
+        taskLineStatus: "running",
+        isStreaming: true,
+        hasCompletedReplyText: false,
+        activeWorkflowStepCount: 2,
+      }),
+    ).toBe(false);
+    expect(
+      hasRunningBackgroundTask({
+        workflowStatus: "failed",
+        taskLineStatus: "running",
+        activeWorkflowStepCount: 2,
+        hasActiveLoop: true,
+      }),
+    ).toBe(false);
+    expect(
+      hasRunningBackgroundTask({
+        workflowStatus: "running",
+        taskLineStatus: "failed",
+      }),
+    ).toBe(false);
   });
 });

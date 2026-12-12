@@ -537,6 +537,7 @@ export async function runSinglePrompt(
         compatEngine,
         currentCompatCtx.profile.id,
         currentCompatCtx.profile.proxyUrl,
+        run.controller.signal,
       );
       try {
         // 1) OpenCode Harness for API-only engines when opencode CLI is installed & working directory is active
@@ -786,6 +787,7 @@ export async function runSinglePrompt(
         eng,
         currentCliCtx.profile.id,
         currentCliCtx.profile.proxyUrl,
+        run.controller.signal,
       );
       try {
         const explicitResumeId =

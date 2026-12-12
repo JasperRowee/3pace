@@ -133,6 +133,25 @@ export function findExplicitMentionedBot(snap: AppBootstrapSnapshot, threadId: s
   return sortedAll.find((b) => lower.includes(`@${b.name.toLowerCase()}`)) ?? null;
 }
 
+export function findExplicitMentionedBots(
+  snap: AppBootstrapSnapshot,
+  threadId: string,
+  text: string,
+): Bot[] {
+  const normalized = normalizeRepeatedMentions(text ?? "");
+  if (!normalized.includes("@")) return [];
+  const thread = snap.threads.find((t) => t.id === threadId);
+  if (thread?.kind === "group") {
+    const group = snap.groups.find((g) => g.id === thread.targetId || g.threadId === threadId);
+    if (group) {
+      const groupBots = snap.bots.filter((b) => group.memberBotIds.includes(b.id));
+      const spans = findBotMentionSpans(groupBots, normalized);
+      if (spans.length > 0) return spans.map((s) => s.bot);
+    }
+  }
+  return findBotMentionSpans(snap.bots, normalized).map((s) => s.bot);
+}
+
 function findMentionedHumanFriend(
   snap: AppBootstrapSnapshot,
   group: Group | null,

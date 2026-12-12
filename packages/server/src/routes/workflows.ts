@@ -19,7 +19,7 @@ import { executeRoutineNow } from "../runtime/scheduler.ts";
 import { controlThreadLoop } from "../runtime/loop-engine.ts";
 import { cancelWakeup, createWakeup, fireWakeupNow, listWakeups } from "../runtime/wakeups.ts";
 import { requestMacPermission } from "../system-permissions.ts";
-import { type ToolInvokeInput, findActiveBubbleAnchorMessage, invokeBrowserToolAsync, invokeRegisteredTool, invokeRenderPdfTemplateAsync } from "../tool-registry.ts";
+import { type ToolInvokeInput, findActiveBubbleAnchorMessage, invokeBrowserToolAsync, invokeRegisteredTool, invokeRenderPdfTemplateAsync, invokeShellExecAsync } from "../tool-registry.ts";
 import { matchPath, sendJson } from "./http.ts";
 import { isThreadRemovedByPeer, messageSenderForRequest } from "./files.ts";
 
@@ -1225,6 +1225,8 @@ export async function handleStudioCrudRoutes(
     // A body `callerUserId` can neither borrow a friend's grant nor change any authorization outcome.
     const toolInput = { ...callerRes.input };
     delete (toolInput as { callerUserId?: unknown }).callerUserId;
+    // server-owned: callers can never supply or escalate permissionMode over HTTP
+    delete (toolInput as { permissionMode?: unknown }).permissionMode;
     // server-owned: whether this request comes from an unpaired peer (a body can never set or clear it)
     delete (toolInput as { requestUntrusted?: unknown }).requestUntrusted;
     if (resolveRequestActor(store.getSnapshotReadOnly(), req, url, remoteAccessCfg).untrusted) toolInput.requestUntrusted = true;
@@ -1233,6 +1235,11 @@ export async function handleStudioCrudRoutes(
       if (requester) toolInput.callerUserId = requester;
     } else {
       toolInput.callerUserId = messageSenderForRequest(store.getSnapshotReadOnly(), invokeActor).senderUserId;
+    }
+    if (toolInput?.tool === "shell_exec") {
+      const out = await invokeShellExecAsync(store, toolInput);
+      sendJson(res, 200, out);
+      return true;
     }
     if (typeof toolInput?.tool === "string" && toolInput.tool.startsWith("browser_")) {
       const out = await invokeBrowserToolAsync(store, toolInput);

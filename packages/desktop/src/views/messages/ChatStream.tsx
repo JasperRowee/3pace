@@ -108,6 +108,7 @@ import {
   MessageBubbleRow,
   UnifiedBotChainBubble,
   filterConcreteBotActivity,
+  hasCompletedFrontDeskReply,
   isBotMessageActivelyRunning,
   isBotMessageHot,
 } from "./MessageBubbleRow.tsx";
@@ -676,18 +677,27 @@ export function ChatStream({
     setBatchForwardTarget(null);
   }, [currentThreadId]);
 
-  // Fetch live engine models & quota on mount
+  // Fetch live engine models & quota on mount, on `3pace:engines-updated`, and when snapshot.models refreshes
+  const snapshotModelsKey = useMemo(
+    () => (snapshot.models ?? []).map((m) => m.id).join(","),
+    [snapshot.models],
+  );
   useEffect(() => {
     let cancelled = false;
-    void desktopApi.fetchEnginesStatus().then((res) => {
-      if (!cancelled && res?.engines) {
-        setLiveEngines(res.engines);
-      }
-    });
+    const loadEngines = () => {
+      void desktopApi.fetchEnginesStatus().then((res) => {
+        if (!cancelled && res?.engines) {
+          setLiveEngines(res.engines);
+        }
+      });
+    };
+    loadEngines();
+    window.addEventListener("3pace:engines-updated", loadEngines);
     return () => {
       cancelled = true;
+      window.removeEventListener("3pace:engines-updated", loadEngines);
     };
-  }, []);
+  }, [snapshotModelsKey]);
 
   const insertMentionAtCaret = useCallback(
     (name: string) => {
@@ -3968,6 +3978,12 @@ export function ChatStream({
               const firstRawQuoted = firstMsg.replyToId
                 ? messageById.get(firstMsg.replyToId)
                 : undefined;
+              const isChainItemStreaming = (m: Message) => {
+                const raw = m as Message & { streaming?: boolean };
+                return streamingMessageIds.has(m.id) || raw.streaming === true;
+              };
+              const isChainItemCompletedReply = (m: Message) =>
+                hasCompletedFrontDeskReply(m, streamingMessageIds.has(m.id));
               const isChainItemRunning = (m: Message) =>
                 isBotMessageActivelyRunning(
                   m,
@@ -3977,25 +3993,35 @@ export function ChatStream({
                 ) ||
                 (!isHardTerminalWorkflowStatus(m.liveTaskCard?.phase) &&
                   !hasPendingInteractiveCard(m) &&
+                  !isChainItemCompletedReply(m) &&
                   runningTaskLineCardMsgIds.has(m.id));
               const chainPartition = partitionUnifiedChainForFrontDesk(chain.items, {
                 attachLiveTail,
                 isItemRunning: isChainItemRunning,
                 isItemPendingInteractive: (m) => hasPendingInteractiveCard(m),
+                isItemStreaming: isChainItemStreaming,
+                isItemCompletedReply: isChainItemCompletedReply,
               });
+              const chainHasCompletedReply =
+                !attachLiveTail &&
+                !chain.items.some(isChainItemStreaming) &&
+                chain.items.some(isChainItemCompletedReply);
               const chainIsHot =
                 chainPartition.collapseToChainHotBubble ||
-                chain.items.some(
-                  (m) =>
-                    isBotMessageHot(
-                      m,
-                      streamingMessageIds.has(m.id),
-                      chainBot?.busy,
-                      activeTaskLineIds,
-                    ) ||
-                    (!isHardTerminalWorkflowStatus(m.liveTaskCard?.phase) &&
-                      activeTaskLineCardMsgIds.has(m.id)),
-                );
+                (chainHasCompletedReply
+                  ? chain.items.some((m) => hasPendingInteractiveCard(m))
+                  : chain.items.some(
+                      (m) =>
+                        isBotMessageHot(
+                          m,
+                          streamingMessageIds.has(m.id),
+                          chainBot?.busy,
+                          activeTaskLineIds,
+                        ) ||
+                        (!isHardTerminalWorkflowStatus(m.liveTaskCard?.phase) &&
+                          !isChainItemCompletedReply(m) &&
+                          activeTaskLineCardMsgIds.has(m.id)),
+                    ));
               const anyPinned = chain.items.some((m) => m.pinned);
               const showChainLaunchActions =
                 !multiSelectMode &&
@@ -4055,6 +4081,47 @@ export function ChatStream({
                   chainLiveTailFooter = chainStatusHotBubble;
                 } else {
                   chainBody = chainStatusHotBubble;
+                  chainLiveTailFooter = undefined;
+                }
+              } else if (chainHasCompletedReply) {
+                const backgroundRunningPlaceholders = chain.items.filter(
+                  (m) => !isChainItemCompletedReply(m) && isChainItemRunning(m),
+                );
+                const visibleChainItems =
+                  backgroundRunningPlaceholders.length > 0
+                    ? chain.items.filter(
+                        (m) => !backgroundRunningPlaceholders.includes(m),
+                      )
+                    : chain.items;
+                chainBody = visibleChainItems.map((msg, idx) =>
+                  renderRow(msg, idx, true, visibleChainItems.length),
+                );
+                if (backgroundRunningPlaceholders.length > 0) {
+                  const bgChild =
+                    backgroundRunningPlaceholders[backgroundRunningPlaceholders.length - 1]!;
+                  const bgTaskLine = runningTaskLineByCardMsgId.get(bgChild.id) ?? null;
+                  const bgFocusTarget =
+                    bgChild.liveTaskCard?.taskLineId ?? bgTaskLine?.id ?? bgChild.id;
+                  const bgAccent = chainBot ? botInk(chainBot) : "var(--status-online)";
+                  chainLiveTailFooter = (
+                    <button
+                      type="button"
+                      onClick={() => focusTask(bgFocusTarget)}
+                      className="tp-press inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                      style={{
+                        background: "var(--bg-subtle)",
+                        border: "0.5px solid var(--edge-hairline)",
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse motion-reduce:animate-none"
+                        style={{ background: bgAccent }}
+                      />
+                      <span>后台执行中 · 查看任务 →</span>
+                    </button>
+                  );
+                } else {
                   chainLiveTailFooter = undefined;
                 }
               } else {

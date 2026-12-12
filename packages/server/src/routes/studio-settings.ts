@@ -8,7 +8,8 @@ import type { MiniAppItem } from "@3pace/shared";
 import { authorizeSheetReviewDecision, resolveRequestActor } from "../vault/doc-access.ts";
 import { decideBoardReviewChecked, isBoardReview, parseGenericBoardDecision } from "../vault/board-decision.ts";
 import { ensureOpenCodeHarnessOnDemand } from "../ai/engines.ts";
-import { getLocalBotRuntimeDebug, listActiveLocalBotProcesses, runSinglePrompt } from "../ai/runner.ts";
+import { getLocalBotRuntimeDebug, listActiveLocalBotProcesses, resolveThreadExecutionWorkspace, runSinglePrompt } from "../ai/runner.ts";
+import { resolveActivePermissionProfile } from "../chat/turn-policy.ts";
 import { LocalReviewConflictError, ReviewDecisionError, resolveLocalCodeReview, resolveReviewDiff } from "../chat-engine.ts";
 import { handleEntityMutations } from "../crud-handlers.ts";
 import { makeId } from "../permissions.ts";
@@ -940,11 +941,28 @@ export async function handleFsMiniAppSdkRoutes(
   }
 
   if (method === "POST" && pathname === "/api/processes/exec") {
+    const snapNow = store.getSnapshotReadOnly();
+    const procThreadId = typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : null;
+    const procBotId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : null;
+    const procThread = procThreadId ? snapNow.threads.find((t) => t.id === procThreadId) : undefined;
+    const procGroup =
+      procThread?.kind === "group"
+        ? snapNow.groups.find((g) => g.id === procThread.targetId || g.threadId === procThread.id)
+        : undefined;
+    const ws = resolveThreadExecutionWorkspace(snapNow, procThreadId ?? undefined);
+    const workspaceRoot = ws.cwd || snapNow.mountedFolders[0]?.rootPath || store.dataDir;
+    const profile = resolveActivePermissionProfile({
+      threadId: procThreadId,
+      botId: procBotId,
+      roomDefaultMode: procGroup?.approvalPolicy === "auto_internal" ? "auto_internal" : null,
+    });
     const procRes = await execRealProcessCommand(store, {
       command: String(body.command ?? ""),
       processId: typeof body.processId === "string" ? body.processId : undefined,
       cwd: typeof body.cwd === "string" ? body.cwd : undefined,
       title: typeof body.title === "string" ? body.title : undefined,
+      threadId: procThreadId,
+      sandbox: { mode: profile.sandbox, workspaceRoot },
     });
     sendJson(res, 200, procRes);
     return true;

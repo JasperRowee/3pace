@@ -411,6 +411,7 @@ function readCodexCachedModels(): EngineModelOption[] {
     }
   }
   return [
+    { id: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
     { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
     { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
     { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
@@ -2611,7 +2612,11 @@ export async function acquireEngineIpSlot(
   engine: AiEngineId,
   accountId: string,
   proxyUrl?: string | null,
+  signal?: AbortSignal,
 ): Promise<() => void> {
+  if (signal?.aborted) {
+    throw new Error("Aborted while waiting for engine execution slot");
+  }
   const key = buildEngineIpKey(engine, proxyUrl);
   const acct = accountId.trim() || `default_${engine}`;
   const maxConcurrency = getEngineMaxConcurrency();
@@ -2630,8 +2635,27 @@ export async function acquireEngineIpSlot(
     state.activeAccountId = acct;
     state.activeCount += 1;
   } else {
-    await new Promise<void>((resolve) => {
-      state!.waiters.push({ accountId: acct, resolve });
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        accountId: acct,
+        resolve: () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        const idx = state!.waiters.indexOf(waiter);
+        if (idx >= 0) state!.waiters.splice(idx, 1);
+        reject(new Error("Aborted while waiting for engine execution slot"));
+      };
+      if (signal) {
+        if (signal.aborted) {
+          reject(new Error("Aborted while waiting for engine execution slot"));
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      state!.waiters.push(waiter);
     });
   }
 

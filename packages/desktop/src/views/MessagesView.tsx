@@ -11,6 +11,7 @@ import {
 import { ChatStream } from "./messages/ChatStream.tsx";
 import type { FilesSubTab, OsSubTab } from "./messages/DockTaskAndLive.tsx";
 import {
+  DOCK_FOCUS_TASK_EVENT,
   RightFloatingDock,
   StandaloneFileSidebar,
   type DockSection,
@@ -21,6 +22,7 @@ import {
   StandaloneScreenSidebar,
   type ScreenDisplayMode,
 } from "./messages/SharedScreenSurface.tsx";
+import { nextFocusState, type FocusState } from "./messages/tasks/TasksDrawerModel.ts";
 import type { ThreadInfoTab } from "./messages/ThreadInfoModal.tsx";
 import {
   useRightMenuCounts,
@@ -126,6 +128,7 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
   const [focusedDocId, setFocusedDocId] = useState<string | null>(null);
   const [focusedDocNonce, setFocusedDocNonce] = useState(0);
   const [focusedBotId, setFocusedBotId] = useState<string | null>(null);
+  const [focusedTask, setFocusedTask] = useState<FocusState | null>(null);
 
   const [pendingInsert, setPendingInsert] = useState<{
     id: number;
@@ -176,6 +179,29 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     }
   }, [isActive, activeThreadKey]);
 
+  // Auto-open the right floating dock and close any conflicting expanded panels on 3pace:focus-dock-task
+  useEffect(() => {
+    const onFocusDockTask = (ev: Event) => {
+      const target = (ev as CustomEvent<{ target?: string }>).detail?.target?.trim();
+      if (target) {
+        setFocusedTask((prev) => nextFocusState(prev, target, Date.now()));
+      }
+      setExpandedFile(null);
+      setScreenDisplayMode("dock");
+      setBrowserSplitOpen(false);
+      setBrowserFullscreen(false);
+      setFloatingChatOpen(false);
+      setFloatingChatOffset({ x: 0, y: 0 });
+      if (activeThreadKey) {
+        void window.threePace?.browserDetachSplit?.({ roomId: activeThreadKey });
+      }
+      setActiveDockSection("tasks");
+      setFloatingDockVisible(true);
+    };
+    window.addEventListener(DOCK_FOCUS_TASK_EVENT, onFocusDockTask);
+    return () => window.removeEventListener(DOCK_FOCUS_TASK_EVENT, onFocusDockTask);
+  }, [activeThreadKey]);
+
   // Reset standalone expanded overlays & detach native split browser when switching threads;
   // also avoid keeping "screen" forced open when switching to a thread with no active screen session.
   useEffect(() => {
@@ -186,6 +212,7 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     setFloatingChatOpen(false);
     setFloatingChatOffset({ x: 0, y: 0 });
     setAiBrowserNavUrl(null);
+    setFocusedTask(null);
     setActiveDockSection((prev) => (prev === "screen" ? "tasks" : prev));
     return () => {
       if (activeThreadKey) {
@@ -759,6 +786,8 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
             onMentionBot={handleMentionBot}
             onInsertText={handleInsertText}
             focusedBotId={focusedBotId}
+            focusedTaskId={focusedTask?.target ?? null}
+            focusedTaskNonce={focusedTask?.nonce ?? 0}
             focusedDocId={focusedDocId}
             focusedDocNonce={focusedDocNonce}
             pendingTerminalCommand={pendingTerminalCommand}

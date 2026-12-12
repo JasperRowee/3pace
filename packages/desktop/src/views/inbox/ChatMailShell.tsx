@@ -81,6 +81,8 @@ type ExtendedInboxItem = Omit<InboxItemClient, "kind" | "sourceChannel" | "statu
   sourceChannel?: string;
   title?: string;
   body?: string;
+  bodyOmitted?: boolean;
+  preview?: string;
   draftReply?: string;
   fromEmail?: string;
   emailSubject?: string;
@@ -195,6 +197,7 @@ type StreamEntry =
       kind: "email";
       id: string;
       inboxItemId?: string;
+      isThreadMessage?: boolean;
       isSent: boolean;
       fromEmail: string;
       fromName: string;
@@ -364,7 +367,7 @@ function extractEmailInfo(item: ExtendedInboxItem) {
     (typeof meta.subject === "string" ? meta.subject : "") ||
     item.title ||
     "(无主题)";
-  const rawBody = item.body || item.summary || item.syncedSummary || "";
+  const rawBody = item.body || item.summary || item.syncedSummary || item.preview || "";
   return {
     senderName,
     senderEmail: email,
@@ -441,12 +444,16 @@ function synthesizeSenderHtmlIfStructured(
     const durMatch = plainText.match(/Duration:\s*([^\n]+?)(?:\s+Finished:|$)/i);
     const finMatch = plainText.match(/Finished:\s*([0-9-]+\s+[0-9:]+\s*UTC)/i);
     const urlMatch = plainText.match(/https:\/\/github\.com\/[^\s)>\]]+/i);
+    const urlRepoMatch = urlMatch?.[0]?.match(
+      /^https:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/(?:actions|releases|commit|pull|issues)\b/i,
+    );
     const isFailed = /failed|error/i.test(`${subject} ${plainText}`);
-    const repo = repoMatch?.[1] || "JasperRowee/3pace";
+    const repo = repoMatch?.[1]?.trim() || urlRepoMatch?.[1]?.trim() || "";
+    const repoLabel = repo || "GitHub Actions";
     const workflow = wfMatch?.[1]?.trim() || "Release";
     const duration = durMatch?.[1]?.trim() || "20.0 seconds";
     const finished = finMatch?.[1]?.trim() || "";
-    const runUrl = urlMatch?.[0] || `https://github.com/${repo}/actions`;
+    const runUrl = urlMatch?.[0] || (repo ? `https://github.com/${repo}/actions` : "");
     const badgeBg = isFailed ? "#FEF2F2" : "#ECFDF5";
     const badgeFg = isFailed ? "#DC2626" : "#059669";
     const badgeBorder = isFailed ? "#FECACA" : "#A7F3D0";
@@ -461,7 +468,7 @@ function synthesizeSenderHtmlIfStructured(
     <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:#f6f8fa;border-bottom:1px solid #d0d7de;">
       <div style="display:flex;align-items:center;gap:8px;min-width:0;">
         <svg height="18" width="18" viewBox="0 0 16 16" fill="#1f2328" style="flex-shrink:0;"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"></path></svg>
-        <span style="font-size:13px;font-weight:600;color:#1f2328;">${escapeHtml(repo)}</span>
+        <span style="font-size:13px;font-weight:600;color:#1f2328;">${escapeHtml(repoLabel)}</span>
       </div>
       <span style="font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:${badgeBg};color:${badgeFg};border:1px solid ${badgeBorder};">${badgeLabel}</span>
     </div>
@@ -478,7 +485,7 @@ function synthesizeSenderHtmlIfStructured(
         </tr>
         ${finished ? `<tr><td style="padding:4px 0;color:#6e7781;">Finished</td><td style="padding:4px 0;color:#1f2328;">${escapeHtml(finished)}</td></tr>` : ""}
       </table>
-      <a href="${escapeHtml(runUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:6px 12px;font-size:12px;font-weight:600;color:#24292f;background:#f6f8fa;border:1px solid rgba(27,31,36,0.15);border-radius:6px;text-decoration:none;">View workflow results ↗</a>
+      ${runUrl ? `<a href="${escapeHtml(runUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:6px 12px;font-size:12px;font-weight:600;color:#24292f;background:#f6f8fa;border:1px solid rgba(27,31,36,0.15);border-radius:6px;text-decoration:none;">View workflow results ↗</a>` : ""}
     </div>
   </div>
 </body>
@@ -1013,6 +1020,7 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
     node: Extract<StreamEntry, { kind: "email" }>,
     htmlDoc: string | null,
     plainText: string,
+    forcePlain: boolean,
   ) => void;
   onHtmlHeightChange: () => void;
 }) {
@@ -1118,7 +1126,9 @@ const EmailBubbleItem = memo(function EmailBubbleItem({
             )}
             <button
               type="button"
-              onClick={() => onOpenReader(node, showHtml ? parsed.htmlDoc : null, fullPlainText || node.rawBody)}
+              onClick={() =>
+                onOpenReader(node, showHtml ? parsed.htmlDoc : null, fullPlainText || node.rawBody, forcePlain)
+              }
               title="放大阅读邮件全文"
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border-0 bg-transparent px-1.5 py-0.5 text-[10.5px] text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
             >
@@ -2075,10 +2085,120 @@ export function ChatMailShell() {
   >({});
   const fetchedItemIdsRef = useRef<Set<string>>(new Set());
 
+  // On-demand full email body cache when /api/snapshot/lite strips item.body
+  const [loadedBodies, setLoadedBodies] = useState<Record<string, string>>({});
+  const loadedBodiesRef = useRef<Record<string, string>>({});
+  const bodyFetchAttemptedRef = useRef<Set<string>>(new Set());
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const ensureInboxItemBodies = useCallback(async (items: readonly ExtendedInboxItem[]) => {
+    const missingIds: string[] = [];
+    for (const item of items) {
+      if (item.body && item.body.trim()) continue;
+      if (loadedBodiesRef.current[item.id] !== undefined) continue;
+      if (bodyFetchAttemptedRef.current.has(item.id)) continue;
+      bodyFetchAttemptedRef.current.add(item.id);
+      missingIds.push(item.id);
+    }
+    if (missingIds.length === 0) return;
+
+    const isRetryableStatus = (status: number) =>
+      status === 408 || status === 429 || status >= 500;
+
+    const commitFetched = (fetched: Record<string, string>) => {
+      if (!isMountedRef.current || Object.keys(fetched).length === 0) return;
+      Object.assign(loadedBodiesRef.current, fetched);
+      setLoadedBodies((prev) => ({ ...prev, ...fetched }));
+    };
+
+    const fetchIndividually = async (ids: readonly string[]) => {
+      const chunkSize = 6;
+      for (let i = 0; i < ids.length; i += chunkSize) {
+        const chunk = ids.slice(i, i + chunkSize);
+        const chunkFetched: Record<string, string> = {};
+        await Promise.all(
+          chunk.map(async (itemId) => {
+            try {
+              const res = await fetch(mailApiUrl(`/api/inbox/${encodeURIComponent(itemId)}`));
+              if (!res.ok) {
+                if (isRetryableStatus(res.status)) {
+                  bodyFetchAttemptedRef.current.delete(itemId);
+                }
+                return;
+              }
+              const data = (await res.json()) as {
+                ok?: boolean;
+                item?: { body?: string };
+              } | null;
+              if (data?.ok !== false && typeof data?.item?.body === "string") {
+                chunkFetched[itemId] = data.item.body;
+              }
+            } catch {
+              bodyFetchAttemptedRef.current.delete(itemId);
+            }
+          }),
+        );
+        commitFetched(chunkFetched);
+      }
+    };
+
+    if (missingIds.length === 1) {
+      await fetchIndividually(missingIds);
+      return;
+    }
+
+    const batchSize = 60;
+    for (let i = 0; i < missingIds.length; i += batchSize) {
+      const batch = missingIds.slice(i, i + batchSize);
+      try {
+        const res = await fetch(mailApiUrl("/api/inbox/bodies"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: batch }),
+        });
+        if (!res.ok) {
+          if (res.status === 404 || res.status === 405 || res.status === 501) {
+            await fetchIndividually(batch);
+            continue;
+          }
+          if (isRetryableStatus(res.status)) {
+            batch.forEach((id) => bodyFetchAttemptedRef.current.delete(id));
+          }
+          continue;
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          bodies?: Record<string, string>;
+        } | null;
+        if (data?.ok !== false && data?.bodies && typeof data.bodies === "object") {
+          const batchFetched: Record<string, string> = {};
+          for (const [id, body] of Object.entries(data.bodies)) {
+            if (typeof body === "string") {
+              batchFetched[id] = body;
+            }
+          }
+          commitFetched(batchFetched);
+        }
+      } catch {
+        batch.forEach((id) => bodyFetchAttemptedRef.current.delete(id));
+      }
+    }
+  }, []);
+
   // Per-bubble UI state
   const [forcePlainByBubble, setForcePlainByBubble] = useState<Record<string, boolean>>({});
   const [readerModal, setReaderModal] = useState<{
     id: string;
+    inboxItemId?: string;
+    pendingBody?: boolean;
+    forcePlain?: boolean;
     subject: string;
     fromName: string;
     fromEmail: string;
@@ -2172,21 +2292,73 @@ export function ChatMailShell() {
       node: Extract<StreamEntry, { kind: "email" }>,
       htmlDoc: string | null,
       plainText: string,
+      forcePlain = false,
     ) => {
+      const inboxItemId = node.isThreadMessage ? undefined : node.inboxItemId;
+      const matchedItem = inboxItemId
+        ? activeConvRef.current?.items.find((i) => i.id === inboxItemId)
+        : undefined;
+      const hasItemBody = Boolean(matchedItem?.body && matchedItem.body.trim());
+      const cachedBody = inboxItemId ? loadedBodiesRef.current[inboxItemId] : undefined;
+      const hasBody = hasItemBody || cachedBody !== undefined;
+      if (inboxItemId && !hasBody) {
+        void ensureInboxItemBodies(
+          matchedItem
+            ? [matchedItem]
+            : [{ id: inboxItemId, kind: "email", createdAt: node.timestampMs }],
+        );
+      }
+      let effectiveHtmlDoc = htmlDoc;
+      let effectivePlainText = plainText;
+      if (!hasItemBody && cachedBody && node.rawBody !== cachedBody) {
+        const parsed = parseEmailBody(cachedBody, undefined, node.fromEmail, node.subject);
+        effectiveHtmlDoc = forcePlain ? null : parsed.htmlDoc;
+        effectivePlainText =
+          [parsed.mainText, parsed.quotedText].filter(Boolean).join("\n\n") || cachedBody;
+      }
       setReaderModal({
         id: node.id,
+        inboxItemId,
+        pendingBody: Boolean(inboxItemId && !hasBody),
+        forcePlain: Boolean(forcePlain),
         subject: node.subject,
         fromName: node.fromName,
         fromEmail: node.fromEmail,
         accountLabel: node.accountLabel,
         timestampMs: node.timestampMs,
-        htmlDoc,
-        plainText,
+        htmlDoc: effectiveHtmlDoc,
+        plainText: effectivePlainText,
         avatarUrl: activeConvRef.current?.avatarUrl,
       });
     },
-    [],
+    [ensureInboxItemBodies],
   );
+
+  useEffect(() => {
+    if (!readerModal?.pendingBody || !readerModal.inboxItemId) return;
+    const loaded = loadedBodies[readerModal.inboxItemId];
+    if (loaded === undefined) return;
+    const parsed = parseEmailBody(loaded, undefined, readerModal.fromEmail, readerModal.subject);
+    const nextPlain = [parsed.mainText, parsed.quotedText].filter(Boolean).join("\n\n") || loaded;
+    setReaderModal((prev) => {
+      if (!prev || prev.id !== readerModal.id || prev.inboxItemId !== readerModal.inboxItemId) {
+        return prev;
+      }
+      return {
+        ...prev,
+        pendingBody: false,
+        htmlDoc: prev.forcePlain ? null : parsed.htmlDoc,
+        plainText: nextPlain || prev.plainText,
+      };
+    });
+  }, [
+    loadedBodies,
+    readerModal?.id,
+    readerModal?.pendingBody,
+    readerModal?.inboxItemId,
+    readerModal?.fromEmail,
+    readerModal?.subject,
+  ]);
 
   useEffect(() => {
     if (!readerModal) return;
@@ -2574,7 +2746,7 @@ export function ChatMailShell() {
         conv.latestBody = info.rawBody;
         conv.previewText = getFastPreviewText(
           info.rawBody,
-          latestInbox.summary || latestInbox.syncedSummary,
+          latestInbox.summary || latestInbox.syncedSummary || latestInbox.preview,
           info.subject,
         );
       }
@@ -2640,10 +2812,29 @@ export function ChatMailShell() {
     void loadThreadsForConv(activeConversation);
   }, [selectedKey, activeConversation, loadThreadsForConv]);
 
-  // Lazily fetch full untruncated email bodies for items in the active conversation
+  // On-demand full body hydration (batched via POST /api/inbox/bodies) when /api/snapshot/lite strips item.body
+  useEffect(() => {
+    if (selectedKey === "3pace-system") {
+      const pendingSystem = [...systemNotifications]
+        .reverse()
+        .filter((item) => item.bodyOmitted === true || (!item.body?.trim() && !item.summary?.trim()))
+        .slice(0, 60);
+      if (pendingSystem.length > 0) {
+        void ensureInboxItemBodies(pendingSystem);
+      }
+      return;
+    }
+    if (!activeConversation) return;
+    void ensureInboxItemBodies(
+      activeConversation.items.slice(0, Math.max(visibleCount, STREAM_PAGE_SIZE)),
+    );
+  }, [selectedKey, activeConversation, visibleCount, systemNotifications, ensureInboxItemBodies]);
+
+  // Lazily fetch full untruncated email bodies for items that already carry a truncated body
   useEffect(() => {
     if (!activeConversation) return;
     const missingIds = activeConversation.items
+      .filter((item) => Boolean(item.body && item.body.trim()))
       .map((item) => item.id)
       .filter((id) => !(id in fullBodiesById) && !fullBodyFetchedRef.current.has(id));
     if (missingIds.length === 0) return;
@@ -2834,8 +3025,9 @@ export function ChatMailShell() {
     // 1. 3pace Gmail items
     const orderedItems = [...activeConversation.items].reverse();
     for (const item of orderedItems) {
-      const fullBody = fullBodiesById[item.id];
-      const info = extractEmailInfo(fullBody !== undefined ? { ...item, body: fullBody } : item);
+      const rawItemBody = item.body && item.body.trim() ? item.body : "";
+      const resolvedBody = fullBodiesById[item.id] || rawItemBody || loadedBodies[item.id] || "";
+      const info = extractEmailInfo(resolvedBody ? { ...item, body: resolvedBody } : item);
       const threadMsgs = threadsByItem[item.id]?.messages ?? [];
       if (threadMsgs.length > 0) {
         for (const msg of threadMsgs) {
@@ -2861,6 +3053,7 @@ export function ChatMailShell() {
             kind: "email",
             id: dedupeKey,
             inboxItemId: item.id,
+            isThreadMessage: true,
             isSent: effectiveIsSent,
             fromEmail: resolvedEmail,
             fromName: resolvedName,
@@ -2942,7 +3135,7 @@ export function ChatMailShell() {
 
     list.sort((a, b) => a.timestampMs - b.timestampMs);
     return list;
-  }, [activeConversation, fullBodiesById, threadsByItem, collabEntries, streamFilter, selfEmailSet]);
+  }, [activeConversation, fullBodiesById, loadedBodies, threadsByItem, collabEntries, streamFilter, selfEmailSet]);
 
   const visibleStream = useMemo(
     () =>
@@ -3297,6 +3490,20 @@ export function ChatMailShell() {
               ? "Gmail"
               : boundAccounts.find((a) => a.id === sendAccount)?.email ?? "Gmail";
           const conv = activeConvRef.current;
+          const latestInbox = conv?.items[0];
+          const latestImap = conv?.imapMessages[0];
+          const inboxTs = latestInbox?.createdAt ?? 0;
+          const imapTs = latestImap?.timestampMs ?? 0;
+          const resolvedLatestBody =
+            imapTs >= inboxTs && latestImap
+              ? latestImap.plainBody || latestImap.htmlBody || ""
+              : (latestInbox
+                  ? (latestInbox.body && latestInbox.body.trim() ? latestInbox.body : "") ||
+                    loadedBodiesRef.current[latestInbox.id] ||
+                    ""
+                  : "") ||
+                conv?.latestBody ||
+                "";
 
           const res = await fetch(mailApiUrl("/api/mail-hub/collab/message"), {
             method: "POST",
@@ -3310,7 +3517,7 @@ export function ChatMailShell() {
               senderEmail: conv?.senderEmail ?? "3pace",
               senderName: conv?.senderName ?? "3pace",
               latestSubject: conv?.latestSubject ?? "",
-              latestBody: conv?.latestBody ?? "",
+              latestBody: resolvedLatestBody,
               fromAccount: accountLabel,
             }),
           }).then((r) => r.json());
@@ -4439,7 +4646,15 @@ export function ChatMailShell() {
                                 {item.title || "系统通知"}
                               </div>
                               <div className="text-[12.5px] text-[var(--ink-secondary)]">
-                                <Markdown text={item.body || item.summary || ""} />
+                                <Markdown
+                                  text={
+                                    (item.body && item.body.trim() ? item.body : "") ||
+                                    loadedBodies[item.id] ||
+                                    item.summary ||
+                                    item.preview ||
+                                    ""
+                                  }
+                                />
                               </div>
                             </div>
                           </div>

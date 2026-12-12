@@ -57,6 +57,7 @@ import {
   type P2pBotTurnStatusToolCall,
 } from "../chat-engine.ts";
 import type { ThreePaceStore } from "../db.ts";
+import { getActiveKernelBridge, type BridgeTurnEndOptions } from "../kernel-bridge.ts";
 import { makeId } from "../permissions.ts";
 import { evaluateDocAccess, resolveVaultActor, type VaultActor } from "../vault/doc-access.ts";
 import { gateLegacyCapsule, renderResolvedCapsules, resolveExecutionCapsules } from "../file-center-guards.ts";
@@ -348,6 +349,31 @@ interface ActiveRun extends StreamRunHandle {
   turnCompleteEmitted?: boolean;
   steered?: boolean;
   aborted?: boolean;
+  kernelTurnId?: string;
+  kernelEpoch?: BridgeTurnEndOptions["epoch"];
+  kernelEnded?: boolean;
+  kernelStore?: ThreePaceStore;
+}
+
+function endKernelTurnForRun(
+  store: ThreePaceStore | undefined,
+  run: {
+    botId: string;
+    kernelTurnId?: string;
+    kernelEpoch?: BridgeTurnEndOptions["epoch"];
+    kernelEnded?: boolean;
+  },
+  opts?: Omit<BridgeTurnEndOptions, "epoch">,
+): void {
+  if (!store || !run.kernelTurnId || run.kernelEnded) return;
+  run.kernelEnded = true;
+  const bridge = getActiveKernelBridge(store);
+  if (!bridge) return;
+  bridge.markTurnEnded(run.kernelTurnId, {
+    ...opts,
+    ...(run.kernelEpoch !== undefined ? { epoch: run.kernelEpoch } : {}),
+  });
+  bridge.releaseRoomLock(run.botId, run.kernelTurnId);
 }
 
 const MAX_RECORDED_TOOL_CALLS = 50;
@@ -602,6 +628,14 @@ export function stopLocalBotTurn(store: ThreePaceStore, botId: string): boolean 
   const botSnap = store.getSnapshotReadOnly().bots.find((b) => b.id === botId);
   if (botSnap?.activeThreadId) {
     threadIds.add(botSnap.activeThreadId);
+  }
+  const kernelBridgeForBot = getActiveKernelBridge(store);
+  if (kernelBridgeForBot) {
+    for (const entry of kernelBridgeForBot.kernel.liveTurns.snapshot().turns) {
+      if (entry.botId === botId) {
+        threadIds.add(entry.threadId);
+      }
+    }
   }
 
   let stopped = false;
@@ -6509,6 +6543,7 @@ export function stopAiRunByTaskLineId(
     activeBotTurnMeta.delete(existing.botId);
     appendBotDebugLog(existing.botId, `[turn:aborted] stopped by taskLine=${taskLineId}`);
     terminateRunGracefully(existing);
+    endKernelTurnForRun(store, existing, { state: "cancelled", replyMessageId: existing.messageId });
 
     const threadId = key.includes("::") ? key.slice(0, key.indexOf("::")) : key;
     let finalText = "";
@@ -6642,6 +6677,7 @@ export function stopThreadAiRun(
     activeBotTurnMeta.delete(existing.botId);
     appendBotDebugLog(existing.botId, `[turn:aborted] stopped in thread=${threadId}`);
     terminateRunGracefully(existing);
+    endKernelTurnForRun(store, existing, { state: "cancelled", replyMessageId: existing.messageId });
 
     let finalText = "";
     const now = Date.now();
@@ -6788,6 +6824,17 @@ export function stopThreadAiRun(
     });
   }
 
+  const kernelBridgeForStop = getActiveKernelBridge(store);
+  if (kernelBridgeForStop) {
+    for (const entry of kernelBridgeForStop.kernel.liveTurns.snapshot().turns) {
+      if (entry.threadId === threadId && (!targetBotId || entry.botId === targetBotId)) {
+        kernelBridgeForStop.markTurnEnded(entry.turnId, { state: "cancelled" });
+        kernelBridgeForStop.releaseRoomLock(entry.botId, entry.turnId);
+        stoppedAny = true;
+      }
+    }
+  }
+
   return { ok: true, stopped: stoppedAny };
 }
 
@@ -6835,6 +6882,7 @@ export function steerThreadAiRun(
   prev.steered = true;
   activeRuns.delete(matchedKey);
   terminateRunGracefully(prev);
+  endKernelTurnForRun(store, prev, { state: "cancelled", replyMessageId: prev.messageId });
 
   const now = Date.now();
   const partial = prev.streamedText.trim();
@@ -7285,7 +7333,8 @@ export function startThreadAiRun(
   // Plain DM chat turns must NEVER set needsStartApproval: true when not awaiting approval / discussion
   const isPlainDmChatTurn =
     !params.isGroup && !params.readOnly && params.permissionMode !== "discuss";
-  const effectiveNeedsStartApproval = Boolean(params.needsStartApproval) && !isPlainDmChatTurn;
+  const effectiveNeedsStartApproval =
+    Boolean(params.needsStartApproval) && !isPlainDmChatTurn && params.permissionMode !== "full_auto";
   const placeholder: Message = {
     id: makeId("msg"), threadId: params.threadId, role: "bot", senderBotId: params.bot.id,
     senderName: params.bot.name, kind: "text", text: "",
@@ -7627,6 +7676,26 @@ export function startThreadAiRun(
   } = startState;
   let createdCardMessage: Message | null = startState.createdCardMessage;
 
+  const kernelBridge = !isFrontSession ? getActiveKernelBridge(store) : null;
+  const kernelTurnId = !isFrontSession && params.bot.id && params.threadId ? makeId("turn") : undefined;
+  let kernelEpoch: BridgeTurnEndOptions["epoch"] = undefined;
+  let kernelTurnEnded = false;
+  if (kernelBridge && kernelTurnId) {
+    kernelBridge.claimRoomLock(params.bot.id, params.threadId, kernelTurnId);
+    const startedEpoch = kernelBridge.markTurnStarted({
+      turnId: kernelTurnId,
+      threadId: params.threadId,
+      botId: params.bot.id,
+      kind: needsPlanOrchestration ? "plan" : "chat",
+      initiatorId:
+        params.triggeredByUserId || params.userMsg?.senderFriendId || params.userMsg?.senderUserId || "me",
+      triggerMessageId: params.userMsg?.id || null,
+    });
+    if (startedEpoch !== null) {
+      kernelEpoch = startedEpoch;
+    }
+  }
+
   const effectiveDomain =
     effectiveWorkflowSnapshot.domain ?? detectPromptScoreboardDomain(rawUserRequest);
   const effectiveEffort: Bot["effortLevel"] | undefined =
@@ -7708,22 +7777,39 @@ export function startThreadAiRun(
       Boolean(resolvedCustomWorkerRunner || params.customRunner) ||
       (process.env.THREE_PACE_TEST_MODE !== "1" && !process.env.VITEST);
 
-    spawnWorkers(store, {
-      parentThreadId: params.threadId,
-      fromBotId: params.bot.id,
-      mode: "blind",
-      title: `模型竞争 · ${cleanUserTitle.slice(0, 36)}`,
-      specEnabled: false,
-      approvalRequired: isApprovalOn,
-      approved: !isApprovalOn,
-      taskLineId: resolvedTaskLineId ?? undefined,
-      workers: contenderSpecs,
-      modelTier: effectiveWorkflowSnapshot.modelTier,
-      domain: effectiveDomain,
-      triggerAsync: shouldTriggerAsync,
-      customWorkerRunner: resolvedCustomWorkerRunner,
-      leadCustomRunner: params.customRunner,
-    });
+    let blindSpawnErr: unknown = null;
+    try {
+      spawnWorkers(store, {
+        parentThreadId: params.threadId,
+        fromBotId: params.bot.id,
+        mode: "blind",
+        title: `模型竞争 · ${cleanUserTitle.slice(0, 36)}`,
+        specEnabled: false,
+        approvalRequired: isApprovalOn,
+        approved: !isApprovalOn,
+        taskLineId: resolvedTaskLineId ?? undefined,
+        workers: contenderSpecs,
+        modelTier: effectiveWorkflowSnapshot.modelTier,
+        domain: effectiveDomain,
+        triggerAsync: shouldTriggerAsync,
+        customWorkerRunner: resolvedCustomWorkerRunner,
+        leadCustomRunner: params.customRunner,
+      });
+    } catch (err) {
+      blindSpawnErr = err;
+      throw err;
+    } finally {
+      if (kernelBridge && kernelTurnId && !kernelTurnEnded) {
+        kernelTurnEnded = true;
+        kernelBridge.markTurnEnded(kernelTurnId, {
+          state: blindSpawnErr ? "failed" : isApprovalOn ? "waiting_approval" : "completed",
+          ...(blindSpawnErr ? { error: blindSpawnErr } : {}),
+          replyMessageId: createdCardMessage?.id ?? placeholder.id,
+          ...(kernelEpoch !== undefined ? { epoch: kernelEpoch } : {}),
+        });
+        kernelBridge.releaseRoomLock(params.bot.id, kernelTurnId);
+      }
+    }
 
     if (params.onTurnComplete) {
       const cb = params.onTurnComplete;
@@ -7773,6 +7859,22 @@ export function startThreadAiRun(
     workflowSnapshot: effectiveWorkflowSnapshot,
     onTurnComplete: params.onTurnComplete,
     requesterUserId: params.userMsg?.senderFriendId || params.userMsg?.senderUserId || null,
+    kernelTurnId,
+    kernelEpoch,
+    kernelEnded: kernelTurnEnded,
+    kernelStore: store,
+  };
+  const isRunInactive = (): boolean => {
+    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run || run.kernelEnded) {
+      return true;
+    }
+    if (run.kernelTurnId && run.kernelEpoch !== undefined) {
+      const activeBridge = getActiveKernelBridge(store);
+      if (activeBridge && !activeBridge.kernel.liveTurns.accept(run.kernelTurnId, run.kernelEpoch)) {
+        return true;
+      }
+    }
+    return false;
   };
   let setupClearWatchdogs: (() => void) | null = null;
   let setupClearP2pKeepalive: (() => void) | null = null;
@@ -7796,6 +7898,16 @@ export function startThreadAiRun(
     onPidChange: (pid) => {
       if (pid !== null) {
         appendBotDebugLog(params.bot.id, `[proc:spawn] pid=${pid}`);
+        if (run.kernelTurnId && !run.kernelEnded) {
+          const activeBridge = getActiveKernelBridge(store);
+          if (activeBridge?.kernel.turnStore.ready) {
+            try {
+              activeBridge.kernel.turnStore.attachPid(run.kernelTurnId, pid);
+            } catch {
+              // ignore if turn already transitioned
+            }
+          }
+        }
       }
     },
   });
@@ -8054,7 +8166,7 @@ export function startThreadAiRun(
   let p2pKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   if (isP2pSharedThread) {
     p2pKeepaliveTimer = setInterval(() => {
-      if (activeRuns.get(runKey) !== run || run.controller.signal.aborted) {
+      if (isRunInactive()) {
         if (p2pKeepaliveTimer) {
           clearInterval(p2pKeepaliveTimer);
           p2pKeepaliveTimer = null;
@@ -8126,11 +8238,12 @@ export function startThreadAiRun(
     if (!isFrontSession && activeBotTurnMeta.get(params.bot.id)?.activeThreadId === params.threadId) {
       activeBotTurnMeta.delete(params.bot.id);
     }
+    endKernelTurnForRun(store, run, { state: "interrupted" });
   });
   setupOffStoreClose = offStoreClose;
 
   const applyStatus = (statusText: string, explicitPhase?: { turnPhase: BotTurnPhase; currentActivity: string | null }) => {
-    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
+    if (isRunInactive()) return;
     lastStatusText = statusText;
     lastStatusAt = Date.now();
     const parsedTool = explicitPhase ? null : parseToolStatus(statusText);
@@ -8288,7 +8401,7 @@ export function startThreadAiRun(
       }
     }
     resetIdleWatchdog();
-    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
+    if (isRunInactive()) return;
     if (normalizeSyncedToolName(tool.name) === "read_skill" && tool.state !== "error") {
       const toolKey = typeof tool.toolUseId === "string" && tool.toolUseId.trim() ? tool.toolUseId.trim() : "";
       const shouldCount = toolKey
@@ -8380,7 +8493,7 @@ export function startThreadAiRun(
 
   const onStatus = (statusText: string) => {
     resetIdleWatchdog(true);
-    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
+    if (isRunInactive()) return;
     const clean = statusText.trim();
     if (!clean) return;
     const toolChanged = recordToolStatusOnRun(run, clean);
@@ -8461,7 +8574,7 @@ export function startThreadAiRun(
     }
     anonymousInFlightToolCount = 0;
     resetIdleWatchdog();
-    if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
+    if (isRunInactive()) return;
     const finishedRunningTools = markRunningToolCallsDone(run.toolCalls);
     if (finishedRunningTools && !isFrontSession) {
       syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
@@ -8618,7 +8731,7 @@ export function startThreadAiRun(
           botId: params.bot.id,
           startedAt,
           hasActiveToolCall: () => getActiveToolCount() > 0,
-          isAborted: () => Boolean(run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run),
+          isAborted: isRunInactive,
           onTick: (activity) => {
             const meta = activeBotTurnMeta.get(params.bot.id);
             if (meta) {
@@ -8648,7 +8761,7 @@ export function startThreadAiRun(
               signal: run.controller.signal,
               onStage: (activity) => {
                 resetIdleWatchdog();
-                if (run.aborted || run.controller.signal.aborted || activeRuns.get(runKey) !== run) return;
+                if (isRunInactive()) return;
                 recordToolStatusOnRun(run, activity);
                 const stageCardToPush = store.mutate("ai_stage", (snap) => {
                   const b = snap.bots.find((item) => item.id === params.bot.id);
@@ -8860,6 +8973,7 @@ export function startThreadAiRun(
         `[error] ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
+      try {
       clearThinkingHeartbeat();
       clearP2pKeepalive();
       clearWatchdogs();
@@ -8868,6 +8982,7 @@ export function startThreadAiRun(
       if (store.isClosed) {
         // The store went away mid-run (close() already cancelled us): nothing left to finalize or persist.
         if (activeRuns.get(runKey) === run) activeRuns.delete(runKey);
+        endKernelTurnForRun(store, run, { state: "interrupted" });
         return;
       }
       if (activeRuns.get(runKey) === run) {
@@ -8910,6 +9025,9 @@ export function startThreadAiRun(
           );
 
           if (alreadyDispatchedOrGatedByMcp) {
+            const mcpAwaitingApproval = Boolean(
+              ownTlNow && (ownTlNow.status === "waiting_user" || ownTlNow.liveTaskCard?.phase === "awaiting_approval"),
+            );
             store.mutate("plan_turn_mcp_honored", (draft) => {
               const threadMsgs = draft.messagesByThread[params.threadId];
               if (threadMsgs) {
@@ -8924,6 +9042,10 @@ export function startThreadAiRun(
                 awaitingApproval: tl?.status === "waiting_user" || tl?.liveTaskCard?.phase === "awaiting_approval",
                 workersActive: hasActiveLiveWorkers(tl),
               });
+            });
+            endKernelTurnForRun(store, run, {
+              state: mcpAwaitingApproval ? "waiting_approval" : "completed",
+              replyMessageId: createdCardMessage?.id ?? placeholder.id,
             });
             emitTurnCompleteOnce(run, {
               threadId: params.threadId,
@@ -8998,6 +9120,10 @@ export function startThreadAiRun(
               leadCustomRunner: params.customRunner,
             });
             releasePlanningTurnLead();
+            endKernelTurnForRun(store, run, {
+              state: isApprovalOn ? "waiting_approval" : "completed",
+              replyMessageId: createdCardMessage?.id ?? placeholder.id,
+            });
             emitTurnCompleteOnce(run, {
               threadId: params.threadId,
               bot: params.bot,
@@ -9035,6 +9161,10 @@ export function startThreadAiRun(
               leadCustomRunner: params.customRunner,
             });
             releasePlanningTurnLead();
+            endKernelTurnForRun(store, run, {
+              state: isApprovalOn ? "waiting_approval" : "completed",
+              replyMessageId: createdCardMessage?.id ?? placeholder.id,
+            });
             emitTurnCompleteOnce(run, {
               threadId: params.threadId,
               bot: params.bot,
@@ -9143,6 +9273,10 @@ export function startThreadAiRun(
             },
             { baseDir: store.dataDir },
           ).catch(() => {});
+          endKernelTurnForRun(store, run, {
+            state: "waiting_approval",
+            replyMessageId: createdCardMessage?.id ?? placeholder.id,
+          });
           emitTurnCompleteOnce(run, {
             threadId: params.threadId,
             bot: params.bot,
@@ -9535,6 +9669,18 @@ export function startThreadAiRun(
 
         const postBot = store.getSnapshotReadOnly().bots.find((b) => b.id === params.bot.id);
         const terminalPhase: BotTurnPhase = postBot?.turnPhase ?? "idle";
+        endKernelTurnForRun(store, run, {
+          state:
+            run.aborted || run.controller.signal.aborted
+              ? "cancelled"
+              : isFailure
+                ? "failed"
+                : terminalPhase === "waiting_approval"
+                  ? "waiting_approval"
+                  : "completed",
+          ...(isFailure ? { error: runErr ?? (timedOut ? "timeout" : "unknown") } : {}),
+          replyMessageId: emittedDeliveryMessage ? placeholder.id : null,
+        });
         const terminalError =
           isFailure && runErr
             ? (runErr instanceof Error ? runErr.message : String(runErr)).slice(0, 240)
@@ -9627,6 +9773,18 @@ export function startThreadAiRun(
           }
         }
       }
+      } finally {
+        endKernelTurnForRun(store, run, {
+          state:
+            run.aborted || run.controller.signal.aborted
+              ? "cancelled"
+              : runErr || timedOut
+                ? "failed"
+                : "completed",
+          ...(runErr ? { error: runErr } : {}),
+          replyMessageId: placeholder.id,
+        });
+      }
     }
   })();
 
@@ -9638,6 +9796,7 @@ export function startThreadAiRun(
     setupClearPendingStatus?.();
     setupOffStoreClose?.();
     if (activeRuns.get(runKey) === run) activeRuns.delete(runKey);
+    endKernelTurnForRun(store, run, { state: "failed", error: setupErr });
     const hasOtherActiveWorkerRunsForBot = Array.from(activeRuns.values()).some(
       (r) => r.botId === params.bot.id && r.sessionRole !== "front",
     );
@@ -9748,6 +9907,7 @@ export function autoAttachBotFileLinks(store: ThreePaceStore, msg: Message): voi
 export function stopAllAiRuns(): void {
   for (const [, run] of activeRuns) {
     terminateRunGracefully(run);
+    endKernelTurnForRun(run.kernelStore, run, { state: "cancelled", replyMessageId: run.messageId });
   }
   activeRuns.clear();
   activeBotTurnMeta.clear();

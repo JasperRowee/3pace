@@ -1,3 +1,9 @@
+import {
+  clampLimit,
+  type LiteSnapshot,
+  type LiveTurnsSnapshot,
+  type TurnRun,
+} from "@3pace/kernel";
 import type {
   AboutMeMemoryItem,
   AccountQuotaGuard,
@@ -36,6 +42,7 @@ import type {
   I18nStateSnapshot,
   ImPluginId,
   ImPluginStatus,
+  InboxItem,
   InterviewSession,
   LanguagePackPayload,
   LiveBrowserActionPayload,
@@ -53,6 +60,7 @@ import type {
   McpServerItem,
   MacPermissionId,
   MacPermissionItem,
+  Message,
   MiniAppItem,
   ModelBenchmarkEntry,
   ModelDomainPreferences,
@@ -86,6 +94,26 @@ import type {
   WorkflowNetRun,
   WorkflowTopMode,
 } from "@3pace/shared";
+
+export interface LiteSnapshotKernelState {
+  readonly cursor: string;
+  readonly live: LiveTurnsSnapshot;
+  readonly activeTurns: readonly TurnRun[];
+}
+
+export type LiteBootstrapSnapshot = LiteSnapshot<AppBootstrapSnapshot> & {
+  readonly kernel: LiteSnapshotKernelState;
+};
+
+export interface ThreadMessagesPage {
+  ok: boolean;
+  threadId: string;
+  count: number;
+  messages: Message[];
+  hasMore: boolean;
+  nextBefore: string | null;
+  limit: number;
+}
 
 export interface StoreCatalogApp {
   slug: string;
@@ -418,6 +446,45 @@ export const desktopApi = {
   async fetchBootstrap(): Promise<AppBootstrapSnapshot | null> {
     const res = await reqJson<AppBootstrapSnapshot>("/api/bootstrap");
     return res.ok ? res.data : null;
+  },
+
+  async fetchLiteSnapshot(): Promise<LiteBootstrapSnapshot | null> {
+    const res = await reqJson<LiteBootstrapSnapshot>("/api/snapshot/lite");
+    return res.ok ? res.data : null;
+  },
+
+  async fetchThreadMessagesPage(
+    threadId: string,
+    opts?: { limit?: number; before?: string | null },
+  ): Promise<ThreadMessagesPage | null> {
+    if (!threadId) return null;
+    const limit = clampLimit(opts?.limit);
+    const params = new URLSearchParams({ limit: String(limit) });
+    const before = opts?.before?.trim();
+    if (before) params.set("before", before);
+    const res = await reqJson<ThreadMessagesPage>(
+      `/api/threads/${encodeURIComponent(threadId)}/messages?${params.toString()}`,
+    );
+    if (!res.ok || !res.data || res.data.ok === false || !Array.isArray(res.data.messages)) {
+      return null;
+    }
+    return {
+      ok: true,
+      threadId: res.data.threadId ?? threadId,
+      count: typeof res.data.count === "number" ? res.data.count : res.data.messages.length,
+      messages: res.data.messages,
+      hasMore: Boolean(res.data.hasMore),
+      nextBefore: typeof res.data.nextBefore === "string" ? res.data.nextBefore : null,
+      limit: typeof res.data.limit === "number" ? res.data.limit : limit,
+    };
+  },
+
+  async fetchInboxItem(itemId: string): Promise<InboxItem | null> {
+    if (!itemId) return null;
+    const res = await reqJson<{ ok?: boolean; item?: InboxItem; error?: string }>(
+      `/api/inbox/${encodeURIComponent(itemId)}`,
+    );
+    return res.ok && res.data?.ok !== false && res.data?.item ? res.data.item : null;
   },
 
   subscribeEvents(onEvent: (ev: ServerEvent) => void, onStatus?: (connected: boolean) => void): () => void {

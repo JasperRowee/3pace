@@ -1,12 +1,66 @@
 import { docSaves } from "./docSaves";
-import type { AppBootstrapSnapshot, Bot, DocItem, Group, Message, MiniAppItem, Project, RoutineItem, ServerEvent } from "@3pace/shared";
+import { isTerminalState, type KernelEvent, type TurnRun } from "@3pace/kernel";
+import type { AppBootstrapSnapshot, Bot, DocItem, Group, InboxItem, Message, MiniAppItem, Project, RoutineItem, ServerEvent } from "@3pace/shared";
 import { DOC_EVENT_WINDOW_EVENT, DocSeqTracker, routeDocEvent } from "../lib/docEventSeq.ts";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { desktopApi } from "../lib/api.ts";
+import { desktopApi, type LiteBootstrapSnapshot } from "../lib/api.ts";
 import { applyTtsPrefs } from "../lib/tts.ts";
 import { EMPTY_SNAPSHOT, type AppStateValue, type NavSection, type SelectedLocalFile, type ThemeMode } from "./appTypes.ts";
 
 export type { AppStateValue, NavSection, SelectedLocalFile, ThemeMode } from "./appTypes.ts";
+
+const API_ORIGIN =
+  typeof window !== "undefined" && window.location.protocol === "file:" ? "http://127.0.0.1:19300" : "";
+const ACTIVE_THREAD_PAGE_LIMIT = 60;
+const LEGACY_SSE_EVENT_NAMES = [
+  "ready",
+  "snapshot_updated",
+  "message_created",
+  "message_updated",
+  "message",
+  "stream_delta",
+  "stream_done",
+  "process_log",
+  "mini_app_dom_cmd",
+  "thread_read_receipt",
+] as const;
+
+function subscribeAppEvents(
+  onEvent: (ev: ServerEvent) => void,
+  onKernelEvent: (ev: KernelEvent, lastEventId?: string) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void {
+  if (typeof EventSource === "undefined") {
+    return desktopApi.subscribeEvents(onEvent, onStatus);
+  }
+  const es = new EventSource(`${API_ORIGIN}/api/events`);
+  es.onopen = () => onStatus?.(true);
+  es.onerror = () => onStatus?.(false);
+  const handleLegacyRaw = (raw: string) => {
+    try {
+      const parsed = JSON.parse(raw) as ServerEvent;
+      if (parsed && typeof parsed === "object" && "type" in parsed) onEvent(parsed);
+    } catch {
+      // heartbeat
+    }
+  };
+  es.onmessage = (e) => handleLegacyRaw(e.data);
+  for (const evtName of LEGACY_SSE_EVENT_NAMES) {
+    es.addEventListener(evtName, (e) => handleLegacyRaw((e as MessageEvent<string>).data));
+  }
+  es.addEventListener("kernel", (e) => {
+    const msgEv = e as MessageEvent<string>;
+    try {
+      const parsed = JSON.parse(msgEv.data) as KernelEvent;
+      if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
+        onKernelEvent(parsed, msgEv.lastEventId || undefined);
+      }
+    } catch {
+      // ignore malformed kernel frame
+    }
+  });
+  return () => es.close();
+}
 
 function playSoftChime(): void {
   try {
@@ -110,6 +164,35 @@ function mergeStreamDelta(existingText: string, delta: string): string {
 
 function isWorkflowCardMessage(m: Message): boolean {
   return m.id.startsWith("msg_wfcard_") || m.kind === "task_card" || Boolean(m.liveTaskCard);
+}
+
+function mergeServerMessageWithPrev(prevMsg: Message, incomingMsg: Message, touchedAfterFetch: boolean): Message {
+  const prevExt = prevMsg as Message & { streaming?: boolean };
+  const incExt = incomingMsg as Message & { streaming?: boolean };
+  let cur: Message & { streaming?: boolean } = touchedAfterFetch
+    ? { ...incomingMsg, ...prevMsg }
+    : { ...incomingMsg };
+
+  if (prevExt.streaming === true && (prevExt.text ?? "").length > 0) {
+    if ((touchedAfterFetch || incExt.streaming !== false) && prevExt.text.length > (cur.text ?? "").length) {
+      cur = { ...cur, text: prevExt.text, streaming: true };
+    }
+  }
+
+  if (prevMsg.liveTaskCard) {
+    const prevTerminal = prevMsg.liveTaskCard.phase === "completed" || prevMsg.liveTaskCard.phase === "cancelled";
+    const curTerminal = cur.liveTaskCard?.phase === "completed" || cur.liveTaskCard?.phase === "cancelled";
+    if (
+      !cur.liveTaskCard ||
+      (prevTerminal && !curTerminal) ||
+      (!curTerminal &&
+        !prevTerminal &&
+        (prevMsg.liveTaskCard.updatedAt ?? 0) > (cur.liveTaskCard.updatedAt ?? 0))
+    ) {
+      cur = { ...cur, liveTaskCard: prevMsg.liveTaskCard };
+    }
+  }
+  return cur;
 }
 
 function upsertMessageInThread(existing: Message[], incoming: Message): Message[] {
@@ -232,6 +315,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   activeSectionRef.current = activeSection;
   const activeThreadIdRef = useRef(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
+  const docsAiPanelOpenRef = useRef(docsAiPanelOpen);
+  docsAiPanelOpenRef.current = docsAiPanelOpen;
+  const docsAiThreadIdRef = useRef(docsAiThreadId);
+  docsAiThreadIdRef.current = docsAiThreadId;
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const notifiedMsgIdsRef = useRef<Set<string>>(new Set());
@@ -247,9 +334,195 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }
     >
   >(new Map());
+  const sseMutationSeqRef = useRef(0);
+  const msgTouchSeqRef = useRef<Map<string, Map<string, number>>>(new Map());
+  const threadTouchSeqRef = useRef<Map<string, number>>(new Map());
+  const kernelCursorRef = useRef<string | null>(null);
+  const kernelTurnsRef = useRef<Map<string, TurnRun>>(new Map());
+  const kernelTurnTouchSeqRef = useRef<Map<string, number>>(new Map());
+  const kernelDeltaOffsetsRef = useRef<Map<string, number>>(new Map());
+  const threadPageInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const threadPagePendingRef = useRef<Set<string>>(new Set());
+  const lastThreadPageFetchedAtRef = useRef<Map<string, number>>(new Map());
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshPendingRef = useRef(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const recordMsgTouch = useCallback((threadId: string, msgId: string): number => {
+    const seq = ++sseMutationSeqRef.current;
+    if (threadId) {
+      threadTouchSeqRef.current.set(threadId, seq);
+      if (msgId) {
+        let perThread = msgTouchSeqRef.current.get(threadId);
+        if (!perThread) {
+          perThread = new Map();
+          msgTouchSeqRef.current.set(threadId, perThread);
+        }
+        perThread.delete(msgId);
+        perThread.set(msgId, seq);
+        if (perThread.size > 500) {
+          const oldestKey = perThread.keys().next().value;
+          if (oldestKey) perThread.delete(oldestKey);
+        }
+      }
+    }
+    return seq;
+  }, []);
+
+  const getMsgTouchSeq = useCallback((threadId: string, msgId: string): number => {
+    return msgTouchSeqRef.current.get(threadId)?.get(msgId) ?? 0;
+  }, []);
+
+  const mergeServerThreadMessages = useCallback(
+    (
+      prevList: Message[],
+      incomingList: Message[],
+      opts: { threadId: string; fetchStartSeq: number; hasMore: boolean; snapshotNow: number },
+    ): Message[] => {
+      const { threadId, fetchStartSeq, hasMore, snapshotNow } = opts;
+      const prevById = new Map<string, Message>();
+      for (const pm of prevList) {
+        prevById.set(pm.id, pm);
+      }
+
+      const incomingIds = new Set<string>();
+      const merged: Message[] = incomingList.map((nm) => {
+        incomingIds.add(nm.id);
+        const pm = prevById.get(nm.id);
+        if (!pm) return nm;
+        const touchedAfterFetch = getMsgTouchSeq(threadId, nm.id) > fetchStartSeq;
+        return mergeServerMessageWithPrev(pm, nm, touchedAfterFetch);
+      });
+
+      let oldestIncomingCreatedAt: number | null = null;
+      if (incomingList.length > 0) {
+        let minTs = Infinity;
+        for (const nm of incomingList) {
+          const ts = nm.createdAt ?? Infinity;
+          if (ts < minTs) minTs = ts;
+        }
+        if (Number.isFinite(minTs)) oldestIncomingCreatedAt = minTs;
+      }
+
+      const extraKept: Message[] = [];
+      const extraKeptIds = new Set<string>();
+      for (const pm of prevList) {
+        if (incomingIds.has(pm.id)) continue;
+        const pmExt = pm as Message & { streaming?: boolean };
+        const touchedAfterFetch = getMsgTouchSeq(threadId, pm.id) > fetchStartSeq;
+        const isActiveStream = pmExt.streaming === true && (pmExt.text ?? "").length > 0;
+        let isRecentOrActiveWfCard = false;
+        if (isWorkflowCardMessage(pm)) {
+          const phase = pm.liveTaskCard?.phase;
+          const isTerminal = phase === "completed" || phase === "cancelled";
+          const lastTouch = pm.liveTaskCard?.updatedAt ?? pm.createdAt ?? 0;
+          if (!isTerminal || snapshotNow - lastTouch < 15_000) {
+            isRecentOrActiveWfCard = true;
+          }
+        }
+        const isPendingOptimistic = pendingOptimisticMsgsRef.current.has(pm.id);
+        const isOlderCachedPageMsg =
+          hasMore && oldestIncomingCreatedAt !== null && (pm.createdAt ?? 0) <= oldestIncomingCreatedAt;
+
+        if (
+          touchedAfterFetch ||
+          isActiveStream ||
+          isRecentOrActiveWfCard ||
+          isPendingOptimistic ||
+          isOlderCachedPageMsg
+        ) {
+          extraKept.push(pm);
+          extraKeptIds.add(pm.id);
+        }
+      }
+
+      for (const [msgId, entry] of pendingOptimisticMsgsRef.current.entries()) {
+        if (entry.threadId !== threadId) continue;
+        if (incomingIds.has(msgId)) {
+          pendingOptimisticMsgsRef.current.delete(msgId);
+          continue;
+        }
+        if (!extraKeptIds.has(msgId)) {
+          extraKept.push(entry.msg);
+          extraKeptIds.add(msgId);
+        }
+      }
+
+      if (extraKept.length > 0) {
+        merged.push(...extraKept);
+        merged.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+      }
+      return merged;
+    },
+    [getMsgTouchSeq],
+  );
+
+  const loadThreadMessagesPage = useCallback(
+    async (threadId: string, opts?: { force?: boolean }): Promise<void> => {
+      if (!threadId) return;
+      const inFlight = threadPageInFlightRef.current.get(threadId);
+      if (inFlight) {
+        if (opts?.force) {
+          threadPagePendingRef.current.add(threadId);
+        }
+        await inFlight;
+        return;
+      }
+      if (!opts?.force) {
+        const lastFetchedAt = lastThreadPageFetchedAtRef.current.get(threadId) ?? 0;
+        if (Date.now() - lastFetchedAt < 300) return;
+      }
+      const run = (async () => {
+        try {
+          const fetchStartSeq = sseMutationSeqRef.current;
+          const page = await desktopApi.fetchThreadMessagesPage(threadId, { limit: ACTIVE_THREAD_PAGE_LIMIT });
+          if (!page) return;
+          lastThreadPageFetchedAtRef.current.set(threadId, Date.now());
+          const snapshotNow = Date.now();
+          setSnapshot((prev) => {
+            const prevList = prev.messagesByThread[threadId] ?? [];
+            const merged = mergeServerThreadMessages(prevList, page.messages, {
+              threadId,
+              fetchStartSeq,
+              hasMore: page.hasMore,
+              snapshotNow,
+            });
+            const latestMsg = merged[merged.length - 1];
+            const latestPreview = latestMsg ? buildThreadPreviewFromMessage(latestMsg) : "";
+            const nextThreads =
+              latestMsg && latestPreview
+                ? prev.threads.map((t) =>
+                    t.id === threadId && (latestMsg.createdAt ?? 0) > (t.lastMessageAt ?? 0)
+                      ? {
+                          ...t,
+                          lastMessagePreview: latestPreview,
+                          lastMessageAt: latestMsg.createdAt ?? t.lastMessageAt,
+                        }
+                      : t,
+                  )
+                : prev.threads;
+            return {
+              ...prev,
+              threads: nextThreads,
+              messagesByThread: {
+                ...prev.messagesByThread,
+                [threadId]: merged,
+              },
+            };
+          });
+        } finally {
+          threadPageInFlightRef.current.delete(threadId);
+          if (threadPagePendingRef.current.has(threadId)) {
+            threadPagePendingRef.current.delete(threadId);
+            void loadThreadMessagesPage(threadId, { force: true });
+          }
+        }
+      })();
+      threadPageInFlightRef.current.set(threadId, run);
+      await run;
+    },
+    [mergeServerThreadMessages],
+  );
 
   const THREAD_NOTIFY_THROTTLE_MS = 6_000;
   const SHORT_ACK_RE =
@@ -360,104 +633,187 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, [snapshot.threads, snapshot.inbox]);
 
   const executeSnapshotFetch = useCallback(async () => {
-    const data = await desktopApi.fetchBootstrap();
+    const fetchStartSeq = sseMutationSeqRef.current;
+    const liteData: LiteBootstrapSnapshot | null = await desktopApi.fetchLiteSnapshot();
+    const isLite = Boolean(liteData && liteData.lite);
+    const data: AppBootstrapSnapshot | null = liteData
+      ? ({
+          ...liteData,
+          inbox: [...liteData.inbox] as InboxItem[],
+          messagesByThread: {},
+        } as unknown as AppBootstrapSnapshot)
+      : await desktopApi.fetchBootstrap();
+
     if (data) {
+      if (liteData?.kernel) {
+        if (liteData.kernel.cursor) {
+          kernelCursorRef.current = liteData.kernel.cursor;
+        }
+        const serverActiveIds = new Set<string>();
+        for (const turn of liteData.kernel.activeTurns) {
+          serverActiveIds.add(turn.id);
+          const existing = kernelTurnsRef.current.get(turn.id);
+          if (!existing || turn.revision >= existing.revision) {
+            kernelTurnsRef.current.set(turn.id, turn);
+          }
+        }
+        for (const [turnId, existing] of kernelTurnsRef.current.entries()) {
+          if (serverActiveIds.has(turnId) || isTerminalState(existing.state)) continue;
+          const touchedAt = kernelTurnTouchSeqRef.current.get(turnId) ?? 0;
+          if (touchedAt <= fetchStartSeq) {
+            kernelTurnsRef.current.delete(turnId);
+            kernelDeltaOffsetsRef.current.delete(turnId);
+          }
+        }
+      }
+
+      const snapshotNow = Date.now();
       setSnapshot((prev) => {
-        // 1. Preserve in-flight streaming text and concurrent workflow cards (msg_wfcard_*)
-        //    so mid-stream bootstrap refreshes from Bot B never wipe Bot A's live deltas or workflow card
-        let mergedMessagesByThread: typeof data.messagesByThread | null = null;
-        const snapshotNow = Date.now();
-        for (const [tid, prevList] of Object.entries(prev.messagesByThread)) {
-          if (!prevList || prevList.length === 0) continue;
-          const streamingPrev = new Map<string, Message & { streaming?: boolean }>();
-          const wfCardPrev = new Map<string, Message>();
-          for (const pm of prevList) {
-            const pmExt = pm as Message & { streaming?: boolean };
-            if (pmExt.streaming === true && (pmExt.text ?? "").length > 0) {
-              streamingPrev.set(pm.id, pmExt);
-            }
-            if (isWorkflowCardMessage(pm)) {
-              wfCardPrev.set(pm.id, pm);
+        // 1. Merge messagesByThread safely:
+        //    - Lite snapshots carry `messagesByThread: {}`, so preserve all cached thread histories.
+        //    - Full fallback snapshots merge per-thread so SSE messages received while the refresh
+        //      was in flight, active streams, workflow cards, and optimistic sends are never erased.
+        let mergedMessagesByThread: Record<string, Message[]>;
+        if (isLite) {
+          mergedMessagesByThread = { ...prev.messagesByThread };
+          for (const [msgId, entry] of pendingOptimisticMsgsRef.current.entries()) {
+            const targetList = mergedMessagesByThread[entry.threadId] ?? [];
+            if (!targetList.some((m) => m.id === msgId)) {
+              mergedMessagesByThread[entry.threadId] = [...targetList, entry.msg].sort(
+                (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0),
+              );
             }
           }
-          if (streamingPrev.size === 0 && wfCardPrev.size === 0) continue;
-          const nextList = data.messagesByThread[tid];
-          if (!nextList) continue;
-          let changed = false;
-          const seenNextIds = new Set<string>();
-          const patched = nextList.map((nm) => {
-            seenNextIds.add(nm.id);
-            let cur = nm;
-            const pmStream = streamingPrev.get(nm.id);
-            const curStreaming = (cur as Message & { streaming?: boolean }).streaming;
-            if (pmStream && curStreaming !== false && pmStream.text.length > (cur.text ?? "").length) {
-              changed = true;
-              cur = { ...cur, text: pmStream.text, streaming: true } as Message & { streaming?: boolean };
+        } else {
+          mergedMessagesByThread = {};
+          const allThreadIds = new Set<string>([
+            ...Object.keys(prev.messagesByThread),
+            ...Object.keys(data.messagesByThread),
+          ]);
+          for (const tid of allThreadIds) {
+            const prevList = prev.messagesByThread[tid] ?? [];
+            const incomingList = data.messagesByThread[tid] ?? [];
+            const merged = mergeServerThreadMessages(prevList, incomingList, {
+              threadId: tid,
+              fetchStartSeq,
+              hasMore: false,
+              snapshotNow,
+            });
+            if (merged.length > 0 || Object.prototype.hasOwnProperty.call(data.messagesByThread, tid)) {
+              mergedMessagesByThread[tid] = merged;
             }
-            const pmWf = wfCardPrev.get(nm.id);
-            if (pmWf?.liveTaskCard) {
-              const prevTerminal = pmWf.liveTaskCard.phase === "completed" || pmWf.liveTaskCard.phase === "cancelled";
-              const curTerminal = cur.liveTaskCard?.phase === "completed" || cur.liveTaskCard?.phase === "cancelled";
-              if (
-                !cur.liveTaskCard ||
-                (prevTerminal && !curTerminal) ||
-                (!curTerminal &&
-                  !prevTerminal &&
-                  (pmWf.liveTaskCard.updatedAt ?? 0) > (cur.liveTaskCard.updatedAt ?? 0))
-              ) {
-                changed = true;
-                cur = { ...cur, liveTaskCard: pmWf.liveTaskCard };
-              }
+          }
+        }
+
+        // 2. Preserve already-fetched inbox item bodies when lite snapshot strips `body`.
+        let mergedInbox = data.inbox;
+        if (isLite && data.inbox && prev.inbox && prev.inbox.length > 0) {
+          const prevBodies = new Map<string, string>();
+          for (const item of prev.inbox) {
+            if (item.body && item.body.trim()) {
+              prevBodies.set(item.id, item.body);
             }
-            return cur;
+          }
+          if (prevBodies.size > 0) {
+            mergedInbox = data.inbox.map((item) => {
+              if (item.body && item.body.trim()) return item;
+              const cachedBody = prevBodies.get(item.id);
+              return cachedBody ? { ...item, body: cachedBody } : item;
+            });
+          }
+        }
+
+        // 3. Reconcile bot live status from kernel live snapshot and fresher SSE turn updates.
+        let mergedBots = data.bots;
+        if (liteData?.kernel || kernelTurnsRef.current.size > 0) {
+          const sseTerminalTurnIds = new Set<string>();
+          const sseRunningByBot = new Map<string, string>();
+          const sseEndedBots = new Set<string>();
+          for (const [turnId, turn] of kernelTurnsRef.current.entries()) {
+            const touchSeq = kernelTurnTouchSeqRef.current.get(turnId) ?? 0;
+            if (turn.state === "running") {
+              if (touchSeq > fetchStartSeq) sseRunningByBot.set(turn.botId, turn.threadId);
+            } else if (isTerminalState(turn.state) && touchSeq > fetchStartSeq) {
+              sseTerminalTurnIds.add(turnId);
+              sseEndedBots.add(turn.botId);
+            }
+          }
+          const liveTurnByBot = new Map<string, string>();
+          for (const entry of liteData?.kernel.live.turns ?? []) {
+            if (entry.phase === "running" && !sseTerminalTurnIds.has(entry.turnId)) {
+              liveTurnByBot.set(entry.botId, entry.threadId);
+            }
+          }
+          const busySet = new Set(
+            (liteData?.kernel.live.busyBotIds ?? []).filter((botId) => !sseEndedBots.has(botId) || liveTurnByBot.has(botId)),
+          );
+          mergedBots = data.bots.map((b) => {
+            const sseThread = sseRunningByBot.get(b.id);
+            if (sseThread) {
+              return { ...b, busy: true, activeThreadId: sseThread };
+            }
+            if (sseEndedBots.has(b.id) && !liveTurnByBot.has(b.id)) {
+              return { ...b, busy: false, turnPhase: "idle" as const, activeThreadId: null };
+            }
+            if (busySet.has(b.id) || liveTurnByBot.has(b.id)) {
+              const liveThread = liveTurnByBot.get(b.id);
+              return !b.busy || (liveThread && b.activeThreadId !== liveThread)
+                ? { ...b, busy: true, activeThreadId: liveThread ?? b.activeThreadId }
+                : b;
+            }
+            return b;
           });
-          // Re-attach any active or recently created msg_wfcard_* missing from a stale concurrent bootstrap snapshot
-          const missingWfCards: Message[] = [];
-          for (const [wfId, pmWf] of wfCardPrev.entries()) {
-            if (seenNextIds.has(wfId)) continue;
-            const phase = pmWf.liveTaskCard?.phase;
-            const isTerminal = phase === "completed" || phase === "cancelled";
-            const lastTouch = pmWf.liveTaskCard?.updatedAt ?? pmWf.createdAt ?? 0;
-            if (!isTerminal || snapshotNow - lastTouch < 15_000) {
-              missingWfCards.push(pmWf);
-            }
-          }
-          if (missingWfCards.length > 0) {
-            changed = true;
-            patched.push(...missingWfCards);
-            patched.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
-          }
-          if (changed) {
-            if (!mergedMessagesByThread) mergedMessagesByThread = { ...data.messagesByThread };
-            mergedMessagesByThread[tid] = patched;
-          }
         }
 
-        // 2. Preserve local optimistic user messages (both H2H and H2A, in-flight or failed)
-        //    until the server snapshot explicitly confirms the message ID is persisted.
-        for (const [msgId, entry] of pendingOptimisticMsgsRef.current.entries()) {
-          const targetList = (mergedMessagesByThread ?? data.messagesByThread)[entry.threadId] ?? [];
-          const alreadyInServer = targetList.some((m) => m.id === msgId);
-          if (alreadyInServer) {
-            pendingOptimisticMsgsRef.current.delete(msgId);
-            continue;
+        // 4. Prevent stale refreshes from regressing thread previews updated by SSE while in flight.
+        const prevThreadsById = new Map(prev.threads.map((t) => [t.id, t] as const));
+        const mergedThreads = data.threads.map((nt) => {
+          const pt = prevThreadsById.get(nt.id);
+          if (!pt) return nt;
+          const touchedAfterFetch = (threadTouchSeqRef.current.get(nt.id) ?? 0) > fetchStartSeq;
+          if (touchedAfterFetch && (pt.lastMessageAt ?? 0) > (nt.lastMessageAt ?? 0)) {
+            return {
+              ...nt,
+              lastMessageAt: pt.lastMessageAt,
+              lastMessagePreview: pt.lastMessagePreview || nt.lastMessagePreview,
+            };
           }
-          if (!mergedMessagesByThread) mergedMessagesByThread = { ...data.messagesByThread };
-          const nextList = [...targetList, entry.msg].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
-          mergedMessagesByThread[entry.threadId] = nextList;
-        }
+          return nt;
+        });
 
-        return mergedMessagesByThread ? { ...data, messagesByThread: mergedMessagesByThread } : data;
+        return {
+          ...data,
+          bots: mergedBots,
+          threads: mergedThreads,
+          ...(mergedInbox !== undefined ? { inbox: mergedInbox } : {}),
+          messagesByThread: mergedMessagesByThread,
+        };
       });
+
       const assistantThread = data.bots.find((b) => b.id === data.me.assistantBotId)?.dmThreadId;
+      const resolvedActiveThreadId =
+        activeThreadIdRef.current && data.threads.some((t) => t.id === activeThreadIdRef.current)
+          ? activeThreadIdRef.current
+          : assistantThread || data.threads[0]?.id || "";
+      const resolvedDocsAiThreadId =
+        docsAiThreadIdRef.current && data.threads.some((t) => t.id === docsAiThreadIdRef.current)
+          ? docsAiThreadIdRef.current
+          : docsAiThreadIdRef.current || data.groups[0]?.threadId || data.bots[0]?.dmThreadId || data.threads[0]?.id || "";
       setActiveThreadId((p) => (p && data.threads.some((t) => t.id === p) ? p : assistantThread || data.threads[0]?.id || ""));
       setDocsAiThreadId((p) => p || data.groups[0]?.threadId || data.bots[0]?.dmThreadId || data.threads[0]?.id || "");
       // Keep activeDocId null until the user explicitly opens a file so clicking 「文件」 lands on FilesHubShell.
       setActiveDocId((p) => (p && data.docs.some((d) => d.id === p) ? p : null));
       setServerConnected(true);
+
+      if (isLite && resolvedActiveThreadId) {
+        await loadThreadMessagesPage(resolvedActiveThreadId, { force: true });
+      }
+      if (isLite && docsAiPanelOpenRef.current && resolvedDocsAiThreadId && resolvedDocsAiThreadId !== resolvedActiveThreadId) {
+        void loadThreadMessagesPage(resolvedDocsAiThreadId, { force: true });
+      }
     }
     setLoading(false);
-  }, []);
+  }, [loadThreadMessagesPage, mergeServerThreadMessages]);
 
   const refreshSnapshot = useCallback(async () => {
     if (refreshTimerRef.current) {
@@ -507,7 +863,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     void refreshSnapshot();
     const docSeq = new DocSeqTracker();
     let sawDisconnect = false;
-    const unsub = desktopApi.subscribeEvents(
+    const unsub = subscribeAppEvents(
       (ev) => {
         if (ev.type === "ready") return;
 
@@ -533,6 +889,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
 
         if (ev.type === "stream_delta") {
+          recordMsgTouch(ev.threadId, ev.messageId);
           setSnapshot((prev) => {
             const existing = prev.messagesByThread[ev.threadId] ?? [];
             const bot = prev.bots.find((b) => b.id === ev.botId);
@@ -577,6 +934,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
 
         if (ev.type === "stream_done") {
+          recordMsgTouch(ev.threadId, ev.messageId);
           setSnapshot((prev) => {
             const existing = prev.messagesByThread[ev.threadId] ?? [];
             const bot = prev.bots.find((b) => b.id === ev.botId);
@@ -722,6 +1080,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           const incoming = rawMsgEv.message;
           const evThreadId = rawMsgEv.threadId || incoming?.threadId;
           if (incoming && evThreadId) {
+            recordMsgTouch(evThreadId, incoming.id);
             if (pendingOptimisticMsgsRef.current.has(incoming.id)) {
               pendingOptimisticMsgsRef.current.delete(incoming.id);
             }
@@ -873,6 +1232,249 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
 
         scheduleDebouncedRefresh();
       },
+      (kernelEv, lastEventId) => {
+        if (lastEventId) {
+          kernelCursorRef.current = lastEventId;
+        }
+
+        if (kernelEv.type === "resync") {
+          void refreshSnapshot();
+          return;
+        }
+
+        if (kernelEv.type === "turn.updated") {
+          const turn = kernelEv.turn;
+          const prevTurn = kernelTurnsRef.current.get(turn.id);
+          if (prevTurn && prevTurn.revision > turn.revision) {
+            return;
+          }
+          const touchSeq = ++sseMutationSeqRef.current;
+          kernelTurnsRef.current.set(turn.id, turn);
+          kernelTurnTouchSeqRef.current.set(turn.id, touchSeq);
+          if (kernelTurnsRef.current.size > 300) {
+            for (const [tid, rec] of kernelTurnsRef.current.entries()) {
+              if (kernelTurnsRef.current.size <= 256) break;
+              if (tid !== turn.id && isTerminalState(rec.state)) {
+                kernelTurnsRef.current.delete(tid);
+                kernelTurnTouchSeqRef.current.delete(tid);
+              }
+            }
+          }
+
+          const terminal = isTerminalState(turn.state);
+          if (terminal) {
+            kernelDeltaOffsetsRef.current.delete(turn.id);
+          }
+
+          let otherRunningForBot: TurnRun | null = null;
+          let otherWaitingForBot: TurnRun | null = null;
+          let otherQueuedForBot: TurnRun | null = null;
+          for (const rec of kernelTurnsRef.current.values()) {
+            if (rec.botId !== turn.botId || rec.id === turn.id) continue;
+            if (rec.state === "running") {
+              otherRunningForBot = rec;
+              break;
+            }
+            if (rec.state === "waiting_approval" && !otherWaitingForBot) otherWaitingForBot = rec;
+            if (rec.state === "queued" && !otherQueuedForBot) otherQueuedForBot = rec;
+          }
+
+          if (terminal && (turn.replyMessageId || turn.id)) {
+            recordMsgTouch(turn.threadId, turn.replyMessageId || turn.id);
+          }
+
+          setSnapshot((prev) => {
+            const nextBots = prev.bots.map((b) => {
+              if (b.id !== turn.botId) return b;
+              if (turn.state === "running") {
+                return {
+                  ...b,
+                  busy: true,
+                  activeThreadId: turn.threadId,
+                  turnPhase: b.turnPhase && b.turnPhase !== "idle" ? b.turnPhase : ("thinking" as const),
+                };
+              }
+              if (otherRunningForBot) {
+                return { ...b, busy: true, activeThreadId: otherRunningForBot.threadId };
+              }
+              if (turn.state === "waiting_approval") {
+                return {
+                  ...b,
+                  busy: false,
+                  turnPhase: "waiting_approval" as const,
+                  activeThreadId: turn.threadId,
+                };
+              }
+              if (turn.state === "queued") {
+                return {
+                  ...b,
+                  busy: false,
+                  turnPhase: "queued" as const,
+                  activeThreadId: turn.threadId,
+                };
+              }
+              if (otherWaitingForBot) {
+                return {
+                  ...b,
+                  busy: false,
+                  turnPhase: "waiting_approval" as const,
+                  activeThreadId: otherWaitingForBot.threadId,
+                };
+              }
+              if (otherQueuedForBot) {
+                return {
+                  ...b,
+                  busy: false,
+                  turnPhase: "queued" as const,
+                  activeThreadId: otherQueuedForBot.threadId,
+                };
+              }
+              return { ...b, busy: false, turnPhase: "idle" as const, activeThreadId: null };
+            });
+
+            let nextMessagesByThread = prev.messagesByThread;
+            const existingMsgs = prev.messagesByThread[turn.threadId];
+            if (existingMsgs && existingMsgs.length > 0) {
+              const replyId = turn.replyMessageId;
+              const hasPlaceholder = existingMsgs.some((m) => m.id === turn.id);
+              const hasReplyMsg = Boolean(replyId && existingMsgs.some((m) => m.id === replyId));
+              let msgsChanged = false;
+              let updatedMsgs = existingMsgs;
+
+              if (replyId && replyId !== turn.id && hasPlaceholder) {
+                msgsChanged = true;
+                if (hasReplyMsg) {
+                  updatedMsgs = updatedMsgs.filter((m) => m.id !== turn.id);
+                } else {
+                  updatedMsgs = updatedMsgs.map((m) =>
+                    m.id === turn.id
+                      ? ({ ...m, id: replyId, ...(terminal ? { streaming: false } : {}) } as Message & {
+                          streaming?: boolean;
+                        })
+                      : m,
+                  );
+                }
+              } else if (terminal) {
+                const targetId = replyId || turn.id;
+                updatedMsgs = updatedMsgs.map((m) => {
+                  const mExt = m as Message & { streaming?: boolean };
+                  if (m.id === targetId && mExt.streaming === true) {
+                    msgsChanged = true;
+                    return { ...m, streaming: false } as Message & { streaming?: boolean };
+                  }
+                  return m;
+                });
+              }
+
+              if (msgsChanged) {
+                nextMessagesByThread = { ...prev.messagesByThread, [turn.threadId]: updatedMsgs };
+              }
+            }
+
+            return {
+              ...prev,
+              bots: nextBots,
+              messagesByThread: nextMessagesByThread,
+            };
+          });
+
+          if (terminal) {
+            scheduleDebouncedRefresh();
+          }
+          return;
+        }
+
+        if (kernelEv.type === "turn.delta") {
+          const turn = kernelTurnsRef.current.get(kernelEv.turnId);
+          if (turn && isTerminalState(turn.state)) {
+            return;
+          }
+          const text = kernelEv.text ?? "";
+          if (!text) return;
+          const knownLen = kernelDeltaOffsetsRef.current.get(kernelEv.turnId) ?? 0;
+          const endOffset = kernelEv.offset + text.length;
+          if (endOffset <= knownLen) {
+            return;
+          }
+          const deltaSlice = kernelEv.offset < knownLen ? text.slice(knownLen - kernelEv.offset) : text;
+          if (!deltaSlice) return;
+          kernelDeltaOffsetsRef.current.set(kernelEv.turnId, endOffset);
+
+          const targetMsgId = turn?.replyMessageId || kernelEv.turnId;
+          recordMsgTouch(kernelEv.threadId, targetMsgId);
+          setSnapshot((prev) => {
+            const existing = prev.messagesByThread[kernelEv.threadId] ?? [];
+            const botId = turn?.botId;
+            const bot = botId ? prev.bots.find((b) => b.id === botId) : undefined;
+            const idx = existing.findIndex((m) => m.id === targetMsgId);
+            const nextMsgs =
+              idx >= 0
+                ? existing.map((m, i) =>
+                    i === idx
+                      ? ({
+                          ...m,
+                          text: mergeStreamDelta(m.text ?? "", deltaSlice),
+                          streaming: true,
+                        } as Message & { streaming?: boolean })
+                      : m,
+                  )
+                : [
+                    ...existing,
+                    {
+                      id: targetMsgId,
+                      threadId: kernelEv.threadId,
+                      role: "bot" as const,
+                      ...(botId ? { senderBotId: botId } : {}),
+                      senderName: bot?.name ?? "AI",
+                      kind: "text" as const,
+                      text: deltaSlice,
+                      createdAt: kernelEv.at,
+                      streaming: true,
+                    } as Message & { streaming?: boolean },
+                  ];
+            const nextBots = botId
+              ? prev.bots.map((b) =>
+                  b.id === botId && (!b.busy || b.activeThreadId !== kernelEv.threadId)
+                    ? { ...b, busy: true, activeThreadId: kernelEv.threadId }
+                    : b,
+                )
+              : prev.bots;
+            return {
+              ...prev,
+              bots: nextBots,
+              messagesByThread: { ...prev.messagesByThread, [kernelEv.threadId]: nextMsgs },
+            };
+          });
+          return;
+        }
+
+        if (kernelEv.type === "turn.queued") {
+          const { botId, roomId } = kernelEv.notice;
+          setSnapshot((prev) => ({
+            ...prev,
+            bots: prev.bots.map((b) =>
+              b.id === botId && !b.busy
+                ? { ...b, turnPhase: "queued" as const, activeThreadId: b.activeThreadId ?? roomId }
+                : b,
+            ),
+          }));
+          return;
+        }
+
+        if (kernelEv.type === "message.appended") {
+          if (kernelEv.threadId === activeThreadIdRef.current) {
+            const existing = snapshotRef.current.messagesByThread[kernelEv.threadId] ?? [];
+            if (!existing.some((m) => m.id === kernelEv.messageId)) {
+              void loadThreadMessagesPage(kernelEv.threadId, { force: true });
+            }
+          }
+          return;
+        }
+
+        if (kernelEv.type === "deliverables.updated" || kernelEv.type === "workflow.node") {
+          scheduleDebouncedRefresh();
+        }
+      },
       (connected) => {
         // Reconnect: the snapshot refresh covers whatever was missed, restart seq tracking.
         if (connected) {
@@ -892,7 +1494,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         refreshTimerRef.current = null;
       }
     };
-  }, [refreshSnapshot, scheduleDebouncedRefresh]);
+  }, [loadThreadMessagesPage, recordMsgTouch, refreshSnapshot, scheduleDebouncedRefresh]);
+
+  useEffect(() => {
+    if (!activeThreadId) return;
+    void loadThreadMessagesPage(activeThreadId);
+  }, [activeThreadId, loadThreadMessagesPage]);
+
+  useEffect(() => {
+    if (!docsAiPanelOpen || !docsAiThreadId) return;
+    void loadThreadMessagesPage(docsAiThreadId);
+  }, [docsAiPanelOpen, docsAiThreadId, loadThreadMessagesPage]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -905,15 +1517,19 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const openThread = useCallback((threadId: string) => {
-    setActiveSection("messages");
-    setActiveThreadId(threadId);
-    setSnapshot((prev) => ({
-      ...prev,
-      threads: prev.threads.map((t) => (t.id === threadId ? { ...t, unreadCount: 0, hidden: false } : t)),
-    }));
-    void desktopApi.patchThread(threadId, { unreadCount: 0, hidden: false, markRead: true });
-  }, []);
+  const openThread = useCallback(
+    (threadId: string) => {
+      setActiveSection("messages");
+      setActiveThreadId(threadId);
+      setSnapshot((prev) => ({
+        ...prev,
+        threads: prev.threads.map((t) => (t.id === threadId ? { ...t, unreadCount: 0, hidden: false } : t)),
+      }));
+      void desktopApi.patchThread(threadId, { unreadCount: 0, hidden: false, markRead: true });
+      void loadThreadMessagesPage(threadId);
+    },
+    [loadThreadMessagesPage],
+  );
 
   // Automatically clear unread count when new messages arrive in the currently visible active thread
   const lastAutoReadRef = useRef<{ threadId: string; at: number } | null>(null);
@@ -1020,6 +1636,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       sentAt,
       opts: mergedOpts,
     });
+    recordMsgTouch(threadId, clientMsgId);
     const optimisticPreview = buildThreadPreviewFromMessage(optimistic);
     setSnapshot((prev) => {
       const existingList = prev.messagesByThread[threadId] ?? [];

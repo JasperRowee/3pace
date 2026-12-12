@@ -3,17 +3,27 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   createKernel,
+  DEFAULT_TURN_POLICY,
   isTerminalState,
+  LOCAL_USER_ID,
   MAX_PAGE_LIMIT,
   pageMessages,
+  toErrorHint,
   toLiteSnapshot,
+  type ErrorHint,
   type Kernel,
   type KernelDeps,
   type KernelEvent,
   type KernelEventOf,
   type ReconcileReport,
+  type RoomClaimResult,
+  type TerminalTurnState,
+  type TurnEpoch,
+  type TurnKind,
   type TurnPersistence,
+  type TurnPolicy,
   type TurnRun,
+  type TurnTransitionPatch,
 } from "@3pace/kernel";
 import type { ThreePaceStore } from "./db.ts";
 
@@ -36,13 +46,55 @@ export type KernelBridgeDeps = Partial<
   ) => T;
 };
 
+export interface BridgeTurnStartInput {
+  readonly turnId: string;
+  readonly threadId: string;
+  readonly botId: string;
+  readonly rootTurnId?: string;
+  readonly parentTurnId?: string | null;
+  readonly kind?: TurnKind;
+  readonly policy?: TurnPolicy;
+  readonly initiatorId?: string;
+  readonly initiatorBotId?: string | null;
+  readonly triggerMessageId?: string | null;
+  readonly sessionId?: string | null;
+  readonly pid?: number | null;
+}
+
+export interface BridgeTurnEndOptions {
+  readonly state?: TerminalTurnState | "waiting_approval";
+  readonly error?: ErrorHint | unknown;
+  readonly sessionId?: string | null;
+  readonly replyMessageId?: string | null;
+  readonly epoch?: TurnEpoch;
+}
+
 export interface KernelBridge {
   readonly kernel: Kernel;
   readonly ready: Promise<ReconcileReport | null>;
   handleKernelRoute(req: IncomingMessage, res: ServerResponse, url: URL): boolean;
   attachSse(req: IncomingMessage, res: ServerResponse, onBroken?: () => void): () => void;
   cursor(): string;
+  claimRoomLock(botId: string, roomId: string, turnId: string): RoomClaimResult;
+  releaseRoomLock(botId: string, turnId: string): boolean;
+  markTurnStarted(input: BridgeTurnStartInput): TurnEpoch | null;
+  markTurnEnded(turnId: string, opts?: BridgeTurnEndOptions): TurnRun | null;
+  isBotLiveInThread(botId: string, threadId: string): boolean;
   dispose(): void;
+}
+
+const activeKernelBridges = new WeakMap<ThreePaceStore, KernelBridge>();
+
+export function registerActiveKernelBridge(store: ThreePaceStore, bridge: KernelBridge | null): void {
+  if (bridge === null) {
+    activeKernelBridges.delete(store);
+    return;
+  }
+  activeKernelBridges.set(store, bridge);
+}
+
+export function getActiveKernelBridge(store: ThreePaceStore): KernelBridge | null {
+  return activeKernelBridges.get(store) ?? null;
 }
 
 const CURSOR_RE = /^([0-9A-Za-z_.-]{1,64}):(\d{1,15})$/;
@@ -193,11 +245,68 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
 
   let disposed = false;
   const sseDetachers = new Set<() => void>();
+  const pendingBeforeReady = new Map<string, BridgeTurnStartInput>();
+
+  const startTurnInStore = (input: BridgeTurnStartInput): TurnEpoch | null => {
+    const turnId = input.turnId.trim();
+    const threadId = input.threadId.trim();
+    const botId = input.botId.trim();
+    if (!turnId || !threadId || !botId) return null;
+
+    try {
+      const existing = kernel.turnStore.get(turnId);
+      if (!existing) {
+        const explicitRoot = input.rootTurnId?.trim() || undefined;
+        const explicitParent = input.parentTurnId?.trim() || null;
+        const parentTurnId = explicitParent ?? (explicitRoot && explicitRoot !== turnId ? explicitRoot : null);
+        const rootTurnId = parentTurnId ? (explicitRoot ?? kernel.turnStore.get(parentTurnId)?.rootTurnId ?? parentTurnId) : undefined;
+        kernel.turnStore.create({
+          id: turnId,
+          threadId,
+          botId,
+          kind: input.kind ?? "chat",
+          policy: input.policy ?? DEFAULT_TURN_POLICY,
+          initiatorId: input.initiatorId?.trim() || LOCAL_USER_ID,
+          parentTurnId,
+          rootTurnId,
+          initiatorBotId: input.initiatorBotId?.trim() || null,
+          triggerMessageId: input.triggerMessageId ?? null,
+          sessionId: input.sessionId ?? null,
+        });
+        kernel.turnStore.transition(turnId, "running");
+      } else if (existing.state === "queued" || existing.state === "waiting_approval") {
+        kernel.turnStore.transition(turnId, "running");
+      } else if (existing.state === "running") {
+        if (input.sessionId !== undefined && input.sessionId !== existing.sessionId) {
+          kernel.turnStore.annotate(turnId, { sessionId: input.sessionId });
+        }
+      } else {
+        return null;
+      }
+
+      if (typeof input.pid === "number" && Number.isSafeInteger(input.pid) && input.pid > 0) {
+        kernel.turnStore.attachPid(turnId, input.pid);
+      }
+      return kernel.liveTurns.get(turnId)?.epoch ?? null;
+    } catch (err) {
+      log(`markTurnStarted failed ${turnId}`, err);
+      return null;
+    }
+  };
 
   const ready = kernel.turnStore.reconcileOnStartup(probe).then(
     (report) => {
-      if (!disposed && report.orphanPids.length > 0) {
-        kernel.runner.reapOrphans(report.orphanPids);
+      if (!disposed) {
+        if (report.orphanPids.length > 0) {
+          kernel.runner.reapOrphans(report.orphanPids);
+        }
+        if (pendingBeforeReady.size > 0) {
+          const queued = [...pendingBeforeReady.values()];
+          pendingBeforeReady.clear();
+          for (const item of queued) {
+            startTurnInStore(item);
+          }
+        }
       }
       return report;
     },
@@ -359,13 +468,149 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
     }
   };
 
+  const claimRoomLock = (botId: string, roomId: string, turnId: string): RoomClaimResult =>
+    kernel.roomLock.tryClaim(botId, roomId, turnId);
+
+  const releaseRoomLock = (botId: string, turnId: string): boolean =>
+    kernel.roomLock.release(botId, turnId);
+
+  const markTurnStarted = (input: BridgeTurnStartInput): TurnEpoch | null => {
+    if (disposed) return null;
+    const turnId = input.turnId.trim();
+    const threadId = input.threadId.trim();
+    const botId = input.botId.trim();
+    if (!turnId || !threadId || !botId) return null;
+
+    if (!kernel.turnStore.ready) {
+      pendingBeforeReady.set(turnId, { ...input, turnId, threadId, botId });
+      return null;
+    }
+    return startTurnInStore({ ...input, turnId, threadId, botId });
+  };
+
+  const markTurnEnded = (turnId: string, opts?: BridgeTurnEndOptions): TurnRun | null => {
+    const id = turnId.trim();
+    if (!id) return null;
+
+    if (pendingBeforeReady.delete(id)) {
+      kernel.roomLock.releaseTurn(id);
+      return null;
+    }
+
+    const targetState = opts?.state ?? "completed";
+    const patch: TurnTransitionPatch = {
+      ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+      ...(opts?.replyMessageId !== undefined ? { replyMessageId: opts.replyMessageId } : {}),
+      ...(targetState === "failed" || targetState === "interrupted"
+        ? {
+            error:
+              opts?.error !== undefined
+                ? toErrorHint(opts.error)
+                : targetState === "interrupted"
+                  ? toErrorHint({ code: "interrupted_by_restart", message: "任务已中断" })
+                  : toErrorHint("unknown"),
+          }
+        : {}),
+    };
+
+    try {
+      const existing = kernel.turnStore.ready ? kernel.turnStore.get(id) : null;
+      if (!existing) {
+        kernel.liveTurns.end(id, opts?.epoch);
+        kernel.roomLock.releaseTurn(id);
+        return null;
+      }
+      if (isTerminalState(existing.state)) {
+        kernel.liveTurns.end(id, opts?.epoch);
+        kernel.roomLock.releaseTurn(id);
+        return existing;
+      }
+      if (existing.state === "running") {
+        if (opts?.epoch !== undefined && !kernel.liveTurns.accept(id, opts.epoch)) {
+          return existing;
+        }
+        const updated = kernel.turnStore.transition(id, targetState, patch, "running");
+        kernel.roomLock.releaseTurn(id);
+        return updated;
+      }
+      if (targetState === "cancelled") {
+        const updated = kernel.turnStore.transition(id, "cancelled", patch);
+        kernel.roomLock.releaseTurn(id);
+        return updated;
+      }
+      if (targetState === "waiting_approval" && existing.state === "waiting_approval") {
+        kernel.roomLock.releaseTurn(id);
+        return existing;
+      }
+      // queued or waiting_approval ending as completed/failed/interrupted
+      kernel.turnStore.transition(id, "running");
+      const updated = kernel.turnStore.transition(id, targetState, patch, "running");
+      kernel.roomLock.releaseTurn(id);
+      return updated;
+    } catch (err) {
+      log(`markTurnEnded failed ${id}`, err);
+      kernel.liveTurns.end(id, opts?.epoch);
+      kernel.roomLock.releaseTurn(id);
+      return kernel.turnStore.get(id);
+    }
+  };
+
+  const isBotLiveInThread = (botId: string, threadId: string): boolean => {
+    if (!botId || !threadId) return false;
+    if (kernel.liveTurns.isBotBusy(botId) && kernel.liveTurns.isThreadHot(threadId)) {
+      for (const entry of kernel.liveTurns.snapshot().turns) {
+        if (entry.phase === "running" && entry.botId === botId && entry.threadId === threadId) {
+          return true;
+        }
+      }
+    }
+    if (pendingBeforeReady.size > 0) {
+      for (const pending of pendingBeforeReady.values()) {
+        if (pending.botId === botId && pending.threadId === threadId) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  let offStoreClose: (() => void) | null = null;
+
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    offStoreClose?.();
+    offStoreClose = null;
+    if (activeKernelBridges.get(store) === bridge) {
+      activeKernelBridges.delete(store);
+    }
+    for (const turnId of pendingBeforeReady.keys()) {
+      kernel.roomLock.releaseTurn(turnId);
+    }
+    pendingBeforeReady.clear();
     for (const d of [...sseDetachers]) d();
     sseDetachers.clear();
     persistence.close();
   };
 
-  return { kernel, ready, handleKernelRoute, attachSse, cursor, dispose };
+  const bridge: KernelBridge = {
+    kernel,
+    ready,
+    handleKernelRoute,
+    attachSse,
+    cursor,
+    claimRoomLock,
+    releaseRoomLock,
+    markTurnStarted,
+    markTurnEnded,
+    isBotLiveInThread,
+    dispose,
+  };
+
+  registerActiveKernelBridge(store, bridge);
+  if (typeof store.onClose === "function") {
+    offStoreClose = store.onClose(() => dispose());
+  }
+
+  return bridge;
 }

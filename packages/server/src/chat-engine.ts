@@ -91,6 +91,14 @@ import { loadUserSettings } from "./runtime/settings-store.ts";
 import { listWorkflowNetRuns, startEphemeralWorkflowNetRun } from "./runtime/workflow-net.ts";
 import { startProposedWorkflow } from "./runtime/workflow-compiler.ts";
 import {
+  LOCAL_USER_ID,
+  requiresPlanApproval as kernelRequiresPlanApproval,
+  resolveTurnPolicy as resolveKernelTurnPolicy,
+  type TurnPolicy as KernelTurnPolicy,
+  type TurnRun as KernelTurnRun,
+} from "@3pace/kernel";
+import { KERNEL_TURNS_KV_KEY, getActiveKernelBridge } from "./kernel-bridge.ts";
+import {
   type TurnPolicy,
   buildTurnPolicyDirective,
   detectActionableBuildIntent,
@@ -1176,6 +1184,13 @@ export function stopThreadAndClearQueues(
   };
 }
 
+const KERNEL_TRACKED_TURN_STATES = new Set<string>([
+  "queued",
+  "running",
+  "waiting_approval",
+  "interrupted",
+]);
+
 /**
  * Reconcile zombie busy/thinking bots and interrupted in-flight runs left over
  * from a previous server restart. Recent interrupted turns (within 15 minutes)
@@ -1198,9 +1213,79 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
   const managedThreadBotKeys = new Set(
     managedWorkflows.map((it) => `${it.threadId}::${it.botId}`),
   );
+  const kernelBridge = getActiveKernelBridge(store);
+  const persistedKernelTurnsByThread = new Map<string, KernelTurnRun[]>();
+  if (kernelBridge && !kernelBridge.kernel.turnStore.ready) {
+    const rawTurns = store.getKv<unknown>(KERNEL_TURNS_KV_KEY);
+    if (Array.isArray(rawTurns)) {
+      for (const item of rawTurns) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Partial<KernelTurnRun>;
+        if (typeof rec.id !== "string" || typeof rec.threadId !== "string" || typeof rec.state !== "string") {
+          continue;
+        }
+        const list = persistedKernelTurnsByThread.get(rec.threadId) ?? [];
+        list.push(item as KernelTurnRun);
+        persistedKernelTurnsByThread.set(rec.threadId, list);
+      }
+    }
+  }
+  const getKernelTurnsForThread = (threadId: string): readonly KernelTurnRun[] => {
+    if (!kernelBridge) return [];
+    if (kernelBridge.kernel.turnStore.ready) {
+      return kernelBridge.kernel.turnStore.listByThread(threadId);
+    }
+    return persistedKernelTurnsByThread.get(threadId) ?? [];
+  };
+  const isKernelTrackedTaskLine = (tl: TaskLineItem): boolean => {
+    if (!kernelBridge) return false;
+    if (kernelBridge.isBotLiveInThread(tl.leadBotId, tl.threadId)) return true;
+    const turns = getKernelTurnsForThread(tl.threadId);
+    for (const turn of turns) {
+      if (turn.id === tl.id || turn.rootTurnId === tl.id) return true;
+      if (tl.cardMessageId && (turn.replyMessageId === tl.cardMessageId || turn.id === tl.cardMessageId)) {
+        return true;
+      }
+      if (
+        KERNEL_TRACKED_TURN_STATES.has(turn.state) &&
+        (turn.botId === tl.leadBotId || turn.initiatorBotId === tl.leadBotId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const isKernelTrackedMessage = (threadId: string, messageId: string): boolean => {
+    if (!kernelBridge || !messageId) return false;
+    const turns = getKernelTurnsForThread(threadId);
+    for (const turn of turns) {
+      if (turn.replyMessageId === messageId || turn.id === messageId) return true;
+    }
+    return false;
+  };
+  const isKernelTrackedTrigger = (threadId: string, botId: string, triggerMessageId: string): boolean => {
+    if (!kernelBridge || !triggerMessageId) return false;
+    const turns = getKernelTurnsForThread(threadId);
+    for (const turn of turns) {
+      if (
+        turn.triggerMessageId === triggerMessageId &&
+        (turn.botId === botId || turn.initiatorBotId === botId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   store.mutate("startup_reconcile_runs", (snap) => {
     for (const bot of snap.bots) {
+      if (
+        kernelBridge &&
+        (kernelBridge.kernel.liveTurns.isBotBusy(bot.id) ||
+          (bot.activeThreadId && kernelBridge.isBotLiveInThread(bot.id, bot.activeThreadId)))
+      ) {
+        continue;
+      }
       if (bot.busy || (bot.turnPhase && bot.turnPhase !== "idle")) {
         bot.busy = false;
         bot.turnPhase = "idle";
@@ -1232,21 +1317,20 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
       ) {
         continue;
       }
+      // Kernel-tracked or kernel-reconciled turns are owned by @3pace/kernel; never mark failed, splice bubbles, or replay.
+      if (isKernelTrackedTaskLine(tl)) {
+        continue;
+      }
       const msgs = snap.messagesByThread[tl.threadId] ?? [];
       const trailingEmptyIdx = (() => {
-        if (tl.cardMessageId) {
-          const exactIdx = msgs.findIndex((m) => m && m.id === tl.cardMessageId);
-          if (exactIdx >= 0 && !msgs[exactIdx]!.text.trim()) {
-            return exactIdx;
-          }
-        }
-        for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 6); i -= 1) {
-          const m = msgs[i];
-          if (m && m.role === "bot" && m.senderBotId === tl.leadBotId && !m.text.trim()) {
-            return i;
-          }
-        }
-        return -1;
+        const exactIdx = tl.cardMessageId
+          ? msgs.findIndex((m) => m && m.id === tl.cardMessageId)
+          : msgs.findIndex((m) => m && (m as Message & { taskLineId?: string }).taskLineId === tl.id);
+        if (exactIdx < 0) return -1;
+        const target = msgs[exactIdx];
+        if (!target || !isEmptyGhostBotMessage(target)) return -1;
+        if (isKernelTrackedMessage(tl.threadId, target.id)) return -1;
+        return exactIdx;
       })();
 
       const isRecent = now - (tl.updatedAt || tl.createdAt || 0) <= RECENT_WINDOW_MS;
@@ -1269,7 +1353,11 @@ export function recoverInterruptedRunsOnStartup(store: ThreePaceStore): {
         if (st.status === "running") st.status = "blocked";
       }
 
-      if (triggeringUserMsg && trailingEmptyIdx >= 0) {
+      if (
+        triggeringUserMsg &&
+        trailingEmptyIdx >= 0 &&
+        !isKernelTrackedTrigger(tl.threadId, tl.leadBotId, triggeringUserMsg.id)
+      ) {
         // Remove the empty orphaned placeholder so re-wake creates a clean fresh reply
         msgs.splice(trailingEmptyIdx, 1);
         const dedupKey = `${tl.threadId}::${tl.leadBotId}::${triggeringUserMsg.id}`;
@@ -1960,6 +2048,7 @@ export function buildDiscussionDirective(
 function buildCoreRhythmDirective(
   rhythm: CoreWorkflowRhythm,
   designFirstOverride?: RhythmDesignFirst,
+  kernelPolicy?: KernelTurnPolicy,
 ): string {
   const directives: string[] = [];
   if (rhythm.workMode === "solo") directives.push("工作模式：独立闭环完成当前任务（自己做）。");
@@ -1990,14 +2079,27 @@ function buildCoreRhythmDirective(
   }
   if (effectiveSpecSplit === "on") directives.push("拆单规范：先拆分为结构化 Tickets（明确范围与验收标准）再实施。");
 
-  if (rhythm.approvalMode === "on" || rhythm.requirePlanApproval) {
+  const allowPlanApproval = kernelPolicy ? kernelRequiresPlanApproval(kernelPolicy) : true;
+  if (allowPlanApproval && (rhythm.approvalMode === "on" || rhythm.requirePlanApproval)) {
     directives.push("确认门禁：动手修改或派发前需暂停在 `awaiting_approval` 等待用户确认。");
-  } else if (rhythm.approvalMode === "off") {
+  } else if (
+    rhythm.approvalMode === "off" ||
+    (!allowPlanApproval &&
+      (rhythm.approvalMode === "on" ||
+        rhythm.requirePlanApproval ||
+        kernelPolicy?.autonomy === "full_auto"))
+  ) {
     directives.push("确认门禁：免人工方案确认，直接执行。");
   }
 
   if (rhythm.execution === "direct") directives.push("执行策略：直接高效交付结果，避免冗余铺垫（直出）。");
-  else if (rhythm.execution === "confirm_first") directives.push("执行策略：动手修改前先列出简明变更方案等待用户确认。");
+  else if (rhythm.execution === "confirm_first") {
+    if (allowPlanApproval) {
+      directives.push("执行策略：动手修改前先列出简明变更方案等待用户确认。");
+    } else {
+      directives.push("执行策略：直接高效交付结果，避免冗余铺垫（直出）。");
+    }
+  }
   else if (rhythm.execution === "verify_on_edit") directives.push("执行策略：每次修改后立即验证局部编译与行为正确性。");
   else if (rhythm.execution === "tdd") directives.push("执行策略：严格执行测试先行，先写失败断言再最小实现转绿。");
   else if (rhythm.execution === "sdd") directives.push("执行策略：规格先行，先对齐接口契约与规范文档再实施编码。");
@@ -2575,8 +2677,28 @@ export function dispatchIncomingPeerMessageToLocalBots(
   const isReadOnlyDiscussion = peerTurnPolicy.collaborationMode === "discuss";
   const turnReadOnly = peerTurnPolicy.readOnly;
   const discussionDirective = isReadOnlyDiscussion ? buildTurnPolicyDirective(peerTurnPolicy) : "";
+  const peerKernelTurnPolicy: KernelTurnPolicy | undefined = safePeerRunContext?.rhythm
+    ? resolveKernelTurnPolicy({
+        mode:
+          safePeerRunContext.requirePlanApproval === false
+            ? "full_auto"
+            : isReadOnlyDiscussion
+              ? "read_only"
+              : safePeerRunContext.requirePlanApproval === true ||
+                  safePeerRunContext.rhythm.approvalMode === "on" ||
+                  safePeerRunContext.rhythm.requirePlanApproval ||
+                  safePeerRunContext.rhythm.execution === "confirm_first"
+                ? "confirm_plan"
+                : null,
+        kind: "chat",
+        initiatorId: callerUserId === snap.me.id ? LOCAL_USER_ID : callerUserId,
+        initiatorIsBot: false,
+        parentTurnId: null,
+        limits: null,
+      })
+    : undefined;
   const rhythmDirective = safePeerRunContext?.rhythm
-    ? buildCoreRhythmDirective(safePeerRunContext.rhythm)
+    ? buildCoreRhythmDirective(safePeerRunContext.rhythm, undefined, peerKernelTurnPolicy)
     : "";
   const turnWorkflowSnapshot: TurnWorkflowSnapshot | undefined = safePeerRunContext
     ? resolveTurnWorkflowSnapshot(snap, threadId, {
@@ -4368,6 +4490,47 @@ export function postThreadMessage(
       ? snap.bots.find((b) => b.id === activeWorkflow.steps[0]!.botId) ?? null
       : null;
 
+    const kernelInitiatorId = senderUserId === snap.me.id ? LOCAL_USER_ID : senderUserId;
+    const kernelPolicyMode: string | null =
+      explicitPermissionMode === "full_auto"
+        ? "full_auto"
+        : explicitPermissionMode === "discuss"
+          ? "read_only"
+          : explicitPermissionMode === "approval" ||
+              explicitPermissionMode === "review_each" ||
+              explicitPermissionMode === "default"
+            ? "confirm_plan"
+            : isReadOnlyDiscussion
+              ? "read_only"
+              : activeRhythm?.approvalMode === "on" ||
+                  activeRhythm?.requirePlanApproval ||
+                  activeRhythm?.execution === "confirm_first" ||
+                  activeWorkflow?.requirePlanApproval ||
+                  activeWorkflow?.steps[0]?.requireApproval ||
+                  group?.requirePlanApproval === true ||
+                  group?.approvalPolicy === "strict"
+                ? "confirm_plan"
+                : null;
+    const kernelTurnPolicy: KernelTurnPolicy = resolveKernelTurnPolicy({
+      mode: kernelPolicyMode,
+      kind: "chat",
+      initiatorId: kernelInitiatorId,
+      initiatorIsBot: false,
+      parentTurnId: null,
+      limits: null,
+    });
+    const kernelAllowsPlanApproval = kernelRequiresPlanApproval(kernelTurnPolicy);
+    const effectiveRhythm: CoreWorkflowRhythm | undefined =
+      activeRhythm && !kernelAllowsPlanApproval
+        ? {
+            ...activeRhythm,
+            ...(activeRhythm.approvalMode === "on" || activeRhythm.requirePlanApproval
+              ? { approvalMode: "off", requirePlanApproval: false }
+              : { requirePlanApproval: false }),
+            ...(activeRhythm.execution === "confirm_first" ? { execution: "direct" } : {}),
+          }
+        : activeRhythm;
+
     // Check for active mid-flight Live Task Card in this thread
     const activeLiveTaskLine = findActiveLiveTaskCardForThread(snap, threadId);
     const activeTaskCardBotId =
@@ -4534,7 +4697,7 @@ export function postThreadMessage(
           discussion: effectiveDiscussion,
           workflowMode: body.workflowMode,
           designFirst: explicitDesignFirst,
-          rhythm: isWorkflowNone ? null : activeRhythm,
+          rhythm: isWorkflowNone ? null : effectiveRhythm,
           workflow: isWorkflowNone ? undefined : activeWorkflow,
           domain: detectPromptScoreboardDomain(body.text),
           permissionMode: explicitPermissionMode,
@@ -4646,18 +4809,19 @@ export function postThreadMessage(
     let createdTaskLine: TaskLineItem | null = null;
     if (activeWorkflow && !isRealMembersOnlyTarget) {
       const firstStep = activeWorkflow.steps[0]!;
+      const firstStepNeedsApproval = Boolean(firstStep.requireApproval && kernelAllowsPlanApproval);
       createdTaskLine = {
         id: makeId("tl"),
         threadId,
         title: `${activeWorkflow.name} · ${body.text.slice(0, 32)}`,
-        status: firstStep.requireApproval ? "waiting_user" : "running",
+        status: firstStepNeedsApproval ? "waiting_user" : "running",
         leadBotId: bot.id,
         steps: activeWorkflow.steps.map((st, idx) => {
           const stBot = snap.bots.find((b) => b.id === st.botId);
           return {
             id: st.id || makeId("st"),
             title: st.title,
-            status: idx === 0 ? (st.requireApproval ? "blocked" : "running") : "pending",
+            status: idx === 0 ? (firstStepNeedsApproval ? "blocked" : "running") : "pending",
             assigneeName: stBot?.name ?? st.botId,
           };
         }),
@@ -4669,11 +4833,11 @@ export function postThreadMessage(
       const stepLines = activeWorkflow.steps
         .map((st, idx) => {
           const stBotName = snap.bots.find((b) => b.id === st.botId)?.name ?? st.botId;
-          return `${idx + 1}. [${stBotName}] ${st.title}${st.instruction ? `：${st.instruction}` : ""}${st.requireApproval ? "（需人工审批）" : ""}`;
+          return `${idx + 1}. [${stBotName}] ${st.title}${st.instruction ? `：${st.instruction}` : ""}${st.requireApproval && kernelAllowsPlanApproval ? "（需人工审批）" : ""}`;
         })
         .join("\n");
 
-      if (firstStep.requireApproval) {
+      if (firstStepNeedsApproval) {
         const cardRes = createActionCardAndNeedsYou(snap, helpers, {
           threadId,
           bot,
@@ -4736,7 +4900,7 @@ export function postThreadMessage(
       discussion: isRealMembersOnlyTarget ? null : effectiveDiscussion,
       workflowMode: isRealMembersOnlyTarget ? "chat" : body.workflowMode,
       designFirst: isRealMembersOnlyTarget ? undefined : explicitDesignFirst,
-      rhythm: isWorkflowNone || isRealMembersOnlyTarget ? null : activeRhythm,
+      rhythm: isWorkflowNone || isRealMembersOnlyTarget ? null : effectiveRhythm,
       workflow: isWorkflowNone || isRealMembersOnlyTarget ? undefined : activeWorkflow,
       domain: detectPromptScoreboardDomain(body.text),
       permissionMode: explicitPermissionMode,
@@ -4783,8 +4947,8 @@ export function postThreadMessage(
     const promptPrefixes: string[] = [];
     if (isReadOnlyDiscussion && !isRealMembersOnlyTarget) {
       promptPrefixes.push(buildTurnPolicyDirective(turnPolicy));
-    } else if (!isWorkflowNone && !isRealMembersOnlyTarget && activeRhythm) {
-      promptPrefixes.push(buildCoreRhythmDirective(activeRhythm, explicitDesignFirst));
+    } else if (!isWorkflowNone && !isRealMembersOnlyTarget && effectiveRhythm) {
+      promptPrefixes.push(buildCoreRhythmDirective(effectiveRhythm, explicitDesignFirst, kernelTurnPolicy));
       if (isLeadDispatchMode && isGroup && group && group.memberBotIds.length >= 2 && !isNarrowSoloDocEdit) {
         const peerBots = snap.bots.filter(
           (b) => group.memberBotIds.includes(b.id) && b.id !== bot.id,

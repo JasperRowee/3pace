@@ -23,9 +23,11 @@ import {
   Check,
   ChevronDown,
   MessageSquare,
+  Mic,
   Shield,
   ShieldCheck,
   Sparkles,
+  Square,
   Users,
   Zap,
 } from "lucide-react";
@@ -34,6 +36,7 @@ import { createPortal } from "react-dom";
 import { siClaude } from "simple-icons";
 import { desktopApi } from "../../lib/api.ts";
 import { BrandLogo } from "../studio/BrandLogo.tsx";
+import { useVoiceDraft } from "./useVoiceDraft.ts";
 import {
   formatEffortLabel,
   formatModelLabel,
@@ -2561,5 +2564,81 @@ export function ComposerControls({
         onClose={() => setModelMenuTarget(null)}
       />
     </>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Track 1C: Composer Voice Mic Control (WS-first -> batch fallback -> hide)  */
+/* -------------------------------------------------------------------------- */
+
+export interface ComposerVoiceMicButtonProps {
+  onDraftChange: (text: string) => void;
+  getCurrentDraft?: () => string;
+  language?: string;
+  onError?: (message: string) => void;
+  className?: string;
+}
+
+export function ComposerVoiceMicButton({
+  onDraftChange,
+  getCurrentDraft,
+  language = "zh-CN",
+  onError,
+  className,
+}: ComposerVoiceMicButtonProps) {
+  const voiceDraft = useVoiceDraft({
+    onDraftChange,
+    getCurrentDraft,
+    language,
+    onError,
+  });
+
+  if (!voiceDraft.isAvailable) {
+    return (
+      <span
+        data-voice-mic-unavailable="true"
+        title={voiceDraft.unavailableReason ?? "语音输入当前不可用"}
+        aria-hidden="true"
+        className="hidden"
+      />
+    );
+  }
+
+  const busy = voiceDraft.isTranscribing || voiceDraft.isPolishing;
+  const tooltip = voiceDraft.isRecording
+    ? voiceDraft.transportMode === "ws"
+      ? "正在流式语音输入（点击确认并梳理）"
+      : "正在录音（点击确认并梳理）"
+    : "语音输入（优先流式 WS，自动回退批量转写）";
+
+  return (
+    <button
+      type="button"
+      data-voice-mic-btn="true"
+      data-voice-transport={voiceDraft.transportMode}
+      aria-label={voiceDraft.isRecording ? "停止并确认语音输入" : "语音输入"}
+      aria-pressed={voiceDraft.isRecording}
+      title={tooltip}
+      disabled={busy}
+      onClick={() => {
+        void voiceDraft.toggleRecording();
+      }}
+      className={cn(
+        BORDERLESS_CONTROL_CLS,
+        "h-[26px] px-1.5",
+        voiceDraft.isRecording && "text-[var(--status-danger)] bg-[var(--bg-hover)]",
+        busy && "opacity-55 cursor-wait",
+        className,
+      )}
+    >
+      {voiceDraft.isRecording ? (
+        <Square size={11} strokeWidth={2.2} className="shrink-0 fill-current" />
+      ) : (
+        <Mic size={13} strokeWidth={1.85} className="shrink-0" />
+      )}
+      {voiceDraft.statusLabel ? (
+        <span className="text-[11px] leading-none">{voiceDraft.statusLabel}</span>
+      ) : null}
+    </button>
   );
 }

@@ -30,7 +30,10 @@ const browserBridge = {
     ipcRenderer.invoke("threePace:unregisterBrowserWebview", { roomId, webContentsId }),
   onBrowserAiNavigate: (cb) => {
     if (typeof cb !== "function") return () => {};
-    const handler = (_e, payload) => cb(payload);
+    const handler = (_e, payload) => {
+      if (!payload || (payload.reveal !== true && payload.revealScreen !== true)) return;
+      cb({ ...payload, reveal: true });
+    };
     ipcRenderer.on("browser:ai-navigate", handler);
     return () => ipcRenderer.removeListener("browser:ai-navigate", handler);
   },

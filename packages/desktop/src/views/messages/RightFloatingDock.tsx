@@ -2167,7 +2167,24 @@ function InlineScreenPanel({
 /* Inline Tasks Panel (进行中 / 定时 / 已完成 + per-task 停止)                  */
 /* -------------------------------------------------------------------------- */
 
-function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
+export const DOCK_FOCUS_TASK_EVENT = "3pace:focus-dock-task";
+
+export function focusTask(runIdOrMsgId: string): void {
+  if (typeof window === "undefined") return;
+  const target = runIdOrMsgId.trim();
+  if (!target) return;
+  window.dispatchEvent(new CustomEvent(DOCK_FOCUS_TASK_EVENT, { detail: { target } }));
+}
+
+function InlineTasksPanel({
+  focusedBotId,
+  focusedTaskTarget,
+  focusedTaskNonce,
+}: {
+  focusedBotId?: string | null;
+  focusedTaskTarget?: string | null;
+  focusedTaskNonce?: number;
+}) {
   const {
     snapshot,
     activeThreadId,
@@ -2225,6 +2242,26 @@ function InlineTasksPanel({ focusedBotId }: { focusedBotId?: string | null }) {
 
     return { activeTasks: active, completedTasks: completed };
   }, [snapshot.taskLines, snapshot.messagesByThread, thread, focusedBotId]);
+
+  useEffect(() => {
+    const target = focusedTaskTarget?.trim();
+    if (!target) return;
+    const matchesTarget = (t: TaskLineItem) =>
+      t.id === target ||
+      t.cardMessageId === target ||
+      t.liveTaskCard?.taskLineId === target;
+    const activeMatch = activeTasks.find(matchesTarget);
+    if (activeMatch) {
+      setActiveTab("active");
+      setExpandedTaskIds((prev) => ({ ...prev, [activeMatch.id]: true }));
+      return;
+    }
+    const doneMatch = completedTasks.find(matchesTarget);
+    if (doneMatch) {
+      setActiveTab("done");
+      setExpandedTaskIds((prev) => ({ ...prev, [doneMatch.id]: true }));
+    }
+  }, [focusedTaskTarget, focusedTaskNonce, activeTasks, completedTasks]);
 
   const pendingApprovals = useMemo(() => {
     if (!thread) return [];
@@ -4552,6 +4589,7 @@ export interface RightFloatingDockProps {
   onMentionBot?: (botName: string) => void;
   onInsertText?: (text: string) => void;
   focusedBotId?: string | null;
+  focusedTaskId?: string | null;
   focusedDocId?: string | null;
   focusedDocNonce?: number;
   pendingTerminalCommand?: { id: number; command: string } | null;
@@ -4576,6 +4614,7 @@ export function RightFloatingDock({
   onMentionBot,
   onInsertText,
   focusedBotId,
+  focusedTaskId,
   focusedDocId,
   focusedDocNonce,
   pendingTerminalCommand,
@@ -4583,8 +4622,20 @@ export function RightFloatingDock({
 }: RightFloatingDockProps) {
   const { snapshot, activeThreadId } = useAppState();
   const [internalScreenSubTab, setInternalScreenSubTab] = useState<ScreenSubTab>("browser");
+  const [internalFocusedTask, setInternalFocusedTask] = useState<{ target: string; nonce: number } | null>(null);
   const resolvedScreenSubTab = onSelectScreenSubTab ? activeScreenSubTab : internalScreenSubTab;
   const handleSelectScreenSubTab = onSelectScreenSubTab ?? setInternalScreenSubTab;
+
+  useEffect(() => {
+    const onFocusTask = (ev: Event) => {
+      const target = (ev as CustomEvent<{ target?: string }>).detail?.target?.trim();
+      if (!target) return;
+      setInternalFocusedTask({ target, nonce: Date.now() });
+      onSelectSection("tasks");
+    };
+    window.addEventListener(DOCK_FOCUS_TASK_EVENT, onFocusTask);
+    return () => window.removeEventListener(DOCK_FOCUS_TASK_EVENT, onFocusTask);
+  }, [onSelectSection]);
 
   const thread = useMemo(
     () => snapshot.threads.find((t) => t.id === activeThreadId) ?? snapshot.threads[0],
@@ -4786,7 +4837,11 @@ export function RightFloatingDock({
           ) : null}
 
           {activeSection === "tasks" && !isFriendDm ? (
-            <InlineTasksPanel focusedBotId={focusedBotId} />
+            <InlineTasksPanel
+              focusedBotId={focusedBotId}
+              focusedTaskTarget={internalFocusedTask?.target ?? focusedTaskId ?? null}
+              focusedTaskNonce={internalFocusedTask?.nonce ?? 0}
+            />
           ) : null}
 
           {activeSection === "screen" && !isFriendDm ? (

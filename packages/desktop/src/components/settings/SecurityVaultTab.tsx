@@ -1,7 +1,8 @@
 import { Button, Switch } from "@3pace/ui";
-import { Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Globe, Plus, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { MaskedVaultKeyClient, UserSettingsClient } from "../../lib/api.ts";
+import { loginVaultApi, type SavedSiteCredentialItem } from "../../lib/loginVaultApi.ts";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
 export function SecurityVaultTab({
@@ -22,6 +23,30 @@ export function SecurityVaultTab({
   const [keyValue, setKeyValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [siteCreds, setSiteCreds] = useState<SavedSiteCredentialItem[]>([]);
+  const [removingOrigin, setRemovingOrigin] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void loginVaultApi.listSiteCredentials().then((items) => {
+      if (active) setSiteCreds(items);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRemoveSiteCred = async (origin: string) => {
+    setRemovingOrigin(origin);
+    try {
+      const res = await loginVaultApi.removeSiteCredential(origin);
+      if (res.ok) {
+        setSiteCreds((prev) => prev.filter((item) => item.origin !== origin));
+      }
+    } finally {
+      setRemovingOrigin(null);
+    }
+  };
 
   const handleAdd = async () => {
     if (!keyName.trim() || !keyValue.trim()) return;
@@ -146,6 +171,47 @@ export function SecurityVaultTab({
                 <Plus size={13} /> 添加密钥
               </Button>
             </div>
+          )}
+        </div>
+      </SettingsGroup>
+
+      <SettingsGroup title="已保存的网站登录凭据" hint="仅存本机加密保险箱">
+        <div className="flex flex-col divide-y" style={{ borderColor: "var(--edge-hairline)" }}>
+          {siteCreds.length === 0 ? (
+            <div className="py-3" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+              尚未保存网站登录凭据
+            </div>
+          ) : (
+            siteCreds.map((cred) => (
+              <div
+                key={cred.origin}
+                className="flex items-center justify-between gap-2 py-2.5"
+                style={{ borderColor: "var(--edge-hairline)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Globe size={13} className="shrink-0" style={{ color: "var(--ink-tertiary)" }} />
+                  <div className="min-w-0">
+                    <div className="truncate font-mono-code" style={{ fontSize: 12.5, fontWeight: 550, color: "var(--ink-primary)" }}>
+                      {cred.origin}
+                    </div>
+                    <div className="truncate" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                      {cred.username ? `${cred.username} · ` : ""}
+                      保存于 {new Date(cred.savedAt).toLocaleDateString()}
+                    </div>
+                  </div>
+                </div>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={removingOrigin === cred.origin}
+                  onClick={() => void handleRemoveSiteCred(cred.origin)}
+                  title="清除此站点凭据"
+                >
+                  <Trash2 size={13} />
+                  清除
+                </Button>
+              </div>
+            ))
           )}
         </div>
       </SettingsGroup>

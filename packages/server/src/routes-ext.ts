@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -128,6 +129,7 @@ import {
   createBrowserProfile,
   dispatchLiveBrowserAction,
   getLiveBrowserCookies,
+  getLiveBrowserRoomUrl,
   getLiveBrowserStatus,
   launchLiveBrowser,
   listBrowserProfiles,
@@ -135,6 +137,7 @@ import {
   openLiveBrowserHeaded,
   stopLiveBrowser,
 } from "./runtime/live-browser.ts";
+import { classifySensitiveBrowserAction } from "./runtime/browser-sensitive-guard.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import {
   cancelInterviewSession,
@@ -185,9 +188,25 @@ import {
 import {
   composioToolkitsApiBase,
   getComposioStatus,
+  hasConnectedComposioEmailSync,
   loadComposioConfig,
   relayComposioMcp,
 } from "./runtime/composio.ts";
+import {
+  getSiteCredential,
+  listSiteCredentials,
+  normalizeCredentialOrigin,
+  removeSiteCredential,
+  saveSiteCredential,
+} from "./runtime/credential-vault.ts";
+import {
+  AUTO_OTP_PERMISSION_KV_KEY,
+  createStoreOtpResolverDeps,
+  resolveOtp,
+  resolveOtpChallenge,
+} from "./runtime/otp-resolver.ts";
+import { resolveRequestActor, type VaultActor } from "./vault/doc-access.ts";
+import type { RemoteAccessConfig } from "./runtime/remote-access.ts";
 import {
   type LoginChallengeField,
   createEmailSendConfirmCard,
@@ -399,43 +418,6 @@ function extractSentEmailMessageId(payload: unknown): string | null {
   ];
   for (const c of candidates) {
     if (typeof c === "string" && c.trim()) return c.trim();
-  }
-  return null;
-}
-
-function extractSixDigitOtpFromComposioPayload(payload: unknown): string | null {
-  const texts: string[] = [];
-  const collect = (node: unknown, depth = 0): void => {
-    if (depth > 6 || node === null || node === undefined) return;
-    if (typeof node === "string") {
-      const trimmed = node.trim();
-      if (!trimmed) return;
-      if ((trimmed.startsWith("{") || trimmed.startsWith("[")) && depth < 4) {
-        try {
-          collect(JSON.parse(trimmed), depth + 1);
-          return;
-        } catch {
-          // treat as plain text
-        }
-      }
-      texts.push(trimmed);
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (const item of node.slice(0, 10)) collect(item, depth + 1);
-      return;
-    }
-    if (typeof node === "object") {
-      const obj = node as Record<string, unknown>;
-      for (const key of ["subject", "snippet", "messageText", "body", "text", "preview", "messages", "emails", "items", "data", "result", "content"]) {
-        if (key in obj) collect(obj[key], depth + 1);
-      }
-    }
-  };
-  collect(payload);
-  for (const t of texts) {
-    const m = t.match(/\b(\d{6})\b/);
-    if (m?.[1]) return m[1];
   }
   return null;
 }
@@ -1362,11 +1344,68 @@ function ensureStartupFilesMirrorScheduled(store: ThreePaceStore): void {
   scheduleFilesMirrorSync(store, 1500);
 }
 
+export interface ExtRouteRequestContext {
+  req?: IncomingMessage;
+  url?: URL;
+  remoteAccess?: RemoteAccessConfig;
+  actor?: VaultActor;
+}
+
+function requireTrustedLocalOwner(
+  store: ThreePaceStore,
+  pathname: string,
+  reqCtx?: ExtRouteRequestContext,
+): { ok: true } | { ok: false; status: number; payload: Record<string, unknown> } {
+  let actor: VaultActor | null = null;
+  if (reqCtx?.req) {
+    const reqUrl = reqCtx.url ?? new URL(reqCtx.req.url || pathname, "http://127.0.0.1");
+    const remoteAccess: RemoteAccessConfig = reqCtx.remoteAccess ?? {
+      tunnelEnabled: false,
+      customDomain: "",
+      pairToken: "",
+      requireLanAuth: false,
+      remoteControlEnabled: false,
+      pairedDevices: [],
+    };
+    actor = resolveRequestActor(store.getSnapshotReadOnly(), reqCtx.req, reqUrl, remoteAccess);
+  } else if (reqCtx?.actor) {
+    actor = reqCtx.actor;
+  }
+  if (actor && (actor.untrusted || !actor.isLocal || Boolean(actor.botId))) {
+    return {
+      ok: false,
+      status: actor.untrusted ? 401 : 403,
+      payload: {
+        ok: false,
+        code: actor.untrusted ? "PAIRING_REQUIRED" : "OWNER_AUTH_REQUIRED",
+        error: "仅允许本机受信任的所有者访问凭据与登录提交接口",
+      },
+    };
+  }
+  return { ok: true };
+}
+
+function resolveBrowserGateBotId(
+  store: ThreePaceStore,
+  body: Record<string, unknown>,
+  botNameArg: string,
+): string {
+  const explicitBotId = typeof body.botId === "string" && body.botId.trim() ? body.botId.trim() : "";
+  if (explicitBotId) return explicitBotId;
+  const snap = store.getSnapshotReadOnly();
+  if (botNameArg) {
+    const byName = snap.bots.find((b) => b.name === botNameArg);
+    if (byName) return byName.id;
+  }
+  return snap.me.assistantBotId || snap.bots[0]?.id || "bot_assistant";
+}
+
 export async function handleExtendedGetRoute(
   store: ThreePaceStore,
   p2p: IrohP2pEngine | undefined,
   pathname: string,
   searchParams?: URLSearchParams,
+  reqCtx?: ExtRouteRequestContext,
 ): Promise<ExtRouteResult> {
   ensureStartupFilesMirrorScheduled(store);
   const [cleanPath, inlineQuery] = pathname.split("?", 2);
@@ -2028,14 +2067,24 @@ export async function handleExtendedGetRoute(
     const rawFormat = qs?.get("format");
     const rawQuality = qs?.get("quality");
     const roomId = qs?.get("roomId") || undefined;
+    const revealScreen = qs?.get("revealScreen") === "true" || qs?.get("revealScreen") === "1";
     const format = rawFormat === "png" ? "png" : "jpeg";
     const quality = rawQuality ? Number(rawQuality) : undefined;
     const res = await captureLiveBrowserScreenshot({
       format,
       ...(typeof quality === "number" && Number.isFinite(quality) ? { quality } : {}),
       ...(roomId ? { roomId } : {}),
+      ...(revealScreen ? { revealScreen: true } : {}),
     });
     return { handled: true, status: res.ok ? 200 : 400, payload: res };
+  }
+  if (cleanPath === "/api/site-credentials") {
+    const auth = requireTrustedLocalOwner(store, cleanPath, reqCtx);
+    if (!auth.ok) {
+      return { handled: true, status: auth.status, payload: auth.payload };
+    }
+    const credentials = listSiteCredentials(store.dataDir);
+    return { handled: true, status: 200, payload: { ok: true, credentials } };
   }
   if (cleanPath === "/api/browser/profiles") {
     const roomId = (searchParams ?? query)?.get("roomId") || undefined;
@@ -2085,6 +2134,7 @@ export async function handleExtendedMutationRoute(
   body: Record<string, unknown>,
   matchPath: (p: string, pat: string) => Record<string, string> | null,
   p2pSync?: P2pSyncCoordinator,
+  reqCtx?: ExtRouteRequestContext,
 ): Promise<ExtRouteResult> {
   if (method === "POST" && pathname === "/api/engines/config") {
     const engines = saveEngineConfig(store.dataDir, body as SaveEngineConfigInput);
@@ -5330,12 +5380,49 @@ export async function handleExtendedMutationRoute(
     const roomIdArg = typeof body.roomId === "string" && body.roomId.trim() ? body.roomId.trim() : "";
     const botNameArg = typeof body.botName === "string" && body.botName.trim() ? body.botName.trim() : "";
     const navUrl = String(body.url ?? "").trim();
+    const revealScreen = body.revealScreen === true;
+    const approvedCardId =
+      typeof body.approvedCardId === "string" && body.approvedCardId.trim()
+        ? body.approvedCardId.trim()
+        : undefined;
+    const sensitiveNav = classifySensitiveBrowserAction("browser_navigate", body, navUrl);
+    if (sensitiveNav) {
+      const gateArgs: Record<string, unknown> = { ...body };
+      delete gateArgs.approvedCardId;
+      const gate = invokeRegisteredTool(store, {
+        tool: "browser_navigate",
+        botId: resolveBrowserGateBotId(store, body, botNameArg),
+        ...(roomIdArg ? { threadId: roomIdArg } : {}),
+        ...(approvedCardId ? { approvedCardId } : {}),
+        args: gateArgs,
+        _skipAsyncDispatch: true,
+      });
+      if (!gate.ok) {
+        const card = gate.actionCard as { id?: string; sensitiveAction?: unknown } | undefined;
+        return {
+          handled: true,
+          status: 403,
+          payload: {
+            ok: false,
+            requiresApproval: true,
+            cardId: card?.id ?? null,
+            status: gate.status,
+            code: gate.code,
+            reason: gate.reason,
+            sensitiveAction: card?.sensitiveAction ?? null,
+            actionCard: gate.actionCard,
+            needsYou: gate.needsYou,
+          },
+        };
+      }
+    }
     const res = await navigateLiveBrowser(navUrl, store.dataDir, {
       ...(roomIdArg ? { roomId: roomIdArg } : {}),
       ...(typeof body.tabId === "string" && body.tabId.trim() ? { tabId: body.tabId.trim() } : {}),
       ...(botNameArg ? { botName: botNameArg } : {}),
+      revealScreen,
     });
-    if (res.ok && roomIdArg) {
+    if (res.ok && roomIdArg && revealScreen) {
       const targetUrl = res.url || navUrl;
       store.mutate("shared_screen_auto_open", (draft) => {
         const grp = draft.groups.find((g) => g.threadId === roomIdArg || g.id === roomIdArg);
@@ -5356,12 +5443,57 @@ export async function handleExtendedMutationRoute(
     const roomIdArg = typeof body.roomId === "string" && body.roomId.trim() ? body.roomId.trim() : "";
     const botNameArg = typeof body.botName === "string" && body.botName.trim() ? body.botName.trim() : "";
     const actionArg = typeof body.action === "string" ? body.action.trim() : "";
+    const revealScreen = body.revealScreen === true;
+    const approvedCardId =
+      typeof body.approvedCardId === "string" && body.approvedCardId.trim()
+        ? body.approvedCardId.trim()
+        : undefined;
+    const currentUrl =
+      getLiveBrowserRoomUrl(roomIdArg) ||
+      (typeof body.pageUrl === "string" && body.pageUrl.trim()) ||
+      (typeof body.url === "string" && body.url.trim()) ||
+      "";
+    const sensitiveAct = classifySensitiveBrowserAction("browser_action", body, currentUrl);
+    if (sensitiveAct) {
+      const gateArgs: Record<string, unknown> = { ...body };
+      delete gateArgs.approvedCardId;
+      const gate = invokeRegisteredTool(store, {
+        tool: "browser_action",
+        botId: resolveBrowserGateBotId(store, body, botNameArg),
+        ...(roomIdArg ? { threadId: roomIdArg } : {}),
+        ...(approvedCardId ? { approvedCardId } : {}),
+        args: gateArgs,
+        _skipAsyncDispatch: true,
+      });
+      if (!gate.ok) {
+        const card = gate.actionCard as { id?: string; sensitiveAction?: unknown } | undefined;
+        return {
+          handled: true,
+          status: 403,
+          payload: {
+            ok: false,
+            requiresApproval: true,
+            cardId: card?.id ?? null,
+            status: gate.status,
+            code: gate.code,
+            reason: gate.reason,
+            sensitiveAction: card?.sensitiveAction ?? null,
+            actionCard: gate.actionCard,
+            needsYou: gate.needsYou,
+          },
+        };
+      }
+    }
     const res = await dispatchLiveBrowserAction(
-      body as unknown as Parameters<typeof dispatchLiveBrowserAction>[0],
+      {
+        ...(body as unknown as Parameters<typeof dispatchLiveBrowserAction>[0]),
+        revealScreen,
+      },
       store.dataDir,
     );
     if (
       res.ok &&
+      revealScreen &&
       roomIdArg &&
       botNameArg &&
       actionArg &&
@@ -5771,17 +5903,119 @@ export async function handleExtendedMutationRoute(
     };
   }
 
+  if (method === "DELETE" && pathname === "/api/site-credentials") {
+    const auth = requireTrustedLocalOwner(store, pathname, reqCtx);
+    if (!auth.ok) {
+      return { handled: true, status: auth.status, payload: auth.payload };
+    }
+    const rawOrigin = typeof body.origin === "string" ? body.origin.trim() : "";
+    if (!rawOrigin) {
+      return { handled: true, status: 400, payload: { ok: false, error: "缺少 origin 参数" } };
+    }
+    const removed = removeSiteCredential(store.dataDir, rawOrigin);
+    return { handled: true, status: 200, payload: { ok: true, removed } };
+  }
+
+  const deleteSiteCredParams =
+    method === "DELETE" ? matchPath(pathname, "/api/site-credentials/:origin") : null;
+  if (deleteSiteCredParams?.origin) {
+    const auth = requireTrustedLocalOwner(store, pathname, reqCtx);
+    if (!auth.ok) {
+      return { handled: true, status: auth.status, payload: auth.payload };
+    }
+    const decodedOrigin = decodeURIComponent(deleteSiteCredParams.origin);
+    const removed = removeSiteCredential(store.dataDir, decodedOrigin);
+    return { handled: true, status: 200, payload: { ok: true, removed } };
+  }
+
   if (method === "POST" && pathname === "/api/cards/login-challenge") {
+    const rawFields = Array.isArray(body.fields) ? (body.fields as LoginChallengeField[]) : undefined;
+    const rawOtpMode =
+      body.otpMode === "otp_permission" || body.otpMode === "otp_manual" || body.otpMode === "credentials"
+        ? body.otpMode
+        : undefined;
+    const rawSiteName = typeof body.siteName === "string" ? body.siteName : "";
+    const rawUrl = typeof body.url === "string" ? body.url : "";
+    const rawEmailHint = typeof body.emailHint === "string" ? body.emailHint : undefined;
+    const rawThreadId = typeof body.threadId === "string" ? body.threadId : undefined;
+    const hasOtpField = Boolean(rawFields?.some((f) => f && f.kind === "otp"));
+    const isOtpChallenge = hasOtpField || rawOtpMode === "otp_permission" || rawOtpMode === "otp_manual";
+
+    let resolvedOtpMode: "credentials" | "otp_permission" | "otp_manual" | undefined = rawOtpMode;
+    let resolvedOtpSourceHint = typeof body.otpSourceHint === "string" ? body.otpSourceHint : undefined;
+    let resolvedCanFetchEmailOtp = body.canFetchEmailOtp === true;
+
+    if (isOtpChallenge) {
+      const otpResult = await resolveOtpChallenge(
+        store,
+        {
+          emailHint: rawEmailHint,
+          siteName: rawSiteName || rawUrl,
+        },
+        {
+          hasConnectedGmail: () => hasConnectedComposioEmailSync(store),
+          fetchGmailMessages: (query) =>
+            executeComposioGmailTool(store, "GMAIL_FETCH_EMAILS", {
+              query,
+              max_results: 5,
+              include_payload: true,
+            }),
+        },
+      );
+      if (otpResult.status === "auto_filled") {
+        const otpFieldName = rawFields?.find((f) => f.kind === "otp")?.name ?? "otp";
+        const targetOrigin = normalizeCredentialOrigin(rawUrl || rawSiteName);
+        const roomId = rawThreadId?.trim() || "default";
+        const liveOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(roomId));
+        if (targetOrigin && liveOrigin && liveOrigin === targetOrigin) {
+          void dispatchLiveBrowserAction(
+            {
+              action: "type",
+              selector: `input[name="${otpFieldName}"], input[id="${otpFieldName}"], input[autocomplete="one-time-code"]`,
+              text: otpResult.code,
+              roomId,
+              expectedOrigin: targetOrigin,
+              revealScreen: false,
+            },
+            store.dataDir,
+          ).catch(() => {});
+        }
+        return {
+          handled: true,
+          status: 200,
+          payload: {
+            ok: true,
+            status: "executed",
+            otpAutoFilled: true,
+            tier: 1,
+            sourceLabel: otpResult.sourceLabel,
+            filledFields: [otpFieldName],
+          },
+        };
+      }
+      if (otpResult.status === "permission_required") {
+        resolvedOtpMode = "otp_permission";
+        resolvedOtpSourceHint = otpResult.otpSourceHint;
+        resolvedCanFetchEmailOtp = true;
+      } else {
+        resolvedOtpMode = "otp_manual";
+        resolvedCanFetchEmailOtp = false;
+      }
+    }
+
     const res = createLoginChallengeCard(store, {
-      threadId: typeof body.threadId === "string" ? body.threadId : undefined,
+      threadId: rawThreadId,
       botId: typeof body.botId === "string" ? body.botId : undefined,
       appId: typeof body.appId === "string" ? body.appId : undefined,
-      siteName: typeof body.siteName === "string" ? body.siteName : "",
-      url: typeof body.url === "string" ? body.url : "",
-      fields: Array.isArray(body.fields) ? (body.fields as LoginChallengeField[]) : undefined,
-      canFetchEmailOtp: body.canFetchEmailOtp === true,
-      emailHint: typeof body.emailHint === "string" ? body.emailHint : undefined,
+      siteName: rawSiteName,
+      url: rawUrl,
+      fields: rawFields,
+      canFetchEmailOtp: resolvedCanFetchEmailOtp,
+      emailHint: rawEmailHint,
       actionSummary: typeof body.actionSummary === "string" ? body.actionSummary : undefined,
+      rememberable: body.rememberable !== false,
+      otpMode: resolvedOtpMode,
+      otpSourceHint: resolvedOtpSourceHint,
     });
     if (!res.ok) {
       return { handled: true, status: 400, payload: res };
@@ -5792,13 +6026,19 @@ export async function handleExtendedMutationRoute(
   const submitLoginCardParams =
     method === "POST" ? matchPath(pathname, "/api/cards/:cardId/submit-login") : null;
   if (submitLoginCardParams?.cardId) {
+    const auth = requireTrustedLocalOwner(store, pathname, reqCtx);
+    if (!auth.ok) {
+      return { handled: true, status: auth.status, payload: auth.payload };
+    }
     const cardId = decodeURIComponent(submitLoginCardParams.cardId);
     const snapNow = store.getSnapshot();
     let existingCard: import("@3pace/shared").ActionCardPayload | null = null;
-    for (const msgs of Object.values(snapNow.messagesByThread ?? {})) {
+    let cardThreadId = "default";
+    for (const [tid, msgs] of Object.entries(snapNow.messagesByThread ?? {})) {
       for (const m of msgs ?? []) {
         if (m.actionCard?.id === cardId) {
           existingCard = m.actionCard;
+          cardThreadId = tid;
           break;
         }
       }
@@ -5807,41 +6047,193 @@ export async function handleExtendedMutationRoute(
     if (!existingCard || existingCard.kind !== "login_challenge") {
       return { handled: true, status: 404, payload: { ok: false, error: `Login challenge card not found: ${cardId}` } };
     }
+    if (existingCard.status !== "pending") {
+      return {
+        handled: true,
+        status: 409,
+        payload: {
+          ok: false,
+          code: "CARD_ALREADY_RESOLVED",
+          error: `登录卡状态为 ${existingCard.status}，不可重复提交`,
+          cardId,
+          status: existingCard.status,
+        },
+      };
+    }
+
+    const challenge = existingCard.loginChallenge;
+    const action = typeof body.action === "string" ? body.action.trim() : "submit";
+    const targetOrigin = normalizeCredentialOrigin(challenge?.url || challenge?.siteName || "");
+
+    if (action === "cancel") {
+      const waiter = pendingLoginChallengeWaiters.get(cardId);
+      if (waiter) {
+        pendingLoginChallengeWaiters.delete(cardId);
+        waiter({ ok: false, values: {}, otpFetched: false });
+      }
+      const updated = store.mutate("login_challenge_cancelled", (snap) => {
+        for (const msgs of Object.values(snap.messagesByThread ?? {})) {
+          for (const m of msgs ?? []) {
+            if (m.actionCard?.id === cardId) {
+              m.actionCard.status = "denied";
+              m.actionCard.resolvedAt = Date.now();
+              snap.needsYou = snap.needsYou.filter((n) => n.actionCardId !== cardId);
+              return m.actionCard;
+            }
+          }
+        }
+        return null;
+      });
+      return { handled: true, status: 200, payload: { ok: true, status: "denied", cardId, card: updated } };
+    }
+
+    if (action === "clear_saved") {
+      const removed = targetOrigin ? removeSiteCredential(store.dataDir, targetOrigin) : false;
+      const updated = store.mutate("login_challenge_saved_cleared", (snap) => {
+        for (const msgs of Object.values(snap.messagesByThread ?? {})) {
+          for (const m of msgs ?? []) {
+            if (m.actionCard?.id === cardId && m.actionCard.loginChallenge) {
+              m.actionCard.loginChallenge.savedCredential = null;
+              return m.actionCard;
+            }
+          }
+        }
+        return null;
+      });
+      return { handled: true, status: 200, payload: { ok: true, cleared: removed, cardId, card: updated } };
+    }
 
     // Strictly in-memory credential bag — NEVER persisted to SQLite, snapshot, or message text.
     const memValues: Record<string, string> = {};
-    if (body.values && typeof body.values === "object" && !Array.isArray(body.values)) {
-      for (const [k, v] of Object.entries(body.values as Record<string, unknown>)) {
+    const rawCredBag =
+      (body.values && typeof body.values === "object" && !Array.isArray(body.values)
+        ? (body.values as Record<string, unknown>)
+        : null) ??
+      (body.credentials && typeof body.credentials === "object" && !Array.isArray(body.credentials)
+        ? (body.credentials as Record<string, unknown>)
+        : null);
+    if (rawCredBag) {
+      for (const [k, v] of Object.entries(rawCredBag)) {
         if (typeof v === "string") {
           memValues[k] = v;
         }
       }
     }
 
-    let otpFetched = false;
-    const challenge = existingCard.loginChallenge;
-    if (body.fetchEmailOtp === true && challenge) {
-      const hintParts: string[] = [];
-      if (challenge.emailHint?.trim()) hintParts.push(challenge.emailHint.trim());
-      if (challenge.siteName?.trim()) hintParts.push(challenge.siteName.trim());
-      const query = `${hintParts.join(" ")} newer_than:1d`.trim();
-      const otpRes = await executeComposioGmailTool(store, "GMAIL_FETCH_EMAILS", {
-        query,
-        max_results: 5,
-        include_payload: false,
-      });
-      if (otpRes.ok) {
-        const otpCode = extractSixDigitOtpFromComposioPayload(otpRes.data);
-        if (otpCode) {
-          const otpField = challenge.fields.find((f) => f.kind === "otp")?.name ?? "otp";
-          memValues[otpField] = otpCode;
-          otpFetched = true;
+    if (action === "use_saved") {
+      if (!targetOrigin) {
+        return { handled: true, status: 400, payload: { ok: false, error: "无法识别站点域名" } };
+      }
+      const saved = getSiteCredential(store.dataDir, targetOrigin);
+      if (!saved) {
+        return { handled: true, status: 404, payload: { ok: false, error: "未找到已保存的账号凭据" } };
+      }
+      const emailField = challenge?.fields.find((f) => f.kind === "email" || f.kind === "username")?.name ?? "email";
+      const passField = challenge?.fields.find((f) => f.kind === "password")?.name ?? "password";
+      if (saved.username) memValues[emailField] = saved.username;
+      if (saved.password) memValues[passField] = saved.password;
+      if (saved.extra) {
+        for (const [k, v] of Object.entries(saved.extra)) {
+          if (typeof v === "string" && !(k in memValues)) memValues[k] = v;
         }
       }
     }
 
-    let domDispatched = 0;
-    if (challenge?.appId) {
+    let otpFetched = false;
+    const wantsEmailOtp =
+      action === "fetch_email_otp" || body.fetchEmailOtp === true || body.authorizeEmailOtp === true;
+    if (wantsEmailOtp && challenge) {
+      if (body.alwaysAllowOtp === true) {
+        store.setKv(AUTO_OTP_PERMISSION_KV_KEY, { enabled: true, updatedAt: Date.now() });
+      }
+      const otpDeps = createStoreOtpResolverDeps(store, {
+        hasConnectedGmail: () => hasConnectedComposioEmailSync(store),
+        fetchGmailMessages: (query) =>
+          executeComposioGmailTool(store, "GMAIL_FETCH_EMAILS", {
+            query,
+            max_results: 5,
+            include_payload: true,
+          }),
+      });
+      const otpResult = await resolveOtp(
+        {
+          emailHint: challenge.emailHint,
+          siteName: challenge.siteName,
+          allowOnce: true,
+        },
+        otpDeps,
+      );
+      if (otpResult.status === "auto_filled") {
+        const otpField = challenge.fields.find((f) => f.kind === "otp")?.name ?? "otp";
+        memValues[otpField] = otpResult.code;
+        otpFetched = true;
+      } else {
+        // Transition card to Tier 3 manual input so user can enter OTP directly
+        store.mutate("login_challenge_otp_manual_fallback", (snap) => {
+          for (const msgs of Object.values(snap.messagesByThread ?? {})) {
+            for (const m of msgs ?? []) {
+              if (m.actionCard?.id === cardId && m.actionCard.loginChallenge) {
+                m.actionCard.loginChallenge.otpMode = "otp_manual";
+                if (!m.actionCard.loginChallenge.fields.some((f) => f.kind === "otp")) {
+                  m.actionCard.loginChallenge.fields.push({
+                    name: "otp",
+                    label: "验证码",
+                    kind: "otp",
+                    required: true,
+                  });
+                }
+                return;
+              }
+            }
+          }
+        });
+        return {
+          handled: true,
+          status: 200,
+          payload: {
+            ok: false,
+            otpFetched: false,
+            otpMode: "otp_manual",
+            error: "未在最近 10 分钟邮件中找到验证码，请手动输入",
+          },
+        };
+      }
+    }
+
+    // Save to encrypted local credential vault ONLY when user explicitly ticks remember === true
+    if (action === "submit" && body.remember === true && targetOrigin) {
+      const usernameVal =
+        memValues.email ||
+        memValues.username ||
+        memValues.account ||
+        Object.entries(memValues).find(([k]) =>
+          challenge?.fields.some((f) => f.name === k && (f.kind === "email" || f.kind === "username")),
+        )?.[1];
+      const passwordVal =
+        memValues.password ||
+        Object.entries(memValues).find(([k]) =>
+          challenge?.fields.some((f) => f.name === k && f.kind === "password"),
+        )?.[1];
+      if (usernameVal || passwordVal) {
+        try {
+          saveSiteCredential(store.dataDir, {
+            origin: targetOrigin,
+            ...(usernameVal ? { username: usernameVal } : {}),
+            ...(passwordVal !== undefined ? { password: passwordVal } : {}),
+          });
+        } catch {
+          // Non-fatal: do not block login submission if vault write fails
+        }
+      }
+    }
+
+    // NEVER broadcast plaintext passwords/OTPs via SSE (mini_app_dom_cmd).
+    // Deliver credentials ONLY through:
+    //   1) Direct server-side live browser fill (verified exact origin match), and/or
+    //   2) Direct in-memory waiter registered via waitForLoginChallenge(cardId).
+    let browserFilled = 0;
+    const liveBrowserOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(cardThreadId));
+    if (targetOrigin && liveBrowserOrigin && liveBrowserOrigin === targetOrigin && challenge) {
       for (const [fieldName, fieldVal] of Object.entries(memValues)) {
         if (!fieldVal) continue;
         const fieldDef = challenge.fields.find((f) => f.name === fieldName);
@@ -5850,30 +6242,62 @@ export async function handleExtendedMutationRoute(
             ? `input[type="password"], input[name="${fieldName}"]`
             : fieldDef?.kind === "email"
               ? `input[type="email"], input[name="${fieldName}"]`
-              : `input[name="${fieldName}"], input[id="${fieldName}"]`;
+              : fieldDef?.kind === "otp"
+                ? `input[name="${fieldName}"], input[id="${fieldName}"], input[autocomplete="one-time-code"]`
+                : `input[name="${fieldName}"], input[id="${fieldName}"]`;
         try {
-          await dispatchMiniAppDomCommand(
-            store,
-            challenge.appId,
+          const fillRes = await dispatchLiveBrowserAction(
             {
               action: "type",
               selector,
               text: fieldVal,
+              roomId: cardThreadId,
+              expectedOrigin: targetOrigin,
+              revealScreen: false,
             },
-            process.env.THREE_PACE_TEST_MODE === "1" ? 500 : 2_000,
+            store.dataDir,
           );
-          domDispatched += 1;
+          if (fillRes.ok) {
+            browserFilled += 1;
+          }
         } catch {
-          // Non-fatal when no live WebView is attached
+          // Non-fatal: waiter may still deliver credentials
         }
       }
     }
 
     const filledFields = Object.keys(memValues);
+    let waiterDelivered = false;
     const waiter = pendingLoginChallengeWaiters.get(cardId);
     if (waiter) {
       pendingLoginChallengeWaiters.delete(cardId);
-      waiter({ ok: true, values: { ...memValues }, otpFetched });
+      const deliveryCopy = { ...memValues };
+      waiter({ ok: true, values: deliveryCopy, otpFetched });
+      waiterDelivered = true;
+      // Wipe delivery copy keys after synchronous waiter invocation
+      for (const k of Object.keys(deliveryCopy)) {
+        deliveryCopy[k] = "";
+        delete deliveryCopy[k];
+      }
+    }
+    // Always wipe in-memory secrets/OTPs immediately after use
+    for (const k of Object.keys(memValues)) {
+      memValues[k] = "";
+      delete memValues[k];
+    }
+
+    if (!waiterDelivered && browserFilled === 0) {
+      return {
+        handled: true,
+        status: 409,
+        payload: {
+          ok: false,
+          code: "DELIVERY_UNCONFIRMED",
+          error: "未能将凭据投递到等待中的登录会话或域名匹配的活动浏览器，卡片保持待处理状态",
+          cardId,
+          delivered: false,
+        },
+      };
     }
 
     const updated = store.mutate("login_challenge_submitted", (snap) => {
@@ -5899,7 +6323,8 @@ export async function handleExtendedMutationRoute(
         cardId,
         otpFetched,
         filledFields,
-        domDispatched,
+        browserFilled,
+        waiterDelivered,
         card: updated,
       },
     };

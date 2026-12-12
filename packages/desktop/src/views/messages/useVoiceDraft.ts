@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
+import {
+  connectVoiceStreamWs,
+  fetchVoiceStreamStatus,
+  float32ToPcm16,
+  isVoiceStreamWsEnabled,
+  type VoiceStreamWsHandle,
+} from "../../lib/voiceStreamApi.ts";
 
 export const VOICE_POLISH_ENABLED_KEY = "3pace:voice-polish-enabled";
 export const VOICE_POLISH_MODEL_KEY = "3pace:voice-polish-model";
@@ -27,6 +34,12 @@ export interface UseVoiceDraftResult {
   isRecording: boolean;
   isTranscribing: boolean;
   isPolishing: boolean;
+  /** Active transport mode for the current recording session ("ws" | "batch" | "idle") */
+  transportMode: "ws" | "batch" | "idle";
+  /** False when getUserMedia failed or /api/voice/status reports no STT backend */
+  isAvailable: boolean;
+  /** Tooltip explanation when voice input is unavailable */
+  unavailableReason: string | null;
   /** Human-readable status indicator ("正在聆听…" | "正在转写…" | "梳理润色中…" | null) */
   statusLabel: string | null;
   /** Current live spoken transcript for the active recording session */
@@ -40,6 +53,7 @@ export interface UseVoiceDraftResult {
   startRecording: () => Promise<void>;
   stopRecording: () => void;
   cancelRecording: () => void;
+  interruptStream: () => void;
   toggleRecording: () => Promise<void>;
   /** 1-click undo back to the unedited raw voice draft */
   restoreRawVoiceDraft: () => void;
@@ -146,6 +160,9 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
   const { onDraftChange, onFinalText, getCurrentDraft, language = "zh-CN", onError } = options;
 
   const [voiceState, setVoiceState] = useState<VoiceDraftState>("idle");
+  const [transportMode, setTransportMode] = useState<"ws" | "batch" | "idle">("idle");
+  const [isAvailable, setIsAvailable] = useState<boolean>(true);
+  const [unavailableReason, setUnavailableReason] = useState<string | null>(null);
   const [liveTranscript, setLiveTranscript] = useState("");
   const [lastRawVoiceDraft, setLastRawVoiceDraft] = useState<string | null>(null);
   const [lastPolishedModel, setLastPolishedModel] = useState<string | null>(null);
@@ -174,6 +191,15 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
   const recorderMimeRef = useRef<string>("audio/webm");
   const recorderStoppedPromiseRef = useRef<Promise<Blob | null> | null>(null);
 
+  // WS streaming voice session state (WS first -> batch MediaRecorder fallback)
+  const wsHandleRef = useRef<VoiceStreamWsHandle | null>(null);
+  const wsAudioCtxRef = useRef<AudioContext | null>(null);
+  const wsProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const wsSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const wsFinalTextRef = useRef<string>("");
+  const wsPartialTextRef = useRef<string>("");
+  const wsFinalErrorRef = useRef(false);
+
   // Rolling live-preview fallback state (for Electron / environments where Web Speech stays silent)
   const webSpeechReceivedRef = useRef(false);
   const livePreviewTranscriptRef = useRef("");
@@ -200,8 +226,53 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     onErrorRef.current?.(msg);
   }, []);
 
+  const stopWsAudioCapture = useCallback(() => {
+    const proc = wsProcessorRef.current;
+    wsProcessorRef.current = null;
+    if (proc) {
+      proc.onaudioprocess = null;
+      try {
+        proc.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    const src = wsSourceRef.current;
+    wsSourceRef.current = null;
+    if (src) {
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    const ctx = wsAudioCtxRef.current;
+    wsAudioCtxRef.current = null;
+    if (ctx) {
+      try {
+        void ctx.close();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const closeWsHandle = useCallback(() => {
+    const handle = wsHandleRef.current;
+    wsHandleRef.current = null;
+    if (handle) {
+      handle.close();
+    }
+  }, []);
+
+  const stopWsResources = useCallback(() => {
+    stopWsAudioCapture();
+    closeWsHandle();
+  }, [stopWsAudioCapture, closeWsHandle]);
+
   const releaseMediaResources = useCallback(() => {
     stopLivePreviewTimers();
+    stopWsResources();
 
     const rec = recognitionRef.current;
     recognitionRef.current = null;
@@ -241,7 +312,34 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
         }
       });
     }
-  }, [stopLivePreviewTimers]);
+  }, [stopLivePreviewTimers, stopWsResources]);
+
+  // Check microphone + backend STT status once on mount (never blocks send path)
+  useEffect(() => {
+    let cancelled = false;
+    const hasMedia =
+      typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia);
+    const hasWebSpeech = Boolean(getSpeechRecognitionCtor());
+    if (!hasMedia && !hasWebSpeech) {
+      setIsAvailable(false);
+      setUnavailableReason("当前环境不支持麦克风录音或语音识别");
+      return;
+    }
+    void fetchVoiceStreamStatus().then((status) => {
+      if (cancelled || !status) return;
+      const backendReady = status.ready || status.hasOpenAiFallback;
+      if (!backendReady && !hasWebSpeech) {
+        setIsAvailable(false);
+        setUnavailableReason("未检测到可用的语音识别后端（可在设置 → 语音中配置）");
+      } else {
+        setIsAvailable(true);
+        setUnavailableReason(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -278,6 +376,9 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     livePreviewLastBytesRef.current = 0;
     audioChunksRef.current = [];
     recorderStoppedPromiseRef.current = null;
+    wsFinalTextRef.current = "";
+    wsPartialTextRef.current = "";
+    wsFinalErrorRef.current = false;
 
     setError(null);
     setLiveTranscript("");
@@ -320,12 +421,86 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
         // Use 1s timeslice so audioChunksRef grows continuously for rolling live-preview snapshots
         recorder.start(1000);
       } catch (err) {
+        const msg = err instanceof Error ? err.message : "无法获取麦克风权限";
         if (!SpeechCtor) {
-          const msg = err instanceof Error ? err.message : "无法获取麦克风权限";
+          setIsAvailable(false);
+          setUnavailableReason(`麦克风不可用：${msg}`);
           reportError(msg);
           return;
         }
         // If getUserMedia failed but Web Speech is available, still try Web Speech below
+      }
+    }
+
+    // 1b. Try WebSocket streaming (/api/voice/stream) FIRST; fall back to batch MediaRecorder if unavailable
+    let usingWs = false;
+    if (mediaStreamRef.current && isVoiceStreamWsEnabled()) {
+      const ws = await connectVoiceStreamWs({
+        sampleRate: 16000,
+        language: language.split("-")[0] || "zh",
+        onEvent: (ev) => {
+          if (unmountedRef.current || cancelledRef.current || sid !== sessionIdRef.current) return;
+          if (ev.type === "partial_transcript" && ev.text.trim()) {
+            wsPartialTextRef.current = ev.text.trim();
+            const combined = [wsFinalTextRef.current, wsPartialTextRef.current].filter(Boolean).join(" ").trim();
+            if (combined) {
+              webSpeechReceivedRef.current = true;
+              stopLivePreviewTimers();
+              setLiveTranscript(combined);
+              onDraftChangeRef.current(composeDraft(baseDraftRef.current, combined));
+            }
+          } else if (ev.type === "final_transcript" && ev.text.trim()) {
+            wsFinalTextRef.current = [wsFinalTextRef.current, ev.text.trim()].filter(Boolean).join(" ").trim();
+            wsPartialTextRef.current = "";
+            webSpeechReceivedRef.current = true;
+            stopLivePreviewTimers();
+            setLiveTranscript(wsFinalTextRef.current);
+            onDraftChangeRef.current(composeDraft(baseDraftRef.current, wsFinalTextRef.current));
+          } else if (ev.type === "barge_in") {
+            wsPartialTextRef.current = "";
+          } else if (ev.type === "error" && ev.stage === "final") {
+            wsFinalErrorRef.current = true;
+          }
+        },
+        onClose: () => {
+          if (wsHandleRef.current === ws) {
+            wsHandleRef.current = null;
+            if (!unmountedRef.current && sid === sessionIdRef.current) {
+              setTransportMode("batch");
+            }
+          }
+        },
+      });
+      if (ws && !unmountedRef.current && !cancelledRef.current && sid === sessionIdRef.current && mediaStreamRef.current) {
+        try {
+          const AudioCtxCtor =
+            window.AudioContext ??
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+          if (AudioCtxCtor) {
+            const audioCtx = new AudioCtxCtor();
+            const source = audioCtx.createMediaStreamSource(mediaStreamRef.current);
+            const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+            processor.onaudioprocess = (ev) => {
+              if (!ws.isOpen()) return;
+              const channel = ev.inputBuffer.getChannelData(0);
+              const pcm16 = float32ToPcm16(channel, audioCtx.sampleRate, 16000);
+              if (pcm16.length > 0) ws.sendPcm16(pcm16);
+            };
+            source.connect(processor);
+            processor.connect(audioCtx.destination);
+            wsHandleRef.current = ws;
+            wsAudioCtxRef.current = audioCtx;
+            wsSourceRef.current = source;
+            wsProcessorRef.current = processor;
+            usingWs = true;
+          } else {
+            ws.close();
+          }
+        } catch {
+          ws.close();
+        }
+      } else if (ws) {
+        ws.close();
       }
     }
 
@@ -465,6 +640,7 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     }
 
     if (!unmountedRef.current && sid === sessionIdRef.current) {
+      setTransportMode(usingWs ? "ws" : "batch");
       setVoiceState("recording");
     }
   }, [language, reportError, stopLivePreviewTimers, voiceState]);
@@ -475,6 +651,8 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     const stopPromise = recorderStoppedPromiseRef.current;
 
     stopLivePreviewTimers();
+    // Stop sending new PCM frames immediately, but keep WS open until flush ack completes
+    stopWsAudioCapture();
 
     // Stop recognition & recorder cleanly
     const rec = recognitionRef.current;
@@ -509,6 +687,24 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
       });
     }
 
+    // Flush active WS utterance and await final transcript ack (bounded 3s timeout) before closing WS
+    let wsUsed = false;
+    let wsFlushOk = true;
+    const wsHandle = wsHandleRef.current;
+    if (wsHandle) {
+      wsUsed = true;
+      if (wsHandle.isOpen()) {
+        setVoiceState("transcribing");
+        wsFlushOk = await wsHandle.flush(3000);
+      } else {
+        wsFlushOk = false;
+      }
+      closeWsHandle();
+    }
+    if (wsFinalErrorRef.current) {
+      wsFlushOk = false;
+    }
+
     // Collect audio blob if MediaRecorder was active
     let audioBlob: Blob | null = null;
     if (stopPromise) {
@@ -523,9 +719,13 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
       return;
     }
 
-    // Prefer live Web Speech transcript; seamlessly fall back to server transcribeVoice if empty
-    let rawSpoken = `${finalSpeechRef.current}${interimSpeechRef.current}`.trim();
-    if (!rawSpoken && audioBlob && audioBlob.size > 0) {
+    // Prefer flushed WS stream or live Web Speech transcript; if WS flush timed out/failed or text is empty,
+    // fall back cleanly to complete recorded audio batch transcription even if earlier partial text existed.
+    const wsSpoken = [wsFinalTextRef.current, wsPartialTextRef.current].filter(Boolean).join(" ").trim();
+    const webSpeechSpoken = `${finalSpeechRef.current}${interimSpeechRef.current}`.trim();
+    const needsBatchFallback = (wsUsed && !wsFlushOk) || (!wsSpoken && !webSpeechSpoken);
+    let rawSpoken = wsUsed && !wsFlushOk ? "" : wsSpoken || webSpeechSpoken;
+    if (needsBatchFallback && audioBlob && audioBlob.size > 0) {
       setVoiceState("transcribing");
       try {
         const audioBase64 = await blobToBase64(audioBlob);
@@ -550,11 +750,12 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
       return;
     }
 
-    if (!rawSpoken && livePreviewTranscriptRef.current) {
-      rawSpoken = livePreviewTranscriptRef.current;
+    if (!rawSpoken) {
+      rawSpoken = wsSpoken || webSpeechSpoken || livePreviewTranscriptRef.current;
     }
 
     if (!rawSpoken) {
+      setTransportMode("idle");
       setVoiceState("idle");
       return;
     }
@@ -622,20 +823,26 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     }
 
     if (!unmountedRef.current && sid === sessionIdRef.current) {
+      setTransportMode("idle");
       setVoiceState("idle");
     }
-  }, [language, reportError, stopLivePreviewTimers]);
+  }, [closeWsHandle, language, reportError, stopLivePreviewTimers, stopWsAudioCapture]);
 
   const stopRecording = useCallback(() => {
     if (voiceState !== "recording") return;
     void finalizeRecording();
   }, [finalizeRecording, voiceState]);
 
+  const interruptStream = useCallback(() => {
+    wsHandleRef.current?.interrupt("user");
+  }, []);
+
   const cancelRecording = useCallback(() => {
     cancelledRef.current = true;
     sessionIdRef.current += 1;
     releaseMediaResources();
     setLiveTranscript("");
+    setTransportMode("idle");
     setVoiceState("idle");
     onDraftChangeRef.current(baseDraftRef.current);
   }, [releaseMediaResources]);
@@ -674,6 +881,9 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     isRecording: voiceState === "recording",
     isTranscribing: voiceState === "transcribing",
     isPolishing: voiceState === "polishing",
+    transportMode,
+    isAvailable,
+    unavailableReason,
     statusLabel,
     liveTranscript,
     lastRawVoiceDraft,
@@ -682,6 +892,7 @@ export function useVoiceDraft(options: UseVoiceDraftOptions): UseVoiceDraftResul
     startRecording,
     stopRecording,
     cancelRecording,
+    interruptStream,
     toggleRecording,
     restoreRawVoiceDraft,
     clearRawVoiceDraft,

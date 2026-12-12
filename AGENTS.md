@@ -9,7 +9,7 @@ Whenever modifying `@3pace/mobile`, `@3pace/server`, or releasing `3pace.app`:
 
 ## 2. Unified Hot Bubble & Workflow Attribution Invariant
 - **1 Task = 1 Hot Bubble**: Consecutive messages from the same Bot in one task chain (plan, approval card, workflow `task_card`s, subtasks, continuations, final result) belong inside ONE unified Hot Bubble that stays hot (Bot color halo) while any child workflow/subtask/turn is running, and cools down once all finish.
-- **Completed workflows & subtasks stay expanded**: Do NOT collapse completed workflows or subtasks inside the Hot Bubble; only pre-tool intermediate narration/draft text stays folded inside `已完成 · 查阅 N 项 >`.
+- **Minimal front-desk hot bubble → complete cold bubble**: While a turn runs, show ONE compact front-desk status hot bubble (`real status + elapsed timer` + stop button) with no half-streamed text or heavy inline workflow cards; on finish, swap in place to ONE complete pure-white cold bubble with a collapsed-by-default footer (`工作流 · N 步` and `文件 · N`) that expands inline or focuses the right Task drawer.
 - **Workflow attribution**: `leadBot`, `deliveryBot`, and `agent`/`parallel` nodes MUST prioritize `run.initiatorBotId || net.initiatorBotId` before falling back to group members, and avoid emitting redundant standalone `已全部完成` chat bubbles when a `msg_wfcard_<runId>` task card already exists.
 - **「开工」button**: Only show on Bot messages where `needsStartApproval === true` AND triggered by local user `me` (regardless of local vs remote bot).
 

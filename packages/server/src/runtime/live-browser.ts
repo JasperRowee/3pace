@@ -92,9 +92,25 @@ const state: LiveBrowserState = {
 const roomActiveTargetId = new Map<string, string>();
 const roomBotName = new Map<string, string | null>();
 const roomDetached = new Map<string, boolean>();
-const roomLastAiAction = new Map<string, LiveBrowserAiAction>();
+type LiveBrowserAiActionWithReveal = LiveBrowserAiAction & { reveal?: boolean };
+const roomLastAiAction = new Map<string, LiveBrowserAiActionWithReveal>();
+const roomLastUrl = new Map<string, string>();
 const roomViewportSize = new Map<string, { width: number; height: number }>();
 const tabBotNames = new Map<string, string>();
+
+export function getLiveBrowserRoomUrl(roomId?: string | null): string {
+  return roomLastUrl.get(normalizeRoomId(roomId)) ?? "";
+}
+
+export function setLiveBrowserRoomUrl(roomId: string | null | undefined, url: string): void {
+  const norm = normalizeRoomId(roomId);
+  const trimmed = typeof url === "string" ? url.trim() : "";
+  if (trimmed) {
+    roomLastUrl.set(norm, trimmed);
+  } else {
+    roomLastUrl.delete(norm);
+  }
+}
 
 let launchInFlight: Promise<LiveBrowserStatus> | null = null;
 
@@ -109,7 +125,6 @@ function formatAiActionLabel(
     url?: string;
     x?: number;
     y?: number;
-    text?: string;
     key?: string;
     deltaY?: number;
   },
@@ -127,9 +142,7 @@ function formatAiActionLabel(
       return "Click";
     }
     case "type": {
-      const raw = String(opts?.text ?? "");
-      const preview = raw.slice(0, 24);
-      return `Type "${preview}${raw.length > 24 ? "…" : ""}"`;
+      return "输入文本";
     }
     case "wheel": {
       if (typeof opts?.deltaY === "number" && opts.deltaY !== 0) {
@@ -172,11 +185,12 @@ function recordRoomAiAction(
     y?: number;
     viewportWidth?: number;
     viewportHeight?: number;
+    reveal?: boolean;
   },
-): LiveBrowserAiAction {
+): LiveBrowserAiActionWithReveal {
   const normRoom = normalizeRoomId(roomId);
   const vp = roomViewportSize.get(normRoom) ?? { width: 1280, height: 840 };
-  const entry: LiveBrowserAiAction = {
+  const entry: LiveBrowserAiActionWithReveal = {
     botName: input.botName,
     action: input.action,
     label: input.label,
@@ -184,6 +198,7 @@ function recordRoomAiAction(
     ...(typeof input.y === "number" && Number.isFinite(input.y) ? { y: Math.round(input.y) } : {}),
     viewportWidth: input.viewportWidth ?? vp.width,
     viewportHeight: input.viewportHeight ?? vp.height,
+    reveal: input.reveal === true,
     at: Date.now(),
   };
   roomLastAiAction.set(normRoom, entry);
@@ -1089,9 +1104,10 @@ export async function launchLiveBrowser(
 export async function navigateLiveBrowser(
   url: string,
   dataDir?: string,
-  opts?: { roomId?: string; tabId?: string; botName?: string },
+  opts?: { roomId?: string; tabId?: string; botName?: string; revealScreen?: boolean },
 ): Promise<LiveBrowserStatus> {
   const normRoom = normalizeRoomId(opts?.roomId);
+  const revealScreen = opts?.revealScreen === true;
   const check = validateBrowserUrl(url);
 
   if (!check.ok) {
@@ -1116,6 +1132,8 @@ export async function navigateLiveBrowser(
     };
   }
 
+  roomLastUrl.set(normRoom, check.url);
+
   if (opts?.botName?.trim()) {
     const actingBot = opts.botName.trim();
     roomBotName.set(normRoom, actingBot);
@@ -1123,16 +1141,18 @@ export async function navigateLiveBrowser(
       botName: actingBot,
       action: "navigate",
       label: formatAiActionLabel("navigate", { url: check.url }),
+      reveal: revealScreen,
     });
   }
 
-  // 1. Try the user's live visible <webview> first (also auto-opens BrowserSplitPane in desktop)
+  // 1. Try the user's live visible <webview> first (only auto-opens BrowserSplitPane when revealScreen === true)
   const liveWebviewNav = await callElectronBrowserBridge<LiveBrowserStatus & { attached?: boolean }>(
     "POST",
     "/browser-webview/navigate",
     {
       roomId: normRoom,
       url: check.url,
+      revealScreen,
       ...(opts?.tabId?.trim() ? { tabId: opts.tabId.trim() } : {}),
       ...(opts?.botName ? { botName: opts.botName } : {}),
     },
@@ -1155,6 +1175,7 @@ export async function navigateLiveBrowser(
   const bridged = await callElectronBrowserBridge<LiveBrowserStatus>("POST", "/browser/navigate", {
     roomId: normRoom,
     url: check.url,
+    revealScreen,
     ...(opts?.tabId?.trim() ? { tabId: opts.tabId.trim() } : {}),
     ...(opts?.botName ? { botName: opts.botName } : {}),
   });
@@ -1236,18 +1257,33 @@ export async function captureLiveBrowserScreenshot(opts?: {
   format?: "jpeg" | "png";
   quality?: number;
   roomId?: string;
+  botName?: string;
+  revealScreen?: boolean;
 }): Promise<LiveBrowserScreenshotResult> {
   const normRoom = normalizeRoomId(opts?.roomId);
+  const revealScreen = opts?.revealScreen === true;
   const format = opts?.format === "png" ? "png" : "jpeg";
   const quality =
     typeof opts?.quality === "number" && Number.isFinite(opts.quality)
       ? Math.max(10, Math.min(100, Math.round(opts.quality)))
       : 78;
 
+  if (opts?.botName?.trim()) {
+    const actingBot = opts.botName.trim();
+    roomBotName.set(normRoom, actingBot);
+    recordRoomAiAction(normRoom, {
+      botName: actingBot,
+      action: "screenshot",
+      label: "Screenshot",
+      reveal: revealScreen,
+    });
+  }
+
   const qs = new URLSearchParams();
   qs.set("format", format);
   qs.set("quality", String(quality));
   qs.set("roomId", normRoom);
+  if (revealScreen) qs.set("revealScreen", "true");
 
   // 1. Prefer capturing the user's live visible <webview> when attached
   const liveShot = await callElectronBrowserBridge<LiveBrowserScreenshotResult & { attached?: boolean }>(
@@ -1384,6 +1420,8 @@ export type ExtendedLiveBrowserActionPayload = Omit<LiveBrowserActionPayload, "a
   selector?: string;
   script?: string;
   expression?: string;
+  revealScreen?: boolean;
+  expectedOrigin?: string;
 };
 
 export type LiveBrowserActionResult = LiveBrowserStatus & {
@@ -1397,6 +1435,7 @@ export async function dispatchLiveBrowserAction(
   dataDir?: string,
 ): Promise<LiveBrowserActionResult> {
   const normRoom = normalizeRoomId(payload.roomId);
+  const revealScreen = payload.revealScreen === true;
   // Normalize popout -> detach alias before sending to bridge or handling locally
   const normalizedAction = payload.action === "popout" ? "detach" : payload.action;
 
@@ -1414,10 +1453,10 @@ export async function dispatchLiveBrowserAction(
         url: payload.url,
         x: numX,
         y: numY,
-        text: payload.text,
         key: payload.key,
         deltaY: numDeltaY,
       }),
+      reveal: revealScreen,
       ...(normalizedAction === "click" || normalizedAction === "wheel" ? { x: numX, y: numY } : {}),
     });
   }
@@ -1433,6 +1472,9 @@ export async function dispatchLiveBrowserAction(
     },
   );
   if (liveAction && liveAction.attached === true) {
+    if (typeof liveAction.url === "string" && liveAction.url.trim()) {
+      roomLastUrl.set(normRoom, liveAction.url.trim());
+    }
     const reg = loadBrowserProfilesRegistry();
     return {
       ...liveAction,

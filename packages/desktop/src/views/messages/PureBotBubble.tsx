@@ -1,4 +1,4 @@
-import { ChevronRight, Play } from "lucide-react";
+import { ChevronRight, ExternalLink, FileText, GitBranch, Play } from "lucide-react";
 import { memo, useId, useMemo, useState, type CSSProperties, type ReactElement } from "react";
 import { botInk, cn } from "@3pace/ui";
 import type { Bot, Message } from "@3pace/shared";
@@ -6,6 +6,11 @@ import { filterDeliverables } from "@3pace/kernel/deliverables";
 import { StreamingMarkdown, type StreamingMarkdownProps } from "./StreamingMarkdown.tsx";
 import { PureWorkflowStrip, type WorkflowStripRun, type WorkflowStripStep } from "./PureWorkflowStrip.tsx";
 import { PureDeliveryBar, type PureDeliveryActionResult, type PureDeliveryItem } from "./PureDeliveryBar.tsx";
+import { StatusHotBubble } from "./StatusHotBubble.tsx";
+import {
+  isFailedWorkflowStatus,
+  isHardTerminalWorkflowStatus,
+} from "./frontDeskStatus.ts";
 
 /** One pre-tool intermediate item; always folded, never shown inline. */
 export interface PureBotSegment {
@@ -41,8 +46,11 @@ export type PureBotMarkdownHandlers = Pick<
 >;
 
 export interface PureBotBubbleProps<T extends PureDeliveryItem = PureDeliveryItem> {
-  readonly message: Pick<Message, "id" | "threadId" | "text">;
-  readonly bot: Pick<Bot, "id" | "name" | "avatarColor" | "avatarShape">;
+  readonly message: Pick<Message, "id" | "threadId" | "text"> & { readonly createdAt?: number };
+  readonly bot: Pick<Bot, "id" | "name" | "avatarColor" | "avatarShape"> & {
+    readonly turnPhase?: Bot["turnPhase"];
+    readonly busy?: boolean;
+  };
   /** Authoritative: true while ANY turn/subtask/workflow under the root turn is live (from LiveTurns). */
   readonly hot: boolean;
   readonly segments: readonly PureBotSegment[];
@@ -53,6 +61,8 @@ export interface PureBotBubbleProps<T extends PureDeliveryItem = PureDeliveryIte
   /** initiatorId === "me" of the root turn. */
   readonly triggeredByMe: boolean;
   readonly onStart?: () => void | Promise<void>;
+  readonly onStop?: () => void | Promise<void>;
+  readonly onFocusTask?: (runIdOrMsgId: string) => void;
   readonly delivery?: PureBotDelivery<T>;
   readonly markdown?: PureBotMarkdownHandlers;
 }
@@ -84,11 +94,15 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
     deliverables,
     needsStartApproval,
     onStart,
+    onStop,
+    onFocusTask,
     delivery,
     markdown,
   } = props;
 
   const [foldOpen, setFoldOpen] = useState(false);
+  const [workflowFooterOpen, setWorkflowFooterOpen] = useState(false);
+  const [filesFooterOpen, setFilesFooterOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [seenGate, setSeenGate] = useState(needsStartApproval);
   if (seenGate !== needsStartApproval) {
@@ -96,6 +110,8 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
     setStarting(false);
   }
   const foldId = useId();
+  const workflowFooterId = useId();
+  const filesFooterId = useId();
 
   const accent = useMemo(
     () => botInk({ id: bot.id, name: bot.name, avatarColor: bot.avatarColor, avatarShape: bot.avatarShape }),
@@ -114,13 +130,38 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
   const hasText = message.text.trim().length > 0;
   const start = canShowStart(props);
   const proposed = workflow?.run.status === "proposed";
+  const waitingApproval = workflow?.run.status === "waiting_approval";
+  const workflowHardTerminal = isHardTerminalWorkflowStatus(workflow?.run.status);
+  const workflowFailed = isFailedWorkflowStatus(workflow?.run.status);
+  // Failed / error / cancelled / stopped / interrupted workflows are strictly terminal:
+  // never stay hot or hide their error state inside StatusHotBubble.
+  const effectiveHot = hot && !workflowHardTerminal;
   const stripApprove = proposed ? (start ? startApprove : undefined) : workflow?.onApprove;
   const showStartButton = start && !proposed;
   const hasDelivery = delivery !== undefined && visibleCount > 0;
   const hasCard = workflow !== null || hasDelivery || showStartButton;
-  const showThinking = hot && !hasText && segments.length === 0 && !hasCard;
 
-  if (!hot && !hasText && segments.length === 0 && !hasCard) {
+  // Minimal front-desk status hot bubble while running (unless paused on user approval/proposed plan)
+  if (effectiveHot && !proposed && !waitingApproval) {
+    const stopHandler =
+      onStop ??
+      (workflow?.onStop ? () => workflow.onStop!(workflow.run.id) : undefined);
+    const focusId = workflow?.run.id || message.id;
+    return (
+      <StatusHotBubble
+        bot={bot}
+        run={{
+          startedAt: workflow?.run.startedAt ?? message.createdAt ?? null,
+          turnPhase: bot.turnPhase,
+        }}
+        messageId={message.id}
+        onStop={stopHandler}
+        onInspect={onFocusTask ? () => onFocusTask(focusId) : undefined}
+      />
+    );
+  }
+
+  if (!effectiveHot && !hasText && segments.length === 0 && !hasCard) {
     return null;
   }
 
@@ -134,24 +175,27 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
     }
   };
 
+  const inlineInteractiveWorkflow =
+    workflow !== null && (proposed || waitingApproval || workflowFailed);
+  const collapsibleWorkflow = workflow !== null && !inlineInteractiveWorkflow;
+  const workflowStepCount = workflow ? Math.max(workflow.steps.length, 1) : 0;
+  const showColdFooter = collapsibleWorkflow || hasDelivery;
+  const focusTargetId = workflow?.run.id || message.id;
+
   return (
     <article
       data-message-id={message.id}
       data-bot-id={bot.id}
-      data-hot={hot ? "1" : "0"}
-      aria-busy={hot}
+      data-hot={effectiveHot ? "1" : "0"}
+      aria-busy={effectiveHot}
       style={shellStyle}
       className={cn(
         "tp-msg-bubble-body flex min-w-0 max-w-full flex-col gap-2 rounded-[16px] rounded-bl-[5px] px-3 py-2",
-        hot ? "tp-bot-bubble-live motion-reduce:animate-none" : "tp-bot-bubble",
+        effectiveHot ? "tp-bot-bubble-live motion-reduce:animate-none" : "tp-bot-bubble",
       )}
     >
       {hasText ? (
-        <StreamingMarkdown text={message.text} isStreaming={hot} {...markdown} />
-      ) : showThinking ? (
-        <span role="status" className="text-[13px] text-[var(--ink-tertiary)]">
-          思考中…
-        </span>
+        <StreamingMarkdown text={message.text} isStreaming={false} {...markdown} />
       ) : null}
 
       {segments.length > 0 && (
@@ -163,7 +207,7 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
             onClick={() => setFoldOpen((open) => !open)}
             className="tp-press inline-flex h-6 w-fit cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1 text-[12px] tabular-nums text-[var(--ink-tertiary)] hover:text-[var(--ink-secondary)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)]"
           >
-            {foldLabel(segments.length, hot)}
+            {foldLabel(segments.length, effectiveHot)}
             <ChevronRight size={12} className={cn("transition-transform", foldOpen && "rotate-90")} aria-hidden />
           </button>
           {foldOpen && (
@@ -186,11 +230,11 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
         </>
       )}
 
-      {workflow !== null && (
+      {inlineInteractiveWorkflow && workflow !== null && (
         <PureWorkflowStrip
           run={workflow.run}
           steps={workflow.steps}
-          hot={hot}
+          hot={effectiveHot}
           onApprove={stripApprove}
           onStop={workflow.onStop}
           onOpenStep={workflow.onOpenStep}
@@ -211,13 +255,82 @@ function PureBotBubbleInner<T extends PureDeliveryItem>(
         </div>
       )}
 
-      {hasDelivery && delivery && (
-        <PureDeliveryBar
-          items={deliverables}
-          onPreview={delivery.onPreview}
-          onCopyFile={delivery.onCopyFile}
-          onDownload={delivery.onDownload}
-        />
+      {showColdFooter && (
+        <div
+          className="mt-1 flex flex-col gap-2 pt-2"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {collapsibleWorkflow && (
+              <button
+                type="button"
+                aria-expanded={workflowFooterOpen}
+                aria-controls={workflowFooterId}
+                onClick={() => setWorkflowFooterOpen((v) => !v)}
+                className="tp-press inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[12px] tabular-nums text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)]"
+              >
+                <GitBranch size={12} aria-hidden />
+                <span>工作流 · {workflowStepCount} 步</span>
+                <ChevronRight
+                  size={12}
+                  className={cn("transition-transform", workflowFooterOpen && "rotate-90")}
+                  aria-hidden
+                />
+              </button>
+            )}
+            {hasDelivery && (
+              <button
+                type="button"
+                aria-expanded={filesFooterOpen}
+                aria-controls={filesFooterId}
+                onClick={() => setFilesFooterOpen((v) => !v)}
+                className="tp-press inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[12px] tabular-nums text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)]"
+              >
+                <FileText size={12} aria-hidden />
+                <span>文件 · {visibleCount}</span>
+                <ChevronRight
+                  size={12}
+                  className={cn("transition-transform", filesFooterOpen && "rotate-90")}
+                  aria-hidden
+                />
+              </button>
+            )}
+            {collapsibleWorkflow && onFocusTask && (
+              <button
+                type="button"
+                onClick={() => onFocusTask(focusTargetId)}
+                className="tp-press ml-auto inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[11.5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-ring)]"
+              >
+                <span>在右侧查看</span>
+                <ExternalLink size={11} aria-hidden />
+              </button>
+            )}
+          </div>
+
+          {collapsibleWorkflow && workflowFooterOpen && workflow !== null && (
+            <div id={workflowFooterId}>
+              <PureWorkflowStrip
+                run={workflow.run}
+                steps={workflow.steps}
+                hot={false}
+                onApprove={stripApprove}
+                onStop={workflow.onStop}
+                onOpenStep={workflow.onOpenStep}
+              />
+            </div>
+          )}
+
+          {hasDelivery && filesFooterOpen && delivery && (
+            <div id={filesFooterId}>
+              <PureDeliveryBar
+                items={deliverables}
+                onPreview={delivery.onPreview}
+                onCopyFile={delivery.onCopyFile}
+                onDownload={delivery.onDownload}
+              />
+            </div>
+          )}
+        </div>
       )}
     </article>
   );

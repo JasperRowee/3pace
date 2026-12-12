@@ -10,6 +10,11 @@ import { Badge, Button, SegmentedControl, SelectMenu, Switch, cn } from "@3pace/
 import { Box, ChevronDown, ChevronRight, Download, KeyRound, Laptop, Loader2, MonitorPlay, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { desktopApi, type EnginesStatusResponse, type StorageAndUsageStatsClient, type UserSettingsClient } from "../../lib/api.ts";
+import {
+  cliUpdateApi,
+  type CliUpdateStatusResponse,
+  type ManagedCliId,
+} from "../../lib/cliUpdateApi.ts";
 import { BrandLogo } from "../../views/studio/BrandLogo.tsx";
 import {
   AccountDetailModal,
@@ -470,6 +475,79 @@ export function AiSettingsTab({
     localOpenAi: { reachable: boolean; baseUrl: string; models: string[] };
   } | null>(null);
   const [localModelsLoading, setLocalModelsLoading] = useState(false);
+
+  // Local AI CLI idle auto-update state (codex, claude)
+  const [cliUpdateStatus, setCliUpdateStatus] = useState<CliUpdateStatusResponse | null>(null);
+  const [cliUpdateChecking, setCliUpdateChecking] = useState(false);
+  const [cliUpdateUpgrading, setCliUpdateUpgrading] = useState<ManagedCliId | "all" | null>(null);
+  const [cliUpdateFeedback, setCliUpdateFeedback] = useState<string | null>(null);
+
+  const loadCliUpdateStatus = useCallback(async () => {
+    const res = await cliUpdateApi.getStatus();
+    if (res?.ok) {
+      setCliUpdateStatus(res);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCliUpdateStatus();
+  }, [loadCliUpdateStatus]);
+
+  const handleToggleCliAutoUpdate = useCallback(async (enabled: boolean) => {
+    setCliUpdateFeedback(null);
+    setCliUpdateStatus((prev) => (prev ? { ...prev, enabled } : prev));
+    const res = await cliUpdateApi.setEnabled(enabled);
+    if (res?.ok) {
+      setCliUpdateStatus(res);
+    }
+  }, []);
+
+  const handleCheckCliUpdates = useCallback(async () => {
+    if (cliUpdateChecking) return;
+    setCliUpdateChecking(true);
+    setCliUpdateFeedback(null);
+    try {
+      const res = await cliUpdateApi.check();
+      if (res?.ok) {
+        setCliUpdateStatus(res);
+        const hasUpdate = Boolean(res.perCli?.codex?.updateAvailable || res.perCli?.claude?.updateAvailable);
+        setCliUpdateFeedback(hasUpdate ? "发现可用更新，可在空闲时自动或手动更新" : "本地 CLI 均为最新版本");
+      } else {
+        setCliUpdateFeedback(res?.error ?? "检查更新失败，请稍后重试");
+      }
+    } finally {
+      setCliUpdateChecking(false);
+    }
+  }, [cliUpdateChecking]);
+
+  const handleUpgradeCli = useCallback(
+    async (cli?: ManagedCliId) => {
+      if (cliUpdateUpgrading) return;
+      setCliUpdateUpgrading(cli ?? "all");
+      setCliUpdateFeedback(null);
+      try {
+        const res = await cliUpdateApi.upgrade(cli);
+        if (res?.ok) {
+          setCliUpdateStatus(res);
+          if (res.deferred) {
+            setCliUpdateFeedback("当前有 AI 任务正在运行，已自动延后至空闲后重试");
+          } else if (res.upgraded && res.upgraded.length > 0) {
+            setCliUpdateFeedback(`已更新：${res.upgraded.join("、")}`);
+            onReloadRef.current(true);
+          } else if (res.errors && res.errors.length > 0) {
+            setCliUpdateFeedback(res.errors.map((e) => `${e.cli}: ${e.error}`).join("；"));
+          } else {
+            setCliUpdateFeedback("当前无需更新");
+          }
+        } else {
+          setCliUpdateFeedback(res?.error ?? "更新失败，请检查本机网络或权限");
+        }
+      } finally {
+        setCliUpdateUpgrading(null);
+      }
+    },
+    [cliUpdateUpgrading],
+  );
 
   const loadLocalModels = useCallback(async () => {
     setLocalModelsLoading(true);
@@ -2842,6 +2920,129 @@ export function AiSettingsTab({
             />
           );
         })}
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="本地 CLI 自动更新"
+        hint={
+          <Button
+            size="xs"
+            variant="secondary"
+            disabled={cliUpdateChecking || Boolean(cliUpdateUpgrading)}
+            onClick={() => void handleCheckCliUpdates()}
+          >
+            <RefreshCw size={11.5} className={cliUpdateChecking ? "animate-spin" : undefined} />
+            <span>{cliUpdateChecking ? "检查中…" : "检查更新"}</span>
+          </Button>
+        }
+      >
+        <SettingsRow
+          title="空闲时自动更新本地 CLI"
+          description="每 12 小时检测 codex 与 claude 新版本，仅在无活跃 AI 任务时自动升级并刷新模型缓存"
+          control={
+            <Switch
+              checked={cliUpdateStatus?.enabled ?? true}
+              onChange={(v) => void handleToggleCliAutoUpdate(v)}
+            />
+          }
+        />
+        {(
+          [
+            { id: "codex" as const, label: "Codex CLI", pkg: "@openai/codex" },
+            { id: "claude" as const, label: "Claude Code CLI", pkg: "@anthropic-ai/claude-code" },
+          ] as const
+        ).map((item) => {
+          const info = cliUpdateStatus?.perCli?.[item.id];
+          const methodLabel =
+            info?.method === "homebrew" ? "Homebrew" : info?.method === "npm" ? "npm" : null;
+          const versionText = info?.current
+            ? info.latest && info.updateAvailable
+              ? `v${info.current} → v${info.latest}`
+              : `v${info.current}`
+            : info?.lastResult === "not_installed"
+              ? "未安装"
+              : "待检测";
+          const isUpgradingThis = cliUpdateUpgrading === item.id || cliUpdateUpgrading === "all";
+          return (
+            <div
+              key={item.id}
+              className="flex flex-wrap items-center justify-between gap-3 py-2.5"
+            >
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <Terminal size={13} style={{ color: "var(--ink-secondary)" }} />
+                <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-primary)" }}>
+                  {item.label}
+                </span>
+                <span
+                  className="font-mono-code tp-tabular rounded-[6px] px-1.5 py-0.5"
+                  style={{
+                    fontSize: 11,
+                    background: "var(--bg-subtle)",
+                    color: info?.updateAvailable ? "var(--status-warning)" : "var(--ink-secondary)",
+                  }}
+                >
+                  {versionText}
+                </span>
+                {methodLabel ? (
+                  <span
+                    className="font-mono-code rounded-[6px] px-1.5 py-0.5"
+                    style={{
+                      fontSize: 10.5,
+                      border: "0.5px solid var(--edge-hairline)",
+                      color: "var(--ink-tertiary)",
+                    }}
+                  >
+                    {methodLabel}
+                  </span>
+                ) : null}
+                {info?.lastResult === "deferred_busy" ? (
+                  <span style={{ fontSize: 11, color: "var(--status-warning)" }}>
+                    任务运行中，已延后
+                  </span>
+                ) : info?.lastResult === "error" && info.lastMessage ? (
+                  <span className="truncate" style={{ fontSize: 11, color: "var(--status-danger)" }}>
+                    {info.lastMessage}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {info?.updateAvailable ? (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    disabled={cliUpdateChecking || Boolean(cliUpdateUpgrading)}
+                    onClick={() => void handleUpgradeCli(item.id)}
+                  >
+                    {isUpgradingThis ? <Loader2 size={11.5} className="animate-spin" /> : <Download size={11.5} />}
+                    <span>{isUpgradingThis ? "更新中…" : "立即更新"}</span>
+                  </Button>
+                ) : (
+                  <Badge
+                    tone={
+                      info?.lastResult === "upgraded" || info?.lastResult === "up_to_date"
+                        ? "online"
+                        : "neutral"
+                    }
+                  >
+                    {info?.lastResult === "upgraded"
+                      ? "已更新"
+                      : info?.lastResult === "up_to_date"
+                        ? "最新"
+                        : info?.lastResult === "not_installed"
+                          ? "未安装"
+                          : "未检测"}
+                  </Badge>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {cliUpdateFeedback ? (
+          <div className="pb-2.5 pt-0.5" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+            {cliUpdateFeedback}
+          </div>
+        ) : null}
       </SettingsGroup>
 
       <SettingsGroup title="运行策略">

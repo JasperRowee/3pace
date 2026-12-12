@@ -14,6 +14,14 @@ import { useAppState } from "../../state/AppStateContext.tsx";
 export interface DockTasksTabProps {
   threadId: string;
   focusedBotId?: string | null;
+  focusedTaskId?: string | null;
+}
+
+export function focusTask(runIdOrMsgId: string): void {
+  if (typeof window === "undefined") return;
+  const target = runIdOrMsgId.trim();
+  if (!target) return;
+  window.dispatchEvent(new CustomEvent("3pace:focus-dock-task", { detail: { target } }));
 }
 
 type TaskStatusFilter = "all" | "running" | "done";
@@ -136,15 +144,43 @@ function SubagentStatusBadge({ status }: { status: SubagentRun["status"] }) {
   return <Badge tone="neutral">已完成</Badge>;
 }
 
-export function DockTasksTab({ threadId, focusedBotId }: DockTasksTabProps) {
+export function DockTasksTab({ threadId, focusedBotId, focusedTaskId }: DockTasksTabProps) {
   const { snapshot } = useAppState();
   const [statusFilter, setStatusFilter] = useState<TaskStatusFilter>("all");
   const [scopeOverride, setScopeOverride] = useState<TaskScopeOption | null>(null);
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({});
+  const [eventFocusedTaskId, setEventFocusedTaskId] = useState<string | null>(null);
 
   useEffect(() => {
     setScopeOverride(null);
   }, [threadId]);
+
+  useEffect(() => {
+    const onFocusTask = (ev: Event) => {
+      const target = (ev as CustomEvent<{ target?: string }>).detail?.target?.trim();
+      if (!target) return;
+      setEventFocusedTaskId(target);
+    };
+    window.addEventListener("3pace:focus-dock-task", onFocusTask);
+    return () => window.removeEventListener("3pace:focus-dock-task", onFocusTask);
+  }, []);
+
+  const activeFocusTarget = eventFocusedTaskId ?? focusedTaskId ?? null;
+  useEffect(() => {
+    if (!activeFocusTarget) return;
+    const match = snapshot.taskLines.find(
+      (t) =>
+        t.id === activeFocusTarget ||
+        t.cardMessageId === activeFocusTarget ||
+        t.liveTaskCard?.taskLineId === activeFocusTarget,
+    );
+    if (!match) return;
+    setStatusFilter("all");
+    if (match.threadId !== threadId) {
+      setScopeOverride("all");
+    }
+    setExpandedTasks((prev) => ({ ...prev, [match.id]: true }));
+  }, [activeFocusTarget, snapshot.taskLines, threadId]);
 
   const botById = useMemo(
     () => new Map(snapshot.bots.map((b) => [b.id, b])),

@@ -1,5 +1,14 @@
 import { EventEmitter } from "node:events";
 
+export const ALLOWED_VOICE_SAMPLE_RATES = new Set<number>([8000, 16000, 24000, 44100, 48000]);
+export const MAX_VOICE_FRAME_BYTES = 256 * 1024;
+export const MAX_VOICE_UTTERANCE_BYTES = 4 * 1024 * 1024;
+export const MAX_PENDING_FINAL_TRANSCRIPTIONS = 2;
+
+export function isAllowedVoiceSampleRate(sampleRate: number): boolean {
+  return Number.isInteger(sampleRate) && ALLOWED_VOICE_SAMPLE_RATES.has(sampleRate);
+}
+
 export interface AudioFrame { pcm16: Int16Array; sampleRate: number; timestampMs: number; }
 export type VadState = "silence" | "speech" | "endpoint";
 export type VoiceStreamEvent =
@@ -20,6 +29,72 @@ export interface EnergyVadOptions {
 export interface VoiceStreamOptions extends EnergyVadOptions {
   adapter: VoiceTranscriberAdapter;
   sampleRate?: number; partialIntervalMs?: number; preRollMs?: number; maxUtteranceMs?: number;
+  maxFrameBytes?: number; maxUtteranceBytes?: number;
+}
+
+export function encodePcm16ToWav(pcm16: Int16Array, sampleRate = 16000): Buffer {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const dataBytes = pcm16.length * 2;
+  const buf = Buffer.allocUnsafe(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(numChannels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * numChannels * (bitsPerSample / 8), 28);
+  buf.writeUInt16LE(numChannels * (bitsPerSample / 8), 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < pcm16.length; i++) {
+    buf.writeInt16LE(pcm16[i] ?? 0, 44 + i * 2);
+  }
+  return buf;
+}
+
+export type VoiceTranscribeFn = (input: {
+  audioBuffer?: Buffer;
+  mimeType?: string;
+  language?: string;
+}) => Promise<{ ok: boolean; text: string; error?: string }>;
+
+export function createVoiceTranscriberAdapter(
+  transcribeFn: VoiceTranscribeFn,
+  opts?: { language?: string },
+): VoiceTranscriberAdapter {
+  const run = async (pcm16: Int16Array, sampleRate: number, signal: AbortSignal): Promise<string> => {
+    if (signal.aborted || pcm16.length === 0) return "";
+    const wav = encodePcm16ToWav(pcm16, sampleRate);
+    const res = await transcribeFn({
+      audioBuffer: wav,
+      mimeType: "audio/wav",
+      language: opts?.language,
+    });
+    if (signal.aborted) return "";
+    if (!res.ok) {
+      throw new Error(res.error || "voice_transcribe_failed");
+    }
+    return (res.text || "").trim();
+  };
+  return {
+    transcribePartial: run,
+    transcribeFinal: run,
+  };
+}
+
+export function serializeVoiceStreamEvent(ev: VoiceStreamEvent): Record<string, unknown> {
+  if (ev.type === "error") {
+    return {
+      type: "error",
+      stage: ev.stage,
+      error: ev.error instanceof Error ? ev.error.message : String(ev.error),
+    };
+  }
+  return { ...ev };
 }
 
 export function computeFrameRms(pcm16: Int16Array): number {
@@ -87,17 +162,29 @@ const safeCall = <T>(fn: () => Promise<T>): Promise<T> => {
   try { return fn(); } catch (err) { return Promise.reject(err); }
 };
 
+interface PendingFinalJob {
+  pcm16: Int16Array;
+  utteranceId: number;
+  durationMs: number;
+}
+
 export class VoiceStreamSession extends EventEmitter {
   private readonly adapter: VoiceTranscriberAdapter;
   private readonly sampleRate: number;
   private readonly partialIntervalMs: number;
   private readonly maxPreRollSamples: number;
   private readonly maxUtteranceMs: number;
+  private readonly maxFrameBytes: number;
+  private readonly maxUtteranceBytes: number;
   private readonly vad: EnergyVadDetector;
-  private readonly finalCtrls = new Map<number, AbortController>();
+  private activeFinalCtrl: AbortController | null = null;
+  private activeFinal: Promise<void> | null = null;
+  private pendingFinals: PendingFinalJob[] = [];
+  private flushWaiters: Array<() => void> = [];
   private preRoll: Int16Array[] = [];
   private chunks: Int16Array[] = [];
   private preRollSamples = 0;
+  private utteranceBytes = 0;
   private utteranceMs = 0;
   private utteranceId = 0;
   private partialGen = 0;
@@ -110,16 +197,42 @@ export class VoiceStreamSession extends EventEmitter {
 
   constructor(options: VoiceStreamOptions) {
     super();
+    const sr = options.sampleRate ?? 16000;
+    if (!isAllowedVoiceSampleRate(sr)) {
+      throw new RangeError(`Unsupported sample rate: ${sr}`);
+    }
     this.adapter = options.adapter;
-    this.sampleRate = options.sampleRate ?? 16000;
+    this.sampleRate = sr;
     this.partialIntervalMs = options.partialIntervalMs ?? 300;
-    this.maxPreRollSamples = Math.max(0, Math.floor(((options.preRollMs ?? 200) / 1000) * this.sampleRate));
-    this.maxUtteranceMs = options.maxUtteranceMs ?? 30000;
+    this.maxFrameBytes =
+      typeof options.maxFrameBytes === "number" && Number.isFinite(options.maxFrameBytes) && options.maxFrameBytes > 0
+        ? Math.min(Math.trunc(options.maxFrameBytes), MAX_VOICE_FRAME_BYTES)
+        : MAX_VOICE_FRAME_BYTES;
+    this.maxUtteranceBytes =
+      typeof options.maxUtteranceBytes === "number" &&
+      Number.isFinite(options.maxUtteranceBytes) &&
+      options.maxUtteranceBytes > 0
+        ? Math.min(Math.trunc(options.maxUtteranceBytes), MAX_VOICE_UTTERANCE_BYTES)
+        : MAX_VOICE_UTTERANCE_BYTES;
+    const clampedPreRollMs = Math.max(0, Math.min(options.preRollMs ?? 200, 2000));
+    this.maxPreRollSamples = Math.min(
+      Math.floor((clampedPreRollMs / 1000) * this.sampleRate),
+      Math.floor(this.maxUtteranceBytes / 2),
+    );
+    this.maxUtteranceMs = Math.max(500, Math.min(options.maxUtteranceMs ?? 30000, 60000));
     this.vad = new EnergyVadDetector(options);
   }
 
   pushFrame(frame: AudioFrame): void {
     if (this.disposed || frame.pcm16.length === 0) return;
+    if (frame.pcm16.byteLength > this.maxFrameBytes) {
+      this.emitEvent({
+        type: "error",
+        error: new Error(`Frame too large: ${frame.pcm16.byteLength} bytes exceeds ${this.maxFrameBytes}`),
+        stage: "frame",
+      });
+      return;
+    }
     if (frame.sampleRate !== this.sampleRate) {
       this.emitEvent({ type: "error", error: new Error(`Sample rate mismatch: expected ${this.sampleRate}, got ${frame.sampleRate}`), stage: "frame" });
       return;
@@ -129,19 +242,59 @@ export class VoiceStreamSession extends EventEmitter {
     if (transition === "speech") {
       this.utteranceId += 1;
       this.chunks = this.preRoll;
+      this.utteranceBytes = this.preRollSamples * 2;
       this.preRoll = [];
       this.preRollSamples = this.utteranceMs = this.lastPartialAt = 0;
       this.emitEvent({ type: "vad", state: "speech", atMs: frame.timestampMs });
       if (this.disposed) return;
     } else if (transition === "endpoint") { this.endUtterance(frame.timestampMs); return; }
     if (this.vad.state === "speech") {
+      const remainingBytes = this.maxUtteranceBytes - this.utteranceBytes;
+      if (remainingBytes < frame.pcm16.byteLength) {
+        const takeSamples = Math.floor(Math.max(0, remainingBytes) / 2);
+        if (takeSamples > 0) {
+          this.chunks.push(new Int16Array(frame.pcm16.subarray(0, takeSamples)));
+          this.utteranceBytes += takeSamples * 2;
+          this.utteranceMs += (takeSamples / this.sampleRate) * 1000;
+        }
+        this.vad.reset();
+        this.endUtterance(frame.timestampMs);
+        return;
+      }
       this.chunks.push(new Int16Array(frame.pcm16));
+      this.utteranceBytes += frame.pcm16.byteLength;
       this.utteranceMs += frameMs;
-      if (this.utteranceMs >= this.maxUtteranceMs) { this.vad.reset(); this.endUtterance(frame.timestampMs); return; }
-      if (!this.partialInFlight && this.utteranceMs - this.lastPartialAt >= this.partialIntervalMs) this.triggerPartial();
+      if (this.utteranceMs >= this.maxUtteranceMs || this.utteranceBytes >= this.maxUtteranceBytes) {
+        this.vad.reset();
+        this.endUtterance(frame.timestampMs);
+        return;
+      }
+      if (
+        !this.partialInFlight &&
+        this.activeFinal === null &&
+        this.pendingFinals.length === 0 &&
+        this.utteranceMs - this.lastPartialAt >= this.partialIntervalMs
+      ) {
+        this.triggerPartial();
+      }
       return;
     }
     this.pushPreRoll(frame.pcm16);
+  }
+
+  async flush(atMs = Date.now()): Promise<{ utteranceId: number; flushed: boolean }> {
+    if (this.disposed) return { utteranceId: this.utteranceId, flushed: false };
+    if (this.vad.state === "speech" && this.chunks.length > 0) {
+      this.vad.reset();
+      this.endUtterance(atMs);
+    }
+    if (this.activeFinal === null && this.pendingFinals.length === 0) {
+      return { utteranceId: this.utteranceId, flushed: true };
+    }
+    await new Promise<void>((resolve) => {
+      this.flushWaiters.push(resolve);
+    });
+    return { utteranceId: this.utteranceId, flushed: !this.disposed };
   }
 
   interrupt(reason = "user"): void {
@@ -161,10 +314,18 @@ export class VoiceStreamSession extends EventEmitter {
     this.emitEvent({ type: "vad", state: "endpoint", atMs });
     if (!this.disposed) this.finalize();
   }
+  private resolveFlushWaiters(): void {
+    if (this.flushWaiters.length === 0) return;
+    const waiters = this.flushWaiters.splice(0, this.flushWaiters.length);
+    for (const resolve of waiters) resolve();
+  }
   private pushPreRoll(pcm16: Int16Array): void {
     if (this.maxPreRollSamples <= 0) return;
-    this.preRoll.push(new Int16Array(pcm16));
-    this.preRollSamples += pcm16.length;
+    const copy = pcm16.length > this.maxPreRollSamples
+      ? new Int16Array(pcm16.subarray(pcm16.length - this.maxPreRollSamples))
+      : new Int16Array(pcm16);
+    this.preRoll.push(copy);
+    this.preRollSamples += copy.length;
     while (this.preRoll.length > 0 && this.preRollSamples > this.maxPreRollSamples) this.preRollSamples -= this.preRoll.shift()!.length;
   }
   private resetPartial(): void {
@@ -175,15 +336,19 @@ export class VoiceStreamSession extends EventEmitter {
   }
   private resetState(): void {
     this.resetPartial();
-    for (const ctrl of this.finalCtrls.values()) ctrl.abort();
-    this.finalCtrls.clear();
+    this.activeFinalCtrl?.abort();
+    this.activeFinalCtrl = null;
+    this.activeFinal = null;
+    this.pendingFinals = [];
     this.chunks = [];
     this.preRoll = [];
-    this.preRollSamples = this.utteranceMs = this.lastPartialAt = 0;
+    this.preRollSamples = this.utteranceBytes = this.utteranceMs = this.lastPartialAt = 0;
     this.vad.reset();
+    this.resolveFlushWaiters();
   }
 
   private triggerPartial(): void {
+    if (this.partialInFlight || this.activeFinal !== null || this.pendingFinals.length > 0) return;
     const pcm16 = concatPcm16(this.chunks);
     const { partialGen: gen, utteranceId } = this;
     const { signal } = this.partialCtrl;
@@ -209,23 +374,46 @@ export class VoiceStreamSession extends EventEmitter {
     const pcm16 = concatPcm16(this.chunks);
     const { utteranceId } = this;
     this.chunks = [];
-    this.utteranceMs = this.lastPartialAt = 0;
+    this.utteranceBytes = this.utteranceMs = this.lastPartialAt = 0;
     this.resetPartial();
     if (pcm16.length === 0) return;
     const durationMs = (pcm16.length / this.sampleRate) * 1000;
+    this.pendingFinals.push({ pcm16, utteranceId, durationMs });
+    while (this.pendingFinals.length > MAX_PENDING_FINAL_TRANSCRIPTIONS) {
+      this.pendingFinals.shift();
+    }
+    this.drainFinalQueue();
+  }
+
+  private drainFinalQueue(): void {
+    if (this.disposed || this.activeFinal !== null) return;
+    const next = this.pendingFinals.shift();
+    if (!next) {
+      this.resolveFlushWaiters();
+      return;
+    }
     const ctrl = new AbortController();
-    this.finalCtrls.set(utteranceId, ctrl);
-    void safeCall(() => this.adapter.transcribeFinal(pcm16, this.sampleRate, ctrl.signal)).then(
-      (text) => {
-        this.finalCtrls.delete(utteranceId);
-        if (ctrl.signal.aborted || this.disposed || !text.trim()) return;
-        this.emitEvent({ type: "final_transcript", text, utteranceId, durationMs });
-      },
-      (err: unknown) => {
-        this.finalCtrls.delete(utteranceId);
-        if (ctrl.signal.aborted || isAbortError(err) || this.disposed) return;
-        this.emitEvent({ type: "error", error: toError(err), stage: "final" });
-      },
-    );
+    this.activeFinalCtrl = ctrl;
+    const p = safeCall(() => this.adapter.transcribeFinal(next.pcm16, this.sampleRate, ctrl.signal))
+      .then(
+        (text) => {
+          if (ctrl.signal.aborted || this.disposed || !text.trim()) return;
+          this.emitEvent({ type: "final_transcript", text, utteranceId: next.utteranceId, durationMs: next.durationMs });
+        },
+        (err: unknown) => {
+          if (ctrl.signal.aborted || isAbortError(err) || this.disposed) return;
+          this.emitEvent({ type: "error", error: toError(err), stage: "final" });
+        },
+      )
+      .finally(() => {
+        if (this.activeFinalCtrl === ctrl) {
+          this.activeFinalCtrl = null;
+        }
+        if (this.activeFinal === p) {
+          this.activeFinal = null;
+        }
+        this.drainFinalQueue();
+      });
+    this.activeFinal = p;
   }
 }

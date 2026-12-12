@@ -19,6 +19,8 @@ import {
   type KernelEvent,
   type KernelEventOf,
   type LearningLoopOptions,
+  type LearningLoopSnapshot,
+  type RecallDocument,
   type RecallHit,
   type ReconcileReport,
   type RoomClaimResult,
@@ -30,11 +32,15 @@ import {
   type TurnRun,
   type TurnTransitionPatch,
 } from "@3pace/kernel";
+import type { Message } from "@3pace/shared";
 import type { ThreePaceStore } from "./db.ts";
+import { createKernelRecallFtsAdapter, type KernelRecallFtsAdapter } from "./kernel-recall-fts.ts";
 import { appendVaryHeader, gzipAsync, resAcceptsGzipMap } from "./routes/http.ts";
 
 export const KERNEL_TURNS_KV_KEY = "kernel_turn_runs_v1";
+export const KERNEL_LEARNING_KV_KEY = "kernel_learning_v1";
 export const KERNEL_SSE_EVENT = "kernel";
+const LEARNING_PERSIST_DEBOUNCE_MS = 2000;
 
 export type KernelBridgeDeps = Partial<
   Pick<
@@ -56,6 +62,7 @@ export type KernelBridgeDeps = Partial<
     url: URL,
   ) => T;
   readonly learningLoop?: LearningLoop | LearningLoopOptions;
+  readonly learningPersistDebounceMs?: number;
   readonly recallAdapter?: FtsSearchAdapter;
 };
 
@@ -95,6 +102,10 @@ export interface KernelBridge {
   markTurnStarted(input: BridgeTurnStartInput): TurnEpoch | null;
   markTurnEnded(turnId: string, opts?: BridgeTurnEndOptions): TurnRun | null;
   isBotLiveInThread(botId: string, threadId: string): boolean;
+  persistLearning(): void;
+  flushLearning(): void;
+  indexMessageForRecall(threadId: string, msg: Message): void;
+  syncRecallFromSnapshot(): void;
   dispose(): void;
 }
 
@@ -273,12 +284,95 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
     onPersistError: (err, turn) => log(`persist failed ${turn?.id ?? "-"}`, err),
   });
 
+  let hydratedLearning: Partial<LearningLoopSnapshot> | null = null;
+  if (!(deps.learningLoop instanceof LearningLoop)) {
+    try {
+      const raw = store.getKv<unknown>(KERNEL_LEARNING_KV_KEY);
+      if (raw && typeof raw === "object") {
+        hydratedLearning = raw as Partial<LearningLoopSnapshot>;
+      }
+    } catch (err) {
+      log("rehydrate learning loop failed", err);
+    }
+  }
   const learningLoop =
     deps.learningLoop instanceof LearningLoop
       ? deps.learningLoop
-      : new LearningLoop({ now, ...deps.learningLoop });
-  const sessionRecall = new SessionRecallIndex({ adapter: deps.recallAdapter });
+      : new LearningLoop({
+          now,
+          ...(hydratedLearning?.mode ? { mode: hydratedLearning.mode } : {}),
+          ...(Array.isArray(hydratedLearning?.entries) ? { entries: hydratedLearning.entries } : {}),
+          ...(Array.isArray(hydratedLearning?.pending) ? { pending: hydratedLearning.pending } : {}),
+          ...(hydratedLearning?.recurrences ? { recurrences: hydratedLearning.recurrences } : {}),
+          ...deps.learningLoop,
+        });
+
+  const learningDebounceMs =
+    typeof deps.learningPersistDebounceMs === "number" && Number.isFinite(deps.learningPersistDebounceMs) && deps.learningPersistDebounceMs >= 0
+      ? deps.learningPersistDebounceMs
+      : LEARNING_PERSIST_DEBOUNCE_MS;
+  let learningPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  let learningPersistDirty = false;
+  let lastLearningPersistedAt = 0;
+
+  const flushLearning = (): void => {
+    if (learningPersistTimer) {
+      clearTimeout(learningPersistTimer);
+      learningPersistTimer = null;
+    }
+    if (!learningPersistDirty) return;
+    learningPersistDirty = false;
+    try {
+      store.setKv(KERNEL_LEARNING_KV_KEY, learningLoop.toJSON());
+      lastLearningPersistedAt = now();
+    } catch (err) {
+      log("persist learning loop failed", err);
+    }
+  };
+
+  const persistLearning = (): void => {
+    if (disposed) return;
+    learningPersistDirty = true;
+    if (learningPersistTimer) return;
+    const elapsed = lastLearningPersistedAt > 0 ? Math.max(0, now() - lastLearningPersistedAt) : learningDebounceMs;
+    const delay = learningDebounceMs === 0 ? 0 : Math.max(learningDebounceMs - elapsed, 50);
+    learningPersistTimer = setTimeout(() => {
+      learningPersistTimer = null;
+      flushLearning();
+    }, delay);
+    learningPersistTimer.unref?.();
+  };
+
+  let ownedRecallFts: KernelRecallFtsAdapter | null = null;
+  const effectiveRecallAdapter: FtsSearchAdapter | undefined =
+    deps.recallAdapter ??
+    (typeof store.dataDir === "string" && store.dataDir.trim().length > 0
+      ? (ownedRecallFts = createKernelRecallFtsAdapter({ dataDir: store.dataDir, log }))
+      : undefined);
+
+  const sessionRecall = new SessionRecallIndex({ adapter: effectiveRecallAdapter });
   const syncedRecallIds = new Set<string>();
+
+  const indexMessageForRecall = (threadId: string, msg: Message): void => {
+    if (disposed || !threadId || !msg?.id) return;
+    const text = (msg.text ?? "").trim();
+    if (!text) return;
+    const snap = store.getSnapshotReadOnly();
+    const thread = (snap.threads ?? []).find((t) => t.id === threadId);
+    const scope: RecallDocument["scope"] = thread?.kind === "group" ? "group" : "private";
+    const projectId = thread?.projectId ?? "";
+    const id = `msg:${threadId}:${msg.id}`;
+    syncedRecallIds.add(id);
+    sessionRecall.upsert({
+      id,
+      threadId,
+      projectId,
+      scope,
+      title: thread?.title || msg.senderName || threadId,
+      content: text,
+      updatedAt: msg.editedAt ?? msg.createdAt ?? now(),
+    });
+  };
 
   const syncSessionRecallFromSnapshot = (): void => {
     const snap = store.getSnapshotReadOnly();
@@ -332,6 +426,14 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
     syncedRecallIds.clear();
     for (const id of nextIds) syncedRecallIds.add(id);
   };
+
+  // Hydrate SessionRecall from persisted snapshot once at startup so historical
+  // threads/messages and project docs are immediately eligible for prompt recall.
+  try {
+    syncSessionRecallFromSnapshot();
+  } catch (err) {
+    log("startup session recall hydration failed", err);
+  }
 
   // Same-boot PID reuse after crash is accepted as low-probability residual risk.
   const bootAt = Date.now() - os.uptime() * 1000;
@@ -734,7 +836,10 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
     for (const d of [...sseDetachers]) d();
     sseDetachers.clear();
     syncedRecallIds.clear();
-    sessionRecall.clear();
+    sessionRecall.clear({ preserveAdapter: true });
+    ownedRecallFts?.close();
+    ownedRecallFts = null;
+    flushLearning();
     persistence.close();
   };
 
@@ -751,6 +856,10 @@ export function createKernelBridge(store: ThreePaceStore, deps: KernelBridgeDeps
     markTurnStarted,
     markTurnEnded,
     isBotLiveInThread,
+    persistLearning,
+    flushLearning,
+    indexMessageForRecall,
+    syncRecallFromSnapshot: syncSessionRecallFromSnapshot,
     dispose,
   };
 

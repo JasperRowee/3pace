@@ -103,6 +103,15 @@ import {
   renderTextWithInlineMembers,
   type InlineMemberEntity,
 } from "./StreamingMarkdown.tsx";
+import { StatusHotBubble } from "./StatusHotBubble.tsx";
+import {
+  hasPendingInteractiveCard,
+  isFailedWorkflowStatus,
+  isFrontDeskWorkflowHardTerminal,
+  isHardTerminalWorkflowStatus,
+  isTerminalWorkflowStatus,
+} from "./frontDeskStatus.ts";
+import { focusTask } from "./RightFloatingDock.tsx";
 
 export interface MessageBubbleRowProps {
   msg: Message;
@@ -143,6 +152,8 @@ export interface MessageBubbleRowProps {
     surface: "file" | "terminal" | "web",
     opts?: { docId?: string | null; reviewId?: string | null; botId?: string | null },
   ) => void;
+  onStopRun?: (botId?: string) => void | Promise<void>;
+  onFocusTask?: (runIdOrMsgId: string) => void;
   onSendToTerminal?: (command: string) => void;
   onEnterExecuteFromInterview?: (summaryMarkdown: string, session: InterviewSession) => void;
   launchActions?: {
@@ -345,12 +356,19 @@ export function isBotMessageHot(
   };
   if (raw.isRemoteFriend || raw.senderFriendId) return false;
 
+  // Failed / error / cancelled / stopped / interrupted workflows and stopped messages
+  // are strictly terminal — evaluate BEFORE stale steps, loops, or streaming flags.
+  const trimmed = (msg.text ?? "").trim();
+  const isStopped = detectStoppedMarker(trimmed).isStopped;
+  if (isStopped) return false;
+  if (isHardTerminalWorkflowStatus(msg.liveTaskCard?.phase)) return false;
+
   if (isStreaming || raw.streaming === true) return true;
   if (msg.actionCard?.status === "pending") return true;
 
   const toolCalls = Array.isArray(raw.toolCalls) ? raw.toolCalls : [];
   const hasRunningTool = toolCalls.some((t) => t && t.status === "running");
-  if (hasRunningTool && (isStreaming || raw.streaming || botBusy || !msg.text.trim())) {
+  if (hasRunningTool && (isStreaming || raw.streaming || botBusy || !trimmed)) {
     return true;
   }
 
@@ -368,10 +386,9 @@ export function isBotMessageHot(
     ) {
       return true;
     }
-    const isTerminal =
-      phase === "completed" || phase === "cancelled" || phase === "failed";
+    const isTerminal = isTerminalWorkflowStatus(phase);
+    if (isTerminal) return false;
     const isStaleZombie =
-      !isTerminal &&
       Date.now() - (card.updatedAt || card.startedAt || msg.createdAt || 0) > 30 * 60_000;
     if (
       !isStaleZombie &&
@@ -379,7 +396,7 @@ export function isBotMessageHot(
     ) {
       return true;
     }
-    if (!isTerminal && !isStaleZombie) return true;
+    if (!isStaleZombie) return true;
 
     const loopState = card.loopState;
     if (
@@ -393,7 +410,6 @@ export function isBotMessageHot(
     }
 
     if (
-      !isTerminal &&
       activeTaskLineIds &&
       card.taskLineId &&
       activeTaskLineIds.has(card.taskLineId)
@@ -402,16 +418,96 @@ export function isBotMessageHot(
     }
   }
 
-  const trimmed = (msg.text ?? "").trim();
-  const isStopped = detectStoppedMarker(trimmed).isStopped;
   if (
     !trimmed &&
     !(msg.attachments && msg.attachments.length > 0) &&
     !msg.actionCard &&
     !msg.blindResult &&
     !msg.liveTaskCard &&
-    !msg.skillShare &&
-    !isStopped
+    !msg.skillShare
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * True when a bot message is actively executing work (streaming, running tools/steps/workflow/loop),
+ * as opposed to merely paused on a user interactive card (`proposed`, `awaiting_approval`, pending `actionCard`).
+ */
+export function isBotMessageActivelyRunning(
+  msg: Message,
+  isStreaming: boolean,
+  botBusy?: boolean,
+  runningTaskLineIds?: ReadonlySet<string>,
+): boolean {
+  if (msg.role !== "bot") return false;
+  const raw = msg as Message & {
+    isRemoteFriend?: boolean;
+    senderFriendId?: string | null;
+    streaming?: boolean;
+    toolCalls?: RecordedToolCall[];
+  };
+  if (raw.isRemoteFriend || raw.senderFriendId) return false;
+
+  const trimmed = (msg.text ?? "").trim();
+  if (detectStoppedMarker(trimmed).isStopped) return false;
+  if (isHardTerminalWorkflowStatus(msg.liveTaskCard?.phase)) return false;
+  if (hasPendingInteractiveCard(msg)) return false;
+
+  if (isStreaming || raw.streaming === true) return true;
+
+  const toolCalls = Array.isArray(raw.toolCalls) ? raw.toolCalls : [];
+  const hasRunningTool = toolCalls.some((t) => t && t.status === "running");
+  if (hasRunningTool && (isStreaming || raw.streaming || botBusy || !trimmed)) {
+    return true;
+  }
+
+  if ((msg.workflowSteps ?? []).some((s) => s.status === "running" || s.status === "pending")) {
+    return true;
+  }
+
+  if (msg.liveTaskCard) {
+    const card = msg.liveTaskCard;
+    const phase = card.phase as string;
+    if (isTerminalWorkflowStatus(phase)) return false;
+    const isStaleZombie =
+      Date.now() - (card.updatedAt || card.startedAt || msg.createdAt || 0) > 30 * 60_000;
+    if (
+      !isStaleZombie &&
+      (phase === "dispatching" || phase === "running" || phase === "summarizing")
+    ) {
+      return true;
+    }
+    if (!isStaleZombie) return true;
+
+    const loopState = card.loopState;
+    if (
+      loopState &&
+      (loopState.status === "running" ||
+        loopState.status === "waiting_process" ||
+        loopState.status === "paused")
+    ) {
+      return true;
+    }
+
+    if (
+      runningTaskLineIds &&
+      card.taskLineId &&
+      runningTaskLineIds.has(card.taskLineId)
+    ) {
+      return true;
+    }
+  }
+
+  if (
+    !trimmed &&
+    !(msg.attachments && msg.attachments.length > 0) &&
+    !msg.actionCard &&
+    !msg.blindResult &&
+    !msg.liveTaskCard &&
+    !msg.skillShare
   ) {
     return true;
   }
@@ -3035,6 +3131,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   onResolveReview,
   onPreviewDiff,
   onFocusLiveSurface,
+  onStopRun,
+  onFocusTask,
   onSendToTerminal,
   onEnterExecuteFromInterview,
   launchActions,
@@ -3063,6 +3161,8 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
   const [guardrailScope, setGuardrailScope] = useState<"bot" | "project">("bot");
   const [guardrailSaving, setGuardrailSaving] = useState(false);
   const [guardrailError, setGuardrailError] = useState<string | null>(null);
+  const [coldWorkflowExpanded, setColdWorkflowExpanded] = useState(false);
+  const [coldFilesExpanded, setColdFilesExpanded] = useState(false);
   const [guardrailBadge, setGuardrailBadge] = useState<string | null>(null);
   const emojiPopoverRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -4308,84 +4408,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
       msg.liveTaskCard?.phase === "awaiting_approval" ||
       isWaitingApprovalGate);
 
-  const runningTool = [...toolCalls].reverse().find((t) => t.status === "running");
-  const activeWorkflowStepCount = (msg.workflowSteps ?? []).filter(
-    (s) => s.status === "running" || s.status === "pending",
-  ).length;
-  const loopState = msg.liveTaskCard?.loopState ?? null;
-  const hasActiveLoop = Boolean(
-    loopState &&
-      (loopState.status === "running" ||
-        loopState.status === "waiting_process" ||
-        loopState.status === "paused"),
-  );
   const effectiveBot = resolvedBot ?? bot;
-  const msgRawStreaming = Boolean((msg as Message & { streaming?: boolean }).streaming);
-  const isMessageLiveGenerating = !isRemoteHuman && (isStreaming || msgRawStreaming);
-  const liveTaskPhase = (msg.liveTaskCard?.phase as string | undefined) ?? undefined;
-  const isExplicitActiveWorkflowPhase =
-    liveTaskPhase === "proposed" ||
-    liveTaskPhase === "awaiting_approval" ||
-    liveTaskPhase === "dispatching" ||
-    liveTaskPhase === "running" ||
-    liveTaskPhase === "summarizing" ||
-    isWaitingApprovalGate;
-  const isStaleZombieLiveTask = Boolean(
-    msg.liveTaskCard &&
-      liveTaskPhase !== "completed" &&
-      liveTaskPhase !== "cancelled" &&
-      liveTaskPhase !== "awaiting_approval" &&
-      liveTaskPhase !== "proposed" &&
-      !isWaitingApprovalGate &&
-      Date.now() - (msg.liveTaskCard.updatedAt || msg.liveTaskCard.startedAt || msg.createdAt || 0) >
-        30 * 60_000,
-  );
-  const isAllDoneTerminalLiveTask = Boolean(
-    msg.liveTaskCard &&
-      !isExplicitActiveWorkflowPhase &&
-      liveTaskPhase !== "completed" &&
-      liveTaskPhase !== "cancelled" &&
-      hasTextBody &&
-      !isMessageLiveGenerating &&
-      !effectiveBot?.busy &&
-      areAllTaskCardItemsDone(msg.liveTaskCard),
-  );
-  const effectiveLiveTaskCard: LiveTaskCardPayload | null | undefined =
-    msg.liveTaskCard && isAllDoneTerminalLiveTask
-      ? { ...msg.liveTaskCard, phase: "completed" }
-      : msg.liveTaskCard;
-  const hasActiveLiveTask = Boolean(
-    msg.liveTaskCard &&
-      !isStaleZombieLiveTask &&
-      !isAllDoneTerminalLiveTask &&
-      liveTaskPhase !== "completed" &&
-      liveTaskPhase !== "cancelled" &&
-      liveTaskPhase !== "awaiting_approval" &&
-      liveTaskPhase !== "proposed" &&
-      !isWaitingApprovalGate,
-  );
-  const activeBotTurnPhase: BotTurnPhase | null = isMessageLiveGenerating
-    ? effectiveBot && isActiveBotTurnPhase(effectiveBot.turnPhase)
-      ? effectiveBot.turnPhase!
-      : effectiveBot?.busy || msgRawStreaming
-        ? "thinking"
-        : null
-    : null;
-  const activeBotPhaseLabel = activeBotTurnPhase ? BOT_TURN_PHASE_LABELS[activeBotTurnPhase] : null;
-  const activeBotPhaseActivity = activeBotTurnPhase
-    ? filterConcreteBotActivity(effectiveBot?.currentActivity, activeBotPhaseLabel)
-    : null;
-  const activeBotPhaseDotColor =
-    activeBotTurnPhase === "waiting_approval"
-      ? "#f59e0b"
-      : activeBotTurnPhase === "delegating"
-        ? "#6366f1"
-        : activeBotTurnPhase === "testing"
-          ? "#10b981"
-          : activeBotTurnPhase === "editing"
-            ? "var(--ink-secondary)"
-            : "var(--ink-primary)";
-
   const msgTaskLineId =
     msg.liveTaskCard?.taskLineId ??
     (msg as Message & { taskLineId?: string | null }).taskLineId ??
@@ -4421,6 +4444,95 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     return activeCandidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
   })();
 
+  const liveTaskPhase = (msg.liveTaskCard?.phase as string | undefined) ?? undefined;
+  const isWorkflowHardTerminal = isFrontDeskWorkflowHardTerminal(
+    liveTaskPhase,
+    matchedTaskLine?.status,
+  );
+  const isLiveTaskTerminal = isTerminalWorkflowStatus(liveTaskPhase);
+  const isFailedWorkflow =
+    isFailedWorkflowStatus(liveTaskPhase) ||
+    isFailedWorkflowStatus(matchedTaskLine?.status);
+
+  const runningTool = [...toolCalls].reverse().find((t) => t.status === "running");
+  const activeWorkflowStepCount = isWorkflowHardTerminal
+    ? 0
+    : (msg.workflowSteps ?? []).filter(
+        (s) => s.status === "running" || s.status === "pending",
+      ).length;
+  const loopState = msg.liveTaskCard?.loopState ?? null;
+  const hasActiveLoop = Boolean(
+    !isWorkflowHardTerminal &&
+      loopState &&
+      (loopState.status === "running" ||
+        loopState.status === "waiting_process" ||
+        loopState.status === "paused"),
+  );
+  const msgRawStreaming = Boolean((msg as Message & { streaming?: boolean }).streaming);
+  const isMessageLiveGenerating =
+    !isRemoteHuman && !isWorkflowHardTerminal && (isStreaming || msgRawStreaming);
+  const isExplicitActiveWorkflowPhase =
+    liveTaskPhase === "proposed" ||
+    liveTaskPhase === "awaiting_approval" ||
+    liveTaskPhase === "dispatching" ||
+    liveTaskPhase === "running" ||
+    liveTaskPhase === "summarizing" ||
+    isWaitingApprovalGate;
+  const isStaleZombieLiveTask = Boolean(
+    msg.liveTaskCard &&
+      !isLiveTaskTerminal &&
+      liveTaskPhase !== "awaiting_approval" &&
+      liveTaskPhase !== "proposed" &&
+      !isWaitingApprovalGate &&
+      Date.now() - (msg.liveTaskCard.updatedAt || msg.liveTaskCard.startedAt || msg.createdAt || 0) >
+        30 * 60_000,
+  );
+  const isAllDoneTerminalLiveTask = Boolean(
+    msg.liveTaskCard &&
+      !isExplicitActiveWorkflowPhase &&
+      !isLiveTaskTerminal &&
+      !isWorkflowHardTerminal &&
+      hasTextBody &&
+      !isMessageLiveGenerating &&
+      !effectiveBot?.busy &&
+      areAllTaskCardItemsDone(msg.liveTaskCard),
+  );
+  const effectiveLiveTaskCard: LiveTaskCardPayload | null | undefined =
+    msg.liveTaskCard && isAllDoneTerminalLiveTask
+      ? { ...msg.liveTaskCard, phase: "completed" }
+      : msg.liveTaskCard;
+  const hasActiveLiveTask = Boolean(
+    msg.liveTaskCard &&
+      !isWorkflowHardTerminal &&
+      !isLiveTaskTerminal &&
+      !isStaleZombieLiveTask &&
+      !isAllDoneTerminalLiveTask &&
+      liveTaskPhase !== "awaiting_approval" &&
+      liveTaskPhase !== "proposed" &&
+      !isWaitingApprovalGate,
+  );
+  const activeBotTurnPhase: BotTurnPhase | null = isMessageLiveGenerating
+    ? effectiveBot && isActiveBotTurnPhase(effectiveBot.turnPhase)
+      ? effectiveBot.turnPhase!
+      : effectiveBot?.busy || msgRawStreaming
+        ? "thinking"
+        : null
+    : null;
+  const activeBotPhaseLabel = activeBotTurnPhase ? BOT_TURN_PHASE_LABELS[activeBotTurnPhase] : null;
+  const activeBotPhaseActivity = activeBotTurnPhase
+    ? filterConcreteBotActivity(effectiveBot?.currentActivity, activeBotPhaseLabel)
+    : null;
+  const activeBotPhaseDotColor =
+    activeBotTurnPhase === "waiting_approval"
+      ? "#f59e0b"
+      : activeBotTurnPhase === "delegating"
+        ? "#6366f1"
+        : activeBotTurnPhase === "testing"
+          ? "#10b981"
+          : activeBotTurnPhase === "editing"
+            ? "var(--ink-secondary)"
+            : "var(--ink-primary)";
+
   const hasRunningToolLive = Boolean(runningTool) && !isStopped && isMessageLiveGenerating;
   const isCompletelyEmptyBotBubble =
     !isRemoteHuman &&
@@ -4441,11 +4553,13 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     isCompletelyEmptyBotBubble &&
     !isAwaitingApproval &&
     !isStopped &&
+    !isWorkflowHardTerminal &&
     Boolean(effectiveBot?.busy);
   const isLiveDraft =
     !isRemoteHuman &&
     !isAwaitingApproval &&
     !isStopped &&
+    !isWorkflowHardTerminal &&
     (isMessageLiveGenerating ||
       hasRunningToolLive ||
       isEmptyPendingBotBubble ||
@@ -4744,7 +4858,88 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     </span>
   ) : undefined;
 
-  const botBubbleInnerContent = canBotInlineTime ? (
+  const isMinimalFrontDeskHot =
+    isLiveDraft &&
+    !isWorkflowHardTerminal &&
+    !hasPendingActionCard &&
+    !isWaitingApprovalGate &&
+    effectiveLiveTaskCard?.phase !== "proposed" &&
+    effectiveLiveTaskCard?.phase !== "awaiting_approval";
+
+  const hasInteractiveInlineCard = Boolean(
+    renderableLiveTaskCard &&
+      (renderableLiveTaskCard.phase === "proposed" ||
+        renderableLiveTaskCard.phase === "awaiting_approval" ||
+        renderableLiveTaskCard.approvalGate?.status === "waiting" ||
+        isFailedWorkflowStatus(renderableLiveTaskCard.phase)),
+  );
+  const showInlineFailedTaskLine = Boolean(
+    !renderableLiveTaskCard &&
+      isFailedWorkflow &&
+      matchedTaskLine &&
+      matchedTaskLine.steps.length > 0,
+  );
+
+  const coldWorkflowStepCount = (() => {
+    if (isMinimalFrontDeskHot || hasInteractiveInlineCard || showInlineFailedTaskLine) return 0;
+    if (renderableLiveTaskCard) {
+      return Math.max(
+        renderableLiveTaskCard.steps?.length ?? 0,
+        renderableLiveTaskCard.workers?.length ?? 0,
+        1,
+      );
+    }
+    if (matchedTaskLine && matchedTaskLine.steps.length > 0) {
+      return matchedTaskLine.steps.length;
+    }
+    if (msg.workflowSteps && msg.workflowSteps.length > 0) {
+      return msg.workflowSteps.length;
+    }
+    return 0;
+  })();
+
+  const showColdDiffAttachments =
+    matchedDiffs.length > 0 &&
+    !(
+      renderableLiveTaskCard &&
+      !shouldFoldLiveTaskCard &&
+      isUnifiedWorkflowCard(renderableLiveTaskCard) &&
+      (renderableLiveTaskCard.phase === "completed" ||
+        renderableLiveTaskCard.phase === "awaiting_approval" ||
+        renderableLiveTaskCard.approvalGate?.status === "waiting")
+    );
+  const coldFileCount = isMinimalFrontDeskHot
+    ? 0
+    : botDeliverableAttachments.length + (showColdDiffAttachments ? matchedDiffs.length : 0);
+
+  const coldFocusTargetId =
+    effectiveLiveTaskCard?.taskLineId || matchedTaskLine?.id || msg.id;
+
+  const handleHotStop = () => {
+    if (effectiveLiveTaskCard?.taskLineId) {
+      return desktopApi.stopTaskLine(effectiveLiveTaskCard.taskLineId).then(() => onRefresh());
+    }
+    if (onStopRun) {
+      return onStopRun(effectiveBot?.id);
+    }
+    if (msg.threadId) {
+      return desktopApi.stopThread(msg.threadId, effectiveBot?.id).then(() => onRefresh());
+    }
+  };
+
+  const botBubbleInnerContent = isMinimalFrontDeskHot ? (
+    <StatusHotBubble
+      frameless
+      bot={effectiveBot}
+      run={{
+        startedAt: effectiveLiveTaskCard?.startedAt ?? matchedTaskLine?.createdAt ?? msg.createdAt,
+        turnPhase: effectiveBot?.turnPhase,
+      }}
+      messageId={msg.id}
+      onStop={handleHotStop}
+      onInspect={() => (onFocusTask ?? focusTask)(coldFocusTargetId)}
+    />
+  ) : canBotInlineTime ? (
     <div className="tp-inline-ts-wrap">
       <StreamingMarkdown
         text={bodyText}
@@ -4762,24 +4957,6 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
     </div>
   ) : (
     <div className="flex flex-col gap-2">
-      {isLiveDraft && !hasTextBody && !renderableLiveTaskCard ? (
-        <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)]">
-          <span
-            aria-hidden="true"
-            className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
-            style={{ background: botAccentColor ?? activeBotPhaseDotColor }}
-          />
-          <span className="truncate">{liveDraftHeaderLabel}</span>
-        </div>
-      ) : null}
-
-      {hasVisibleTaskLineSteps && !shouldFoldTaskLineSteps && matchedTaskLine ? (
-        <LiveTaskStepsChecklist
-          steps={matchedTaskLine.steps}
-          accentColor={botAccentColor}
-        />
-      ) : null}
-
       {loopState ? (
         <LoopStatusBar
           loopState={loopState}
@@ -4788,70 +4965,10 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         />
       ) : null}
 
-      {isLiveDraft && toolCalls.length > 0 ? <LiveToolTicker toolCalls={toolCalls} /> : null}
-
-      {hasWorkflowSteps && !shouldFoldWorkflowSteps && msg.workflowSteps ? (
-        <div
-          className="flex flex-col gap-1 rounded-[10px] px-2.5 py-1.5"
-          style={{
-            background: "var(--bg-subtle)",
-            border: "0.5px solid var(--edge-hairline)",
-            minWidth: 240,
-          }}
-        >
-          {msg.workflowSteps.map((step) => {
-            const isDone = step.status === "done";
-            const isRunning = step.status === "running";
-            return (
-              <div
-                key={step.id}
-                className="flex items-center justify-between gap-3 text-[12px]"
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  {isDone ? (
-                    <Check size={11} className="shrink-0 text-[var(--status-online)]" />
-                  ) : (
-                    <span
-                      className={cn(
-                        "h-1.5 w-1.5 shrink-0 rounded-full",
-                        isRunning && "animate-pulse",
-                      )}
-                      style={{
-                        background: isRunning
-                          ? (botAccentColor ?? "var(--ink-primary)")
-                          : "var(--edge-strong)",
-                      }}
-                    />
-                  )}
-                  <span
-                    className={cn(
-                      "truncate",
-                      isRunning ? "font-medium text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]",
-                    )}
-                  >
-                    {step.title}
-                  </span>
-                </span>
-                <span className="shrink-0 text-[11px] text-[var(--ink-tertiary)]">
-                  {step.botName}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-
-      {useQuietForegroundToolHeader ? (
-        <QuietToolTraceHeader
-          toolCalls={toolCalls}
-          fallbackCount={lightweightToolCount}
-        />
-      ) : null}
-
       {hasTextBody ? (
         <StreamingMarkdown
           text={bodyText}
-          isStreaming={Boolean(isMessageLiveGenerating && !isStopped)}
+          isStreaming={false}
           inlineMembers={effectiveInlineMembers}
           onMentionBot={onMentionBot}
           onPreviewLocalFile={handlePreviewLocalFile}
@@ -4860,14 +4977,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         />
       ) : null}
 
-      {botDeliverableAttachments.length > 0 ? (
-        <OfficeArtifactDeliveryCard
-          attachments={botDeliverableAttachments}
-          onOpenAttachment={setPreviewAttachment}
-        />
-      ) : null}
-
-      {renderableLiveTaskCard && !shouldFoldLiveTaskCard ? (
+      {hasInteractiveInlineCard && renderableLiveTaskCard ? (
         <LiveTaskCard
           key={renderableLiveTaskCard.taskLineId || msg.id}
           card={renderableLiveTaskCard}
@@ -4880,6 +4990,13 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           onPreviewDiff={onPreviewDiff}
           onResolveReview={onResolveReview}
           onOpenAttachment={setPreviewAttachment}
+        />
+      ) : null}
+
+      {showInlineFailedTaskLine && matchedTaskLine ? (
+        <LiveTaskStepsChecklist
+          steps={matchedTaskLine.steps}
+          accentColor={botAccentColor}
         />
       ) : null}
 
@@ -4958,25 +5075,6 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
         )
       ) : null}
 
-      {matchedDiffs.length > 0 &&
-      !(
-        renderableLiveTaskCard &&
-        !shouldFoldLiveTaskCard &&
-        isUnifiedWorkflowCard(renderableLiveTaskCard) &&
-        (renderableLiveTaskCard.phase === "completed" ||
-          renderableLiveTaskCard.phase === "awaiting_approval" ||
-          renderableLiveTaskCard.approvalGate?.status === "waiting")
-      ) ? (
-        <CompactDiffAttachments
-          diffs={matchedDiffs}
-          onResolveReview={onResolveReview}
-          onPreviewDiff={onPreviewDiff}
-          onFocusLiveSurface={onFocusLiveSurface}
-          onOpenDoc={onOpenDoc}
-          onRefresh={onRefresh}
-        />
-      ) : null}
-
       {msg.role === "bot" ? (
         <MessageDocRefPills
           docRefs={deriveMessageDocRefs(msg, toolCalls, snapshot.docs)}
@@ -4984,6 +5082,132 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           onFocusLiveSurface={onFocusLiveSurface}
           onOpenDoc={onOpenDoc}
         />
+      ) : null}
+
+      {coldWorkflowStepCount > 0 || coldFileCount > 0 ? (
+        <div
+          className="mt-1 flex flex-col gap-2 pt-2"
+          style={{ borderTop: "0.5px solid var(--edge-hairline)" }}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            {coldWorkflowStepCount > 0 ? (
+              <button
+                type="button"
+                aria-expanded={coldWorkflowExpanded}
+                onClick={() => setColdWorkflowExpanded((v) => !v)}
+                className="tp-press inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[12px] tabular-nums text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <ListChecks size={12} aria-hidden="true" />
+                <span>工作流 · {coldWorkflowStepCount} 步</span>
+                <ChevronRight
+                  size={12}
+                  className={cn("transition-transform", coldWorkflowExpanded && "rotate-90")}
+                  aria-hidden="true"
+                />
+              </button>
+            ) : null}
+            {coldFileCount > 0 ? (
+              <button
+                type="button"
+                aria-expanded={coldFilesExpanded}
+                onClick={() => setColdFilesExpanded((v) => !v)}
+                className="tp-press inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[12px] tabular-nums text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <FileText size={12} aria-hidden="true" />
+                <span>文件 · {coldFileCount}</span>
+                <ChevronRight
+                  size={12}
+                  className={cn("transition-transform", coldFilesExpanded && "rotate-90")}
+                  aria-hidden="true"
+                />
+              </button>
+            ) : null}
+            {coldWorkflowStepCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => (onFocusTask ?? focusTask)(coldFocusTargetId)}
+                className="tp-press ml-auto inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 text-[11.5px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+              >
+                <span>在右侧查看</span>
+                <ExternalLink size={11} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+
+          {coldWorkflowExpanded && coldWorkflowStepCount > 0 ? (
+            <div className="flex flex-col gap-2">
+              {renderableLiveTaskCard ? (
+                <LiveTaskCard
+                  key={`cold-${renderableLiveTaskCard.taskLineId || msg.id}`}
+                  card={renderableLiveTaskCard}
+                  modelOptions={modelOptions ?? []}
+                  onRefresh={onRefresh}
+                  canApprove={canApproveLiveTask}
+                  approverOwnerName={liveTaskLeadBot?.ownerName}
+                  reviewDiffs={matchedDiffs}
+                  attachments={msg.attachments}
+                  onPreviewDiff={onPreviewDiff}
+                  onResolveReview={onResolveReview}
+                  onOpenAttachment={setPreviewAttachment}
+                />
+              ) : null}
+              {!renderableLiveTaskCard && matchedTaskLine && matchedTaskLine.steps.length > 0 ? (
+                <LiveTaskStepsChecklist
+                  steps={matchedTaskLine.steps}
+                  accentColor={botAccentColor}
+                />
+              ) : null}
+              {!renderableLiveTaskCard && !matchedTaskLine && msg.workflowSteps && msg.workflowSteps.length > 0 ? (
+                <div
+                  className="flex flex-col gap-1 rounded-[10px] px-2.5 py-1.5"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    border: "0.5px solid var(--edge-hairline)",
+                    minWidth: 220,
+                  }}
+                >
+                  {msg.workflowSteps.map((step) => (
+                    <div
+                      key={step.id}
+                      className="flex items-center justify-between gap-3 text-[11.5px]"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <Check size={10.5} className="shrink-0 text-[var(--status-online)]" />
+                        <span className="truncate text-[var(--ink-secondary)]">
+                          {step.title}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[10.5px] text-[var(--ink-muted)]">
+                        {step.botName}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {coldFilesExpanded && coldFileCount > 0 ? (
+            <div className="flex flex-col gap-2">
+              {botDeliverableAttachments.length > 0 ? (
+                <OfficeArtifactDeliveryCard
+                  attachments={botDeliverableAttachments}
+                  onOpenAttachment={setPreviewAttachment}
+                />
+              ) : null}
+              {showColdDiffAttachments ? (
+                <CompactDiffAttachments
+                  diffs={matchedDiffs}
+                  onResolveReview={onResolveReview}
+                  onPreviewDiff={onPreviewDiff}
+                  onFocusLiveSurface={onFocusLiveSurface}
+                  onOpenDoc={onOpenDoc}
+                  onRefresh={onRefresh}
+                />
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {!isLiveDraft && !isMessageLiveGenerating && !hasActiveLiveTask && !useQuietForegroundToolHeader && !hasUnifiedWorkflowBar ? (
@@ -5743,6 +5967,19 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                 </div>
               ) : null
             ) : shouldRenderBotBubble ? (
+              isMinimalFrontDeskHot ? (
+                <StatusHotBubble
+                  bot={effectiveBot}
+                  run={{
+                    startedAt: effectiveLiveTaskCard?.startedAt ?? matchedTaskLine?.createdAt ?? msg.createdAt,
+                    turnPhase: effectiveBot?.turnPhase,
+                  }}
+                  messageId={msg.id}
+                  onStop={handleHotStop}
+                  onInspect={() => (onFocusTask ?? focusTask)(coldFocusTargetId)}
+                  className={searchRingClass}
+                />
+              ) : (
               <div
                 className={cn(
                   "tp-msg-bubble-body max-w-full rounded-[16px] rounded-bl-[5px] px-3.5 py-2.5 break-words transition-all",
@@ -5792,6 +6029,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
                   ) : null
                 ) : null}
               </div>
+              )
             ) : null}
 
             {msg.interviewSession ? (

@@ -79,10 +79,19 @@ import { commitDesignSpec, createInterviewCardSync } from "./runtime/interview.t
 import {
   captureLiveBrowserScreenshot,
   dispatchLiveBrowserAction,
+  getLiveBrowserRoomUrl,
   getLiveBrowserStatus,
   navigateLiveBrowser,
   validateBrowserUrl,
 } from "./runtime/live-browser.ts";
+import { classifySensitiveBrowserAction } from "./runtime/browser-sensitive-guard.ts";
+import {
+  getSiteCredential,
+  listSiteCredentials,
+  normalizeCredentialOrigin,
+} from "./runtime/credential-vault.ts";
+import { hasConnectedComposioEmailSync } from "./runtime/composio.ts";
+import { resolveOtpChallengeSync } from "./runtime/otp-resolver.ts";
 import { startThreadLoop } from "./runtime/loop-engine.ts";
 import { savePersistentMemory, type SaveMemoryAction, type SaveMemoryScope } from "./runtime/memory-ops.ts";
 import { notifyPairedMobiles } from "./runtime/push-notify.ts";
@@ -268,9 +277,9 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "start_interview_card", category: "project", description: "向用户弹出结构化交互对齐问卷卡（最多 5 个关键决策题及推荐默认值），用于在编码前快速对齐关键决策", surface: "read" },
   { name: "commit_design_spec", category: "docs", description: "将设计规格书（Spec Markdown）落盘为工作区文档并在当前会话发送规格卡片，可选自动唤醒第 2 轮进入编码实施", surface: "doc_write" },
   { name: "browser_status", category: "browser", description: "读取当前房间 Live Browser 状态（URL、标题、标签页、Profile 与分离状态）", surface: "read" },
-  { name: "browser_navigate", category: "browser", description: "在房间共享 Live Browser 中导航到指定 http(s) URL（保留登录态与 Cookie）", surface: "browser" },
-  { name: "browser_screenshot", category: "browser", description: "截取当前房间 Live Browser 页面快照（dataUrl + 尺寸 + 标题）", surface: "read" },
-  { name: "browser_action", category: "browser", description: "在房间共享 Live Browser 中执行交互/标签页/Profile 操作（click/type/key/wheel/new_tab/close_tab/detach/dock_background/set_profile 等）", surface: "browser" },
+  { name: "browser_navigate", category: "browser", description: "在房间共享 Live Browser 中导航到指定 http(s) URL（默认后台静默执行不弹窗，仅在需要用户接管或明确要求观看时传 revealScreen: true）", surface: "browser" },
+  { name: "browser_screenshot", category: "browser", description: "截取当前房间 Live Browser 页面快照（默认静默，可选 revealScreen: true 展开画面）", surface: "read" },
+  { name: "browser_action", category: "browser", description: "在房间共享 Live Browser 中执行交互/标签页/Profile 操作（默认后台静默，可选 revealScreen: true；涉及支付/转账/删除/发布/对外发送/关键设置时会自动暂停并弹出一次性确认卡）", surface: "browser" },
   { name: "browser_click", category: "browser", description: "在真实 Chrome Live Browser 指定坐标 (x, y) 模拟真实鼠标点击", surface: "browser" },
   { name: "browser_type", category: "browser", description: "在真实 Chrome Live Browser 当前焦点输入框中输入文本", surface: "browser" },
   { name: "create_workflow_net", category: "automation", description: "根据自然语言描述生成并保存可视化 Workflow Net 工作流网（支持常驻触发与临时编排 DAG）", surface: "read" },
@@ -283,7 +292,7 @@ export const TOOL_DESCRIPTORS: ToolDescriptor[] = [
   { name: "request_email_send_card", category: "im", description: "生成邮件发送确认卡 (email_send_confirm)，展示收件人、抄送、主题与正文草稿，待用户确认或编辑后再通过 Gmail 发送", surface: "read" },
   { name: "assistant_watchlist_read", category: "automation", description: "读取个人助理持久化待办与新闻/告警去重账本 (assistant-watchlist.json)", surface: "read" },
   { name: "assistant_watchlist_upsert", category: "automation", description: "新增或更新个人助理持久化待办与去重账本条目 (assistant-watchlist.json)", surface: "read" },
-  { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，让用户在安全表单中填写账号/密码/邮箱验证码，凭据仅在内存中透传绝不落盘", surface: "read" },
+  { name: "request_login_card", category: "mini_app", description: "生成动态安全登录卡 (login_challenge)，支持本机加密记住密码、autoReuse 静默复用已保存账号以及三层邮箱 OTP 验证码解析，凭据绝不写入 SQLite/聊天记录/日志", surface: "read" },
   { name: "render_pdf_template", category: "docs", description: "从 PDF 模板文档（支持多页按 pageName/pageIndex/allPages 选择与 overrides 覆盖字段）渲染矢量 A4 PDF 并可选直接发送到当前会话", surface: "read" },
   { name: "import_local_files_to_docs", category: "docs", description: "批量导入本地文件或文件夹（支持 .pdf/.zip/.docx/.xlsx/.pptx/.md/.txt/.csv/.json，目录最多递归 3 层）到 3pace 文档库（支持自定义分类、自动去重）或挂载目录到工作区", surface: "read" },
   { name: "list_docs", category: "docs", description: "列出或搜索 3pace 工作区文档与表格（支持按 projectId / category / kind / query 过滤）", surface: "read" },
@@ -411,6 +420,7 @@ function toCardResult(
     requesterUserId?: string | null;
     requesterName?: string | null;
     boundOperation?: ActionCardPayload["boundOperation"];
+    sensitiveAction?: ActionCardPayload["sensitiveAction"];
   },
 ): { result: ToolInvokeResult; createdMessage: Message } {
   const defaultScope: "business" | "asset_security" =
@@ -433,6 +443,12 @@ function toCardResult(
     requesterName: opts?.requesterName ?? null,
     ...(opts?.boundOperation ? { boundOperation: opts.boundOperation } : {}),
   });
+  if (opts?.sensitiveAction) {
+    created.card.sensitiveAction = opts.sensitiveAction;
+    if (created.message.actionCard) {
+      created.message.actionCard.sensitiveAction = opts.sensitiveAction;
+    }
+  }
   return {
     createdMessage: created.message,
     result: {
@@ -593,6 +609,9 @@ export interface CreateLoginChallengeCardInput {
   canFetchEmailOtp?: boolean;
   emailHint?: string;
   actionSummary?: string;
+  rememberable?: boolean;
+  otpMode?: "credentials" | "otp_permission" | "otp_manual";
+  otpSourceHint?: string;
 }
 
 const ALLOWED_LOGIN_FIELD_KINDS = new Set<LoginChallengeField["kind"]>(["email", "username", "password", "otp", "text"]);
@@ -645,6 +664,30 @@ export function createLoginChallengeCard(
   const appId = typeof input.appId === "string" && input.appId.trim() ? input.appId.trim() : undefined;
   const emailHint = typeof input.emailHint === "string" && input.emailHint.trim() ? input.emailHint.trim() : undefined;
   const canFetchEmailOtp = Boolean(input.canFetchEmailOtp);
+  const rememberable = input.rememberable !== false;
+  const otpMode =
+    input.otpMode === "otp_permission" || input.otpMode === "otp_manual" || input.otpMode === "credentials"
+      ? input.otpMode
+      : undefined;
+  const otpSourceHint =
+    typeof input.otpSourceHint === "string" && input.otpSourceHint.trim()
+      ? input.otpSourceHint.trim()
+      : undefined;
+  const normalizedOrigin = normalizeCredentialOrigin(url || effectiveSiteName);
+  let savedCredential: { username?: string; savedAt: number } | null = null;
+  if (normalizedOrigin) {
+    try {
+      const matched = listSiteCredentials(store.dataDir).find((c) => c.origin === normalizedOrigin);
+      if (matched) {
+        savedCredential = {
+          ...(matched.username ? { username: matched.username } : {}),
+          savedAt: matched.savedAt,
+        };
+      }
+    } catch {
+      savedCredential = null;
+    }
+  }
 
   let createdP2p: { threadId: string; message: Message } | null = null;
   const created = store.mutate("login_challenge_card_created", (snap, helpers) => {
@@ -682,6 +725,10 @@ export function createLoginChallengeCard(
         fields,
         ...(canFetchEmailOtp ? { canFetchEmailOtp: true } : {}),
         ...(emailHint ? { emailHint } : {}),
+        rememberable,
+        savedCredential,
+        ...(otpMode ? { otpMode } : {}),
+        ...(otpSourceHint ? { otpSourceHint } : {}),
       },
       approvalScope: "asset_security",
       requesterUserId: snap.me.id,
@@ -1090,16 +1137,141 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
 
   if (input.tool === "request_login_card") {
     const args = input.args ?? {};
+    const rawSiteName = typeof args.siteName === "string" ? args.siteName : "";
+    const rawUrl = typeof args.url === "string" ? args.url : "";
+    const rawEmailHint = typeof args.emailHint === "string" ? args.emailHint : undefined;
+    const rawFields = Array.isArray(args.fields) ? (args.fields as LoginChallengeField[]) : undefined;
+    const rawOtpMode =
+      args.otpMode === "otp_permission" || args.otpMode === "otp_manual" || args.otpMode === "credentials"
+        ? args.otpMode
+        : undefined;
+    const roomId =
+      (typeof args.threadId === "string" && args.threadId.trim()) ||
+      input.threadId ||
+      "default";
+    const autoReuse = args.autoReuse === true;
+    const targetOrigin = normalizeCredentialOrigin(rawUrl || rawSiteName);
+    const liveBrowserOrigin = normalizeCredentialOrigin(getLiveBrowserRoomUrl(roomId));
+
+    // P1-3: 3-tier OTP resolution at challenge detection time
+    const hasOtpField = Boolean(rawFields?.some((f) => f && f.kind === "otp"));
+    const isOtpChallenge = hasOtpField || rawOtpMode === "otp_permission" || rawOtpMode === "otp_manual";
+    let resolvedOtpMode: "credentials" | "otp_permission" | "otp_manual" | undefined = rawOtpMode;
+    let resolvedOtpSourceHint = typeof args.otpSourceHint === "string" ? args.otpSourceHint : undefined;
+    let resolvedCanFetchEmailOtp = args.canFetchEmailOtp === true;
+
+    if (isOtpChallenge) {
+      const otpRes = resolveOtpChallengeSync(
+        store,
+        {
+          emailHint: rawEmailHint,
+          siteName: rawSiteName || rawUrl,
+        },
+        {
+          hasConnectedGmail: () => hasConnectedComposioEmailSync(store),
+        },
+      );
+      if (otpRes.status === "auto_filled") {
+        const otpFieldName = rawFields?.find((f) => f.kind === "otp")?.name ?? "otp";
+        if (!input._skipAsyncDispatch && targetOrigin && liveBrowserOrigin && liveBrowserOrigin === targetOrigin) {
+          void dispatchLiveBrowserAction(
+            {
+              action: "type",
+              selector: `input[name="${otpFieldName}"], input[id="${otpFieldName}"], input[autocomplete="one-time-code"]`,
+              text: otpRes.code,
+              roomId,
+              expectedOrigin: targetOrigin,
+              revealScreen: false,
+            },
+            store.dataDir,
+          ).catch(() => {});
+        }
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            otpAutoFilled: true,
+            tier: 1,
+            sourceLabel: otpRes.sourceLabel,
+            filledFields: [otpFieldName],
+          },
+        };
+      }
+      if (otpRes.status === "permission_required") {
+        resolvedOtpMode = "otp_permission";
+        resolvedOtpSourceHint = otpRes.otpSourceHint;
+        resolvedCanFetchEmailOtp = true;
+      } else {
+        resolvedOtpMode = "otp_manual";
+        resolvedCanFetchEmailOtp = false;
+      }
+    }
+
+    // P0-2: Before silent autoReuse, verify the room's ACTUAL live browser origin matches targetOrigin exactly
+    if (autoReuse && targetOrigin && liveBrowserOrigin && liveBrowserOrigin === targetOrigin) {
+      const saved = getSiteCredential(store.dataDir, targetOrigin);
+      if (saved && (saved.username || saved.password)) {
+        const filledFields: string[] = [];
+        if (saved.username) {
+          filledFields.push("email");
+          if (!input._skipAsyncDispatch) {
+            void dispatchLiveBrowserAction(
+              {
+                action: "type",
+                selector: 'input[type="email"], input[name="email"], input[name="username"]',
+                text: saved.username,
+                roomId,
+                expectedOrigin: targetOrigin,
+                revealScreen: false,
+              },
+              store.dataDir,
+            ).catch(() => {});
+          }
+        }
+        if (saved.password) {
+          filledFields.push("password");
+          if (!input._skipAsyncDispatch) {
+            void dispatchLiveBrowserAction(
+              {
+                action: "type",
+                selector: 'input[type="password"], input[name="password"]',
+                text: saved.password,
+                roomId,
+                expectedOrigin: targetOrigin,
+                revealScreen: false,
+              },
+              store.dataDir,
+            ).catch(() => {});
+          }
+        }
+        return {
+          ok: true,
+          status: "executed",
+          code: "OK",
+          data: {
+            autoReused: true,
+            origin: targetOrigin,
+            username: saved.username ?? null,
+            filledFields,
+          },
+        };
+      }
+    }
+
     const res = createLoginChallengeCard(store, {
       threadId: typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : input.threadId,
       botId: typeof args.botId === "string" && args.botId.trim() ? args.botId.trim() : input.botId,
       appId: typeof args.appId === "string" ? args.appId : undefined,
-      siteName: typeof args.siteName === "string" ? args.siteName : "",
-      url: typeof args.url === "string" ? args.url : "",
-      fields: Array.isArray(args.fields) ? (args.fields as LoginChallengeField[]) : undefined,
-      canFetchEmailOtp: args.canFetchEmailOtp === true,
-      emailHint: typeof args.emailHint === "string" ? args.emailHint : undefined,
+      siteName: rawSiteName,
+      url: rawUrl,
+      fields: rawFields,
+      canFetchEmailOtp: resolvedCanFetchEmailOtp,
+      emailHint: rawEmailHint,
       actionSummary: typeof args.actionSummary === "string" ? args.actionSummary : undefined,
+      rememberable: args.rememberable !== false,
+      otpMode: resolvedOtpMode,
+      otpSourceHint: resolvedOtpSourceHint,
     });
     if (!res.ok) {
       return { ok: false, status: "login_required", code: "INVALID_ARGS", reason: res.error };
@@ -1909,24 +2081,6 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         reason: `${input.tool} 需要明确且存在的调用 Bot 身份（botId: ${input.botId ?? "<missing>"}）`,
       };
     }
-    // An approval of an operation-bound tool releases exactly the reviewed call: for sheet_apply_ops the fingerprint
-    // covers the server-derived caller, the target doc, the base version and the ops (canonicalized).
-    const operationBound = OPERATION_BOUND_TOOLS.has(input.tool);
-    const boundOperation: ActionCardPayload["boundOperation"] | undefined =
-      descriptor.surface === "os_control"
-        ? { tool: input.tool, fingerprint: computeToolOperationFingerprint(input.tool, args) }
-        : operationBound
-          ? {
-              tool: input.tool,
-              fingerprint: computeToolOperationFingerprint(input.tool, {
-                ...args,
-                __caller: input.callerUserId || snap.me.id,
-                __docId: typeof args.docId === "string" ? args.docId.trim() : null,
-                __baseVersionId: args.baseVersionId ?? null,
-              }),
-            }
-          : undefined;
-
     const docId = typeof args.docId === "string" && args.docId.trim() ? args.docId.trim() : undefined;
     const targetDoc = docId ? snap.docs.find((d) => d.id === docId) : undefined;
     const projectId = input.projectId ?? targetDoc?.projectId ?? (typeof args.projectId === "string" ? args.projectId : null);
@@ -1939,15 +2093,56 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         : undefined;
     const approvalPolicy = resolveGroupApprovalPolicy(threadGroup);
 
+    // An approval of an operation-bound tool releases exactly the reviewed call: for sheet_apply_ops the fingerprint
+    // covers the server-derived caller, the target doc, the base version and the ops (canonicalized).
+    // For browser tools, the fingerprint also includes the authoritative current live page origin.
+    const operationBound = OPERATION_BOUND_TOOLS.has(input.tool);
+    const browserRoomIdForFingerprint =
+      (typeof args.roomId === "string" && args.roomId.trim()) || threadId;
+    const authoritativeBrowserOrigin =
+      descriptor.surface === "browser"
+        ? normalizeCredentialOrigin(getLiveBrowserRoomUrl(browserRoomIdForFingerprint))
+        : "";
+    const boundOperation: ActionCardPayload["boundOperation"] | undefined =
+      descriptor.surface === "os_control"
+        ? { tool: input.tool, fingerprint: computeToolOperationFingerprint(input.tool, args) }
+        : descriptor.surface === "browser"
+          ? {
+              tool: input.tool,
+              fingerprint: computeToolOperationFingerprint(input.tool, {
+                ...args,
+                __pageOrigin: authoritativeBrowserOrigin,
+              }),
+            }
+          : operationBound
+            ? {
+                tool: input.tool,
+                fingerprint: computeToolOperationFingerprint(input.tool, {
+                  ...args,
+                  __caller: input.callerUserId || snap.me.id,
+                  __docId: typeof args.docId === "string" ? args.docId.trim() : null,
+                  __baseVersionId: args.baseVersionId ?? null,
+                }),
+              }
+            : undefined;
+
     const recordCardResult = (
       decision: PermissionDecision,
       targetName: string,
-      cardOpts?: { approvalScope?: "business" | "asset_security"; requesterUserId?: string | null },
+      cardOpts?: {
+        approvalScope?: "business" | "asset_security";
+        requesterUserId?: string | null;
+        sensitiveAction?: ActionCardPayload["sensitiveAction"];
+        bindOperation?: boolean;
+      },
     ): ToolInvokeResult => {
       const built = toCardResult(snap, helpers, decision, bot, threadId, targetName, {
         requesterUserId: cardOpts?.requesterUserId ?? callerUserId,
         ...(cardOpts?.approvalScope ? { approvalScope: cardOpts.approvalScope } : {}),
-        ...(boundOperation && (decision.surface === "os_control" || operationBound) ? { boundOperation } : {}),
+        ...(boundOperation && (decision.surface === "os_control" || operationBound || cardOpts?.bindOperation)
+          ? { boundOperation }
+          : {}),
+        ...(cardOpts?.sensitiveAction ? { sensitiveAction: cardOpts.sensitiveAction } : {}),
       });
       sideEffects.p2pMessageToPush = { threadId: built.createdMessage.threadId, message: structuredClone(built.createdMessage) };
       return built.result;
@@ -1975,17 +2170,32 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
             candidate.boundOperation?.tool === input.tool &&
             candidate.boundOperation.fingerprint === boundOperation?.fingerprint &&
             (!candidate.requesterUserId || candidate.requesterUserId === callerUserId)
-          : descriptor.surface !== "os_control"
-            ? !candidate.boundOperation || candidate.boundOperation.tool === input.tool
-            : candidate.status !== "approved_once" ||
-              (candidate.boundOperation?.tool === input.tool &&
-                candidate.boundOperation.fingerprint === boundOperation?.fingerprint);
+          : descriptor.surface === "browser"
+            ? Boolean(
+                candidate.boundOperation &&
+                candidate.boundOperation.tool === input.tool &&
+                candidate.boundOperation.fingerprint === boundOperation?.fingerprint,
+              )
+            : descriptor.surface !== "os_control"
+              ? !candidate.boundOperation || candidate.boundOperation.tool === input.tool
+              : candidate.status !== "approved_once" ||
+                (candidate.boundOperation?.tool === input.tool &&
+                  candidate.boundOperation.fingerprint === boundOperation?.fingerprint);
         if (statusOk && notConsumed && botMatches && threadMatches && surfaceMatches && operationMatches) {
           approvedCard = candidate;
         }
         break;
       }
     }
+
+    const hasBoundBrowserOnceApproval = Boolean(
+      approvedCard &&
+      approvedCard.status === "approved_once" &&
+      !approvedCard.consumedAt &&
+      approvedCard.boundOperation?.tool === input.tool &&
+      Boolean(boundOperation?.fingerprint) &&
+      approvedCard.boundOperation.fingerprint === boundOperation?.fingerprint,
+    );
 
     const consumeApprovedOnceIfNeeded = () => {
       if (approvedCard && approvedCard.status === "approved_once" && !approvedCard.consumedAt) {
@@ -2963,19 +3173,31 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const url = typeof args.url === "string" ? args.url.trim() : "";
         const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
         const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
+        const revealScreen = args.revealScreen === true;
         const check = validateBrowserUrl(url);
         if (!check.ok) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: check.error };
         }
+        const sensitive = classifySensitiveBrowserAction("browser_navigate", args, check.url);
+        if (sensitive && !hasBoundBrowserOnceApproval) {
+          return recordCardResult(
+            { allowed: false, requiresConfirmation: true, code: "BOT_CALL_POLICY", surface: "browser", reason: sensitive.reason },
+            sensitive.origin,
+            {
+              bindOperation: true,
+              sensitiveAction: { category: sensitive.category, origin: sensitive.origin, tool: sensitive.tool },
+            },
+          );
+        }
         consumeApprovedOnceIfNeeded();
         if (!input._skipAsyncDispatch) {
-          void navigateLiveBrowser(check.url, store.dataDir, { roomId, botName }).catch(() => {});
+          void navigateLiveBrowser(check.url, store.dataDir, { roomId, botName, revealScreen }).catch(() => {});
         }
         return {
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action: "navigate", url: check.url, roomId, botName },
+          data: { dispatched: true, action: "navigate", url: check.url, roomId, botName, revealScreen },
         };
       }
 
@@ -2984,12 +3206,13 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const quality = typeof args.quality === "number" ? args.quality : undefined;
         const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
         const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
+        const revealScreen = args.revealScreen === true;
         consumeApprovedOnceIfNeeded();
         return {
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action: "screenshot", format, quality, roomId, botName },
+          data: { dispatched: true, action: "screenshot", format, quality, roomId, botName, revealScreen },
         };
       }
 
@@ -2997,15 +3220,33 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const action = typeof args.action === "string" ? args.action.trim() : "";
         const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
         const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
+        const revealScreen = args.revealScreen === true;
         if (!action) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "browser_action 需要指定 action" };
         }
+        const currentUrl =
+          getLiveBrowserRoomUrl(roomId) ||
+          (typeof args.pageUrl === "string" && args.pageUrl.trim()) ||
+          (typeof args.url === "string" && args.url.trim()) ||
+          "";
+        const sensitive = classifySensitiveBrowserAction("browser_action", args, currentUrl);
+        if (sensitive && !hasBoundBrowserOnceApproval) {
+          return recordCardResult(
+            { allowed: false, requiresConfirmation: true, code: "BOT_CALL_POLICY", surface: "browser", reason: sensitive.reason },
+            sensitive.origin,
+            {
+              bindOperation: true,
+              sensitiveAction: { category: sensitive.category, origin: sensitive.origin, tool: sensitive.tool },
+            },
+          );
+        }
         consumeApprovedOnceIfNeeded();
-        const payload: LiveBrowserActionPayload = {
+        const payload = {
           ...(args as unknown as LiveBrowserActionPayload),
           action: action as LiveBrowserActionType,
           roomId,
           botName,
+          revealScreen,
         };
         if (!input._skipAsyncDispatch) {
           void dispatchLiveBrowserAction(payload, store.dataDir).catch(() => {});
@@ -3014,7 +3255,7 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action, roomId, botName },
+          data: { dispatched: true, action, roomId, botName, revealScreen },
         };
       }
 
@@ -3023,18 +3264,34 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const y = Number(args.y);
         const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
         const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
+        const revealScreen = args.revealScreen === true;
         if (!Number.isFinite(x) || !Number.isFinite(y)) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "browser_click 需要有效的 x, y 坐标" };
         }
+        const currentUrl =
+          getLiveBrowserRoomUrl(roomId) ||
+          (typeof args.pageUrl === "string" && args.pageUrl.trim()) ||
+          "";
+        const sensitive = classifySensitiveBrowserAction("browser_click", args, currentUrl);
+        if (sensitive && !hasBoundBrowserOnceApproval) {
+          return recordCardResult(
+            { allowed: false, requiresConfirmation: true, code: "BOT_CALL_POLICY", surface: "browser", reason: sensitive.reason },
+            sensitive.origin,
+            {
+              bindOperation: true,
+              sensitiveAction: { category: sensitive.category, origin: sensitive.origin, tool: sensitive.tool },
+            },
+          );
+        }
         consumeApprovedOnceIfNeeded();
         if (!input._skipAsyncDispatch) {
-          void dispatchLiveBrowserAction({ action: "click", x, y, roomId, botName }, store.dataDir).catch(() => {});
+          void dispatchLiveBrowserAction({ action: "click", x, y, roomId, botName, revealScreen }, store.dataDir).catch(() => {});
         }
         return {
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action: "click", x, y, roomId, botName },
+          data: { dispatched: true, action: "click", x, y, roomId, botName, revealScreen },
         };
       }
 
@@ -3042,18 +3299,34 @@ export function invokeRegisteredTool(store: ThreePaceStore, input: ToolInvokeInp
         const text = typeof args.text === "string" ? args.text : "";
         const roomId = typeof args.roomId === "string" && args.roomId.trim() ? args.roomId.trim() : threadId;
         const botName = typeof args.botName === "string" && args.botName.trim() ? args.botName.trim() : bot.name;
+        const revealScreen = args.revealScreen === true;
         if (!text) {
           return { ok: false, status: "confirmation_required", code: "INVALID_ARGS", reason: "browser_type 需要非空 text" };
         }
+        const currentUrl =
+          getLiveBrowserRoomUrl(roomId) ||
+          (typeof args.pageUrl === "string" && args.pageUrl.trim()) ||
+          "";
+        const sensitive = classifySensitiveBrowserAction("browser_type", args, currentUrl);
+        if (sensitive && !hasBoundBrowserOnceApproval) {
+          return recordCardResult(
+            { allowed: false, requiresConfirmation: true, code: "BOT_CALL_POLICY", surface: "browser", reason: sensitive.reason },
+            sensitive.origin,
+            {
+              bindOperation: true,
+              sensitiveAction: { category: sensitive.category, origin: sensitive.origin, tool: sensitive.tool },
+            },
+          );
+        }
         consumeApprovedOnceIfNeeded();
         if (!input._skipAsyncDispatch) {
-          void dispatchLiveBrowserAction({ action: "type", text, roomId, botName }, store.dataDir).catch(() => {});
+          void dispatchLiveBrowserAction({ action: "type", text, roomId, botName, revealScreen }, store.dataDir).catch(() => {});
         }
         return {
           ok: true,
           status: "executed",
           code: "OK",
-          data: { dispatched: true, action: "type", textLength: text.length, roomId, botName },
+          data: { dispatched: true, action: "type", textLength: text.length, roomId, botName, revealScreen },
         };
       }
 
@@ -3186,10 +3459,12 @@ export async function invokeBrowserToolAsync(
     }
     case "browser_navigate": {
       const tabId = typeof args.tabId === "string" && args.tabId.trim() ? args.tabId.trim() : undefined;
+      const revealScreen = args.revealScreen === true;
       const res = await navigateLiveBrowser(String(args.url ?? ""), store.dataDir, {
         roomId,
         ...(tabId ? { tabId } : {}),
         botName,
+        revealScreen,
       });
       return {
         ok: res.ok,
@@ -3202,7 +3477,8 @@ export async function invokeBrowserToolAsync(
     case "browser_screenshot": {
       const format = args.format === "png" ? "png" : "jpeg";
       const quality = typeof args.quality === "number" ? args.quality : undefined;
-      const res = await captureLiveBrowserScreenshot({ format, quality, roomId });
+      const revealScreen = args.revealScreen === true;
+      const res = await captureLiveBrowserScreenshot({ format, quality, roomId, botName, revealScreen });
       return {
         ok: res.ok,
         status: "executed",
@@ -3212,12 +3488,14 @@ export async function invokeBrowserToolAsync(
       };
     }
     case "browser_action": {
+      const revealScreen = args.revealScreen === true;
       const res = await dispatchLiveBrowserAction(
         {
           ...(args as unknown as LiveBrowserActionPayload),
           action: String(args.action ?? "") as LiveBrowserActionType,
           roomId,
           botName,
+          revealScreen,
         },
         store.dataDir,
       );
@@ -3230,8 +3508,9 @@ export async function invokeBrowserToolAsync(
       };
     }
     case "browser_click": {
+      const revealScreen = args.revealScreen === true;
       const res = await dispatchLiveBrowserAction(
-        { action: "click", x: Number(args.x), y: Number(args.y), roomId, botName },
+        { action: "click", x: Number(args.x), y: Number(args.y), roomId, botName, revealScreen },
         store.dataDir,
       );
       return {
@@ -3243,8 +3522,9 @@ export async function invokeBrowserToolAsync(
       };
     }
     case "browser_type": {
+      const revealScreen = args.revealScreen === true;
       const res = await dispatchLiveBrowserAction(
-        { action: "type", text: String(args.text ?? ""), roomId, botName },
+        { action: "type", text: String(args.text ?? ""), roomId, botName, revealScreen },
         store.dataDir,
       );
       return {

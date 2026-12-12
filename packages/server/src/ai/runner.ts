@@ -2763,17 +2763,25 @@ const READ_TOOL_NAMES = new Set([
   "glob",
   "list_dir",
   "ls",
-  "search_web",
-  "web_search",
-  "fetch",
-  "web_fetch",
   "miniapp_read_page",
   "doc_read",
   "doc_list",
+]);
+
+const SEARCH_TOOL_NAMES = new Set([
+  "search_web",
+  "web_search",
+  "search_emails",
+  "search_files",
+  "search_docs",
+  "search",
+  "query",
+  "fetch",
+  "web_fetch",
   "read_url_content",
 ]);
 
-const EDIT_TOOL_NAMES = new Set([
+const OPERATING_TOOL_NAMES = new Set([
   "edit_file",
   "edit",
   "write_file",
@@ -2787,6 +2795,13 @@ const EDIT_TOOL_NAMES = new Set([
   "miniapp_action",
   "doc_create",
   "doc_update",
+  "browser_action",
+  "browser_navigate",
+  "browser_screenshot",
+  "os_control",
+  "macos_ui_action",
+  "macos_jxa_run",
+  "macos_ui_tree",
 ]);
 
 const DELEGATE_TOOL_NAMES = new Set([
@@ -2796,6 +2811,10 @@ const DELEGATE_TOOL_NAMES = new Set([
   "update_steps",
   "spawn_workers",
   "task",
+  "dispatch",
+  "delegate",
+  "coordinate_bots",
+  "dispatch_parallel_tasks",
 ]);
 
 const TEST_CMD_RE = /\b(test|vitest|jest|tsc|typecheck|build|pytest|lint|eslint|cargo\s+test|go\s+test|check)\b/i;
@@ -2852,8 +2871,8 @@ export function classifyToolTurnPhase(
   }
   if (
     DELEGATE_TOOL_NAMES.has(normalized) ||
-    normalized.startsWith("dispatch_") ||
-    normalized.startsWith("delegate_") ||
+    normalized.startsWith("dispatch") ||
+    normalized.startsWith("delegate") ||
     normalized.startsWith("handoff_")
   ) {
     return { turnPhase: "delegating", currentActivity: target ? `派单 ${target}` : null };
@@ -2880,33 +2899,48 @@ export function classifyToolTurnPhase(
     if (isReadOnlyInspectionCmd) {
       return { turnPhase: "reading", currentActivity: cmdTarget ? `查看 ${cmdTarget}` : null };
     }
-    return { turnPhase: "editing", currentActivity: cmdTarget ? `运行 ${cmdTarget}` : null };
+    return { turnPhase: "operating", currentActivity: cmdTarget ? `运行 ${cmdTarget}` : null };
   }
-  if (READ_TOOL_NAMES.has(normalized) || normalized.startsWith("read_") || normalized.startsWith("list_")) {
+  if (
+    SEARCH_TOOL_NAMES.has(normalized) ||
+    normalized.startsWith("mail_") ||
+    normalized.startsWith("search_") ||
+    normalized.startsWith("query_")
+  ) {
+    return { turnPhase: "searching", currentActivity: target ? `查询 ${target}` : null };
+  }
+  if (
+    READ_TOOL_NAMES.has(normalized) ||
+    normalized.startsWith("read_") ||
+    normalized.startsWith("list_") ||
+    normalized.startsWith("view_")
+  ) {
     if (!target) {
       return { turnPhase: "reading", currentActivity: null };
     }
     if (normalized === "miniapp_read_page") {
       return { turnPhase: "reading", currentActivity: `查看 ${target}` };
     }
-    if (normalized === "grep" || normalized === "grep_search" || normalized === "ripgrep" || normalized === "search_web" || normalized === "web_search") {
+    if (normalized === "grep" || normalized === "grep_search" || normalized === "ripgrep") {
       return { turnPhase: "reading", currentActivity: `搜索 ${target}` };
     }
     return { turnPhase: "reading", currentActivity: `读取 ${target}` };
   }
   if (
-    EDIT_TOOL_NAMES.has(normalized) ||
+    OPERATING_TOOL_NAMES.has(normalized) ||
     normalized.startsWith("browser_") ||
+    normalized.startsWith("os_control") ||
+    normalized.startsWith("macos_") ||
     normalized.startsWith("write_") ||
     normalized.startsWith("edit_")
   ) {
     if (!target) {
-      return { turnPhase: "editing", currentActivity: null };
+      return { turnPhase: "operating", currentActivity: null };
     }
     if (normalized.startsWith("browser_") || normalized === "miniapp_action") {
-      return { turnPhase: "editing", currentActivity: `查看 ${target}` };
+      return { turnPhase: "operating", currentActivity: `操作 ${target}` };
     }
-    return { turnPhase: "editing", currentActivity: `编辑 ${target}` };
+    return { turnPhase: "operating", currentActivity: `编辑 ${target}` };
   }
   return { turnPhase: "thinking", currentActivity: target };
 }
@@ -4277,7 +4311,7 @@ export function startThreadAiRun(
     }
   };
 
-  let markedThinking = false;
+  let markedWriting = false;
   const onDelta = (delta: string) => {
     if (delta) {
       clearThinkingHeartbeat();
@@ -4290,17 +4324,30 @@ export function startThreadAiRun(
     if (finishedRunningTools && !isFrontSession) {
       syncActiveBotTurnMetaTools(params.bot.id, run.toolCalls);
     }
-    if (!markedThinking || finishedRunningTools) {
-      markedThinking = true;
+    const hasTextDelta = delta.length > 0;
+    const shouldSwitchToWriting =
+      hasTextDelta && (!markedWriting || finishedRunningTools || lastPushedPhase !== "writing");
+    if (shouldSwitchToWriting || finishedRunningTools) {
+      if (hasTextDelta) markedWriting = true;
+      const nextDeltaPhase: BotTurnPhase = hasTextDelta ? "writing" : "thinking";
+      const nextDeltaLabel = hasTextDelta
+        ? "撰写回复中"
+        : needsPlanOrchestration
+          ? "正在拆解执行计划…"
+          : "思考中";
       clearPendingStatus();
-      lastStatusText = needsPlanOrchestration ? "正在拆解执行计划…" : "思考中";
+      lastStatusText = nextDeltaLabel;
       lastStatusAt = Date.now();
       const deltaCardToPush = store.mutate("ai_run_thinking", (snap) => {
         const b = snap.bots.find((item) => item.id === params.bot.id);
         if (b && !isFrontSession) {
-          b.turnPhase = "thinking";
+          b.turnPhase = nextDeltaPhase;
           b.activeThreadId = params.threadId;
-          b.currentActivity = needsPlanOrchestration ? "正在拆解执行计划…" : null;
+          b.currentActivity = hasTextDelta
+            ? null
+            : needsPlanOrchestration
+              ? "正在拆解执行计划…"
+              : null;
         }
         if (run.toolCalls.length > 0) {
           if (!suppressVisiblePlaceholder) {
@@ -4326,7 +4373,7 @@ export function startThreadAiRun(
       if (deltaCardToPush) {
         scheduleP2pTaskCardPush(store, params.threadId, deltaCardToPush, false);
       }
-      pushP2pPhase("thinking", "思考中");
+      pushP2pPhase(nextDeltaPhase, nextDeltaLabel);
     }
     streamed += delta;
     run.streamedText = streamed;
@@ -4336,7 +4383,7 @@ export function startThreadAiRun(
       if (nowMs - lastPartialPushAt >= STREAM_P2P_PUSH_INTERVAL_MS && streamed.length > lastPushedPartialLen) {
         lastPartialPushAt = nowMs;
         lastPushedPartialLen = streamed.length;
-        pushP2pPhase("thinking", "思考中", {
+        pushP2pPhase("writing", "撰写回复中", {
           busy: true,
           partialText: streamed.slice(0, 6000),
           force: true,

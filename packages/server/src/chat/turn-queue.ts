@@ -674,11 +674,61 @@ export function finalizeCompletedBotTurn(
       (botNow.busy || (botNow.turnPhase && botNow.turnPhase !== "idle")),
   );
 
+  const runPostFinalizeKernelHooks = (finalMsg: Message | undefined): void => {
+    if (!finalMsg) return;
+    try {
+      const bridge = getActiveKernelBridge(store);
+      if (!bridge) return;
+
+      // Find the immediately preceding user message for learning reflection & recall indexing
+      let prevUserMsg: Message | undefined;
+      if (msgIdx > 0) {
+        for (let i = msgIdx - 1; i >= 0; i -= 1) {
+          const cand = msgs[i];
+          if (cand && cand.role === "user" && (cand.text || "").trim()) {
+            prevUserMsg = cand;
+            break;
+          }
+        }
+      }
+
+      // 1. LearningLoop observation + debounced KV persistence (never fails the turn)
+      try {
+        const toolSteps = finalMsg.liveTaskCard?.steps?.length ?? 0;
+        const obs = bridge.learningLoop.observeTurn({
+          userText: prevUserMsg?.text ?? "",
+          replyText: finalMsg.text ?? "",
+          toolSteps,
+          retries: 0,
+        });
+        if (obs.outcome !== "skipped") {
+          bridge.persistLearning();
+        }
+      } catch {
+        // Learning loop observation must never fail turn finalization
+      }
+
+      // 2. FTS5 SessionRecall indexing on finalize (never fails the turn)
+      try {
+        if (prevUserMsg) {
+          bridge.indexMessageForRecall(opts.threadId, prevUserMsg);
+        }
+        bridge.indexMessageForRecall(opts.threadId, finalMsg);
+      } catch {
+        // Recall indexing must never fail turn finalization
+      }
+    } catch {
+      // Kernel bridge lookup must never fail turn finalization
+    }
+  };
+
   if (!shouldRemoveGhost && !shouldRemoveDup && !shouldResetBot && !shouldSanitizeMentions) {
+    runPostFinalizeKernelHooks(targetMsg);
     return { removed: false };
   }
 
   let removedMessageId: string | null = null;
+  let committedMsg: Message | undefined = targetMsg;
   store.mutate("bot_turn_post_cleanup", (draft, helpers) => {
     if ((shouldRemoveGhost || shouldRemoveDup) && opts.botMessageId) {
       const list = draft.messagesByThread[opts.threadId];
@@ -699,6 +749,7 @@ export function finalizeCompletedBotTurn(
       const msg = list?.find((m) => m.id === opts.botMessageId);
       if (msg && msg.text !== sanitizedGroupText) {
         msg.text = sanitizedGroupText;
+        committedMsg = { ...msg };
         helpers.emitMessage(msg);
         const th = draft.threads.find((t) => t.id === opts.threadId);
         if (th && list && list[list.length - 1]?.id === msg.id) {
@@ -725,6 +776,8 @@ export function finalizeCompletedBotTurn(
       messageId: removedMessageId,
       at: Date.now(),
     });
+  } else {
+    runPostFinalizeKernelHooks(committedMsg);
   }
   return { removed: Boolean(removedMessageId) };
 }

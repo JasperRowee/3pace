@@ -411,9 +411,14 @@ export type BotTurnPhase =
   | "starting"
   | "thinking"
   | "reading"
+  | "searching"
+  | "operating"
   | "editing"
   | "testing"
   | "delegating"
+  | "collaborating"
+  | "reviewing"
+  | "writing"
   | "waiting_approval";
 
 export const BOT_TURN_PHASE_LABELS: Record<BotTurnPhase, string> = {
@@ -422,10 +427,15 @@ export const BOT_TURN_PHASE_LABELS: Record<BotTurnPhase, string> = {
   queued: "排队中",
   starting: "接单中",
   thinking: "思考中",
-  reading: "查资料",
+  reading: "读取中",
+  searching: "查询中",
+  operating: "操作中",
   editing: "动手中",
   testing: "测试验证中",
-  delegating: "派单协作中",
+  delegating: "派单中",
+  collaborating: "协作执行中",
+  reviewing: "审核中",
+  writing: "撰写回复中",
   waiting_approval: "等你拍板",
 };
 
@@ -968,6 +978,15 @@ export interface ActionCardPayload {
     }>;
     canFetchEmailOtp?: boolean;
     emailHint?: string;
+    rememberable?: boolean;
+    savedCredential?: { username?: string; savedAt: number } | null;
+    otpMode?: "credentials" | "otp_permission" | "otp_manual";
+    otpSourceHint?: string;
+  };
+  sensitiveAction?: {
+    category: "payment" | "transfer" | "delete" | "publish" | "external_send" | "critical_settings";
+    origin: string;
+    tool: string;
   };
   planSteps?: string[];
   planDispatches?: Array<{ botName: string; model?: string; task: string }>;

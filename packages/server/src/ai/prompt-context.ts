@@ -17,6 +17,7 @@ import {
   compileSkillForModel,
   normalizeDesignFirstMode,
 } from "@3pace/shared";
+import { filterByPrivacyBoundary } from "@3pace/kernel";
 import {
   type ScopedDiscussionState,
   type TurnPermissionMode,
@@ -24,6 +25,7 @@ import {
   resolveTurnPolicy,
 } from "../chat/turn-policy.ts";
 import type { ThreePaceStore } from "../db.ts";
+import { getActiveKernelBridge, type KernelBridge } from "../kernel-bridge.ts";
 import { hasConnectedComposioEmailSync } from "../runtime/composio.ts";
 import { getActiveLanguagePack } from "../runtime/i18n-packs.ts";
 import { listImPlugins } from "../runtime/im-plugins.ts";
@@ -344,6 +346,9 @@ export function buildDynamicTurnContext(
     requesterUserId?: string | null;
     /** Pre-computed auto-matched installed skills for this turn */
     autoMatchedSkills?: SkillItem[];
+    /** Optional store/bridge for injecting active learning rules & privacy-bounded session recall */
+    store?: ThreePaceStore;
+    kernelBridge?: KernelBridge | null;
   },
 ): string {
   const includeHistory = options?.includeHistory !== false;
@@ -561,6 +566,83 @@ export function buildDynamicTurnContext(
       const spGuidance = buildSuperpowersActiveGuidance(options.userPrompt);
       if (spGuidance) {
         parts.push(spGuidance);
+      }
+    }
+  }
+
+  // 9. Active Learning Rules (<= 5 rules, <= 600 chars) & Privacy-Bounded Session Recall (<= 4 hits, <= 800 chars)
+  const activeBridge = options?.kernelBridge ?? (options?.store ? getActiveKernelBridge(options.store) : null);
+  if (activeBridge) {
+    try {
+      const activeRules = activeBridge.learningLoop.getActiveRules(5, 600);
+      if (activeRules.length > 0) {
+        let rulesBody = "";
+        let count = 0;
+        for (const rule of activeRules) {
+          if (count >= 5) break;
+          const line = `- [${rule.scope}] ${rule.body.replace(/\s+/g, " ").trim()}`;
+          const candidate = rulesBody ? `${rulesBody}\n${line}` : line;
+          if (candidate.length > 600) {
+            if (count === 0) {
+              rulesBody = `${line.slice(0, 597).trimEnd()}...`;
+              count += 1;
+            }
+            break;
+          }
+          rulesBody = candidate;
+          count += 1;
+        }
+        if (rulesBody) {
+          parts.push(`[Active Learning Rules]\n${rulesBody}`);
+        }
+      }
+    } catch {
+      // Learning rule injection must never disrupt prompt construction
+    }
+
+    const recallQueryText = options?.userPrompt?.trim() ?? "";
+    if (recallQueryText) {
+      try {
+        const recallProjectId = thread?.projectId?.trim() || undefined;
+        const rawHits = activeBridge.sessionRecall.searchSync({
+          query: recallQueryText,
+          threadId,
+          projectId: recallProjectId,
+          allowPrivate: false,
+          limit: 4,
+        });
+        const allowedDocs = new Set(
+          filterByPrivacyBoundary(
+            rawHits.map((h) => h.doc),
+            { threadId, projectId: recallProjectId, allowPrivate: false },
+          ).map((d) => d.id),
+        );
+        const safeHits = rawHits.filter((h) => allowedDocs.has(h.doc.id)).slice(0, 4);
+        if (safeHits.length > 0) {
+          let recallBody = "";
+          let count = 0;
+          for (const hit of safeHits) {
+            if (count >= 4) break;
+            const title = (hit.doc.title || hit.doc.id).replace(/\s+/g, " ").trim();
+            const snippet = (hit.snippet || hit.doc.content).replace(/\s+/g, " ").trim();
+            const line = `- [${hit.doc.scope}] ${title}: ${snippet}`;
+            const candidate = recallBody ? `${recallBody}\n${line}` : line;
+            if (candidate.length > 800) {
+              if (count === 0) {
+                recallBody = `${line.slice(0, 797).trimEnd()}...`;
+                count += 1;
+              }
+              break;
+            }
+            recallBody = candidate;
+            count += 1;
+          }
+          if (recallBody) {
+            parts.push(`[Relevant Session Recall]\n${recallBody}`);
+          }
+        }
+      } catch {
+        // Recall injection must never disrupt prompt construction
       }
     }
   }
@@ -1632,6 +1714,7 @@ export function buildSplitPromptContext(
     workerSnapshot: options?.workerSnapshot,
     steeringQueuedForWorker: options?.steeringQueuedForWorker,
     autoMatchedSkills,
+    store,
   });
   const resumeDynamicContext = buildDynamicTurnContext(snap, threadId, bot, isGroup, contextCapsule, {
     includeHistory: false,
@@ -1642,6 +1725,7 @@ export function buildSplitPromptContext(
     workerSnapshot: options?.workerSnapshot,
     steeringQueuedForWorker: options?.steeringQueuedForWorker,
     autoMatchedSkills,
+    store,
   });
 
   return {

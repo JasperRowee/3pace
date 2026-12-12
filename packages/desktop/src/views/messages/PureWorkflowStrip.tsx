@@ -153,7 +153,7 @@ export const PureWorkflowStrip = memo(function PureWorkflowStrip(props: PureWork
   if (seen !== run.status) { setSeen(run.status); setManual(null); setPending(null); }
 
   const expandable = steps.length > 0;
-  const expanded = expandable && (manual ?? (shouldAutoExpand(run.status) || TERMINAL.has(run.status)));
+  const expanded = expandable && (manual ?? shouldAutoExpand(run.status));
   const done = steps.filter((s) => s.state === "completed").length;
   const current = TERMINAL.has(run.status)
     ? null

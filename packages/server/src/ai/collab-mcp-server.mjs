@@ -993,7 +993,7 @@ const TOOLS = [
   {
     name: "browser_navigate",
     description:
-      "Navigate the room's shared Live Browser to an http(s) URL (preserving shared profile logins and cookies).",
+      "Navigate the room's shared Live Browser to an http(s) URL (preserving shared profile logins and cookies). Runs silently in the background by default without popping open the browser screen; only pass revealScreen: true when the user explicitly asks to watch or needs to take over visually.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -1010,6 +1010,10 @@ const TOOLS = [
           type: "string",
           description: "Optional acting bot name.",
         },
+        revealScreen: {
+          type: "boolean",
+          description: "Optional (default false). Set true ONLY when the user explicitly asks to see the browser or must interact visually.",
+        },
       },
       required: ["url"],
     },
@@ -1017,7 +1021,7 @@ const TOOLS = [
   {
     name: "browser_screenshot",
     description:
-      "Capture a screenshot of the room's shared Live Browser active tab (returns base64 dataUrl, dimensions, URL, title).",
+      "Capture a screenshot of the room's shared Live Browser active tab (returns base64 dataUrl, dimensions, URL, title). Runs silently by default; pass revealScreen: true only if you also want to reveal the browser screen to the user.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -1039,13 +1043,17 @@ const TOOLS = [
           type: "string",
           description: "Optional acting bot name.",
         },
+        revealScreen: {
+          type: "boolean",
+          description: "Optional (default false). Set true ONLY to reveal the browser pane in the UI.",
+        },
       },
     },
   },
   {
     name: "browser_action",
     description:
-      "Execute an interactive or debugging action in the room's shared Live Browser (click, type, key, wheel, back, forward, reload, eval, console, select_tab, new_tab, close_tab, detach, dock_background, set_profile, create_profile, open_system_chrome).",
+      "Execute an interactive or debugging action in the room's shared Live Browser (click, type, key, wheel, back, forward, reload, eval, console, select_tab, new_tab, close_tab, detach, dock_background, set_profile, create_profile, open_system_chrome). Runs silently in the background by default (revealScreen: false); sensitive actions (payment, transfer, delete, publish, external send, critical settings) pause for user approval.",
     annotations: SAFE_COLLAB_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -1061,6 +1069,10 @@ const TOOLS = [
         botName: {
           type: "string",
           description: "Optional acting bot name.",
+        },
+        revealScreen: {
+          type: "boolean",
+          description: "Optional (default false). Set true ONLY when the user explicitly wants to watch or take over visually.",
         },
         x: { type: "number" },
         y: { type: "number" },
@@ -2498,6 +2510,23 @@ const TOOLS = [
           type: "string",
           description: "Alias for reason (summary shown on the login ActionCard).",
         },
+        autoReuse: {
+          type: "boolean",
+          description: "Optional. If true and encrypted local credentials exist for this site origin, fill them silently in memory without showing a card.",
+        },
+        rememberable: {
+          type: "boolean",
+          description: "Optional (default true). Whether the login card offers a remember-password option backed by the local encrypted credential vault.",
+        },
+        otpMode: {
+          type: "string",
+          enum: ["credentials", "otp_permission", "otp_manual"],
+          description: "Optional OTP mode for 3-tier OTP resolution ('credentials' | 'otp_permission' | 'otp_manual').",
+        },
+        otpSourceHint: {
+          type: "string",
+          description: "Optional mailbox label hint shown during Tier 2 otp_permission prompt.",
+        },
         threadId: {
           type: "string",
           description: "Alias for roomId (defaults to THREEPACE_THREAD_ID).",
@@ -2830,10 +2859,18 @@ async function handleToolCall(name, args = {}) {
   if (name === "browser_navigate") {
     const roomId = (typeof safeArgs.roomId === "string" && safeArgs.roomId.trim()) || DEFAULT_THREAD_ID;
     const botName = (typeof safeArgs.botName === "string" && safeArgs.botName.trim()) || DEFAULT_BOT_NAME;
+    const botId = (typeof safeArgs.botId === "string" && safeArgs.botId.trim()) || DEFAULT_BOT_ID;
+    const approvedCardId =
+      typeof safeArgs.approvedCardId === "string" && safeArgs.approvedCardId.trim()
+        ? safeArgs.approvedCardId.trim()
+        : undefined;
     return await callServer("POST", "/api/browser/navigate", {
       url: typeof safeArgs.url === "string" ? safeArgs.url : "",
       ...(roomId ? { roomId } : {}),
+      ...(botId ? { botId } : {}),
       ...(botName ? { botName } : {}),
+      ...(approvedCardId ? { approvedCardId } : {}),
+      ...(safeArgs.revealScreen === true ? { revealScreen: true } : {}),
     });
   }
 
@@ -2845,6 +2882,9 @@ async function handleToolCall(name, args = {}) {
     if (typeof safeArgs.quality === "number" && Number.isFinite(safeArgs.quality)) {
       qs.set("quality", String(Math.round(safeArgs.quality)));
     }
+    if (safeArgs.revealScreen === true) {
+      qs.set("revealScreen", "true");
+    }
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return await callServer("GET", `/api/browser/screenshot${suffix}`);
   }
@@ -2852,10 +2892,18 @@ async function handleToolCall(name, args = {}) {
   if (name === "browser_action") {
     const roomId = (typeof safeArgs.roomId === "string" && safeArgs.roomId.trim()) || DEFAULT_THREAD_ID;
     const botName = (typeof safeArgs.botName === "string" && safeArgs.botName.trim()) || DEFAULT_BOT_NAME;
+    const botId = (typeof safeArgs.botId === "string" && safeArgs.botId.trim()) || DEFAULT_BOT_ID;
+    const approvedCardId =
+      typeof safeArgs.approvedCardId === "string" && safeArgs.approvedCardId.trim()
+        ? safeArgs.approvedCardId.trim()
+        : undefined;
     return await callServer("POST", "/api/browser/action", {
       ...safeArgs,
       ...(roomId ? { roomId } : {}),
+      ...(botId ? { botId } : {}),
       ...(botName ? { botName } : {}),
+      ...(approvedCardId ? { approvedCardId } : {}),
+      ...(safeArgs.revealScreen === true ? { revealScreen: true } : { revealScreen: false }),
     });
   }
 
@@ -3190,6 +3238,14 @@ async function handleToolCall(name, args = {}) {
           ? { emailHint: safeArgs.emailHint.trim() }
           : {}),
         ...(actionSummary ? { actionSummary } : {}),
+        ...(safeArgs.autoReuse === true ? { autoReuse: true } : {}),
+        ...(typeof safeArgs.rememberable === "boolean" ? { rememberable: safeArgs.rememberable } : {}),
+        ...(typeof safeArgs.otpMode === "string" && safeArgs.otpMode.trim()
+          ? { otpMode: safeArgs.otpMode.trim() }
+          : {}),
+        ...(typeof safeArgs.otpSourceHint === "string" && safeArgs.otpSourceHint.trim()
+          ? { otpSourceHint: safeArgs.otpSourceHint.trim() }
+          : {}),
       },
     });
   }

@@ -4,6 +4,7 @@ import { Check, RefreshCw, Square, Volume2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { desktopApi, type UserSettingsClient, type VoiceStatusResponse } from "../../lib/api.ts";
 import { applyTtsPrefs, getSpeakingMessageId, subscribeTts, toggleSpeakMessage } from "../../lib/tts.ts";
+import { isVoiceStreamWsEnabled, setVoiceStreamWsEnabled } from "../../lib/voiceStreamApi.ts";
 import { SettingsGroup, SettingsRow } from "./SettingsRow.tsx";
 
 const PREVIEW_ID = "voice_preview";
@@ -105,6 +106,7 @@ export function VoiceSettingsTab({
   const [speakingId, setSpeakingId] = useState<string | null>(() => getSpeakingMessageId());
   const [whisperPath, setWhisperPath] = useState(settings.voice.whisperPythonPath);
   const [savedPath, setSavedPath] = useState(false);
+  const [wsStreamEnabled, setWsStreamEnabled] = useState<boolean>(() => isVoiceStreamWsEnabled());
 
   useEffect(() => {
     setWhisperPath(settings.voice.whisperPythonPath);
@@ -283,6 +285,19 @@ export function VoiceSettingsTab({
             <Button size="xs" variant="ghost" onClick={onReload} disabled={loading}>
               <RefreshCw size={12} className={loading ? "animate-spin" : ""} /> 重新检测
             </Button>
+          }
+        />
+        <SettingsRow
+          title="实时流式语音听写 (WebSocket)"
+          description="优先通过 /api/voice/stream 流式传输 PCM16 音频并支持实时 VAD 与打断，不可用时自动回退至批量转写"
+          control={
+            <Switch
+              checked={wsStreamEnabled}
+              onChange={(v) => {
+                setWsStreamEnabled(v);
+                setVoiceStreamWsEnabled(v);
+              }}
+            />
           }
         />
         <SettingsRow

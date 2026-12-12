@@ -108,9 +108,17 @@ import {
   MessageBubbleRow,
   UnifiedBotChainBubble,
   filterConcreteBotActivity,
+  isBotMessageActivelyRunning,
   isBotMessageHot,
 } from "./MessageBubbleRow.tsx";
 import { WorkflowBlockStudioModal } from "./WorkflowBlockStudioModal.tsx";
+import { StatusHotBubble } from "./StatusHotBubble.tsx";
+import {
+  hasPendingInteractiveCard,
+  isHardTerminalWorkflowStatus,
+  partitionUnifiedChainForFrontDesk,
+} from "./frontDeskStatus.ts";
+import { focusTask } from "./RightFloatingDock.tsx";
 import {
   buildLiveModelOptions,
   formatModelLabel,
@@ -3794,11 +3802,21 @@ export function ChatStream({
 
             const activeTaskLineIds = new Set<string>();
             const activeTaskLineCardMsgIds = new Set<string>();
+            const runningTaskLineIds = new Set<string>();
+            const runningTaskLineCardMsgIds = new Set<string>();
+            const runningTaskLineByCardMsgId = new Map<string, (typeof snapshot.taskLines)[number]>();
             for (const tl of snapshot.taskLines) {
               if (tl.threadId !== thread.id) continue;
               if (tl.status === "running" || tl.status === "waiting_user") {
                 activeTaskLineIds.add(tl.id);
                 if (tl.cardMessageId) activeTaskLineCardMsgIds.add(tl.cardMessageId);
+              }
+              if (tl.status === "running") {
+                runningTaskLineIds.add(tl.id);
+                if (tl.cardMessageId) {
+                  runningTaskLineCardMsgIds.add(tl.cardMessageId);
+                  runningTaskLineByCardMsgId.set(tl.cardMessageId, tl);
+                }
               }
             }
 
@@ -3825,53 +3843,11 @@ export function ChatStream({
                 lastChainIsRecentOrHot,
             );
 
-            const instantLiveInner = showInstantLiveDraft ? (
-              <div className="flex min-w-0 flex-col gap-2">
-                <div className="flex min-w-0 items-center justify-between gap-2.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)]"
-                      style={{
-                        background: "color-mix(in srgb, var(--bg-subtle) 85%, transparent)",
-                        border: "0.5px solid var(--edge-hairline)",
-                      }}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
-                        style={{ background: instantLivePhaseDotColor }}
-                      />
-                      <span>{instantLivePhaseLabel}</span>
-                    </span>
-                    {instantLiveConcreteActivity ? (
-                      <span
-                        className="truncate text-[12px] text-[var(--ink-tertiary)]"
-                        title={instantLiveConcreteActivity}
-                      >
-                        {instantLiveConcreteActivity}
-                      </span>
-                    ) : null}
-                  </div>
-                  {isThreadBusy ? (
-                    <button
-                      type="button"
-                      disabled={stopping}
-                      onClick={() => void handleStop()}
-                      className="tp-press shrink-0 rounded-full bg-transparent px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
-                      style={{ border: "0.5px solid var(--edge-hairline)" }}
-                    >
-                      {stopping ? "停止中…" : "停止"}
-                    </button>
-                  ) : null}
-                </div>
-                {instantLiveTaskLine && instantLiveTaskLine.steps.length > 0 ? (
-                  <LiveTaskStepsChecklist
-                    steps={instantLiveTaskLine.steps}
-                    accentColor={instantLiveAccentColor}
-                  />
-                ) : null}
-              </div>
-            ) : null;
+            const instantLiveFocusTarget = instantLiveTaskLine?.id ?? null;
+            const instantLiveRunMeta = {
+              startedAt: instantLiveTaskLine?.createdAt ?? awaitingBotReply?.at ?? null,
+              turnPhase: instantLiveBotActiveHere ? instantLiveDraftBot?.turnPhase : undefined,
+            };
 
             const renderedChains = chains.map((chain, chainIdx) => {
               const isLastChain = chainIdx === chains.length - 1;
@@ -3879,9 +3855,14 @@ export function ChatStream({
               const useUnifiedContainer =
                 Boolean(chain.botChainKey) && (chain.items.length > 1 || attachLiveTail);
 
-              const renderRow = (msg: Message, idx: number, inUnified: boolean) => {
+              const renderRow = (
+                msg: Message,
+                idx: number,
+                inUnified: boolean,
+                totalCount = chain.items.length,
+              ) => {
                 const isFirst = idx === 0;
-                const isLast = idx === chain.items.length - 1;
+                const isLast = idx === totalCount - 1;
                 const rawQuoted = msg.replyToId ? messageById.get(msg.replyToId) : undefined;
                 const resolvedMsgBotId =
                   msg.senderBotId ?? msg.actionCard?.botId ?? msg.liveTaskCard?.leadBotId;
@@ -3922,6 +3903,8 @@ export function ChatStream({
                     onResolveReview={handleResolveReviewCallback}
                     onPreviewDiff={handlePreviewDiffCallback}
                     onFocusLiveSurface={focusLiveSurface}
+                    onStopRun={(botId) => handleStop(botId)}
+                    onFocusTask={focusTask}
                     onSendToTerminal={onSendToTerminal}
                     onEnterExecuteFromInterview={handleEnterExecuteFromInterview}
                     launchActions={
@@ -3985,8 +3968,23 @@ export function ChatStream({
               const firstRawQuoted = firstMsg.replyToId
                 ? messageById.get(firstMsg.replyToId)
                 : undefined;
+              const isChainItemRunning = (m: Message) =>
+                isBotMessageActivelyRunning(
+                  m,
+                  streamingMessageIds.has(m.id),
+                  chainBot?.busy,
+                  runningTaskLineIds,
+                ) ||
+                (!isHardTerminalWorkflowStatus(m.liveTaskCard?.phase) &&
+                  !hasPendingInteractiveCard(m) &&
+                  runningTaskLineCardMsgIds.has(m.id));
+              const chainPartition = partitionUnifiedChainForFrontDesk(chain.items, {
+                attachLiveTail,
+                isItemRunning: isChainItemRunning,
+                isItemPendingInteractive: (m) => hasPendingInteractiveCard(m),
+              });
               const chainIsHot =
-                attachLiveTail ||
+                chainPartition.collapseToChainHotBubble ||
                 chain.items.some(
                   (m) =>
                     isBotMessageHot(
@@ -3994,13 +3992,75 @@ export function ChatStream({
                       streamingMessageIds.has(m.id),
                       chainBot?.busy,
                       activeTaskLineIds,
-                    ) || activeTaskLineCardMsgIds.has(m.id),
+                    ) ||
+                    (!isHardTerminalWorkflowStatus(m.liveTaskCard?.phase) &&
+                      activeTaskLineCardMsgIds.has(m.id)),
                 );
               const anyPinned = chain.items.some((m) => m.pinned);
               const showChainLaunchActions =
                 !multiSelectMode &&
+                !chainPartition.collapseToChainHotBubble &&
                 latestBotMsgId === lastMsg.id &&
                 !streamingMessageIds.has(lastMsg.id);
+
+              let chainBody: ReactNode;
+              let chainLiveTailFooter: ReactNode;
+              if (chainPartition.collapseToChainHotBubble) {
+                const runningChild =
+                  [...chain.items].reverse().find(isChainItemRunning) ?? lastMsg;
+                const runningTaskLine =
+                  runningTaskLineByCardMsgId.get(runningChild.id) ?? null;
+                const runningTaskLineId =
+                  runningChild.liveTaskCard?.taskLineId ??
+                  runningTaskLine?.id ??
+                  instantLiveTaskLine?.id ??
+                  null;
+                const chainStartedAt =
+                  runningChild.liveTaskCard?.startedAt ??
+                  runningTaskLine?.createdAt ??
+                  instantLiveTaskLine?.createdAt ??
+                  (attachLiveTail ? awaitingBotReply?.at : null) ??
+                  firstMsg.createdAt;
+                const chainFocusTarget = runningTaskLineId ?? runningChild.id;
+                const handleChainStop = () => {
+                  if (runningTaskLineId) {
+                    return desktopApi.stopTaskLine(runningTaskLineId).then(() => refreshSnapshot());
+                  }
+                  return handleStop(chainBot?.id);
+                };
+                const chainStatusHotBubble = (
+                  <StatusHotBubble
+                    frameless
+                    bot={chainBot}
+                    run={{
+                      startedAt: chainStartedAt,
+                      turnPhase:
+                        chainBot?.turnPhase ??
+                        (attachLiveTail ? instantLiveRunMeta.turnPhase : undefined),
+                    }}
+                    messageId={runningChild.id}
+                    onStop={handleChainStop}
+                    onInspect={() => focusTask(chainFocusTarget)}
+                  />
+                );
+                if (chainPartition.visiblePendingInteractiveItems.length > 0) {
+                  chainBody = chainPartition.visiblePendingInteractiveItems.map((msg, idx) =>
+                    renderRow(
+                      msg,
+                      idx,
+                      true,
+                      chainPartition.visiblePendingInteractiveItems.length + 1,
+                    ),
+                  );
+                  chainLiveTailFooter = chainStatusHotBubble;
+                } else {
+                  chainBody = chainStatusHotBubble;
+                  chainLiveTailFooter = undefined;
+                }
+              } else {
+                chainBody = chain.items.map((msg, idx) => renderRow(msg, idx, true));
+                chainLiveTailFooter = undefined;
+              }
 
               return (
                 <UnifiedBotChainBubble
@@ -4011,7 +4071,7 @@ export function ChatStream({
                   inlineMembers={roomInlineMembers}
                   isHot={chainIsHot}
                   anyPinned={anyPinned}
-                  liveTailFooter={attachLiveTail ? instantLiveInner : undefined}
+                  liveTailFooter={chainLiveTailFooter}
                   launchActionsFooter={
                     showChainLaunchActions ? (
                       <div className="mt-1 flex flex-wrap items-center gap-1.5">
@@ -4041,7 +4101,7 @@ export function ChatStream({
                     ) : undefined
                   }
                 >
-                  {chain.items.map((msg, idx) => renderRow(msg, idx, true))}
+                  {chainBody}
                 </UnifiedBotChainBubble>
               );
             });
@@ -4076,19 +4136,12 @@ export function ChatStream({
                           </div>
                         )}
                       </div>
-                      <div
-                        className="tp-bot-bubble-live tp-msg-bubble-body inline-flex max-w-[calc(100%-36px)] min-w-0 flex-col gap-2 rounded-[16px] rounded-bl-[5px] px-3 py-2"
-                        style={
-                          {
-                            fontSize: 12.5,
-                            lineHeight: 1.4,
-                            color: "var(--ink-secondary)",
-                            "--tp-bot-accent": instantLiveAccentColor,
-                          } as CSSProperties
-                        }
-                      >
-                        {instantLiveInner}
-                      </div>
+                      <StatusHotBubble
+                        bot={instantLiveDraftBot}
+                        run={instantLiveRunMeta}
+                        onStop={isThreadBusy ? () => handleStop(instantLiveDraftBot?.id) : undefined}
+                        onInspect={instantLiveFocusTarget ? () => focusTask(instantLiveFocusTarget) : undefined}
+                      />
                     </div>
                   </div>
                 ) : null}

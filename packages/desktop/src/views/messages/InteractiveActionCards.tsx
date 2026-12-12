@@ -1,8 +1,9 @@
 import type { ActionCardPayload } from "@3pace/shared";
 import { Button } from "@3pace/ui";
-import { Eye, EyeOff, KeyRound, Lock, Mail, Paperclip, Send, Sparkles } from "lucide-react";
+import { Eye, EyeOff, KeyRound, Lock, Mail, Paperclip, Send, ShieldCheck, Sparkles, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { desktopApi } from "../../lib/api.ts";
+import { loginVaultApi } from "../../lib/loginVaultApi.ts";
 
 function basenameLabel(raw: string): string {
   const parts = raw.split(/[/\\]/).filter(Boolean);
@@ -213,13 +214,24 @@ export function LoginChallengeCard({
   onResolved?: () => void;
 }) {
   const challenge = card.loginChallenge;
-  const fields = challenge?.fields ?? [];
+  const [localOtpMode, setLocalOtpMode] = useState<"credentials" | "otp_permission" | "otp_manual">(
+    challenge?.otpMode ?? "credentials",
+  );
+  const [savedCred, setSavedCred] = useState(challenge?.savedCredential ?? null);
+  const [remember, setRemember] = useState(false);
+  const [alwaysAllowOtp, setAlwaysAllowOtp] = useState(false);
+  const fields =
+    localOtpMode === "otp_manual" && !(challenge?.fields ?? []).some((f) => f.kind === "otp")
+      ? [{ name: "otp", label: "验证码", kind: "otp" as const, required: true, placeholder: "输入 4-8 位验证码" }]
+      : (challenge?.fields ?? []);
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-  const [submitting, setSubmitting] = useState<"submit" | "email_otp" | "cancel" | null>(null);
+  const [submitting, setSubmitting] = useState<"submit" | "email_otp" | "use_saved" | "clear_saved" | "cancel" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const isBusy = submitting !== null;
+  const isOtpPermissionMode = localOtpMode === "otp_permission";
+  const showRememberOption = challenge?.rememberable !== false && localOtpMode === "credentials";
 
   const clearLocalInputs = () => {
     setValues({});
@@ -245,9 +257,10 @@ export function LoginChallengeCard({
     setSubmitting("submit");
     setError(null);
     try {
-      const res = await desktopApi.submitLoginChallengeCard(card.id, {
+      const res = await loginVaultApi.submitLoginChallenge(card.id, {
         action: "submit",
         credentials: payloadCredentials,
+        remember: showRememberOption && remember,
       });
       if (!res.ok) {
         setError(res.error ?? "登录提交失败，请重试");
@@ -259,17 +272,58 @@ export function LoginChallengeCard({
     }
   };
 
+  const handleUseSaved = async () => {
+    if (isBusy) return;
+    clearLocalInputs();
+    setSubmitting("use_saved");
+    setError(null);
+    try {
+      const res = await loginVaultApi.submitLoginChallenge(card.id, {
+        action: "use_saved",
+      });
+      if (!res.ok) {
+        setError(res.error ?? "使用已保存账号失败");
+        return;
+      }
+      onResolved?.();
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
+  const handleClearSaved = async () => {
+    if (isBusy) return;
+    setSubmitting("clear_saved");
+    setError(null);
+    try {
+      const res = await loginVaultApi.submitLoginChallenge(card.id, {
+        action: "clear_saved",
+      });
+      if (!res.ok) {
+        setError(res.error ?? "清除已保存账号失败");
+        return;
+      }
+      setSavedCred(null);
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
   const handleFetchEmailOtp = async () => {
     if (isBusy) return;
     clearLocalInputs();
     setSubmitting("email_otp");
     setError(null);
     try {
-      const res = await desktopApi.submitLoginChallengeCard(card.id, {
+      const res = await loginVaultApi.submitLoginChallenge(card.id, {
         action: "fetch_email_otp",
         authorizeEmailOtp: true,
+        alwaysAllowOtp,
       });
       if (!res.ok) {
+        if (res.otpMode === "otp_manual") {
+          setLocalOtpMode("otp_manual");
+        }
         setError(res.error ?? "获取邮箱验证码失败");
         return;
       }
@@ -285,7 +339,7 @@ export function LoginChallengeCard({
     setSubmitting("cancel");
     setError(null);
     try {
-      const res = await desktopApi.submitLoginChallengeCard(card.id, {
+      const res = await loginVaultApi.submitLoginChallenge(card.id, {
         action: "cancel",
       });
       if (!res.ok) {
@@ -323,7 +377,11 @@ export function LoginChallengeCard({
           </span>
           <div className="min-w-0">
             <div className="truncate text-[13px] font-medium leading-[1.35] text-[var(--ink-primary)]">
-              安全登录验证 · {challenge?.siteName || card.targetName}
+              {isOtpPermissionMode
+                ? `读取邮箱验证码 · ${challenge?.siteName || card.targetName}`
+                : localOtpMode === "otp_manual"
+                  ? `输入验证码 · ${challenge?.siteName || card.targetName}`
+                  : `安全登录验证 · ${challenge?.siteName || card.targetName}`}
             </div>
             {challenge?.url ? (
               <div className="truncate text-[11px] leading-[1.35] text-[var(--ink-tertiary)]">
@@ -344,12 +402,79 @@ export function LoginChallengeCard({
           }}
         >
           <Lock size={10} />
-          不落盘
+          加密隔离
         </span>
       </div>
 
-      {/* Dynamic Fields */}
-      {fields.length > 0 ? (
+      {/* Saved credential bar */}
+      {savedCred && localOtpMode === "credentials" ? (
+        <div
+          className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-2"
+          style={{
+            background: "var(--bg-subtle)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <ShieldCheck size={13} className="shrink-0 text-[var(--status-online)]" />
+            <span className="truncate text-[12px] text-[var(--ink-primary)]">
+              已保存账号{savedCred.username ? `：${savedCred.username}` : ""}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="primary"
+              size="xs"
+              disabled={isBusy}
+              onClick={() => void handleUseSaved()}
+            >
+              {submitting === "use_saved" ? "登录中…" : "使用已保存账号"}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={isBusy}
+              onClick={() => void handleClearSaved()}
+              title="清除已保存账号"
+            >
+              <Trash2 size={11.5} />
+              清除
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Tier 2: OTP Permission Request */}
+      {isOtpPermissionMode ? (
+        <div
+          className="flex flex-col gap-2.5 rounded-[8px] px-3 py-2.5"
+          style={{
+            background: "var(--bg-canvas)",
+            border: "0.5px solid var(--edge-hairline)",
+          }}
+        >
+          <div className="text-[12px] leading-[1.45] text-[var(--ink-secondary)]">
+            {challenge?.otpSourceHint
+              ? `检测到已连接邮箱「${challenge.otpSourceHint}」，是否允许本次读取最近 10 分钟邮件中的验证码？`
+              : "检测到已连接邮箱，是否允许本次读取最近 10 分钟邮件中的验证码？"}
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--ink-tertiary)] select-none">
+            <input
+              type="checkbox"
+              checked={alwaysAllowOtp}
+              disabled={isBusy}
+              onChange={(e) => setAlwaysAllowOtp(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[var(--accent)]"
+            />
+            <span>始终允许自动读取邮箱验证码</span>
+          </label>
+        </div>
+      ) : null}
+
+      {/* Dynamic Fields (credentials or Tier 3 manual OTP) */}
+      {!isOtpPermissionMode && fields.length > 0 ? (
         <div className="flex flex-col gap-2">
           {fields.map((field) => {
             const isPassword = field.kind === "password";
@@ -418,8 +543,22 @@ export function LoginChallengeCard({
         </div>
       ) : null}
 
-      {/* Optional Email OTP helper */}
-      {challenge?.canFetchEmailOtp ? (
+      {/* Remember password checkbox */}
+      {showRememberOption ? (
+        <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--ink-secondary)] select-none">
+          <input
+            type="checkbox"
+            checked={remember}
+            disabled={isBusy}
+            onChange={(e) => setRemember(e.target.checked)}
+            className="h-3.5 w-3.5 accent-[var(--accent)]"
+          />
+          <span>记住密码（仅存本机加密保险箱，绝不写入聊天记录）</span>
+        </label>
+      ) : null}
+
+      {/* Optional Email OTP helper in credentials mode */}
+      {!isOtpPermissionMode && challenge?.canFetchEmailOtp ? (
         <div
           className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-2"
           style={{
@@ -446,7 +585,7 @@ export function LoginChallengeCard({
       ) : null}
 
       {error ? (
-        <div className="text-[11.5px] text-[var(--status-danger,#dc2626)]">{error}</div>
+        <div className="text-[11.5px] text-[var(--status-danger)]">{error}</div>
       ) : null}
 
       {/* Actions */}
@@ -460,10 +599,34 @@ export function LoginChallengeCard({
         >
           {submitting === "cancel" ? "取消中…" : "取消"}
         </Button>
-        <Button type="submit" variant="primary" size="xs" disabled={isBusy}>
-          <Lock size={11} />
-          {submitting === "submit" ? "提交中…" : "提交登录"}
-        </Button>
+        {isOtpPermissionMode ? (
+          <>
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              disabled={isBusy}
+              onClick={() => setLocalOtpMode("otp_manual")}
+            >
+              手动输入
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="xs"
+              disabled={isBusy}
+              onClick={() => void handleFetchEmailOtp()}
+            >
+              <Sparkles size={11} />
+              {submitting === "email_otp" ? "读取中…" : "允许读取验证码"}
+            </Button>
+          </>
+        ) : (
+          <Button type="submit" variant="primary" size="xs" disabled={isBusy}>
+            <Lock size={11} />
+            {submitting === "submit" ? "提交中…" : localOtpMode === "otp_manual" ? "提交验证码" : "提交登录"}
+          </Button>
+        )}
       </div>
     </form>
   );

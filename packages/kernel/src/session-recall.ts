@@ -55,6 +55,12 @@ export interface FtsSearchAdapter {
    * a bigram tokenizer, or pre-bigrammed text (default `unicode61` will not match CJK bigrams).
    */
   search(match: string, limit: number, allowedIds: ReadonlySet<string>): Promise<readonly FtsCandidate[]>;
+  /** Optional synchronous search for non-async callers (e.g. prompt assembly with SQLite DatabaseSync). */
+  searchSync?(match: string, limit: number, allowedIds: ReadonlySet<string>): readonly FtsCandidate[];
+  /** Optional index sync hooks so adapter stays in sync with SessionRecallIndex mutations. */
+  upsert?(doc: RecallDocument): void;
+  remove?(id: string): void;
+  clear?(): void;
 }
 
 interface IndexedEntry {
@@ -138,8 +144,19 @@ export class SessionRecallIndex {
 
   constructor(opts?: { readonly adapter?: FtsSearchAdapter }) { this.adapter = opts?.adapter; }
   get size(): number { return this.entries.size; }
-  remove(id: string): boolean { return this.entries.delete(id); }
-  clear(): void { this.entries.clear(); }
+  remove(id: string): boolean {
+    const deleted = this.entries.delete(id);
+    if (deleted) {
+      try { this.adapter?.remove?.(id); } catch { /* best-effort adapter sync */ }
+    }
+    return deleted;
+  }
+  clear(opts?: { readonly preserveAdapter?: boolean }): void {
+    this.entries.clear();
+    if (!opts?.preserveAdapter) {
+      try { this.adapter?.clear?.(); } catch { /* best-effort adapter sync */ }
+    }
+  }
 
   upsert(doc: RecallDocument): void {
     const tf = new Map<string, number>();
@@ -148,6 +165,63 @@ export class SessionRecallIndex {
       for (const term of tokenizeRaw(text)) { tf.set(term, (tf.get(term) ?? 0) + w); len += w; }
     }
     this.entries.set(doc.id, { doc, tf, len });
+    try { this.adapter?.upsert?.(doc); } catch { /* best-effort adapter sync */ }
+  }
+
+  private rankCandidates(candidates: readonly FtsCandidate[], q: RecallQuery, terms: readonly string[], limit: number): RecallHit[] {
+    const best = new Map<string, RecallHit>();
+    for (const c of candidates) {
+      if (!Number.isFinite(c.score) || c.score === 0) continue;
+      const score = c.score < 0 ? -c.score : c.score;
+      const liveDoc = this.entries.get(c.id)?.doc;
+      if (!liveDoc || filterByPrivacyBoundary([liveDoc], q).length === 0) continue;
+      if ((best.get(liveDoc.id)?.score ?? -1) >= score) continue;
+      const snippet = typeof c.snippet === 'string' && c.snippet.length > 0 ? c.snippet : buildSnippet(liveDoc.content, terms);
+      best.set(liveDoc.id, { doc: liveDoc, score, snippet });
+    }
+    return Array.from(best.values()).sort(compareHits).slice(0, limit);
+  }
+
+  private searchBm25(eligible: readonly IndexedEntry[], totalLen: number, terms: readonly string[], limit: number): RecallHit[] {
+    if (totalLen === 0) return [];
+    const n = eligible.length;
+    const avgdl = totalLen / n;
+    const df = new Map(terms.map((t) => [t, eligible.filter((e) => (e.tf.get(t) ?? 0) > 0).length]));
+    const hits: RecallHit[] = [];
+    for (const entry of eligible) {
+      let score = 0;
+      for (const term of terms) {
+        const tf = entry.tf.get(term) ?? 0;
+        if (tf <= 0) continue;
+        const idf = Math.log(1 + (n - (df.get(term) ?? 0) + 0.5) / ((df.get(term) ?? 0) + 0.5));
+        score += idf * ((tf * (BM25_K1 + 1)) / (tf + BM25_K1 * (1 - BM25_B + BM25_B * (entry.len / avgdl))));
+      }
+      if (score > 0) hits.push({ doc: entry.doc, score, snippet: buildSnippet(entry.doc.content, terms) });
+    }
+    return hits.sort(compareHits).slice(0, limit);
+  }
+
+  searchSync(q: RecallQuery): RecallHit[] {
+    const limit = clampLimit(q.limit);
+    const terms = tokenize(q.query);
+    if (terms.length === 0) return [];
+
+    const eligible: IndexedEntry[] = [];
+    let totalLen = 0;
+    for (const entry of this.entries.values()) {
+      if (isDocEligible(entry.doc, q)) { eligible.push(entry); totalLen += entry.len; }
+    }
+    if (eligible.length === 0) return [];
+
+    if (this.adapter?.searchSync) {
+      const match = buildFtsQuery(q.query);
+      if (!match) return [];
+      const allowedIds = new Set(eligible.map((e) => e.doc.id));
+      const candidates = this.adapter.searchSync(match, limit * ADAPTER_OVERFETCH_FACTOR, allowedIds);
+      return this.rankCandidates(candidates, q, terms, limit);
+    }
+
+    return this.searchBm25(eligible, totalLen, terms, limit);
   }
 
   async search(q: RecallQuery): Promise<RecallHit[]> {
@@ -167,34 +241,9 @@ export class SessionRecallIndex {
       if (!match) return [];
       const allowedIds = new Set(eligible.map((e) => e.doc.id));
       const candidates = await this.adapter.search(match, limit * ADAPTER_OVERFETCH_FACTOR, allowedIds);
-      const best = new Map<string, RecallHit>();
-      for (const c of candidates) {
-        if (!Number.isFinite(c.score) || c.score === 0) continue;
-        const score = c.score < 0 ? -c.score : c.score;
-        const liveDoc = this.entries.get(c.id)?.doc;
-        if (!liveDoc || filterByPrivacyBoundary([liveDoc], q).length === 0) continue;
-        if ((best.get(liveDoc.id)?.score ?? -1) >= score) continue;
-        const snippet = typeof c.snippet === 'string' && c.snippet.length > 0 ? c.snippet : buildSnippet(liveDoc.content, terms);
-        best.set(liveDoc.id, { doc: liveDoc, score, snippet });
-      }
-      return Array.from(best.values()).sort(compareHits).slice(0, limit);
+      return this.rankCandidates(candidates, q, terms, limit);
     }
 
-    if (totalLen === 0) return [];
-    const n = eligible.length;
-    const avgdl = totalLen / n;
-    const df = new Map(terms.map((t) => [t, eligible.filter((e) => (e.tf.get(t) ?? 0) > 0).length]));
-    const hits: RecallHit[] = [];
-    for (const entry of eligible) {
-      let score = 0;
-      for (const term of terms) {
-        const tf = entry.tf.get(term) ?? 0;
-        if (tf <= 0) continue;
-        const idf = Math.log(1 + (n - (df.get(term) ?? 0) + 0.5) / ((df.get(term) ?? 0) + 0.5));
-        score += idf * ((tf * (BM25_K1 + 1)) / (tf + BM25_K1 * (1 - BM25_B + BM25_B * (entry.len / avgdl))));
-      }
-      if (score > 0) hits.push({ doc: entry.doc, score, snippet: buildSnippet(entry.doc.content, terms) });
-    }
-    return hits.sort(compareHits).slice(0, limit);
+    return this.searchBm25(eligible, totalLen, terms, limit);
   }
 }

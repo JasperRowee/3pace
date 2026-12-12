@@ -744,6 +744,102 @@ function mapExternalStepStatus(raw: unknown): "pending" | "running" | "done" | "
   return "pending";
 }
 
+const REVIEW_NODE_KINDS = new Set(["review", "gate", "approval", "blind_review", "review_gate"]);
+const COLLAB_NODE_KINDS = new Set(["agent", "parallel", "fork", "worker", "subagent", "fanout"]);
+const REVIEW_LABEL_RE = /(?:review|audit|gate|approval|审核|评审|终审|验收|复核)/i;
+
+export interface WorkflowMirrorPhaseInput {
+  phase?: string | null;
+  mode?: string | null;
+  reviewGate?: { status?: string | null; mode?: string | null } | null;
+  approvalGate?: { status?: string | null; required?: boolean } | null;
+  workers?: ReadonlyArray<{ status?: string | null; role?: string | null }> | null;
+  steps?: ReadonlyArray<{
+    status?: string | null;
+    title?: string | null;
+    nodeKind?: string | null;
+    kind?: string | null;
+  }> | null;
+  nodeStates?: Record<string, { status?: string | null; kind?: string | null; nodeKind?: string | null }> | null;
+}
+
+/**
+ * Derive workflow-level BotTurnPhase from active workflow/task-card state.
+ * - review / gate nodes running -> "reviewing"
+ * - agent / parallel / worker / subagent nodes running -> "collaborating"
+ * - otherwise -> null (caller keeps tool-derived or default "thinking" phase)
+ */
+export function deriveWorkflowMirrorTurnPhase(
+  input: WorkflowMirrorPhaseInput | null | undefined,
+  subagents?: ReadonlyArray<{ status?: string | null; role?: string | null }> | null,
+): BotTurnPhase | null {
+  if (!input && (!subagents || subagents.length === 0)) return null;
+
+  const isRunningStatus = (status?: string | null): boolean =>
+    status === "running" || status === "in_progress" || status === "claimed" || status === "active";
+
+  if (input?.reviewGate?.status === "running") {
+    return "reviewing";
+  }
+
+  let hasRunningCollab = false;
+
+  if (input?.nodeStates) {
+    for (const st of Object.values(input.nodeStates)) {
+      if (!st || !isRunningStatus(st.status)) continue;
+      const kind = String(st.kind ?? st.nodeKind ?? "").trim().toLowerCase();
+      if (REVIEW_NODE_KINDS.has(kind)) return "reviewing";
+      if (COLLAB_NODE_KINDS.has(kind)) hasRunningCollab = true;
+    }
+  }
+
+  for (const step of input?.steps ?? []) {
+    if (!step || !isRunningStatus(step.status)) continue;
+    const kind = String(step.nodeKind ?? step.kind ?? "").trim().toLowerCase();
+    if (REVIEW_NODE_KINDS.has(kind)) return "reviewing";
+    if (COLLAB_NODE_KINDS.has(kind)) hasRunningCollab = true;
+  }
+
+  for (const sub of subagents ?? []) {
+    if (!sub || !isRunningStatus(sub.status)) continue;
+    if (sub.role && REVIEW_LABEL_RE.test(sub.role)) return "reviewing";
+    hasRunningCollab = true;
+  }
+
+  for (const worker of input?.workers ?? []) {
+    if (!worker || !isRunningStatus(worker.status)) continue;
+    if (worker.role && REVIEW_LABEL_RE.test(worker.role)) return "reviewing";
+    hasRunningCollab = true;
+  }
+
+  if (hasRunningCollab) return "collaborating";
+
+  if (
+    (input?.phase === "running" || input?.phase === "dispatching") &&
+    (input.mode === "parallel" || input.mode === "blind" || input.mode === "self_claim")
+  ) {
+    return "collaborating";
+  }
+
+  return null;
+}
+
+export function syncWorkflowBotTurnPhaseInDraft(
+  snap: AppBootstrapSnapshot,
+  botId: string | null | undefined,
+  input: WorkflowMirrorPhaseInput | null | undefined,
+  subagents?: ReadonlyArray<{ status?: string | null; role?: string | null }> | null,
+): BotTurnPhase | null {
+  if (!botId) return null;
+  const derived = deriveWorkflowMirrorTurnPhase(input, subagents);
+  if (!derived) return null;
+  const bot = snap.bots.find((b) => b.id === botId);
+  if (bot && bot.busy && bot.turnPhase !== "waiting_approval") {
+    bot.turnPhase = derived;
+  }
+  return derived;
+}
+
 export function mirrorStepsToLiveTaskCardInDraft(
   snap: AppBootstrapSnapshot,
   threadId: string,
@@ -808,6 +904,9 @@ export function mirrorStepsToLiveTaskCardInDraft(
   }
 
   tl.liveTaskCard.updatedAt = now;
+  if (tl.status === "running") {
+    syncWorkflowBotTurnPhaseInDraft(snap, tl.leadBotId, tl.liveTaskCard, tl.subagents);
+  }
   const threadMsgs = snap.messagesByThread[threadId] ?? [];
   const cardMsg =
     (tl.cardMessageId ? threadMsgs.find((m) => m.id === tl.cardMessageId) : undefined) ??
@@ -1320,7 +1419,15 @@ export function syncAutoPhaseStepsInDraft(
   botId: string,
   turnPhase: BotTurnPhase,
 ): void {
-  if (turnPhase !== "reading" && turnPhase !== "editing" && turnPhase !== "testing") return;
+  const normalizedPhase: "reading" | "editing" | "testing" | null =
+    turnPhase === "reading" || turnPhase === "searching"
+      ? "reading"
+      : turnPhase === "editing" || turnPhase === "operating"
+        ? "editing"
+        : turnPhase === "testing"
+          ? "testing"
+          : null;
+  if (!normalizedPhase) return;
   const tl =
     (taskLineId ? (snap.taskLines ?? []).find((t) => t.id === taskLineId) : undefined) ??
     (snap.taskLines ?? []).find(
@@ -1337,7 +1444,7 @@ export function syncAutoPhaseStepsInDraft(
     { id: "auto_phase_implement", title: "修改与实现", phase: "editing" },
     { id: "auto_phase_verify", title: "验证与收尾", phase: "testing" },
   ];
-  const targetIdx = phaseDefs.findIndex((p) => p.phase === turnPhase);
+  const targetIdx = phaseDefs.findIndex((p) => p.phase === normalizedPhase);
   if (targetIdx < 0) return;
 
   const hasAutoSteps = tl.steps.some((s) => s.id.startsWith("auto_phase_"));

@@ -1346,9 +1346,16 @@ function getLiveBrowserWebview(roomId) {
 }
 
 function notifyRendererBrowserAiNavigate(payload) {
+  // Silent by default: only reveal/auto-open renderer browser pane when revealScreen / reveal is explicitly true
+  if (!payload || (payload.reveal !== true && payload.revealScreen !== true)) {
+    return;
+  }
   try {
     if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send("browser:ai-navigate", payload);
+      mainWindow.webContents.send("browser:ai-navigate", {
+        ...payload,
+        reveal: true,
+      });
     }
   } catch {
     // ignore IPC send failures during shutdown
@@ -1391,14 +1398,17 @@ async function navigateLiveBrowserWebview(body) {
   const normRoom = normalizeLiveWebviewRoomId(body?.roomId);
   const url = typeof body?.url === "string" ? body.url.trim() : "";
   const botName = typeof body?.botName === "string" ? body.botName.trim() : undefined;
+  const reveal = body?.revealScreen === true || body?.reveal === true;
   if (!url) {
     return { ok: false, attached: false, error: "missing_url" };
   }
-  // Always notify renderer so BrowserSplitPane automatically opens & expands to this URL
-  notifyRendererBrowserAiNavigate({ roomId: normRoom, url, ...(botName ? { botName } : {}) });
+  // Only notify renderer to auto-open BrowserSplitPane when reveal === true
+  if (reveal) {
+    notifyRendererBrowserAiNavigate({ roomId: normRoom, url, reveal: true, ...(botName ? { botName } : {}) });
+  }
 
   let wc = getLiveBrowserWebview(normRoom);
-  if (!wc) {
+  if (!wc && reveal) {
     // Wait briefly for newly-opened BrowserSplitPane <webview> to mount and register
     const deadline = Date.now() + 1400;
     while (!wc && Date.now() < deadline) {
@@ -1473,6 +1483,7 @@ async function executeLiveWebviewAction(body) {
   const action = String(body?.action ?? "").trim();
   const selector = typeof body?.selector === "string" ? body.selector.trim() : "";
   const text = typeof body?.text === "string" ? body.text : "";
+  const expectedOrigin = typeof body?.expectedOrigin === "string" ? body.expectedOrigin.trim() : "";
   const key = typeof body?.key === "string" ? body.key : "";
   const x = typeof body?.x === "number" && Number.isFinite(body.x) ? body.x : null;
   const y = typeof body?.y === "number" && Number.isFinite(body.y) ? body.y : null;
@@ -1596,9 +1607,30 @@ async function executeLiveWebviewAction(body) {
     }
 
     if (action === "type") {
+      if (expectedOrigin) {
+        let actualOrigin = "";
+        try {
+          const parsed = new URL(wc.getURL() || "");
+          const host = parsed.hostname.toLowerCase();
+          if (parsed.protocol === "https:" || (parsed.protocol === "http:" && (host === "localhost" || host === "127.0.0.1"))) {
+            actualOrigin = parsed.origin;
+          }
+        } catch {
+          actualOrigin = "";
+        }
+        if (!actualOrigin || actualOrigin !== expectedOrigin) {
+          return {
+            ...buildLiveWebviewStatus(wc, normRoom),
+            ok: false,
+            error: `origin_mismatch: expected ${expectedOrigin}, got ${actualOrigin || "unknown"}`,
+          };
+        }
+      }
       if (selector) {
         const res = await wc.executeJavaScript(
           `(() => {
+            const expected = ${JSON.stringify(expectedOrigin)};
+            if (expected && location.origin !== expected) return { found: false, originMismatch: true };
             const el = document.querySelector(${JSON.stringify(selector)});
             if (!el) return { found: false };
             el.scrollIntoView({ block: "center", inline: "center" });
@@ -1615,6 +1647,9 @@ async function executeLiveWebviewAction(body) {
           })()`,
           true,
         );
+        if (res?.originMismatch) {
+          return { ...buildLiveWebviewStatus(wc, normRoom), ok: false, error: `origin_mismatch: expected ${expectedOrigin}` };
+        }
         if (!res?.found) {
           return { ...buildLiveWebviewStatus(wc, normRoom), ok: false, error: `Element not found: ${selector}` };
         }

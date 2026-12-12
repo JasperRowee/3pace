@@ -194,11 +194,11 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     };
   }, [activeThreadKey]);
 
-  // Automatically open BrowserSplitPane when AI calls browser_navigate (via browser:ai-navigate IPC event)
+  // Automatically open BrowserSplitPane ONLY when AI explicitly passes revealScreen: true (detail.reveal === true)
   useEffect(() => {
     const onAiNavigate = (e: Event) => {
-      const detail = (e as CustomEvent<{ roomId?: string; url?: string }>).detail;
-      if (!detail?.url) return;
+      const detail = (e as CustomEvent<{ roomId?: string; url?: string; reveal?: boolean }>).detail;
+      if (!detail?.url || detail.reveal !== true) return;
       const targetRoom = (detail.roomId || "").trim();
       if (targetRoom && targetRoom !== "default" && activeThreadKey && targetRoom !== activeThreadKey) {
         return;
@@ -278,8 +278,7 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
     group?.sharedScreen?.updatedAt,
   ]);
 
-  // Also auto-open Screen → Browser dock when a bot freshly operates the browser (status.lastAiAction < 8s),
-  // covering bot DMs and subsequent browser_action calls smoothly.
+  // Also auto-open Screen → Browser dock ONLY when a bot explicitly reveals the browser (lastAiAction.reveal === true)
   useEffect(() => {
     if (!activeThreadKey || !hasActiveBotTurnInThread) return;
     let cancelled = false;
@@ -289,8 +288,10 @@ export function MessagesView({ isActive = true }: MessagesViewProps) {
       try {
         const status = await desktopApi.browserStatus(activeThreadKey);
         if (cancelled) return;
-        const actionAt = status.lastAiAction?.at;
+        const lastAiAction = status.lastAiAction as ({ at?: number; reveal?: boolean } | null | undefined);
+        const actionAt = lastAiAction?.at;
         if (
+          lastAiAction?.reveal === true &&
           typeof actionAt === "number" &&
           actionAt > lastSeenAiBrowserActionAtRef.current &&
           Date.now() - actionAt < 8_000

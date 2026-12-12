@@ -170,6 +170,8 @@ import {
 import { handlePluginsI18nGetRoute, handlePluginsI18nMutationRoute } from "./routes-plugins-i18n.ts";
 import { handleSettingsGetRoute, handleSettingsMutationRoute } from "./routes-settings.ts";
 import { handleVoiceAndUpdaterGetRoute, handleVoiceAndUpdaterMutationRoute } from "./routes-voice-updater.ts";
+import { handleVoiceStreamRoute, handleVoiceStreamUpgrade } from "./routes/voice.ts";
+import { handleCliUpdateRoute } from "./routes/cli-update.ts";
 import { createKernelBridge } from "./kernel-bridge.ts";
 import { loadAssistantHeartbeatConfig, normalizeInboxItemBucket } from "./runtime/assistant-heartbeat.ts";
 import { convertOfficeFileToHtml } from "./runtime/office-preview.ts";
@@ -1196,6 +1198,18 @@ export function createRequestHandler(
           searchParams: url.searchParams,
         });
         if (voiceUpdGet.handled) return sendJson(res, voiceUpdGet.status ?? 200, voiceUpdGet.payload);
+        const voiceStreamGet = await handleVoiceStreamRoute(method, pathname, null, {
+          store,
+          searchParams: url.searchParams,
+          req,
+        });
+        if (voiceStreamGet?.handled) return sendJson(res, voiceStreamGet.status ?? 200, voiceStreamGet.payload);
+        const cliUpdGet = await handleCliUpdateRoute(method, pathname, null, {
+          store,
+          searchParams: url.searchParams,
+          req,
+        });
+        if (cliUpdGet?.handled) return sendJson(res, cliUpdGet.status ?? 200, cliUpdGet.payload);
         const settingsGet = await handleSettingsGetRoute(store, getPort, pathname, {
           pairedDevices: remoteAccessMgr.listPairedDevices(),
         });
@@ -2522,6 +2536,18 @@ export function createRequestHandler(
       }
       const voiceUpdMut = await handleVoiceAndUpdaterMutationRoute(method, pathname, body, { store, updaterBaseDir: store.dataDir });
       if (voiceUpdMut.handled) return sendJson(res, voiceUpdMut.status ?? 200, voiceUpdMut.payload);
+      const voiceStreamMut = await handleVoiceStreamRoute(method, pathname, body, {
+        store,
+        searchParams: url.searchParams,
+        req,
+      });
+      if (voiceStreamMut?.handled) return sendJson(res, voiceStreamMut.status ?? 200, voiceStreamMut.payload);
+      const cliUpdMut = await handleCliUpdateRoute(method, pathname, body, {
+        store,
+        searchParams: url.searchParams,
+        req,
+      });
+      if (cliUpdMut?.handled) return sendJson(res, cliUpdMut.status ?? 200, cliUpdMut.payload);
       const settingsMut = await handleSettingsMutationRoute(store, method, pathname, body, matchPath);
       if (settingsMut.handled) return sendJson(res, settingsMut.status ?? 200, settingsMut.payload);
       const composioMut = await handleComposioMutationRoute(store, method, pathname, body, matchPath);
@@ -4866,7 +4892,7 @@ export function createRequestHandler(
 
   return Object.assign(requestHandler, {
     handleUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer): boolean =>
-      remoteControlWsHub.handleUpgrade(req, socket, head),
+      handleVoiceStreamUpgrade(req, socket, head) || remoteControlWsHub.handleUpgrade(req, socket, head),
     closeWs: (): void => remoteControlWsHub.closeAll(),
   });
 }

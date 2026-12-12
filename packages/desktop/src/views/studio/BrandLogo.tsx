@@ -933,52 +933,46 @@ function renderOfficialBrandSvg(norm: string, iconSize: number, uid: string): Re
     );
   }
 
-  // 1b. Google Gemini (Official 4-Color Sparkle)
+  // 1b. Google Gemini (Official 4-Color Sparkle — crisp 4-color quadrants via clipPath)
   if (norm === "gemini" || norm === "googlegemini") {
+    const clipId = `tp-gemini-clip-${iconSize}-${Math.round(iconSize * 10)}`;
+    const gBlue = `${clipId}-b`;
+    const gRed = `${clipId}-r`;
+    const gYellow = `${clipId}-y`;
+    const gGreen = `${clipId}-g`;
     return (
       <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <defs>
-          <radialGradient id="tp-gemini-blue" cx="78%" cy="22%" r="72%">
-            <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="65%" stopColor="#4285F4" stopOpacity="0.92" />
-            <stop offset="100%" stopColor="#4285F4" stopOpacity="0" />
-          </radialGradient>
-          <radialGradient id="tp-gemini-red" cx="18%" cy="22%" r="68%">
+          <clipPath id={clipId}>
+            <path d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z" />
+          </clipPath>
+          <linearGradient id={gRed} x1="0%" y1="0%" x2="100%" y2="100%">
             <stop offset="0%" stopColor="#EA4335" />
-            <stop offset="65%" stopColor="#EA4335" stopOpacity="0.9" />
-            <stop offset="100%" stopColor="#EA4335" stopOpacity="0" />
-          </radialGradient>
-          <radialGradient id="tp-gemini-yellow" cx="20%" cy="80%" r="68%">
+            <stop offset="100%" stopColor="#E94235" />
+          </linearGradient>
+          <linearGradient id={gBlue} x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#4285F4" />
+            <stop offset="100%" stopColor="#3B7DF0" />
+          </linearGradient>
+          <linearGradient id={gYellow} x1="0%" y1="0%" x2="100%" y2="100%">
             <stop offset="0%" stopColor="#FBBC05" />
-            <stop offset="65%" stopColor="#FBBC05" stopOpacity="0.92" />
-            <stop offset="100%" stopColor="#FBBC05" stopOpacity="0" />
-          </radialGradient>
-          <radialGradient id="tp-gemini-green" cx="78%" cy="80%" r="68%">
+            <stop offset="100%" stopColor="#F9AB00" />
+          </linearGradient>
+          <linearGradient id={gGreen} x1="0%" y1="0%" x2="100%" y2="100%">
             <stop offset="0%" stopColor="#34A853" />
-            <stop offset="65%" stopColor="#34A853" stopOpacity="0.92" />
-            <stop offset="100%" stopColor="#34A853" stopOpacity="0" />
-          </radialGradient>
+            <stop offset="100%" stopColor="#2DA44E" />
+          </linearGradient>
         </defs>
-        <path
-          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
-          fill="#4285F4"
-        />
-        <path
-          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
-          fill="url(#tp-gemini-red)"
-        />
-        <path
-          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
-          fill="url(#tp-gemini-yellow)"
-        />
-        <path
-          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
-          fill="url(#tp-gemini-green)"
-        />
-        <path
-          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
-          fill="url(#tp-gemini-blue)"
-        />
+        <g clipPath={`url(#${clipId})`}>
+          {/* Top-left: Google Red */}
+          <rect x="0" y="0" width="12.5" height="12.5" fill={`url(#${gRed})`} />
+          {/* Top-right: Google Blue */}
+          <rect x="11.5" y="0" width="12.5" height="12.5" fill={`url(#${gBlue})`} />
+          {/* Bottom-left: Google Yellow */}
+          <rect x="0" y="11.5" width="12.5" height="12.5" fill={`url(#${gYellow})`} />
+          {/* Bottom-right: Google Green */}
+          <rect x="11.5" y="11.5" width="12.5" height="12.5" fill={`url(#${gGreen})`} />
+        </g>
       </svg>
     );
   }

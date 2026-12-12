@@ -152,7 +152,7 @@ describe("design routes over HTTP", () => {
         createdAt: Date.now(), updatedAt: Date.now(),
       } as never);
     });
-    return srv.store.getSnapshotReadOnly().docs.find((d) => d.id === id)!;
+    return structuredClone(srv.store.getSnapshotReadOnly().docs.find((d) => d.id === id)!);
   }
 
   const revise = (docId: string, body: Record<string, unknown>, headers: Record<string, string> = {}) =>

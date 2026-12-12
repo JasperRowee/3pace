@@ -1433,21 +1433,39 @@ export class ThreePaceStore {
     const shouldDeepCloneSkills =
       isFullMutation ||
       lowerReason.includes("skill");
-    const shouldDeepCloneDocs =
-      isFullMutation ||
-      lowerReason.includes("doc") ||
-      lowerReason.includes("sheet") ||
-      lowerReason.includes("slide") ||
-      lowerReason.includes("board") ||
-      lowerReason.includes("design") ||
-      lowerReason.includes("media") ||
-      lowerReason.includes("pdf") ||
-      lowerReason.includes("file") ||
-      lowerReason.includes("project") ||
-      lowerReason.includes("norm") ||
-      lowerReason.includes("review") ||
-      lowerReason.includes("trash") ||
-      lowerReason.includes("vault");
+    const isHotNonDocMutation =
+      !isFullMutation &&
+      (lowerReason.includes("heartbeat") ||
+        lowerReason.includes("status") ||
+        lowerReason.includes("phase") ||
+        lowerReason.includes("stream") ||
+        lowerReason.includes("chunk") ||
+        lowerReason.includes("typing") ||
+        lowerReason.includes("presence") ||
+        lowerReason.includes("telemetry") ||
+        lowerReason.includes("unread") ||
+        lowerReason.includes("read_receipt") ||
+        lowerReason.startsWith("chat_") ||
+        lowerReason.startsWith("ai_run_") ||
+        lowerReason.startsWith("ai_turn_") ||
+        lowerReason.startsWith("bot_turn_") ||
+        lowerReason.startsWith("bot_status_") ||
+        lowerReason.startsWith("message_") ||
+        lowerReason.startsWith("thread_")) &&
+      !lowerReason.includes("doc") &&
+      !lowerReason.includes("sheet") &&
+      !lowerReason.includes("slide") &&
+      !lowerReason.includes("board") &&
+      !lowerReason.includes("design") &&
+      !lowerReason.includes("media") &&
+      !lowerReason.includes("pdf") &&
+      !lowerReason.includes("file") &&
+      !lowerReason.includes("project") &&
+      !lowerReason.includes("norm") &&
+      !lowerReason.includes("review") &&
+      !lowerReason.includes("trash") &&
+      !lowerReason.includes("vault");
+    const shouldDeepCloneDocs = !isHotNonDocMutation;
     const draft = this.cloneSnapshot(this.snapshot, {
       deepCloneStateData: shouldDeepCloneStateData,
       deepCloneInbox: shouldDeepCloneInbox,

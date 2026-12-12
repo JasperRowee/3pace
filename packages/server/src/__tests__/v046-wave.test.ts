@@ -232,12 +232,12 @@ describe("v0.4.6 wave fixes: activeThreadId, dedupe, db scrub, P2P discussionSta
     expect(sup.delta).toBe("补充结尾！");
 
     // Concise real currentActivity (null when no specific target)
-    expect(classifyToolTurnPhase("read_file", "/Users/sen/Code/DESIGN.md")).toEqual({
+    expect(classifyToolTurnPhase("read_file", "/Users/dev/Code/DESIGN.md")).toEqual({
       turnPhase: "reading",
       currentActivity: "读取 DESIGN.md",
     });
     expect(classifyToolTurnPhase("edit_file", "src/ghost-unified-app-v382.js")).toEqual({
-      turnPhase: "editing",
+      turnPhase: "operating",
       currentActivity: "编辑 ghost-unified-app-v382.js",
     });
     expect(classifyToolTurnPhase("run_command", "pnpm --filter @3pace/server test vitest")).toEqual({

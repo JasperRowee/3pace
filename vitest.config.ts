@@ -27,6 +27,7 @@ const CHROME_PROCESS_TESTS = [
   "packages/server/src/__tests__/v033-upgrade.test.ts",
   // /api/browser/navigate|action (bridged here, but the same live-browser entry family)
   "packages/server/src/__tests__/v041-upgrade.test.ts",
+  "packages/server/src/__tests__/w1b-browser-auth-otp.test.ts",
   "packages/server/src/runtime/chrome-bounded.pdf-editor.test.ts",
   "packages/server/src/runtime/doc-pdf-publish.pdf-editor.test.ts",
   "packages/server/src/runtime/export-final.pdf-editor.test.ts",

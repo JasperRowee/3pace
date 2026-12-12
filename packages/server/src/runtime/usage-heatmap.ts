@@ -1251,8 +1251,12 @@ async function computeUsageHeatmapInternal(
       return matchedThreePace;
     };
 
+    const skipHostHomeCliLogs = process.env.THREE_PACE_TEST_MODE === "1";
+
     if (!providerFilter || providerFilter === "claude") {
-      const claudeRoots = Array.from(new Set([path.join(homeDir, ".claude", "projects"), ...extraClaudeDirs]));
+      const claudeRoots = Array.from(
+        new Set([...(skipHostHomeCliLogs ? [] : [path.join(homeDir, ".claude", "projects")]), ...extraClaudeDirs]),
+      );
       const claudeFiles: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
       for (const root of claudeRoots) {
         await walkJsonlFilesAsync(root, cutoffMtimeMs, claudeFiles);
@@ -1261,7 +1265,9 @@ async function computeUsageHeatmapInternal(
     }
 
     if (!providerFilter || providerFilter === "codex") {
-      const codexRoots = Array.from(new Set([path.join(homeDir, ".codex", "sessions"), ...extraCodexDirs]));
+      const codexRoots = Array.from(
+        new Set([...(skipHostHomeCliLogs ? [] : [path.join(homeDir, ".codex", "sessions")]), ...extraCodexDirs]),
+      );
       const codexFiles: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
       for (const root of codexRoots) {
         await walkJsonlFilesAsync(root, cutoffMtimeMs, codexFiles);
@@ -1270,7 +1276,9 @@ async function computeUsageHeatmapInternal(
     }
 
     if (!providerFilter || providerFilter === "grok") {
-      const grokRoots = Array.from(new Set([path.join(homeDir, ".grok", "sessions"), ...extraGrokDirs]));
+      const grokRoots = Array.from(
+        new Set([...(skipHostHomeCliLogs ? [] : [path.join(homeDir, ".grok", "sessions")]), ...extraGrokDirs]),
+      );
       const grokFiles: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
       for (const root of grokRoots) {
         await walkGrokUsageFilesAsync(root, cutoffMtimeMs, grokFiles);

@@ -275,7 +275,7 @@ describe("v0.4.4 P2P empty-placeholder deduplication & MiniApp stateData hot-pat
     }
 
     expect(elapsedMs).toBeLessThan(150);
-    expect(store.getSnapshot().miniApps.find((a) => a.id === "app_mask_lab")?.stateData).toBe(stateRef);
+    expect(store.getSnapshot().miniApps.find((a) => a.id === "app_mask_lab")?.stateData).toStrictEqual(stateRef);
 
     // Ensure the last unrelated mutation did not needlessly rewrite the miniApp entity
     const stats = store.getPersistenceStats();

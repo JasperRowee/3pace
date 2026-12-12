@@ -6274,11 +6274,6 @@ export async function handleExtendedMutationRoute(
       const deliveryCopy = { ...memValues };
       waiter({ ok: true, values: deliveryCopy, otpFetched });
       waiterDelivered = true;
-      // Wipe delivery copy keys after synchronous waiter invocation
-      for (const k of Object.keys(deliveryCopy)) {
-        deliveryCopy[k] = "";
-        delete deliveryCopy[k];
-      }
     }
     // Always wipe in-memory secrets/OTPs immediately after use
     for (const k of Object.keys(memValues)) {

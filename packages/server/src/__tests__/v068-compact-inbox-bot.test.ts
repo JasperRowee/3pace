@@ -102,15 +102,12 @@ describe("v0.6.8 Track 1: Non-Destructive Compaction, Inbox Overhaul, Bot Concur
     const msgsAfter = snapAfter.messagesByThread[threadId] ?? [];
     const threadAfter = snapAfter.threads.find((t) => t.id === threadId)!;
 
-    // Non-destructive: ALL 10 original messages are still present in order, plus 1 divider appended at the end
-    expect(msgsAfter.length).toBe(11);
+    // Non-destructive silent compaction: ALL 10 original messages are still present in order, no visible divider appended
+    expect(msgsAfter.length).toBe(10);
     for (let i = 0; i < seededIds.length; i += 1) {
       expect(msgsAfter[i]?.id).toBe(seededIds[i]);
     }
-    const divider = msgsAfter[msgsAfter.length - 1]!;
-    expect(divider.role).toBe("system");
-    expect(divider.kind).toBe("text");
-    expect(divider.text).toBe(CONTEXT_COMPACT_DIVIDER_TEXT);
+    expect(msgsAfter.some((m) => m.text === CONTEXT_COMPACT_DIVIDER_TEXT)).toBe(false);
 
     // Summary metadata persisted on thread
     expect(threadAfter.contextSummary).toBeTruthy();
@@ -566,6 +563,7 @@ describe("v0.6.8 Track 1: Non-Destructive Compaction, Inbox Overhaul, Bot Concur
     try {
       saveAssistantHeartbeatConfig(srv.store.dataDir, {
         enabled: true,
+        proactiveMode: "active",
         emailWorkflowTriggers: [],
       });
 

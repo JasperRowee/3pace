@@ -192,9 +192,9 @@ describe("v0.4.3 P2P envelope bloat fix, 8-state bot status, shared specs & work
   it("2. handleIncomingBotTurnStatus updates remote Bot's 8-state turnPhase and upserts streaming partialText", () => {
     // Also verify tool -> phase classification
     expect(classifyToolTurnPhase("read_file", "src/index.ts").turnPhase).toBe("reading");
-    expect(classifyToolTurnPhase("edit_file", "src/index.ts").turnPhase).toBe("editing");
+    expect(classifyToolTurnPhase("edit_file", "src/index.ts").turnPhase).toBe("operating");
     expect(classifyToolTurnPhase("run_command", "pnpm test -- vitest").turnPhase).toBe("testing");
-    expect(classifyToolTurnPhase("run_command", "mkdir -p dist").turnPhase).toBe("editing");
+    expect(classifyToolTurnPhase("run_command", "mkdir -p dist").turnPhase).toBe("operating");
     expect(classifyToolTurnPhase("invoke_subagent", "delegate").turnPhase).toBe("delegating");
 
     const phases: Array<{ phase: BotTurnPhase; activity: string; busy: boolean }> = [

@@ -791,10 +791,11 @@ describe("3pace v0.4.1 Server Upgrade", () => {
           body: parsedBody,
         });
         res.writeHead(200, { "Content-Type": "application/json" });
-        if ((req.url || "").startsWith("/browser/screenshot")) {
+        if ((req.url || "").startsWith("/browser/screenshot") || (req.url || "").startsWith("/browser-webview/screenshot")) {
           res.end(
             JSON.stringify({
               ok: true,
+              attached: true,
               dataUrl: "data:image/jpeg;base64,AAAA",
               width: 1280,
               height: 800,
@@ -820,6 +821,7 @@ describe("3pace v0.4.1 Server Upgrade", () => {
         res.end(
           JSON.stringify({
             ok: true,
+            attached: true,
             running: true,
             url: (parsedBody?.url as string) || "https://bridge.example.com",
             title: "Electron Live Browser",
@@ -853,7 +855,7 @@ describe("3pace v0.4.1 Server Upgrade", () => {
     );
     expect(bridgedStatus.status).toBe(200);
     expect(bridgedStatus.body.backend).toBe("electron");
-    expect(bridgeRequests[0]?.url).toBe("/browser/status?roomId=room_bridge");
+    expect(bridgeRequests[0]?.url).toBe("/browser-webview/status?roomId=room_bridge");
     expect(bridgeRequests[0]?.tokenHeader).toBe("secret-bridge-token-v041");
     expect(bridgeRequests[0]?.authHeader).toBe("Bearer secret-bridge-token-v041");
 
@@ -867,7 +869,7 @@ describe("3pace v0.4.1 Server Upgrade", () => {
     });
     expect(bridgedNav.status).toBe(200);
     expect(bridgedNav.body.backend).toBe("electron");
-    expect(bridgeRequests[1]?.url).toBe("/browser/navigate");
+    expect(bridgeRequests[1]?.url).toBe("/browser-webview/navigate");
     expect(bridgeRequests[1]?.body).toMatchObject({
       roomId: "room_bridge",
       url: "https://news.ycombinator.com/",
@@ -922,7 +924,7 @@ describe("3pace v0.4.1 Server Upgrade", () => {
     });
     expect(toolNav.ok).toBe(true);
     const lastReq = bridgeRequests[bridgeRequests.length - 1];
-    expect(lastReq?.url).toBe("/browser/navigate");
+    expect(lastReq?.url).toBe("/browser-webview/navigate");
     expect(lastReq?.body).toMatchObject({
       roomId: "room_tool_test",
       botName: "BrowserAgent",
@@ -1168,8 +1170,8 @@ describe("3pace v0.4.1 Server Upgrade", () => {
           res.end(JSON.stringify({ ok: true, stopped: true, roomId: parsed?.roomId || "default" }));
           return;
         }
-        if ((req.url || "").startsWith("/browser/screenshot")) {
-          res.end(JSON.stringify({ ok: true, dataUrl: "data:image/jpeg;base64,AA", roomId: "default" }));
+        if ((req.url || "").startsWith("/browser/screenshot") || (req.url || "").startsWith("/browser-webview/screenshot")) {
+          res.end(JSON.stringify({ ok: true, attached: true, dataUrl: "data:image/jpeg;base64,AA", roomId: "default" }));
           return;
         }
         if ((req.url || "").startsWith("/browser/profiles")) {
@@ -1186,6 +1188,7 @@ describe("3pace v0.4.1 Server Upgrade", () => {
         res.end(
           JSON.stringify({
             ok: true,
+            attached: true,
             running: true,
             url: (parsed?.url as string) || "https://example.com/",
             title: "Example",
@@ -1219,12 +1222,12 @@ describe("3pace v0.4.1 Server Upgrade", () => {
       body: JSON.stringify({}),
     });
 
-    expect(seen[0]?.url).toBe("/browser/status?roomId=default");
+    expect(seen[0]?.url).toBe("/browser-webview/status?roomId=default");
     expect(seen[1]?.url).toBe("/browser/profiles?roomId=default");
     expect(seen[2]?.url).toContain("roomId=default");
     expect(seen[3]?.url).toBe("/browser/profiles");
     expect(seen[3]?.body).toMatchObject({ name: "默认房间测试", roomId: "default" });
-    expect(seen[4]?.url).toBe("/browser/navigate");
+    expect(seen[4]?.url).toBe("/browser-webview/navigate");
     expect(seen[4]?.body).toMatchObject({
       roomId: "default",
       url: "https://example.com/",

@@ -347,6 +347,15 @@ describe("v0.5.0 Server Accounts, Email Heartbeat & Email/Login Cards", () => {
       writeComposioConfig(tmpDir, {
         apiKey: "ak_test_v050_key",
         userId: "3pace_test_user",
+        accountSlots: [
+          {
+            id: "slot_gmail_v050",
+            appSlug: "gmail",
+            label: "Gmail",
+            userId: "3pace_test_user",
+            status: "connected",
+          },
+        ],
       });
     });
 

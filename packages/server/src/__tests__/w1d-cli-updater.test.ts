@@ -70,12 +70,12 @@ describe("Track 1D: CLI auto-updater helpers", () => {
     expect(detectInstallMethodFromPath("/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js")).toBe("npm");
     expect(detectInstallMethodFromPath("/usr/local/lib/node_modules/@openai/codex/bin/codex.js")).toBe("npm");
     expect(
-      detectInstallMethodFromPath("/Users/sen/.nvm/versions/node/v22.14.0/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+      detectInstallMethodFromPath("/Users/dev/.nvm/versions/node/v22.14.0/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
     ).toBe("npm");
     // Paths under /opt/homebrew/bin or arbitrary directories without Cellar / managed node_modules are unknown
     expect(detectInstallMethodFromPath("/opt/homebrew/bin/claude")).toBe("unknown");
     expect(detectInstallMethodFromPath("/usr/local/bin/codex")).toBe("unknown");
-    expect(detectInstallMethodFromPath("/Users/sen/.local/bin/claude")).toBe("unknown");
+    expect(detectInstallMethodFromPath("/Users/dev/.local/bin/claude")).toBe("unknown");
     expect(detectInstallMethodFromPath(null)).toBe("unknown");
   });
 
@@ -261,12 +261,12 @@ describe("Track 1D: CliAutoUpdater core behavior", () => {
     const execCommand = async (cmd: string, args: string[]): Promise<ExecCommandResult> => {
       spawned.push({ cmd, args });
       if (cmd === "/bin/sh" && args[3] === "codex") {
-        return { exitCode: 0, stdout: "/Users/sen/.local/bin/codex\n", stderr: "" };
+        return { exitCode: 0, stdout: "/Users/dev/.local/bin/codex\n", stderr: "" };
       }
       if (cmd === "/bin/sh" && args[3] === "claude") {
         return { exitCode: 0, stdout: "/opt/homebrew/bin/claude\n", stderr: "" };
       }
-      if (cmd === "/Users/sen/.local/bin/codex" && args[0] === "--version") {
+      if (cmd === "/Users/dev/.local/bin/codex" && args[0] === "--version") {
         return { exitCode: 0, stdout: "0.42.0\n", stderr: "" };
       }
       if (cmd === "/opt/homebrew/bin/claude" && args[0] === "--version") {

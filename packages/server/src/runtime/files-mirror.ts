@@ -134,8 +134,18 @@ export function resolveDocBackingFilePath(dataDir: string, doc: DocItem): string
   return null;
 }
 
+function unwrapSheetCellValue(cell: unknown): string {
+  if (cell === null || cell === undefined) return "";
+  if (typeof cell === "object") {
+    const obj = cell as { v?: unknown; value?: unknown; text?: unknown; raw?: unknown };
+    const val = obj.v ?? obj.value ?? obj.text ?? obj.raw ?? "";
+    return val === null || val === undefined ? "" : String(val);
+  }
+  return String(cell);
+}
+
 function escapeCsvCell(raw: unknown): string {
-  const text = raw === null || raw === undefined ? "" : String(raw);
+  const text = unwrapSheetCellValue(raw);
   if (/[",\r\n]/.test(text)) {
     return `"${text.replace(/"/g, '""')}"`;
   }
@@ -255,8 +265,9 @@ export function materializeDocFilePath(
   }
 
   const exported = serializeDocExport(doc);
+  const safeDocId = sanitizeSegment(doc.id, "doc");
   const safeFileName = buildSafeDocFileName(doc, null, exported.ext);
-  const cacheDir = path.join(store.dataDir, "mirror-cache");
+  const cacheDir = path.join(store.dataDir, "mirror-cache", safeDocId);
   fs.mkdirSync(cacheDir, { recursive: true });
   const targetPath = path.join(cacheDir, safeFileName);
   const contentBuf = Buffer.from(exported.content, "utf8");

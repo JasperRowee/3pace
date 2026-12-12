@@ -4241,7 +4241,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           {!editing && !multiSelectMode ? (
             <div
               className={cn(
-                "pointer-events-none absolute -top-3 right-2 z-20 max-w-full transition-opacity",
+                "pointer-events-none absolute top-full right-2 z-20 max-w-full pt-1 transition-opacity",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
@@ -5321,7 +5321,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           {!multiSelectMode ? (
             <div
               className={cn(
-                "pointer-events-none absolute -top-2 right-2 z-30 transition-opacity",
+                "pointer-events-none absolute top-full left-10 z-30 pt-1 transition-opacity",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
@@ -5502,7 +5502,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           {!multiSelectMode && unifiedChainIsLast ? (
             <div
               className={cn(
-                "pointer-events-none absolute -top-3 right-2 z-30 transition-opacity",
+                "pointer-events-none absolute top-full left-2 z-30 pt-1 transition-opacity",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover/chain:pointer-events-auto group-hover/chain:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
@@ -5908,7 +5908,7 @@ export const MessageBubbleRow = memo(function MessageBubbleRow({
           ) : (
             <div
               className={cn(
-                "pointer-events-none absolute -top-3 right-2 z-20 max-w-full transition-opacity",
+                "pointer-events-none absolute top-full left-10 z-20 max-w-full pt-1 transition-opacity",
                 keepToolsVisible
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",

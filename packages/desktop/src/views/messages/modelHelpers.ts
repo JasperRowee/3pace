@@ -30,13 +30,15 @@ export interface FamilyQuotaSummary {
  * Formats any raw model ID or display name into a clean, hyphen-free human-readable label
  * (e.g. "gpt-6.2-sol" -> "GPT 6.2 Sol", "gemini-4-hydrogen" -> "Gemini 4 Hydrogen", "claude-opus-4-6" -> "Claude Opus 4.6").
  */
+const TRAILING_EFFORT_SUFFIX_RE = /(?:[-_\s]+)(?:xhigh|high|medium|low|minimal|off)$/i;
+
 export function formatModelLabel(rawId?: string | null, preferredLabel?: string | null): string {
-  const pref = (preferredLabel ?? "").trim();
+  const pref = (preferredLabel ?? "").trim().replace(TRAILING_EFFORT_SUFFIX_RE, "").trim();
   if (pref && !pref.includes("-") && !pref.includes("_")) {
     return pref;
   }
 
-  const s = (rawId || pref).trim();
+  const s = (rawId || pref).trim().replace(TRAILING_EFFORT_SUFFIX_RE, "").trim();
   if (!s) return "未设模型";
 
   const claudeMatch = s.match(/^claude[-_\s]+(opus|sonnet|haiku)[-_\s]+(\d+)[._-](\d+)(?:[-_\s]+(.+))?$/i);

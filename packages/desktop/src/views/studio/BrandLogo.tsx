@@ -933,6 +933,56 @@ function renderOfficialBrandSvg(norm: string, iconSize: number, uid: string): Re
     );
   }
 
+  // 1b. Google Gemini (Official 4-Color Sparkle)
+  if (norm === "gemini" || norm === "googlegemini") {
+    return (
+      <svg width={iconSize} height={iconSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <defs>
+          <radialGradient id="tp-gemini-blue" cx="78%" cy="22%" r="72%">
+            <stop offset="0%" stopColor="#4285F4" />
+            <stop offset="65%" stopColor="#4285F4" stopOpacity="0.92" />
+            <stop offset="100%" stopColor="#4285F4" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id="tp-gemini-red" cx="18%" cy="22%" r="68%">
+            <stop offset="0%" stopColor="#EA4335" />
+            <stop offset="65%" stopColor="#EA4335" stopOpacity="0.9" />
+            <stop offset="100%" stopColor="#EA4335" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id="tp-gemini-yellow" cx="20%" cy="80%" r="68%">
+            <stop offset="0%" stopColor="#FBBC05" />
+            <stop offset="65%" stopColor="#FBBC05" stopOpacity="0.92" />
+            <stop offset="100%" stopColor="#FBBC05" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id="tp-gemini-green" cx="78%" cy="80%" r="68%">
+            <stop offset="0%" stopColor="#34A853" />
+            <stop offset="65%" stopColor="#34A853" stopOpacity="0.92" />
+            <stop offset="100%" stopColor="#34A853" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+        <path
+          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
+          fill="#4285F4"
+        />
+        <path
+          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
+          fill="url(#tp-gemini-red)"
+        />
+        <path
+          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
+          fill="url(#tp-gemini-yellow)"
+        />
+        <path
+          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
+          fill="url(#tp-gemini-green)"
+        />
+        <path
+          d="M12 1C12.3 6.8 17.2 11.7 23 12C17.2 12.3 12.3 17.2 12 23C11.7 17.2 6.8 12.3 1 12C6.8 11.7 11.7 6.8 12 1Z"
+          fill="url(#tp-gemini-blue)"
+        />
+      </svg>
+    );
+  }
+
   // 1. OpenAI / ChatGPT / Codex (Official Blossom)
   if (norm === "openai" || norm === "chatgpt" || norm === "codex") {
     return (
